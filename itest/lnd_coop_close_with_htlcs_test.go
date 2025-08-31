@@ -359,6 +359,19 @@ func testCoopCloseExceedsMaxFee(ht *lntest.HarnessTest) {
 	require.Contains(ht, err.Error(), "max_fee_per_vbyte (1250 sat/kw) is "+
 		"less than the required fee rate (2500 sat/kw)")
 
+	// The same max fee rate given in sat/kw must be enforced as well.
+	req.MaxFeePerVbyte = 0
+	req.MaxFeePerKw = 1250
+	err = ht.CloseChannelAssertErr(alice, req)
+	require.Contains(ht, err.Error(), "max_fee_per_vbyte (1250 sat/kw) is "+
+		"less than the required fee rate (2500 sat/kw)")
+
+	// Setting the max fee rate in both units is rejected.
+	req.MaxFeePerVbyte = 5
+	err = ht.CloseChannelAssertErr(alice, req)
+	require.Contains(ht, err.Error(), "only one of max_fee_per_kw or "+
+		"max_fee_per_vbyte may be set")
+
 	// Now close the channel with a appropriate max fee rate.
 	closeClient := alice.RPC.CloseChannel(&lnrpc.CloseChannelRequest{
 		ChannelPoint:   chanPoint,

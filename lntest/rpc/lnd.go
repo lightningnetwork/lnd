@@ -461,6 +461,20 @@ func (h *HarnessRPC) SendCoinsAssertErr(req *lnrpc.SendCoinsRequest) error {
 	return err
 }
 
+// SendMany sends a given amount of money to the specified address from the
+// passed node.
+func (h *HarnessRPC) SendMany(
+	req *lnrpc.SendManyRequest) *lnrpc.SendManyResponse {
+
+	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
+	defer cancel()
+
+	resp, err := h.LN.SendMany(ctxt, req)
+	h.NoError(err, "SendMany")
+
+	return resp
+}
+
 // GetTransactions makes a RPC call to GetTransactions and asserts.
 func (h *HarnessRPC) GetTransactions(
 	req *lnrpc.GetTransactionsRequest) *lnrpc.TransactionDetails {

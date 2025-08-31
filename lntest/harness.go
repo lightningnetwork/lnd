@@ -981,6 +981,10 @@ type OpenChannelParams struct {
 	// should be confirmed in.
 	ConfTarget fn.Option[int32]
 
+	// SatPerKWeight is the amount of satoshis to spend in chain fees per
+	// KWeight of the transaction.
+	SatPerKWeight btcutil.Amount
+
 	// CommitmentType is the commitment type that should be used for the
 	// channel to be opened.
 	CommitmentType lnrpc.CommitmentType
@@ -1066,25 +1070,22 @@ func (h *HarnessTest) prepareOpenChannel(srcNode, destNode *node.HarnessNode,
 	confTarget := p.ConfTarget.UnwrapOr(6)
 
 	// If there's fee rate set, unset the conf target.
-	if p.SatPerVByte != 0 {
+	if p.SatPerVByte != 0 || p.SatPerKWeight != 0 {
 		confTarget = 0
 	}
 
 	// Prepare the request.
-	return &lnrpc.OpenChannelRequest{
-		NodePubkey:         destNode.PubKey[:],
-		LocalFundingAmount: int64(p.Amt),
-		PushSat:            int64(p.PushAmt),
-		Private:            p.Private,
-		TargetConf:         confTarget,
-		MinConfs:           minConfs,
-		SpendUnconfirmed:   p.SpendUnconfirmed,
-		MinHtlcMsat:        int64(p.MinHtlc),
-		RemoteMaxHtlcs:     uint32(p.RemoteMaxHtlcs),
-		FundingShim:        p.FundingShim,
-		ManualFeeRate: &lnrpc.OpenChannelRequest_SatPerVbyte{
-			SatPerVbyte: uint64(p.SatPerVByte),
-		},
+	req := &lnrpc.OpenChannelRequest{
+		NodePubkey:           destNode.PubKey[:],
+		LocalFundingAmount:   int64(p.Amt),
+		PushSat:              int64(p.PushAmt),
+		Private:              p.Private,
+		TargetConf:           confTarget,
+		MinConfs:             minConfs,
+		SpendUnconfirmed:     p.SpendUnconfirmed,
+		MinHtlcMsat:          int64(p.MinHtlc),
+		RemoteMaxHtlcs:       uint32(p.RemoteMaxHtlcs),
+		FundingShim:          p.FundingShim,
 		RemoteChanReserveSat: p.RemoteChanReserveSat,
 		CommitmentType:       p.CommitmentType,
 		ZeroConf:             p.ZeroConf,
@@ -1098,6 +1099,20 @@ func (h *HarnessTest) prepareOpenChannel(srcNode, destNode *node.HarnessNode,
 		Outpoints:            p.Outpoints,
 		CloseAddress:         p.CloseAddress,
 	}
+
+	switch {
+	case p.SatPerVByte != 0:
+		req.ManualFeeRate = &lnrpc.OpenChannelRequest_SatPerVbyte{
+			SatPerVbyte: uint64(p.SatPerVByte),
+		}
+
+	case p.SatPerKWeight != 0:
+		req.ManualFeeRate = &lnrpc.OpenChannelRequest_SatPerKw{
+			SatPerKw: uint64(p.SatPerKWeight),
+		}
+	}
+
+	return req
 }
 
 // OpenChannelAssertPending attempts to open a channel between srcNode and
@@ -1280,7 +1295,7 @@ func (h *HarnessTest) OpenChannelAssertErr(srcNode, destNode *node.HarnessNode,
 
 // closeChannelOpts holds the options for closing a channel.
 type closeChannelOpts struct {
-	feeRate fn.Option[chainfee.SatPerVByte]
+	feeRate fn.Option[chainfee.SatPerKWeight]
 
 	// localTxOnly is a boolean indicating if we should only attempt to
 	// consume close pending notifications for the local transaction.
@@ -1301,7 +1316,7 @@ type CloseChanOpt func(*closeChannelOpts)
 
 // WithCoopCloseFeeRate is a functional option to set the fee rate for a coop
 // close attempt.
-func WithCoopCloseFeeRate(rate chainfee.SatPerVByte) CloseChanOpt {
+func WithCoopCloseFeeRate(rate chainfee.SatPerKWeight) CloseChanOpt {
 	return func(o *closeChannelOpts) {
 		o.feeRate = fn.Some(rate)
 	}
@@ -1359,9 +1374,9 @@ func (h *HarnessTest) CloseChannelAssertPending(hn *node.HarnessNode,
 		NoWait:       true,
 	}
 
-	closeOpts.feeRate.WhenSome(func(feeRate chainfee.SatPerVByte) {
-		closeReq.ManualFeeRate = &lnrpc.CloseChannelRequest_SatPerVbyte{
-			SatPerVbyte: uint64(feeRate),
+	closeOpts.feeRate.WhenSome(func(feeRate chainfee.SatPerKWeight) {
+		closeReq.ManualFeeRate = &lnrpc.CloseChannelRequest_SatPerKw{
+			SatPerKw: uint64(feeRate),
 		}
 	})
 
@@ -1403,13 +1418,9 @@ func (h *HarnessTest) CloseChannelAssertPending(hn *node.HarnessNode,
 			continue
 		}
 
-		// Prefer FeePerKw when set, falling back to FeePerVbyte.
-		notifyRate := uint64(pendingClose.ClosePending.FeePerVbyte)
-		if pendingClose.ClosePending.FeePerKw != 0 {
-			notifyRate = pendingClose.ClosePending.FeePerKw / 250
-		}
+		notifyRate := pendingClose.ClosePending.FeePerKw
 		if closeOpts.localTxOnly &&
-			notifyRate != closeReq.GetSatPerVbyte() {
+			notifyRate != closeReq.GetSatPerKw() {
 
 			continue
 		}
@@ -2157,6 +2168,26 @@ func (h *HarnessTest) CalculateTxesFeeRate(txns []*wire.MsgTx) int64 {
 	feeRate := totalFee * scale / totalWeight
 
 	return feeRate
+}
+
+// CalculateFeeRateSatPerVByte calculates the weight of a transaction in
+// sat_per_vbyte.
+func (h *HarnessTest) CalculateFeeRateSatPerVByte(tx *wire.MsgTx) int64 {
+	weight := h.CalculateTxWeight(tx)
+	// always rounding up because there are no decimal vbytes.
+	virtualSize := int64(weight+3) / 4
+	txFee := int64(h.CalculateTxFee(tx))
+
+	return txFee / virtualSize
+}
+
+// CalculateFeeRateSatPerKWeight calculates the weight of a transaction in
+// sat_per_kweight.
+func (h *HarnessTest) CalculateFeeRateSatPerKWeight(tx *wire.MsgTx) int64 {
+	weight := int64(h.CalculateTxWeight(tx))
+	txFee := int64(h.CalculateTxFee(tx))
+
+	return txFee * 1000 / weight
 }
 
 // AssertSweepFound looks up a sweep in a nodes list of broadcast sweeps and

@@ -7,6 +7,8 @@ import (
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
+	"github.com/lightningnetwork/lnd/sweep"
 	"github.com/stretchr/testify/require"
 )
 
@@ -164,4 +166,81 @@ func TestRPCTransactionDetailsOrdering(t *testing.T) {
 	require.Equal(t, reverseOrder, txHashes(resp))
 	require.EqualValues(t, firstIdx, resp.FirstIndex)
 	require.EqualValues(t, lastIdx, resp.LastIndex)
+}
+
+// TestCalculateFeeRate tests that CalculateFeeRate accepts a manual fee rate
+// in either unit and otherwise falls back to the conf target.
+func TestCalculateFeeRate(t *testing.T) {
+	t.Parallel()
+
+	const (
+		estimatedFee = chainfee.SatPerKWeight(5000)
+		relayFee     = chainfee.FeePerKwFloor
+	)
+	estimator := chainfee.NewStaticEstimator(estimatedFee, relayFee)
+
+	testCases := []struct {
+		name          string
+		satPerVByte   uint64
+		satPerKWeight uint64
+		targetConf    uint32
+		expected      chainfee.SatPerKWeight
+		expectedErr   error
+	}{
+		{
+			name:        "sat_per_vbyte",
+			satPerVByte: 2,
+			expected:    500,
+		},
+		{
+			name:          "sat_per_kw",
+			satPerKWeight: 1000,
+			expected:      1000,
+		},
+		{
+			name:          "sat_per_kw bumped to floor",
+			satPerKWeight: 250,
+			expected:      chainfee.FeePerKwFloor,
+		},
+		{
+			name:          "sat_per_kw below relay fee",
+			satPerKWeight: 100,
+			expectedErr:   sweep.ErrFeePreferenceTooLow,
+		},
+		{
+			name:       "conf target",
+			targetConf: 6,
+			expected:   estimatedFee,
+		},
+		{
+			name:        "nothing set",
+			expectedErr: sweep.ErrNoFeePreference,
+		},
+		{
+			name:          "fee rate and conf target",
+			satPerKWeight: 1000,
+			targetConf:    6,
+			expectedErr:   sweep.ErrFeePreferenceConflict,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			feeRate, err := CalculateFeeRate(
+				tc.satPerVByte, tc.targetConf, tc.satPerKWeight,
+				estimator,
+			)
+
+			if tc.expectedErr != nil {
+				require.ErrorIs(t, err, tc.expectedErr)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, feeRate)
+		})
+	}
 }

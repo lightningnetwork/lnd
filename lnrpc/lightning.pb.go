@@ -3458,7 +3458,9 @@ type EstimateFeeResponse struct {
 	// The fee rate in satoshi/vbyte.
 	SatPerVbyte uint64 `protobuf:"varint,3,opt,name=sat_per_vbyte,json=satPerVbyte,proto3" json:"sat_per_vbyte,omitempty"`
 	// A list of selected inputs for the transaction the estimate is for.
-	Inputs        []*OutPoint `protobuf:"bytes,4,rep,name=inputs,proto3" json:"inputs,omitempty"`
+	Inputs []*OutPoint `protobuf:"bytes,4,rep,name=inputs,proto3" json:"inputs,omitempty"`
+	// The fee rate in satoshi/kweight.
+	SatPerKw      uint64 `protobuf:"varint,5,opt,name=sat_per_kw,json=satPerKw,proto3" json:"sat_per_kw,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3522,6 +3524,13 @@ func (x *EstimateFeeResponse) GetInputs() []*OutPoint {
 	return nil
 }
 
+func (x *EstimateFeeResponse) GetSatPerKw() uint64 {
+	if x != nil {
+		return x.SatPerKw
+	}
+	return 0
+}
+
 type SendManyRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The map from addresses to amounts
@@ -3534,6 +3543,7 @@ type SendManyRequest struct {
 	// Types that are valid to be assigned to ManualFeeRate:
 	//
 	//	*SendManyRequest_SatPerVbyte
+	//	*SendManyRequest_SatPerKw
 	ManualFeeRate isSendManyRequest_ManualFeeRate `protobuf_oneof:"manual_fee_rate"`
 	// Removed, use sat_per_vbyte.
 	//
@@ -3612,6 +3622,15 @@ func (x *SendManyRequest) GetSatPerVbyte() uint64 {
 	return 0
 }
 
+func (x *SendManyRequest) GetSatPerKw() uint64 {
+	if x != nil {
+		if x, ok := x.ManualFeeRate.(*SendManyRequest_SatPerKw); ok {
+			return x.SatPerKw
+		}
+	}
+	return 0
+}
+
 // Deprecated: Marked as deprecated in lightning.proto.
 func (x *SendManyRequest) GetSatPerByte() int64 {
 	if x != nil {
@@ -3658,7 +3677,15 @@ type SendManyRequest_SatPerVbyte struct {
 	SatPerVbyte uint64 `protobuf:"varint,4,opt,name=sat_per_vbyte,json=satPerVbyte,proto3,oneof"`
 }
 
+type SendManyRequest_SatPerKw struct {
+	// A manual fee rate set in sat/kw that should be used when crafting the
+	// transaction.
+	SatPerKw uint64 `protobuf:"varint,10,opt,name=sat_per_kw,json=satPerKw,proto3,oneof"`
+}
+
 func (*SendManyRequest_SatPerVbyte) isSendManyRequest_ManualFeeRate() {}
+
+func (*SendManyRequest_SatPerKw) isSendManyRequest_ManualFeeRate() {}
 
 type SendManyResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -3719,6 +3746,7 @@ type SendCoinsRequest struct {
 	// Types that are valid to be assigned to ManualFeeRate:
 	//
 	//	*SendCoinsRequest_SatPerVbyte
+	//	*SendCoinsRequest_SatPerKw
 	ManualFeeRate isSendCoinsRequest_ManualFeeRate `protobuf_oneof:"manual_fee_rate"`
 	// Removed, use sat_per_vbyte.
 	//
@@ -3810,6 +3838,15 @@ func (x *SendCoinsRequest) GetSatPerVbyte() uint64 {
 	return 0
 }
 
+func (x *SendCoinsRequest) GetSatPerKw() uint64 {
+	if x != nil {
+		if x, ok := x.ManualFeeRate.(*SendCoinsRequest_SatPerKw); ok {
+			return x.SatPerKw
+		}
+	}
+	return 0
+}
+
 // Deprecated: Marked as deprecated in lightning.proto.
 func (x *SendCoinsRequest) GetSatPerByte() int64 {
 	if x != nil {
@@ -3870,7 +3907,15 @@ type SendCoinsRequest_SatPerVbyte struct {
 	SatPerVbyte uint64 `protobuf:"varint,4,opt,name=sat_per_vbyte,json=satPerVbyte,proto3,oneof"`
 }
 
+type SendCoinsRequest_SatPerKw struct {
+	// A manual fee rate set in sat/kw that should be used when crafting the
+	// transaction.
+	SatPerKw uint64 `protobuf:"varint,12,opt,name=sat_per_kw,json=satPerKw,proto3,oneof"`
+}
+
 func (*SendCoinsRequest_SatPerVbyte) isSendCoinsRequest_ManualFeeRate() {}
+
+func (*SendCoinsRequest_SatPerKw) isSendCoinsRequest_ManualFeeRate() {}
 
 type SendCoinsResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -7149,12 +7194,14 @@ type CloseChannelRequest struct {
 	// Types that are valid to be assigned to ManualFeeRate:
 	//
 	//	*CloseChannelRequest_SatPerVbyte
+	//	*CloseChannelRequest_SatPerKw
 	ManualFeeRate isCloseChannelRequest_ManualFeeRate `protobuf_oneof:"manual_fee_rate"`
 	// An optional maximum fee rate the closer is willing to pay.
 	//
 	// Types that are valid to be assigned to MaxFeeRate:
 	//
 	//	*CloseChannelRequest_MaxFeePerVbyte
+	//	*CloseChannelRequest_MaxFeePerKw
 	MaxFeeRate isCloseChannelRequest_MaxFeeRate `protobuf_oneof:"max_fee_rate"`
 	// If true, then the rpc call will not block while it awaits a closing txid
 	// to be broadcasted to the mempool. To obtain the closing tx one has to
@@ -7250,6 +7297,15 @@ func (x *CloseChannelRequest) GetSatPerVbyte() uint64 {
 	return 0
 }
 
+func (x *CloseChannelRequest) GetSatPerKw() uint64 {
+	if x != nil {
+		if x, ok := x.ManualFeeRate.(*CloseChannelRequest_SatPerKw); ok {
+			return x.SatPerKw
+		}
+	}
+	return 0
+}
+
 func (x *CloseChannelRequest) GetMaxFeeRate() isCloseChannelRequest_MaxFeeRate {
 	if x != nil {
 		return x.MaxFeeRate
@@ -7261,6 +7317,15 @@ func (x *CloseChannelRequest) GetMaxFeePerVbyte() uint64 {
 	if x != nil {
 		if x, ok := x.MaxFeeRate.(*CloseChannelRequest_MaxFeePerVbyte); ok {
 			return x.MaxFeePerVbyte
+		}
+	}
+	return 0
+}
+
+func (x *CloseChannelRequest) GetMaxFeePerKw() uint64 {
+	if x != nil {
+		if x, ok := x.MaxFeeRate.(*CloseChannelRequest_MaxFeePerKw); ok {
+			return x.MaxFeePerKw
 		}
 	}
 	return 0
@@ -7283,7 +7348,15 @@ type CloseChannelRequest_SatPerVbyte struct {
 	SatPerVbyte uint64 `protobuf:"varint,6,opt,name=sat_per_vbyte,json=satPerVbyte,proto3,oneof"`
 }
 
+type CloseChannelRequest_SatPerKw struct {
+	// A manual fee rate set in sat/kw that should be used when crafting the
+	// closure transaction.
+	SatPerKw uint64 `protobuf:"varint,9,opt,name=sat_per_kw,json=satPerKw,proto3,oneof"`
+}
+
 func (*CloseChannelRequest_SatPerVbyte) isCloseChannelRequest_ManualFeeRate() {}
+
+func (*CloseChannelRequest_SatPerKw) isCloseChannelRequest_ManualFeeRate() {}
 
 type isCloseChannelRequest_MaxFeeRate interface {
 	isCloseChannelRequest_MaxFeeRate()
@@ -7297,7 +7370,17 @@ type CloseChannelRequest_MaxFeePerVbyte struct {
 	MaxFeePerVbyte uint64 `protobuf:"varint,7,opt,name=max_fee_per_vbyte,json=maxFeePerVbyte,proto3,oneof"`
 }
 
+type CloseChannelRequest_MaxFeePerKw struct {
+	// The maximum fee rate in sat/kw the closer is willing to pay.
+	//
+	// NOTE: This field is only respected if we're the initiator of the
+	// channel.
+	MaxFeePerKw uint64 `protobuf:"varint,10,opt,name=max_fee_per_kw,json=maxFeePerKw,proto3,oneof"`
+}
+
 func (*CloseChannelRequest_MaxFeePerVbyte) isCloseChannelRequest_MaxFeeRate() {}
+
+func (*CloseChannelRequest_MaxFeePerKw) isCloseChannelRequest_MaxFeeRate() {}
 
 type CloseStatusUpdate struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -7605,6 +7688,7 @@ type BatchOpenChannelRequest struct {
 	// Types that are valid to be assigned to ManualFeeRate:
 	//
 	//	*BatchOpenChannelRequest_SatPerVbyte
+	//	*BatchOpenChannelRequest_SatPerKw
 	ManualFeeRate isBatchOpenChannelRequest_ManualFeeRate `protobuf_oneof:"manual_fee_rate"`
 	// The minimum number of confirmations each one of your outputs used for
 	// the funding transaction must satisfy.
@@ -7680,6 +7764,15 @@ func (x *BatchOpenChannelRequest) GetSatPerVbyte() int64 {
 	return 0
 }
 
+func (x *BatchOpenChannelRequest) GetSatPerKw() uint64 {
+	if x != nil {
+		if x, ok := x.ManualFeeRate.(*BatchOpenChannelRequest_SatPerKw); ok {
+			return x.SatPerKw
+		}
+	}
+	return 0
+}
+
 func (x *BatchOpenChannelRequest) GetMinConfs() int32 {
 	if x != nil {
 		return x.MinConfs
@@ -7718,7 +7811,15 @@ type BatchOpenChannelRequest_SatPerVbyte struct {
 	SatPerVbyte int64 `protobuf:"varint,3,opt,name=sat_per_vbyte,json=satPerVbyte,proto3,oneof"`
 }
 
+type BatchOpenChannelRequest_SatPerKw struct {
+	// A manual fee rate set in sat/kw that should be used when crafting the
+	// funding transaction.
+	SatPerKw uint64 `protobuf:"varint,8,opt,name=sat_per_kw,json=satPerKw,proto3,oneof"`
+}
+
 func (*BatchOpenChannelRequest_SatPerVbyte) isBatchOpenChannelRequest_ManualFeeRate() {}
+
+func (*BatchOpenChannelRequest_SatPerKw) isBatchOpenChannelRequest_ManualFeeRate() {}
 
 type BatchOpenChannel struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -8036,6 +8137,7 @@ type OpenChannelRequest struct {
 	// Types that are valid to be assigned to ManualFeeRate:
 	//
 	//	*OpenChannelRequest_SatPerVbyte
+	//	*OpenChannelRequest_SatPerKw
 	ManualFeeRate isOpenChannelRequest_ManualFeeRate `protobuf_oneof:"manual_fee_rate"`
 	//
 	//The pubkey of the node to open a channel with. When using REST, this field
@@ -8201,6 +8303,15 @@ func (x *OpenChannelRequest) GetSatPerVbyte() uint64 {
 	if x != nil {
 		if x, ok := x.ManualFeeRate.(*OpenChannelRequest_SatPerVbyte); ok {
 			return x.SatPerVbyte
+		}
+	}
+	return 0
+}
+
+func (x *OpenChannelRequest) GetSatPerKw() uint64 {
+	if x != nil {
+		if x, ok := x.ManualFeeRate.(*OpenChannelRequest_SatPerKw); ok {
+			return x.SatPerKw
 		}
 	}
 	return 0
@@ -8407,7 +8518,15 @@ type OpenChannelRequest_SatPerVbyte struct {
 	SatPerVbyte uint64 `protobuf:"varint,1,opt,name=sat_per_vbyte,json=satPerVbyte,proto3,oneof"`
 }
 
+type OpenChannelRequest_SatPerKw struct {
+	// A manual fee rate set in sat/kw that should be used when crafting the
+	// funding transaction.
+	SatPerKw uint64 `protobuf:"varint,29,opt,name=sat_per_kw,json=satPerKw,proto3,oneof"`
+}
+
 func (*OpenChannelRequest_SatPerVbyte) isOpenChannelRequest_ManualFeeRate() {}
+
+func (*OpenChannelRequest_SatPerKw) isOpenChannelRequest_ManualFeeRate() {}
 
 type OpenStatusUpdate struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -19578,17 +19697,22 @@ const file_lightning_proto_rawDesc = "" +
 	"\x06inputs\x18\x06 \x03(\v2\x0f.lnrpc.OutPointR\x06inputs\x1a?\n" +
 	"\x11AddrToAmountEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"\xb0\x01\n" +
+	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"\xce\x01\n" +
 	"\x13EstimateFeeResponse\x12\x17\n" +
 	"\afee_sat\x18\x01 \x01(\x03R\x06feeSat\x123\n" +
 	"\x14feerate_sat_per_byte\x18\x02 \x01(\x03B\x02\x18\x01R\x11feerateSatPerByte\x12\"\n" +
 	"\rsat_per_vbyte\x18\x03 \x01(\x04R\vsatPerVbyte\x12'\n" +
-	"\x06inputs\x18\x04 \x03(\v2\x0f.lnrpc.OutPointR\x06inputs\"\xd6\x03\n" +
+	"\x06inputs\x18\x04 \x03(\v2\x0f.lnrpc.OutPointR\x06inputs\x12\x1c\n" +
+	"\n" +
+	"sat_per_kw\x18\x05 \x01(\x04R\bsatPerKw\"\xf6\x03\n" +
 	"\x0fSendManyRequest\x12L\n" +
 	"\fAddrToAmount\x18\x01 \x03(\v2(.lnrpc.SendManyRequest.AddrToAmountEntryR\fAddrToAmount\x12\x1f\n" +
 	"\vtarget_conf\x18\x03 \x01(\x05R\n" +
 	"targetConf\x12$\n" +
-	"\rsat_per_vbyte\x18\x04 \x01(\x04H\x00R\vsatPerVbyte\x12$\n" +
+	"\rsat_per_vbyte\x18\x04 \x01(\x04H\x00R\vsatPerVbyte\x12\x1e\n" +
+	"\n" +
+	"sat_per_kw\x18\n" +
+	" \x01(\x04H\x00R\bsatPerKw\x12$\n" +
 	"\fsat_per_byte\x18\x05 \x01(\x03B\x02\x18\x01R\n" +
 	"satPerByte\x12\x14\n" +
 	"\x05label\x18\x06 \x01(\tR\x05label\x12\x1b\n" +
@@ -19600,13 +19724,15 @@ const file_lightning_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01B\x11\n" +
 	"\x0fmanual_fee_rate\"&\n" +
 	"\x10SendManyResponse\x12\x12\n" +
-	"\x04txid\x18\x01 \x01(\tR\x04txid\"\xbe\x03\n" +
+	"\x04txid\x18\x01 \x01(\tR\x04txid\"\xde\x03\n" +
 	"\x10SendCoinsRequest\x12\x12\n" +
 	"\x04addr\x18\x01 \x01(\tR\x04addr\x12\x16\n" +
 	"\x06amount\x18\x02 \x01(\x03R\x06amount\x12\x1f\n" +
 	"\vtarget_conf\x18\x03 \x01(\x05R\n" +
 	"targetConf\x12$\n" +
-	"\rsat_per_vbyte\x18\x04 \x01(\x04H\x00R\vsatPerVbyte\x12$\n" +
+	"\rsat_per_vbyte\x18\x04 \x01(\x04H\x00R\vsatPerVbyte\x12\x1e\n" +
+	"\n" +
+	"sat_per_kw\x18\f \x01(\x04H\x00R\bsatPerKw\x12$\n" +
 	"\fsat_per_byte\x18\x05 \x01(\x03B\x02\x18\x01R\n" +
 	"satPerByte\x12\x19\n" +
 	"\bsend_all\x18\x06 \x01(\bR\asendAll\x12\x14\n" +
@@ -19891,7 +20017,7 @@ const file_lightning_proto_rawDesc = "" +
 	"\asuccess\x18\x02 \x01(\bR\asuccess\x12@\n" +
 	"\x12local_close_output\x18\x03 \x01(\v2\x12.lnrpc.CloseOutputR\x10localCloseOutput\x12B\n" +
 	"\x13remote_close_output\x18\x04 \x01(\v2\x12.lnrpc.CloseOutputR\x11remoteCloseOutput\x12A\n" +
-	"\x12additional_outputs\x18\x05 \x03(\v2\x12.lnrpc.CloseOutputR\x11additionalOutputs\"\xe6\x02\n" +
+	"\x12additional_outputs\x18\x05 \x03(\v2\x12.lnrpc.CloseOutputR\x11additionalOutputs\"\xad\x03\n" +
 	"\x13CloseChannelRequest\x128\n" +
 	"\rchannel_point\x18\x01 \x01(\v2\x13.lnrpc.ChannelPointR\fchannelPoint\x12\x14\n" +
 	"\x05force\x18\x02 \x01(\bR\x05force\x12\x1f\n" +
@@ -19900,8 +20026,12 @@ const file_lightning_proto_rawDesc = "" +
 	"\fsat_per_byte\x18\x04 \x01(\x03B\x02\x18\x01R\n" +
 	"satPerByte\x12)\n" +
 	"\x10delivery_address\x18\x05 \x01(\tR\x0fdeliveryAddress\x12$\n" +
-	"\rsat_per_vbyte\x18\x06 \x01(\x04H\x00R\vsatPerVbyte\x12+\n" +
-	"\x11max_fee_per_vbyte\x18\a \x01(\x04H\x01R\x0emaxFeePerVbyte\x12\x17\n" +
+	"\rsat_per_vbyte\x18\x06 \x01(\x04H\x00R\vsatPerVbyte\x12\x1e\n" +
+	"\n" +
+	"sat_per_kw\x18\t \x01(\x04H\x00R\bsatPerKw\x12+\n" +
+	"\x11max_fee_per_vbyte\x18\a \x01(\x04H\x01R\x0emaxFeePerVbyte\x12%\n" +
+	"\x0emax_fee_per_kw\x18\n" +
+	" \x01(\x04H\x01R\vmaxFeePerKw\x12\x17\n" +
 	"\ano_wait\x18\b \x01(\bR\x06noWaitB\x11\n" +
 	"\x0fmanual_fee_rateB\x0e\n" +
 	"\fmax_fee_rate\"\xd3\x01\n" +
@@ -19923,12 +20053,14 @@ const file_lightning_proto_rawDesc = "" +
 	"\x13ReadyForPsbtFunding\x12'\n" +
 	"\x0ffunding_address\x18\x01 \x01(\tR\x0efundingAddress\x12%\n" +
 	"\x0efunding_amount\x18\x02 \x01(\x03R\rfundingAmount\x12\x12\n" +
-	"\x04psbt\x18\x03 \x01(\fR\x04psbt\"\xde\x02\n" +
+	"\x04psbt\x18\x03 \x01(\fR\x04psbt\"\xfe\x02\n" +
 	"\x17BatchOpenChannelRequest\x123\n" +
 	"\bchannels\x18\x01 \x03(\v2\x17.lnrpc.BatchOpenChannelR\bchannels\x12\x1f\n" +
 	"\vtarget_conf\x18\x02 \x01(\x05R\n" +
 	"targetConf\x12$\n" +
-	"\rsat_per_vbyte\x18\x03 \x01(\x03H\x00R\vsatPerVbyte\x12\x1b\n" +
+	"\rsat_per_vbyte\x18\x03 \x01(\x03H\x00R\vsatPerVbyte\x12\x1e\n" +
+	"\n" +
+	"sat_per_kw\x18\b \x01(\x04H\x00R\bsatPerKw\x12\x1b\n" +
 	"\tmin_confs\x18\x04 \x01(\x05R\bminConfs\x12+\n" +
 	"\x11spend_unconfirmed\x18\x05 \x01(\bR\x10spendUnconfirmed\x12\x14\n" +
 	"\x05label\x18\x06 \x01(\tR\x05label\x12T\n" +
@@ -19961,9 +20093,11 @@ const file_lightning_proto_rawDesc = "" +
 	"\x17remote_chan_reserve_sat\x18\x13 \x01(\x04R\x14remoteChanReserveSat\x12\x12\n" +
 	"\x04memo\x18\x14 \x01(\tR\x04memo\"[\n" +
 	"\x18BatchOpenChannelResponse\x12?\n" +
-	"\x10pending_channels\x18\x01 \x03(\v2\x14.lnrpc.PendingUpdateR\x0fpendingChannels\"\xe0\b\n" +
+	"\x10pending_channels\x18\x01 \x03(\v2\x14.lnrpc.PendingUpdateR\x0fpendingChannels\"\x80\t\n" +
 	"\x12OpenChannelRequest\x12$\n" +
-	"\rsat_per_vbyte\x18\x01 \x01(\x04H\x00R\vsatPerVbyte\x12\x1f\n" +
+	"\rsat_per_vbyte\x18\x01 \x01(\x04H\x00R\vsatPerVbyte\x12\x1e\n" +
+	"\n" +
+	"sat_per_kw\x18\x1d \x01(\x04H\x00R\bsatPerKw\x12\x1f\n" +
 	"\vnode_pubkey\x18\x02 \x01(\fR\n" +
 	"nodePubkey\x120\n" +
 	"\x12node_pubkey_string\x18\x03 \x01(\tB\x02\x18\x01R\x10nodePubkeyString\x120\n" +
@@ -21737,13 +21871,17 @@ func file_lightning_proto_init() {
 	}
 	file_lightning_proto_msgTypes[24].OneofWrappers = []any{
 		(*SendManyRequest_SatPerVbyte)(nil),
+		(*SendManyRequest_SatPerKw)(nil),
 	}
 	file_lightning_proto_msgTypes[26].OneofWrappers = []any{
 		(*SendCoinsRequest_SatPerVbyte)(nil),
+		(*SendCoinsRequest_SatPerKw)(nil),
 	}
 	file_lightning_proto_msgTypes[69].OneofWrappers = []any{
 		(*CloseChannelRequest_SatPerVbyte)(nil),
+		(*CloseChannelRequest_SatPerKw)(nil),
 		(*CloseChannelRequest_MaxFeePerVbyte)(nil),
+		(*CloseChannelRequest_MaxFeePerKw)(nil),
 	}
 	file_lightning_proto_msgTypes[70].OneofWrappers = []any{
 		(*CloseStatusUpdate_ClosePending)(nil),
@@ -21752,9 +21890,11 @@ func file_lightning_proto_init() {
 	}
 	file_lightning_proto_msgTypes[74].OneofWrappers = []any{
 		(*BatchOpenChannelRequest_SatPerVbyte)(nil),
+		(*BatchOpenChannelRequest_SatPerKw)(nil),
 	}
 	file_lightning_proto_msgTypes[77].OneofWrappers = []any{
 		(*OpenChannelRequest_SatPerVbyte)(nil),
+		(*OpenChannelRequest_SatPerKw)(nil),
 	}
 	file_lightning_proto_msgTypes[78].OneofWrappers = []any{
 		(*OpenStatusUpdate_ChanPending)(nil),

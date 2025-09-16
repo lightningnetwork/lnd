@@ -1508,6 +1508,11 @@
           "format": "uint64",
           "description": "Optional. The starting fee rate, expressed in sat/vbyte, that will be\nused to spend the input with initially. This value will be used by the\nsweeper's fee function as its starting fee rate. When not set, the\nsweeper will use the estimated fee rate using the `target_conf` as the\nstarting fee rate."
         },
+        "sat_per_kw": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Optional. The starting fee rate, expressed in sat/kw, that will be\nused to spend the input with initially. This value will be used by the\nsweeper's fee function as its starting fee rate. When not set, the\nsweeper will use the estimated fee rate using the `target_conf` as the\nstarting fee rate."
+        },
         "immediate": {
           "type": "boolean",
           "description": "Optional. Whether this input will be swept immediately. When set to true,\nthe sweeper will sweep this input without waiting for the next block."
@@ -2060,10 +2065,20 @@
           "format": "uint64",
           "description": "The current fee rate we'll use to sweep the output, expressed in sat/vbyte.\nThe fee rate is only determined once a sweeping transaction for the output\nis created, so it's possible for this to be 0 before this."
         },
+        "sat_per_kw": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The fee rate we'll use to sweep the output, expressed in sat/kweight. The\nfee rate is only determined once a sweeping transaction for the output is\ncreated, so it's possible for this to be 0 before this."
+        },
         "requested_sat_per_vbyte": {
           "type": "string",
           "format": "uint64",
           "description": "The requested starting fee rate, expressed in sat/vbyte, for this\noutput. When not requested, this field will be 0."
+        },
+        "requested_sat_per_kw": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The requested fee rate, expressed in sat/kweight, for this output."
         },
         "immediate": {
           "type": "boolean",

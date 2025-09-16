@@ -760,8 +760,24 @@
             "format": "uint64"
           },
           {
+            "name": "sat_per_kw",
+            "description": "A manual fee rate set in sat/kw that should be used when crafting the\nclosure transaction.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "uint64"
+          },
+          {
             "name": "max_fee_per_vbyte",
             "description": "The maximum fee rate in sat/vbyte the closer is willing to pay.\n\nNOTE: This field is only respected if we're the initiator of the\nchannel.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "uint64"
+          },
+          {
+            "name": "max_fee_per_kw",
+            "description": "The maximum fee rate in sat/kw the closer is willing to pay.\n\nNOTE: This field is only respected if we're the initiator of the\nchannel.",
             "in": "query",
             "required": false,
             "type": "string",
@@ -3666,6 +3682,11 @@
           "format": "int64",
           "description": "A manual fee rate set in sat/vbyte that should be used when crafting\nthe funding transaction."
         },
+        "sat_per_kw": {
+          "type": "string",
+          "format": "uint64",
+          "description": "A manual fee rate set in sat/kw that should be used when crafting the\nfunding transaction."
+        },
         "min_confs": {
           "type": "integer",
           "format": "int32",
@@ -4985,6 +5006,11 @@
             "$ref": "#/definitions/lnrpcOutPoint"
           },
           "description": "A list of selected inputs for the transaction the estimate is for."
+        },
+        "sat_per_kw": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The fee rate in satoshi/kweight."
         }
       }
     },
@@ -6622,6 +6648,11 @@
           "format": "uint64",
           "description": "A manual fee rate set in sat/vbyte that should be used when crafting\nthe funding transaction."
         },
+        "sat_per_kw": {
+          "type": "string",
+          "format": "uint64",
+          "description": "A manual fee rate set in sat/kw that should be used when crafting the\nfunding transaction."
+        },
         "node_pubkey": {
           "type": "string",
           "format": "byte",
@@ -7650,6 +7681,11 @@
           "format": "uint64",
           "description": "A manual fee rate set in sat/vbyte that should be used when crafting\nthe transaction."
         },
+        "sat_per_kw": {
+          "type": "string",
+          "format": "uint64",
+          "description": "A manual fee rate set in sat/kw that should be used when crafting the\ntransaction."
+        },
         "sat_per_byte": {
           "type": "string",
           "format": "int64",
@@ -7744,6 +7780,11 @@
           "type": "string",
           "format": "uint64",
           "description": "A manual fee rate set in sat/vbyte that should be used when crafting\nthe transaction."
+        },
+        "sat_per_kw": {
+          "type": "string",
+          "format": "uint64",
+          "description": "A manual fee rate set in sat/kw that should be used when crafting the\ntransaction."
         },
         "sat_per_byte": {
           "type": "string",

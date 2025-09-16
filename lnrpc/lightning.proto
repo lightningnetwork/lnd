@@ -1115,6 +1115,9 @@ message EstimateFeeResponse {
 
     // A list of selected inputs for the transaction the estimate is for.
     repeated OutPoint inputs = 4;
+
+    // The fee rate in satoshi/kweight.
+    uint64 sat_per_kw = 5;
 }
 
 message SendManyRequest {
@@ -1130,6 +1133,10 @@ message SendManyRequest {
         // A manual fee rate set in sat/vbyte that should be used when crafting
         // the transaction.
         uint64 sat_per_vbyte = 4;
+
+        // A manual fee rate set in sat/kw that should be used when crafting the
+        // transaction.
+        uint64 sat_per_kw = 10;
     }
 
     // Removed, use sat_per_vbyte.
@@ -1169,6 +1176,10 @@ message SendCoinsRequest {
         // A manual fee rate set in sat/vbyte that should be used when crafting
         // the transaction.
         uint64 sat_per_vbyte = 4;
+
+        // A manual fee rate set in sat/kw that should be used when crafting the
+        // transaction.
+        uint64 sat_per_kw = 12;
     }
 
     // Removed, use sat_per_vbyte.
@@ -2195,6 +2206,10 @@ message CloseChannelRequest {
         // A manual fee rate set in sat/vbyte that should be used when crafting
         // the closure transaction.
         uint64 sat_per_vbyte = 6;
+
+        // A manual fee rate set in sat/kw that should be used when crafting the
+        // closure transaction.
+        uint64 sat_per_kw = 9;
     }
 
     // An optional maximum fee rate the closer is willing to pay.
@@ -2204,6 +2219,12 @@ message CloseChannelRequest {
         // NOTE: This field is only respected if we're the initiator of the
         // channel.
         uint64 max_fee_per_vbyte = 7;
+
+        // The maximum fee rate in sat/kw the closer is willing to pay.
+        //
+        // NOTE: This field is only respected if we're the initiator of the
+        // channel.
+        uint64 max_fee_per_kw = 10;
     }
 
     // If true, then the rpc call will not block while it awaits a closing txid
@@ -2277,6 +2298,10 @@ message BatchOpenChannelRequest {
         // A manual fee rate set in sat/vbyte that should be used when crafting
         // the funding transaction.
         int64 sat_per_vbyte = 3;
+
+        // A manual fee rate set in sat/kw that should be used when crafting the
+        // funding transaction.
+        uint64 sat_per_kw = 8;
     }
 
     // The minimum number of confirmations each one of your outputs used for
@@ -2429,6 +2454,10 @@ message OpenChannelRequest {
         // A manual fee rate set in sat/vbyte that should be used when crafting
         // the funding transaction.
         uint64 sat_per_vbyte = 1;
+
+        // A manual fee rate set in sat/kw that should be used when crafting the
+        // funding transaction.
+        uint64 sat_per_kw = 29;
     }
 
     /*

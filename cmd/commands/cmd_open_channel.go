@@ -178,7 +178,7 @@ var openChannelCommand = cli.Command{
 				"transaction *should* confirm in, will be " +
 				"used for fee estimation",
 		},
-		cli.Int64Flag{
+		cli.Float64Flag{
 			Name: "sat_per_vbyte",
 			Usage: "(optional) a manual fee expressed in " +
 				"sat/vbyte that should be used when crafting " +
@@ -312,12 +312,15 @@ func openChannel(ctx *cli.Context) error {
 		return nil
 	}
 
+	// Parse fee rate from --sat_per_vbyte and convert to sat/kw.
+	satPerKw, err := parseFeeRate(ctx, "sat_per_vbyte")
+	if err != nil {
+		return err
+	}
+
 	minConfs := int32(ctx.Uint64("min_confs"))
 	req := &lnrpc.OpenChannelRequest{
-		TargetConf: int32(ctx.Int64("conf_target")),
-		ManualFeeRate: &lnrpc.OpenChannelRequest_SatPerVbyte{
-			SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
-		},
+		TargetConf:                 int32(ctx.Int64("conf_target")),
 		MinHtlcMsat:                ctx.Int64("min_htlc_msat"),
 		RemoteCsvDelay:             uint32(ctx.Uint64("remote_csv_delay")),
 		MinConfs:                   minConfs,
@@ -330,6 +333,9 @@ func openChannel(ctx *cli.Context) error {
 		RemoteChanReserveSat:       ctx.Uint64("remote_reserve_sats"),
 		FundMax:                    ctx.Bool("fundmax"),
 		Memo:                       ctx.String("memo"),
+		ManualFeeRate: &lnrpc.OpenChannelRequest_SatPerKw{
+			SatPerKw: satPerKw,
+		},
 	}
 
 	switch {
@@ -804,7 +810,7 @@ var batchOpenChannelCommand = cli.Command{
 				"transaction *should* confirm in, will be " +
 				"used for fee estimation",
 		},
-		cli.Int64Flag{
+		cli.Float64Flag{
 			Name: "sat_per_vbyte",
 			Usage: "(optional) a manual fee expressed in " +
 				"sat/vByte that should be used when crafting " +
@@ -857,16 +863,22 @@ func batchOpenChannel(ctx *cli.Context) error {
 		return err
 	}
 
+	// Parse fee rate from --sat_per_vbyte and convert to sat/kw.
+	satPerKw, err := parseFeeRate(ctx, "sat_per_vbyte")
+	if err != nil {
+		return err
+	}
+
 	minConfs := int32(ctx.Uint64("min_confs"))
 	req := &lnrpc.BatchOpenChannelRequest{
-		TargetConf: int32(ctx.Int64("conf_target")),
-		ManualFeeRate: &lnrpc.BatchOpenChannelRequest_SatPerVbyte{
-			SatPerVbyte: int64(ctx.Uint64("sat_per_vbyte")),
-		},
+		TargetConf:            int32(ctx.Int64("conf_target")),
 		MinConfs:              minConfs,
 		SpendUnconfirmed:      minConfs == 0,
 		Label:                 ctx.String("label"),
 		CoinSelectionStrategy: coinSelectionStrategy,
+		ManualFeeRate: &lnrpc.BatchOpenChannelRequest_SatPerKw{
+			SatPerKw: satPerKw,
+		},
 	}
 
 	// Let's try and parse the JSON part of the CLI now. Fortunately we can
@@ -1066,7 +1078,9 @@ func checkPsbtFlags(req *lnrpc.OpenChannelRequest) error {
 		return fmt.Errorf("specifying minimum confirmations for PSBT " +
 			"funding is not supported")
 	}
-	if req.TargetConf != 0 || req.GetSatPerVbyte() != 0 {
+	if req.TargetConf != 0 || req.GetSatPerVbyte() != 0 ||
+		req.GetSatPerKw() != 0 {
+
 		return fmt.Errorf("setting fee estimation parameters not " +
 			"supported for PSBT funding")
 	}

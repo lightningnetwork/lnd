@@ -498,7 +498,7 @@ var sendCoinsCommand = cli.Command{
 				"transaction *should* confirm in, will be " +
 				"used for fee estimation",
 		},
-		cli.Int64Flag{
+		cli.Float64Flag{
 			Name: "sat_per_vbyte",
 			Usage: "(optional) a manual fee expressed in " +
 				"sat/vbyte that should be used when crafting " +
@@ -645,6 +645,12 @@ func sendCoins(ctx *cli.Context) error {
 		}
 	}
 
+	// Parse fee rate from --sat_per_vbyte and convert to sat/kw.
+	satPerKw, err := parseFeeRate(ctx, "sat_per_vbyte")
+	if err != nil {
+		return err
+	}
+
 	// Ask for confirmation if we're on an actual terminal and the output is
 	// not being redirected to another command. This prevents existing shell
 	// scripts from breaking.
@@ -659,18 +665,18 @@ func sendCoins(ctx *cli.Context) error {
 	}
 
 	req := &lnrpc.SendCoinsRequest{
-		Addr:       addr,
-		Amount:     amt,
-		TargetConf: int32(ctx.Int64("conf_target")),
-		ManualFeeRate: &lnrpc.SendCoinsRequest_SatPerVbyte{
-			SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
-		},
+		Addr:                  addr,
+		Amount:                amt,
+		TargetConf:            int32(ctx.Int64("conf_target")),
 		SendAll:               ctx.Bool("sweepall"),
 		Label:                 ctx.String(txLabelFlag.Name),
 		MinConfs:              minConfs,
 		SpendUnconfirmed:      minConfs == 0,
 		CoinSelectionStrategy: coinSelectionStrategy,
 		Outpoints:             outpoints,
+		ManualFeeRate: &lnrpc.SendCoinsRequest_SatPerKw{
+			SatPerKw: satPerKw,
+		},
 	}
 	txid, err := client.SendCoins(ctxc, req)
 	if err != nil {
@@ -824,7 +830,7 @@ var sendManyCommand = cli.Command{
 			Usage: "(optional) the number of blocks that the transaction *should* " +
 				"confirm in, will be used for fee estimation",
 		},
-		cli.Int64Flag{
+		cli.Float64Flag{
 			Name: "sat_per_vbyte",
 			Usage: "(optional) a manual fee expressed in " +
 				"sat/vbyte that should be used when crafting " +
@@ -867,17 +873,23 @@ func sendMany(ctx *cli.Context) error {
 	client, cleanUp := getClient(ctx)
 	defer cleanUp()
 
+	// Parse fee rate from --sat_per_vbyte and convert to sat/kw.
+	satPerKw, err := parseFeeRate(ctx, "sat_per_vbyte")
+	if err != nil {
+		return err
+	}
+
 	minConfs := int32(ctx.Uint64("min_confs"))
 	txid, err := client.SendMany(ctxc, &lnrpc.SendManyRequest{
-		AddrToAmount: amountToAddr,
-		TargetConf:   int32(ctx.Int64("conf_target")),
-		ManualFeeRate: &lnrpc.SendManyRequest_SatPerVbyte{
-			SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
-		},
+		AddrToAmount:          amountToAddr,
+		TargetConf:            int32(ctx.Int64("conf_target")),
 		Label:                 ctx.String(txLabelFlag.Name),
 		MinConfs:              minConfs,
 		SpendUnconfirmed:      minConfs == 0,
 		CoinSelectionStrategy: coinSelectionStrategy,
+		ManualFeeRate: &lnrpc.SendManyRequest_SatPerKw{
+			SatPerKw: satPerKw,
+		},
 	})
 	if err != nil {
 		return err
@@ -1063,7 +1075,7 @@ var closeChannelCommand = cli.Command{
 				"then the conf-target value set in the main " +
 				"lnd config will be used.",
 		},
-		cli.Int64Flag{
+		cli.Float64Flag{
 			Name: "sat_per_vbyte",
 			Usage: "(optional) a manual fee expressed in " +
 				"sat/vbyte that should be used when crafting " +
@@ -1077,7 +1089,7 @@ var closeChannelCommand = cli.Command{
 				"be used if an upfront shutdown address is not " +
 				"already set",
 		},
-		cli.Uint64Flag{
+		cli.Float64Flag{
 			Name: "max_fee_rate",
 			Usage: "(optional) maximum fee rate in sat/vbyte " +
 				"accepted during the negotiation (default is " +
@@ -1105,17 +1117,29 @@ func closeChannel(ctx *cli.Context) error {
 		return err
 	}
 
+	// Parse fee rate from --sat_per_vbyte and convert to sat/kw.
+	satPerKw, err := parseFeeRate(ctx, "sat_per_vbyte")
+	if err != nil {
+		return err
+	}
+
+	// Parse fee rate from --max_fee_rate and convert to sat/kw.
+	maxFeePerKw, err := parseFeeRate(ctx, "max_fee_rate")
+	if err != nil {
+		return err
+	}
+
 	// TODO(roasbeef): implement time deadline within server
 	req := &lnrpc.CloseChannelRequest{
 		ChannelPoint: channelPoint,
 		Force:        ctx.Bool("force"),
 		TargetConf:   int32(ctx.Int64("conf_target")),
-		ManualFeeRate: &lnrpc.CloseChannelRequest_SatPerVbyte{
-			SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
+		ManualFeeRate: &lnrpc.CloseChannelRequest_SatPerKw{
+			SatPerKw: satPerKw,
 		},
 		DeliveryAddress: ctx.String("delivery_addr"),
-		MaxFeeRate: &lnrpc.CloseChannelRequest_MaxFeePerVbyte{
-			MaxFeePerVbyte: ctx.Uint64("max_fee_rate"),
+		MaxFeeRate: &lnrpc.CloseChannelRequest_MaxFeePerKw{
+			MaxFeePerKw: maxFeePerKw,
 		},
 		// This makes sure that a coop close will also be executed if
 		// active HTLCs are present on the channel.
@@ -1257,7 +1281,7 @@ var closeAllChannelsCommand = cli.Command{
 				"closing transactions *should* confirm in, will be " +
 				"used for fee estimation",
 		},
-		cli.Int64Flag{
+		cli.Float64Flag{
 			Name: "sat_per_vbyte",
 			Usage: "(optional) a manual fee expressed in " +
 				"sat/vbyte that should be used when crafting " +
@@ -1276,6 +1300,12 @@ func closeAllChannels(ctx *cli.Context) error {
 	ctxc := getContext()
 	client, cleanUp := getClient(ctx)
 	defer cleanUp()
+
+	// Parse fee rate from --sat_per_vbyte and convert to sat/kw.
+	satPerKw, err := parseFeeRate(ctx, "sat_per_vbyte")
+	if err != nil {
+		return err
+	}
 
 	prompt := "Do you really want to close ALL channels? (yes/no): "
 	if !ctx.Bool("skip_confirmation") && !promptForConfirmation(prompt) {
@@ -1411,8 +1441,8 @@ func closeAllChannels(ctx *cli.Context) error {
 				},
 				Force:      !channel.GetActive(),
 				TargetConf: int32(ctx.Int64("conf_target")),
-				ManualFeeRate: &lnrpc.CloseChannelRequest_SatPerVbyte{
-					SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
+				ManualFeeRate: &lnrpc.CloseChannelRequest_SatPerKw{
+					SatPerKw: satPerKw,
 				},
 			}
 

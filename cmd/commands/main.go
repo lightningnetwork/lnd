@@ -8,12 +8,14 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/lightningnetwork/lnd"
@@ -326,6 +328,44 @@ func extractPathArgs(ctx *cli.Context) (string, string, error) {
 	}
 
 	return tlsCertPath, macPath, nil
+}
+
+// parseFeeRate reads a fee rate in sat/vB from the given flag and converts it
+// to sat/kw. It returns 0 if the flag is not set.
+func parseFeeRate(ctx *cli.Context, flagName string) (uint64, error) {
+	if !ctx.IsSet(flagName) {
+		return 0, nil
+	}
+
+	satPerKw, err := satPerVByteToKw(ctx.Float64(flagName))
+	if err != nil {
+		return 0, fmt.Errorf("invalid --%s: %w", flagName, err)
+	}
+
+	return satPerKw, nil
+}
+
+// satPerVByteToKw converts a fractional fee rate in sat/vB to sat/kw. The
+// value is first rounded to whole sat/kvB (a precision of 0.001 sat/vB) to drop
+// float noise such as 1.08*1000 = 1080.0000000000002, and then rounded up to
+// whole sat/kw so we never underpay.
+func satPerVByteToKw(satPerVb float64) (uint64, error) {
+	if math.IsNaN(satPerVb) || math.IsInf(satPerVb, 0) || satPerVb <= 0 {
+		return 0, fmt.Errorf("fee rate must be a positive number")
+	}
+
+	satPerKvb := math.Round(satPerVb * 1000)
+	switch {
+	case satPerKvb == 0:
+		return 0, fmt.Errorf("fee rate below 0.001 sat/vB")
+
+	case satPerKvb >= math.MaxInt64:
+		return 0, fmt.Errorf("fee rate too large")
+	}
+
+	scale := uint64(blockchain.WitnessScaleFactor)
+
+	return (uint64(satPerKvb) + scale - 1) / scale, nil
 }
 
 // checkNotBothSet accepts two flag names, a and b, and checks that only flag a

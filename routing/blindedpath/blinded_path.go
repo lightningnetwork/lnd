@@ -118,12 +118,20 @@ type BuildBlindedPathCfg struct {
 	// introduction node. If these default policy values are used, then
 	// the MaxHTLCMsat value must be carefully chosen.
 	DefaultDummyHopPolicy *BlindedHopPolicy
+
+	// MaxNumPaths is the maximum number of blinded paths to select. It must
+	// be greater than zero.
+	MaxNumPaths uint8
 }
 
 // BuildBlindedPaymentPaths uses the passed config to construct a set of blinded
 // payment paths that can be added to the invoice.
 func BuildBlindedPaymentPaths(cfg *BuildBlindedPathCfg) (
 	[]*zpay32.BlindedPaymentPath, error) {
+
+	if cfg.MaxNumPaths == 0 {
+		return nil, fmt.Errorf("max num paths must be greater than 0")
+	}
 
 	// Find some appropriate routes for the value to be routed. This will
 	// return a set of routes made up of real nodes.
@@ -140,11 +148,16 @@ func BuildBlindedPaymentPaths(cfg *BuildBlindedPathCfg) (
 	// Not every route returned will necessarily result in a usable blinded
 	// path and so the number of paths returned might be less than the
 	// number of real routes returned by FindRoutes above.
-	paths := make([]*zpay32.BlindedPaymentPath, 0, len(routes))
+	paths := make([]*zpay32.BlindedPaymentPath, 0, min(len(routes),
+		int(cfg.MaxNumPaths)))
 
 	// For each route returned, we will construct the associated blinded
-	// payment path.
+	// payment path, until the maximum number of allowed paths is reached.
 	for _, route := range routes {
+		if len(paths) >= int(cfg.MaxNumPaths) {
+			break
+		}
+
 		// Extract the information we need from the route.
 		candidatePath := extractCandidatePath(route)
 

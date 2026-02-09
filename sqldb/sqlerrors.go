@@ -74,29 +74,62 @@ func MapSQLError(err error) error {
 	return err
 }
 
-// parsePostgresError attempts to parse a sqlite error as a database agnostic
+// parseSqliteError attempts to parse a sqlite error as a database agnostic
 // SQL error.
 func parseSqliteError(sqliteErr *sqlite.Error) error {
-	switch sqliteErr.Code() {
+	return parseSqliteErrorCode(sqliteErr.Code(), sqliteErr)
+}
+
+// parseSqliteErrorCode classifies a SQLite error given its numeric result code
+// and underlying error value.
+func parseSqliteErrorCode(code int, err error) error {
+	switch code {
 	// Handle unique constraint violation error.
 	case sqlite3.SQLITE_CONSTRAINT_UNIQUE:
 		return &ErrSQLUniqueConstraintViolation{
-			DBError: sqliteErr,
+			DBError: err,
 		}
 
 	case sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
 		return &ErrSQLUniqueConstraintViolation{
-			DBError: sqliteErr,
+			DBError: err,
 		}
 
 	// Database is currently busy, so we'll need to try again.
 	case sqlite3.SQLITE_BUSY:
 		return &ErrSerializationError{
-			DBError: sqliteErr,
+			DBError: err,
+		}
+
+	// Transient I/O errors can occur on mobile/embedded platforms due to
+	// memory pressure, storage constraints, or background app lifecycle
+	// management. Classifying these as serialization errors allows the
+	// retry logic to attempt the transaction again.
+	case sqlite3.SQLITE_IOERR:
+		return &ErrSerializationError{
+			DBError: err,
+		}
+
+	// The database disk or temp/WAL storage is full. On mobile devices
+	// this can be a transient condition (e.g., temporary directory or WAL
+	// pressure) that resolves after the OS frees up space or a checkpoint
+	// completes. On desktop/server deployments where the disk is genuinely
+	// full, ExecuteSQLTransactionWithRetry wraps the last error inside
+	// ErrRetriesExceeded so the root SQLITE_FULL cause is preserved.
+	case sqlite3.SQLITE_FULL:
+		return &ErrSerializationError{
+			DBError: err,
+		}
+
+	// The database table is locked by another transaction on the same
+	// connection, which is a form of serialization conflict.
+	case sqlite3.SQLITE_LOCKED:
+		return &ErrSerializationError{
+			DBError: err,
 		}
 
 	default:
-		return fmt.Errorf("unknown sqlite error: %w", sqliteErr)
+		return fmt.Errorf("unknown sqlite error: %w", err)
 	}
 }
 

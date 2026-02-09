@@ -284,6 +284,7 @@ func ExecuteSQLTransactionWithRetry(ctx context.Context, makeTx MakeTx,
 		}
 	}
 
+	var lastErr error
 	for i := 0; i < numRetries; i++ {
 		tx, err := makeTx()
 		if err != nil {
@@ -292,6 +293,8 @@ func ExecuteSQLTransactionWithRetry(ctx context.Context, makeTx MakeTx,
 				dbErr)
 
 			if IsSerializationError(dbErr) {
+				lastErr = dbErr
+
 				// Nothing to roll back here, since we haven't
 				// even get a transaction yet. We'll just wait
 				// and try again.
@@ -314,13 +317,18 @@ func ExecuteSQLTransactionWithRetry(ctx context.Context, makeTx MakeTx,
 
 			// Roll back the transaction, then attempt a random
 			// backoff and try again if the error was a
-			// serialization error.
+			// serialization error. If the rollback itself fails,
+			// we log the rollback error but still return the
+			// original body error, since that's the root cause
+			// the caller needs to see.
 			if err := rollbackTx(tx); err != nil {
-				return MapSQLError(err)
+				log.Warnf("Failed to rollback tx "+
+					"(orig_err=%v): %v", bodyErr, err)
 			}
 
 			dbErr := MapSQLError(bodyErr)
 			if IsSerializationError(dbErr) {
+				lastErr = dbErr
 				if waitBeforeRetry(i) {
 					continue
 				}
@@ -335,13 +343,18 @@ func ExecuteSQLTransactionWithRetry(ctx context.Context, makeTx MakeTx,
 
 			// Roll back the transaction, then attempt a random
 			// backoff and try again if the error was a
-			// serialization error.
+			// serialization error. If the rollback itself fails,
+			// we log the rollback error but still return the
+			// original commit error.
 			if err := rollbackTx(tx); err != nil {
-				return MapSQLError(err)
+				log.Warnf("Failed to rollback tx after "+
+					"commit failure (commit_err=%v): "+
+					"%v", commitErr, err)
 			}
 
 			dbErr := MapSQLError(commitErr)
 			if IsSerializationError(dbErr) {
+				lastErr = dbErr
 				if waitBeforeRetry(i) {
 					continue
 				}
@@ -354,7 +367,13 @@ func ExecuteSQLTransactionWithRetry(ctx context.Context, makeTx MakeTx,
 	}
 
 	// If we get to this point, then we weren't able to successfully commit
-	// a tx given the max number of retries.
+	// a tx given the max number of retries. Wrap the last retryable error
+	// so callers still see the underlying database cause while matching
+	// ErrRetriesExceeded via errors.Is.
+	if lastErr != nil {
+		return fmt.Errorf("%w: %w", ErrRetriesExceeded, lastErr)
+	}
+
 	return ErrRetriesExceeded
 }
 

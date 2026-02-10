@@ -74,6 +74,55 @@ func MapSQLError(err error) error {
 	return err
 }
 
+// sqliteErrBaseCode extracts the primary error code from a SQLite extended
+// error code. SQLite extended error codes encode the base category in the
+// lower 8 bits and the extended subtype in the upper bits. For example,
+// SQLITE_IOERR_GETTEMPPATH (6410) has base code SQLITE_IOERR (10).
+func sqliteErrBaseCode(code int) int {
+	return code & 0xFF
+}
+
+// isRetryableSqliteIOErr reports whether a SQLite IOERR code represents a
+// genuinely transient I/O condition (such as temporary lock, SHM/WAL,
+// temp-path, or mobile read/write pressure) that is safe to retry. Permanent,
+// corruption, or deterministic IOERR extended codes (such as
+// SQLITE_IOERR_CORRUPTFS, SQLITE_IOERR_DATA, SQLITE_IOERR_SHORT_READ,
+// SQLITE_IOERR_BADKEY, SQLITE_IOERR_CODEC, SQLITE_IOERR_AUTH, and
+// SQLITE_IOERR_CONVPATH) intentionally return false so they fail fast.
+func isRetryableSqliteIOErr(code int) bool {
+	switch code {
+	case sqlite3.SQLITE_IOERR,
+		sqlite3.SQLITE_IOERR_READ,
+		sqlite3.SQLITE_IOERR_WRITE,
+		sqlite3.SQLITE_IOERR_FSYNC,
+		sqlite3.SQLITE_IOERR_DIR_FSYNC,
+		sqlite3.SQLITE_IOERR_TRUNCATE,
+		sqlite3.SQLITE_IOERR_FSTAT,
+		sqlite3.SQLITE_IOERR_UNLOCK,
+		sqlite3.SQLITE_IOERR_RDLOCK,
+		sqlite3.SQLITE_IOERR_DELETE,
+		sqlite3.SQLITE_IOERR_BLOCKED,
+		sqlite3.SQLITE_IOERR_NOMEM,
+		sqlite3.SQLITE_IOERR_ACCESS,
+		sqlite3.SQLITE_IOERR_CHECKRESERVEDLOCK,
+		sqlite3.SQLITE_IOERR_LOCK,
+		sqlite3.SQLITE_IOERR_CLOSE,
+		sqlite3.SQLITE_IOERR_DIR_CLOSE,
+		sqlite3.SQLITE_IOERR_SHMOPEN,
+		sqlite3.SQLITE_IOERR_SHMSIZE,
+		sqlite3.SQLITE_IOERR_SHMLOCK,
+		sqlite3.SQLITE_IOERR_SHMMAP,
+		sqlite3.SQLITE_IOERR_SEEK,
+		sqlite3.SQLITE_IOERR_DELETE_NOENT,
+		sqlite3.SQLITE_IOERR_MMAP,
+		sqlite3.SQLITE_IOERR_GETTEMPPATH:
+		return true
+
+	default:
+		return false
+	}
+}
+
 // parseSqliteError attempts to parse a sqlite error as a database agnostic
 // SQL error.
 func parseSqliteError(sqliteErr *sqlite.Error) error {
@@ -83,29 +132,33 @@ func parseSqliteError(sqliteErr *sqlite.Error) error {
 // parseSqliteErrorCode classifies a SQLite error given its numeric result code
 // and underlying error value.
 func parseSqliteErrorCode(code int, err error) error {
+	// First check exact extended error codes for constraint violations,
+	// since these use specific extended codes by definition.
 	switch code {
-	// Handle unique constraint violation error.
-	case sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+	case sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+		sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
 		return &ErrSQLUniqueConstraintViolation{
 			DBError: err,
 		}
+	}
 
-	case sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
-		return &ErrSQLUniqueConstraintViolation{
-			DBError: err,
-		}
-
-	// Database is currently busy, so we'll need to try again.
-	case sqlite3.SQLITE_BUSY:
+	// Only classify explicitly transient SQLITE_IOERR codes as retryable
+	// serialization errors. Permanent, corruption, or deterministic I/O
+	// extended codes fail fast instead of exhausting the retry budget.
+	if isRetryableSqliteIOErr(code) {
 		return &ErrSerializationError{
 			DBError: err,
 		}
+	}
 
-	// Transient I/O errors can occur on mobile/embedded platforms due to
-	// memory pressure, storage constraints, or background app lifecycle
-	// management. Classifying these as serialization errors allows the
-	// retry logic to attempt the transaction again.
-	case sqlite3.SQLITE_IOERR:
+	// For busy, full, and locked errors, match on the base error code
+	// (lower 8 bits) so extended variants like SQLITE_BUSY_SNAPSHOT (517)
+	// and SQLITE_LOCKED_SHAREDCACHE (262) are retried consistently.
+	switch sqliteErrBaseCode(code) {
+	// Database is currently busy, so we'll need to try again. This also
+	// covers SQLITE_BUSY_RECOVERY (261), SQLITE_BUSY_SNAPSHOT (517), and
+	// SQLITE_BUSY_TIMEOUT (773).
+	case sqlite3.SQLITE_BUSY:
 		return &ErrSerializationError{
 			DBError: err,
 		}
@@ -122,7 +175,8 @@ func parseSqliteErrorCode(code int, err error) error {
 		}
 
 	// The database table is locked by another transaction on the same
-	// connection, which is a form of serialization conflict.
+	// connection, which is a form of serialization conflict. This also
+	// covers SQLITE_LOCKED_SHAREDCACHE (262) and SQLITE_LOCKED_VTAB (518).
 	case sqlite3.SQLITE_LOCKED:
 		return &ErrSerializationError{
 			DBError: err,

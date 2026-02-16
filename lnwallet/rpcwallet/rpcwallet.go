@@ -367,12 +367,58 @@ func (r *RPCKeyRing) FinalizePsbt(packet *psbt.Packet, _ string) error {
 		}
 		packet.Inputs[idx].FinalScriptWitness = witnessBytes.Bytes()
 		packet.Inputs[idx].FinalScriptSig = script.SigScript
+		packet.Inputs[idx].PartialSigs = nil
+		packet.Inputs[idx].SighashType = 0
+		packet.Inputs[idx].RedeemScript = nil
+		packet.Inputs[idx].WitnessScript = nil
+		packet.Inputs[idx].Bip32Derivation = nil
+		packet.Inputs[idx].TaprootKeySpendSig = nil
+		packet.Inputs[idx].TaprootScriptSpendSig = nil
+		packet.Inputs[idx].TaprootLeafScript = nil
+		packet.Inputs[idx].TaprootBip32Derivation = nil
+		packet.Inputs[idx].TaprootInternalKey = nil
+		packet.Inputs[idx].TaprootMerkleRoot = nil
+	}
+
+	// If any unfinalized input remains with witness UTXO and BIP32
+	// derivation information (for example, a multisig P2WSH input whose
+	// script address is not tracked in the local wallet's UTXO set), ask
+	// the remote signer to sign via SignPsbt before finalization. Inputs
+	// owned by the wallet already have FinalScriptWitness populated above
+	// and will be skipped by the remote signer.
+	var hasUnfinalizedBip32 bool
+	for idx := range packet.Inputs {
+		in := &packet.Inputs[idx]
+		if len(in.FinalScriptWitness) > 0 ||
+			len(in.FinalScriptSig) > 0 {
+
+			continue
+		}
+		if in.WitnessUtxo != nil && len(in.Bip32Derivation) > 0 {
+			hasUnfinalizedBip32 = true
+			break
+		}
+	}
+
+	var signErr error
+	if hasUnfinalizedBip32 {
+		_, signErr = r.SignPsbt(packet)
+		if signErr != nil {
+			log.Warnf("FinalizePsbt: remote SignPsbt failed: %v",
+				signErr)
+		}
 	}
 
 	// Make sure the PSBT itself thinks it's finalized and ready to be
 	// broadcast.
 	err = psbt.MaybeFinalizeAll(packet)
 	if err != nil {
+		if signErr != nil {
+			return fmt.Errorf("error finalizing PSBT: %w "+
+				"(prior remote SignPsbt error: %w)", err,
+				signErr)
+		}
+
 		return fmt.Errorf("error finalizing PSBT: %w", err)
 	}
 

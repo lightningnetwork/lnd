@@ -10,6 +10,8 @@ import (
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/lightningnetwork/lnd/tlv"
+	"github.com/lightningnetwork/lnd/tor"
 )
 
 // Node represents an individual vertex/node within the channel graph.
@@ -189,15 +191,47 @@ func (n *Node) PubKey() (*btcec.PublicKey, error) {
 	return btcec.ParsePubKey(n.PubKeyBytes[:])
 }
 
-// NodeAnnouncement retrieves the latest node announcement of the node.
+// NodeAnnouncement retrieves the v1 node announcement for this node.
 func (n *Node) NodeAnnouncement(signed bool) (*lnwire.NodeAnnouncement1,
 	error) {
 
 	// Error out if we request the signed announcement, but we don't have
 	// a signature for this announcement.
-	if !n.HaveAnnouncement() && signed {
+	if signed && !n.HaveAnnouncement() {
 		return nil, fmt.Errorf("node does not have node announcement")
 	}
+
+	return n.toNodeAnnouncement1(signed)
+}
+
+// WireNodeAnnouncement reconstructs the version-appropriate wire node
+// announcement for this node. If signed is true, the returned announcement
+// will include the node's signature. Returns an error if signed is true but
+// no signature is stored.
+func (n *Node) WireNodeAnnouncement(signed bool) (lnwire.NodeAnnouncement,
+	error) {
+
+	if signed && !n.HaveAnnouncement() {
+		return nil, fmt.Errorf("node does not have node announcement")
+	}
+
+	switch n.Version {
+	case lnwire.GossipVersion1:
+		return n.toNodeAnnouncement1(signed)
+
+	case lnwire.GossipVersion2:
+		return n.toNodeAnnouncement2(signed)
+
+	default:
+		return nil, fmt.Errorf("unsupported node version: %d",
+			n.Version)
+	}
+}
+
+// toNodeAnnouncement1 constructs a v1 node announcement from the node's
+// stored fields.
+func (n *Node) toNodeAnnouncement1(signed bool) (*lnwire.NodeAnnouncement1,
+	error) {
 
 	alias, err := lnwire.NewNodeAlias(n.Alias.UnwrapOr(""))
 	if err != nil {
@@ -218,12 +252,129 @@ func (n *Node) NodeAnnouncement(signed bool) (*lnwire.NodeAnnouncement1,
 		return nodeAnn, nil
 	}
 
-	sig, err := lnwire.NewSigFromECDSARawSignature(n.AuthSigBytes)
+	nodeAnn.Signature, err = lnwire.NewSigFromECDSARawSignature(
+		n.AuthSigBytes,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	nodeAnn.Signature = sig
+	return nodeAnn, nil
+}
+
+// toNodeAnnouncement2 constructs a v2 node announcement from the node's
+// stored fields.
+func (n *Node) toNodeAnnouncement2(signed bool) (*lnwire.NodeAnnouncement2,
+	error) {
+
+	nodeAnn := &lnwire.NodeAnnouncement2{
+		Features: tlv.NewRecordT[tlv.TlvType0](
+			*n.Features.RawFeatureVector,
+		),
+		BlockHeight: tlv.NewPrimitiveRecord[tlv.TlvType2](
+			n.LastBlockHeight,
+		),
+		NodeID: tlv.NewPrimitiveRecord[tlv.TlvType4, [33]byte](
+			n.PubKeyBytes,
+		),
+		ExtraSignedFields: n.ExtraSignedFields,
+	}
+
+	n.Alias.WhenSome(func(s string) {
+		aliasRecord := tlv.ZeroRecordT[
+			tlv.TlvType3, lnwire.NodeAlias2,
+		]()
+		aliasRecord.Val = lnwire.NodeAlias2(s)
+		nodeAnn.Alias = tlv.SomeRecordT(aliasRecord)
+	})
+
+	n.Color.WhenSome(func(rgba color.RGBA) {
+		colorRecord := tlv.ZeroRecordT[tlv.TlvType1, lnwire.Color]()
+		colorRecord.Val = lnwire.Color(rgba)
+		nodeAnn.Color = tlv.SomeRecordT(colorRecord)
+	})
+
+	// Categorise addresses by type for the separate TLV fields.
+	var (
+		ipv4  lnwire.IPV4Addrs
+		ipv6  lnwire.IPV6Addrs
+		torV3 lnwire.TorV3Addrs
+		dns   lnwire.DNSAddrs
+	)
+	//
+	// An address that can't be encoded is an error rather than dropped,
+	// since dropping it from a signed announcement would invalidate the
+	// signature.
+	for _, addr := range n.Addresses {
+		switch a := addr.(type) {
+		case *net.TCPAddr:
+			switch {
+			case a.IP.To4() != nil:
+				ipv4 = append(ipv4, a)
+
+			// To16 is nil for an IP that is neither 4 nor 16
+			// bytes long, such as the unset IP of a ":9735"
+			// listen address, which the IPv6 encoder can't write.
+			case a.IP.To16() != nil:
+				ipv6 = append(ipv6, a)
+
+			default:
+				return nil, fmt.Errorf("invalid IP address: %v",
+					a)
+			}
+
+		case *tor.OnionAddr:
+			// Only v3 onion addresses are supported in gossip v2.
+			// A signed announcement can't have carried any other
+			// onion address, so one is an error there, while an
+			// unsigned announcement just leaves it out.
+			if len(a.OnionService) == tor.V3Len {
+				torV3 = append(torV3, a)
+			} else if signed {
+				return nil, fmt.Errorf("onion address %v is "+
+					"not a tor v3 address", a)
+			}
+
+		case *lnwire.DNSAddress:
+			dns = append(dns, a)
+
+		default:
+			return nil, fmt.Errorf("unsupported address type for "+
+				"a v2 node announcement: %T", addr)
+		}
+	}
+	if len(dns) > 0 {
+		nodeAnn.DNSHostNames = tlv.SomeRecordT(
+			tlv.NewRecordT[tlv.TlvType11](dns),
+		)
+	}
+	if len(ipv4) > 0 {
+		nodeAnn.IPV4Addrs = tlv.SomeRecordT(
+			tlv.NewRecordT[tlv.TlvType5](ipv4),
+		)
+	}
+	if len(ipv6) > 0 {
+		nodeAnn.IPV6Addrs = tlv.SomeRecordT(
+			tlv.NewRecordT[tlv.TlvType7](ipv6),
+		)
+	}
+	if len(torV3) > 0 {
+		nodeAnn.TorV3Addrs = tlv.SomeRecordT(
+			tlv.NewRecordT[tlv.TlvType9](torV3),
+		)
+	}
+
+	if !signed {
+		return nodeAnn, nil
+	}
+
+	var err error
+	nodeAnn.Signature.Val, err = lnwire.NewSigFromSchnorrRawSignature(
+		n.AuthSigBytes,
+	)
+	if err != nil {
+		return nil, err
+	}
 
 	return nodeAnn, nil
 }

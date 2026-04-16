@@ -34,6 +34,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet/chancloser"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/msgmux"
+	"github.com/lightningnetwork/lnd/onionmessage"
 	"github.com/lightningnetwork/lnd/protofsm"
 	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/tlv"
@@ -5172,4 +5173,387 @@ func TestRbfIsSameLiveCloserRejectsReplacedOrStopped(t *testing.T) {
 	)
 	require.False(t, p.isSameLiveRbfCloser(chanID, first))
 	require.True(t, p.isSameLiveRbfCloser(chanID, second))
+}
+
+// TestBrontideRecordOnionDrop verifies that recordOnionDrop
+// bumps exactly the counter that matches the supplied
+// sentinel error and leaves every other per-reason counter
+// pinned at zero.
+func TestBrontideRecordOnionDrop(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		err   error
+		check func(s OnionMessageStats) bool
+	}{
+		{
+			name: "no-channel",
+			err:  ErrNoChannel,
+			check: func(s OnionMessageStats) bool {
+				return s.DroppedNoChannel == 1 &&
+					s.DroppedPeer == 0 &&
+					s.DroppedFreebie == 0 &&
+					s.DroppedGlobal == 0
+			},
+		},
+		{
+			name: "per-peer",
+			err:  onionmessage.ErrPeerRateLimit,
+			check: func(s OnionMessageStats) bool {
+				return s.DroppedPeer == 1 &&
+					s.DroppedNoChannel == 0 &&
+					s.DroppedFreebie == 0 &&
+					s.DroppedGlobal == 0
+			},
+		},
+		{
+			name: "freebie",
+			err:  onionmessage.ErrFreebieRateLimit,
+			check: func(s OnionMessageStats) bool {
+				return s.DroppedFreebie == 1 &&
+					s.DroppedNoChannel == 0 &&
+					s.DroppedPeer == 0 &&
+					s.DroppedGlobal == 0
+			},
+		},
+		{
+			name: "global",
+			err:  onionmessage.ErrGlobalRateLimit,
+			check: func(s OnionMessageStats) bool {
+				return s.DroppedGlobal == 1 &&
+					s.DroppedNoChannel == 0 &&
+					s.DroppedPeer == 0 &&
+					s.DroppedFreebie == 0
+			},
+		},
+		{
+			name: "unknown",
+			err:  errors.New("unrelated error"),
+			check: func(s OnionMessageStats) bool {
+				return s.DroppedNoChannel == 0 &&
+					s.DroppedPeer == 0 &&
+					s.DroppedFreebie == 0 &&
+					s.DroppedGlobal == 0
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := &Brontide{}
+			p.recordOnionDrop(tc.err)
+
+			snap := p.OnionStats()
+			require.True(t, tc.check(snap),
+				"unexpected stats: %+v", snap)
+
+			// Byte counters remain untouched by drops.
+			require.Equal(t, uint64(0), snap.BytesRecv)
+			require.Equal(t, uint64(0), snap.BytesSent)
+		})
+	}
+}
+
+// TestBrontideOnionStatsSnapshot confirms that OnionStats
+// returns the current atomic values for every field. We bump
+// each counter a distinct number of times and verify the
+// snapshot reflects all six values at once.
+func TestBrontideOnionStatsSnapshot(t *testing.T) {
+	t.Parallel()
+
+	p := &Brontide{}
+
+	p.onionBytesRecv.Add(1000)
+	p.onionBytesSent.Add(2000)
+	p.onionDroppedPeer.Add(3)
+	p.onionDroppedFreebie.Add(4)
+	p.onionDroppedGlobal.Add(5)
+	p.onionDroppedNoChan.Add(6)
+
+	snap := p.OnionStats()
+
+	require.Equal(t, uint64(1000), snap.BytesRecv)
+	require.Equal(t, uint64(2000), snap.BytesSent)
+	require.Equal(t, uint64(3), snap.DroppedPeer)
+	require.Equal(t, uint64(4), snap.DroppedFreebie)
+	require.Equal(t, uint64(5), snap.DroppedGlobal)
+	require.Equal(t, uint64(6), snap.DroppedNoChannel)
+
+	// A subsequent bump should not affect the prior snapshot
+	// (value-type return), but a fresh snapshot should pick it
+	// up.
+	p.onionBytesRecv.Add(500)
+	require.Equal(t, uint64(1000), snap.BytesRecv)
+	require.Equal(t, uint64(1500), p.OnionStats().BytesRecv)
+}
+
+// stubOnionActorRef is a minimal test double for onionmessage.OnionPeerActorRef
+// that records every Tell delivery so readHandler tests can assert whether an
+// inbound onion message reached the actor.
+type stubOnionActorRef struct {
+	received chan *onionmessage.Request
+}
+
+// Tell records the request on the buffered channel.
+func (s *stubOnionActorRef) Tell(_ context.Context,
+	msg *onionmessage.Request) {
+
+	s.received <- msg
+}
+
+// TryTell records the request without blocking.
+func (s *stubOnionActorRef) TryTell(_ context.Context,
+	msg *onionmessage.Request) error {
+
+	s.received <- msg
+
+	return nil
+}
+
+// ID returns a fixed identifier for the test double.
+func (s *stubOnionActorRef) ID() string {
+	return "stub-onion-actor"
+}
+
+// Ask is unused by readHandler and satisfies actor.ActorRef.
+func (s *stubOnionActorRef) Ask(_ context.Context,
+	_ *onionmessage.Request) actor.Future[*onionmessage.Response] {
+
+	return nil
+}
+
+// TryAsk is unused by readHandler and satisfies actor.ActorRef.
+func (s *stubOnionActorRef) TryAsk(_ context.Context,
+	_ *onionmessage.Request) actor.Future[*onionmessage.Response] {
+
+	return nil
+}
+
+// mockTimeoutErr implements net.Error with Timeout() == true so tests can
+// exercise writeHandler's timeout-retry path.
+type mockTimeoutErr struct{}
+
+func (mockTimeoutErr) Error() string   { return "write timeout" }
+func (mockTimeoutErr) Timeout() bool   { return true }
+func (mockTimeoutErr) Temporary() bool { return true }
+
+// newTestOnionMessage constructs a wire-valid OnionMessage of predictable size.
+func newTestOnionMessage(t *testing.T, blobLen int) *lnwire.OnionMessage {
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	return lnwire.NewOnionMessage(privKey.PubKey(), make([]byte, blobLen))
+}
+
+// TestBrontideOnionBytesSent verifies that outbound onion message bytes are
+// accounted in writeHandler only once writeMessage succeeds, survive a write
+// timeout retry (where outMsg.msg is cleared to nil), ignore non-onion
+// messages, and are not incremented when a write fails.
+func TestBrontideOnionBytesSent(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success retry and non-onion", func(t *testing.T) {
+		t.Parallel()
+
+		params := createTestPeer(t)
+		peer := params.peer
+		peer.queueLimits = defaultQueueLimits()
+
+		conn := &mockQueueWriteConn{mockMessageConn: params.mockConn}
+		// 1st message: normal onion message succeeds on first flush.
+		// 2nd message: non-onion ping succeeds on first flush.
+		// 3rd message: onion message hits one write timeout on Flush,
+		// then succeeds on the retry flush (with outMsg.msg == nil, so
+		// WriteMessage is only called once for it).
+		conn.On("WriteMessage", mock.Anything).Return(nil).Times(3)
+		conn.On("SetWriteDeadline", mock.Anything).Return(nil).Times(4)
+		conn.On("Flush").Return(0, nil).Times(2)
+		conn.On("Flush").Return(0, mockTimeoutErr{}).Once()
+		conn.On("Flush").Return(0, nil).Once()
+
+		peer.cfg.Conn = conn
+		peer.cg.WgAdd(2)
+		go peer.queueHandler()
+		go peer.writeHandler()
+		t.Cleanup(func() {
+			peer.cg.Quit()
+			peer.cg.WgWait()
+		})
+
+		msg1 := newTestOnionMessage(t, 64)
+		require.NoError(t, peer.SendMessage(true, msg1))
+		require.Equal(
+			t, uint64(msg1.WireSize()), peer.OnionStats().BytesSent,
+		)
+
+		// A non-onion message must not change onion BytesSent.
+		require.NoError(t, peer.SendMessage(true, lnwire.NewPing(4)))
+		require.Equal(
+			t, uint64(msg1.WireSize()), peer.OnionStats().BytesSent,
+		)
+
+		// An onion message that retries after a write timeout must be
+		// counted exactly once after the retry flush succeeds.
+		msg2 := newTestOnionMessage(t, 128)
+		require.NoError(t, peer.SendMessage(true, msg2))
+		require.Equal(
+			t, uint64(msg1.WireSize()+msg2.WireSize()),
+			peer.OnionStats().BytesSent,
+		)
+
+		conn.AssertExpectations(t)
+	})
+
+	t.Run("write failure does not increment", func(t *testing.T) {
+		t.Parallel()
+
+		params := createTestPeer(t)
+		peer := params.peer
+		peer.queueLimits = defaultQueueLimits()
+
+		writeErr := errors.New("broken pipe")
+		conn := &mockQueueWriteConn{mockMessageConn: params.mockConn}
+		conn.On("WriteMessage", mock.Anything).Return(nil).Once()
+		conn.On("SetWriteDeadline", mock.Anything).Return(nil).Once()
+		conn.On("Flush").Return(0, writeErr).Once()
+
+		peer.cfg.Conn = conn
+		peer.cg.WgAdd(2)
+		go peer.queueHandler()
+		go peer.writeHandler()
+		t.Cleanup(func() {
+			peer.cg.Quit()
+			peer.cg.WgWait()
+		})
+
+		msg := newTestOnionMessage(t, 64)
+		err := peer.SendMessage(true, msg)
+		require.ErrorIs(t, err, writeErr)
+		require.Equal(t, uint64(0), peer.OnionStats().BytesSent)
+
+		conn.AssertExpectations(t)
+	})
+}
+
+// TestBrontideOnionBytesRecv verifies inbound onion message accounting in
+// readHandler: unsolicited messages when onionActorRef is None neither inflate
+// BytesRecv nor burn limiter tokens/drop counters; admitted messages with an
+// actor bump BytesRecv; rejected messages bump the drop counter and leave
+// BytesRecv untouched.
+func TestBrontideOnionBytesRecv(t *testing.T) {
+	t.Parallel()
+
+	encodeOnion := func(t *testing.T, msg *lnwire.OnionMessage) []byte {
+		var buf bytes.Buffer
+		_, err := lnwire.WriteMessage(&buf, msg, 0)
+		require.NoError(t, err)
+
+		return buf.Bytes()
+	}
+
+	t.Run("no actor drops without limiter or stats", func(t *testing.T) {
+		t.Parallel()
+
+		params := createTestPeer(t)
+		peer := params.peer
+		peer.remoteFeatures = lnwire.EmptyFeatureVector()
+		peer.onionActorRef = fn.None[onionmessage.OnionPeerActorRef]()
+
+		limiter := acceptAll()
+		peer.cfg.OnionLimiter = limiter
+		peer.cfg.OnionRelayAll = true
+
+		router := &mockMsgRouter{}
+		router.On("RouteMsg", mock.Anything).Return(
+			msgmux.ErrUnableToRouteMsg,
+		).Once()
+		peer.msgRouter = fn.Some[msgmux.Router](router)
+		peer.globalMsgRouter = true
+
+		peer.cg.WgAdd(1)
+		go peer.readHandler()
+
+		msg := newTestOnionMessage(t, 80)
+		params.mockConn.readMessages <- encodeOnion(t, msg)
+		close(params.mockConn.readMessages)
+		peer.cg.WgWait()
+
+		snap := peer.OnionStats()
+		require.Equal(t, uint64(0), snap.BytesRecv)
+		require.Equal(t, uint64(0), snap.DroppedNoChannel)
+		require.Equal(t, uint64(0), snap.DroppedPeer)
+		require.Equal(t, uint64(0), snap.DroppedFreebie)
+		require.Equal(t, uint64(0), snap.DroppedGlobal)
+		require.Equal(t, uint64(0), limiter.calls.Load())
+		require.Equal(t, uint64(0), limiter.freebieCalls.Load())
+		router.AssertExpectations(t)
+	})
+
+	t.Run("actor present admitted and rejected", func(t *testing.T) {
+		t.Parallel()
+
+		params := createTestPeer(t)
+		peer := params.peer
+		peer.remoteFeatures = lnwire.EmptyFeatureVector()
+
+		actorSys := actor.NewActorSystem()
+		t.Cleanup(func() {
+			_ = actorSys.Shutdown()
+		})
+		peer.cfg.ActorSystem = actorSys
+
+		stubRef := &stubOnionActorRef{
+			received: make(chan *onionmessage.Request, 2),
+		}
+		peer.onionActorRef = fn.Some[onionmessage.OnionPeerActorRef](
+			stubRef,
+		)
+
+		limiter := acceptAll()
+		peer.cfg.OnionLimiter = limiter
+		peer.cfg.OnionRelayAll = false
+		peer.cfg.OnionFreebieEnabled = false
+
+		router := &mockMsgRouter{}
+		router.On("RouteMsg", mock.Anything).Return(
+			msgmux.ErrUnableToRouteMsg,
+		).Times(2)
+		peer.msgRouter = fn.Some[msgmux.Router](router)
+		peer.globalMsgRouter = true
+
+		peer.cg.WgAdd(1)
+		go peer.readHandler()
+
+		// First message arrives with no active channel -> rejected.
+		rejectedMsg := newTestOnionMessage(t, 48)
+		params.mockConn.readMessages <- encodeOnion(t, rejectedMsg)
+
+		// Wait until the rejection counter reflects the drop before
+		// marking a channel active.
+		require.Eventually(t, func() bool {
+			return peer.OnionStats().DroppedNoChannel == 1
+		}, timeout, 10*time.Millisecond)
+		require.Equal(t, uint64(0), peer.OnionStats().BytesRecv)
+
+		// Second message arrives after the peer has an active channel
+		// -> admitted and delivered to the actor.
+		peer.numActiveChans.Store(1)
+		admittedMsg := newTestOnionMessage(t, 96)
+		params.mockConn.readMessages <- encodeOnion(t, admittedMsg)
+
+		_, err := fn.RecvOrTimeout(stubRef.received, timeout)
+		require.NoError(t, err)
+
+		close(params.mockConn.readMessages)
+		peer.cg.WgWait()
+
+		snap := peer.OnionStats()
+		require.Equal(t, uint64(admittedMsg.WireSize()), snap.BytesRecv)
+		require.Equal(t, uint64(1), snap.DroppedNoChannel)
+		require.Equal(t, uint64(1), limiter.calls.Load())
+		router.AssertExpectations(t)
+	})
 }

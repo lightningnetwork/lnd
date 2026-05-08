@@ -786,7 +786,12 @@ func (h *htlcSuccessResolver) sweepRemoteCommitOutput() error {
 		h.Budget.DeadlineHTLC,
 	)
 
-	deadline := fn.Some(int32(h.htlc.RefundTimeout))
+	// A timestamp-range timelock (see isTimestampExpiry) is clamped to the
+	// broadcast height so the deadline is already behind us and the
+	// preimage sweep confirms at the highest fee rate.
+	deadline := fn.Some(int32(effectiveExpiryHeight(
+		h.htlc.RefundTimeout, h.broadcastHeight,
+	)))
 
 	log.Infof("%T(%x): offering direct-preimage HTLC output to sweeper "+
 		"with deadline=%v, budget=%v", h, h.htlc.RHash[:],
@@ -832,8 +837,12 @@ func (h *htlcSuccessResolver) sweepSuccessTx() error {
 	// The deadline would be the CLTV in this HTLC output. If we are the
 	// initiator of this force close, with the default
 	// `IncomingBroadcastDelta`, it means we have 10 blocks left when going
-	// onchain.
-	deadline := fn.Some(int32(h.htlc.RefundTimeout))
+	// onchain. A timestamp-range timelock (see isTimestampExpiry) is
+	// clamped to the broadcast height so the deadline is already behind us
+	// and we sweep at the highest fee rate.
+	deadline := fn.Some(int32(effectiveExpiryHeight(
+		h.htlc.RefundTimeout, h.broadcastHeight,
+	)))
 
 	h.log.Infof("offering second-level HTLC success tx to sweeper with "+
 		"deadline=%v, budget=%v", h.htlc.RefundTimeout, budget)

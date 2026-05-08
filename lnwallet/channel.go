@@ -4230,6 +4230,16 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 	ourLogCounter uint64, whoseCommitChain lntypes.ChannelParty,
 	buffer BufferType, predictOurAdd, predictTheirAdd *paymentDescriptor,
 	sigHashDefault bool) error {
+	for _, add := range []*paymentDescriptor{
+		predictOurAdd, predictTheirAdd,
+	} {
+		if add != nil &&
+			add.Timeout >= uint32(txscript.LockTimeThreshold) {
+
+			return fmt.Errorf("HTLC expiry %d is not a block height",
+				add.Timeout)
+		}
+	}
 
 	// First fetch the initial balance before applying any updates.
 	commitChain := lc.commitChains.Local

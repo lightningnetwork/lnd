@@ -555,6 +555,7 @@ func TestHtlcIncomingResolverExitSettleAMP(t *testing.T) {
 	setID := [32]byte{1}
 
 	ctx := newIncomingResolverTestContext(t, true)
+	ctx.resolver.htlcExpiry = maxValidLockTimeHeight
 	ctx.onionProcessor.amp = record.NewAMP([32]byte{2}, setID, 0)
 	ctx.registry.ampPreimages = map[[32]byte][]lntypes.Preimage{
 		setID: {testResPreimage},
@@ -569,6 +570,84 @@ func TestHtlcIncomingResolverExitSettleAMP(t *testing.T) {
 	ctx.waitForResult(true)
 
 	require.Zero(t, ctx.registry.notifyCalls.Load())
+}
+
+// TestHtlcIncomingResolverTimestampSettleCached asserts that a preimage
+// durably cached by an older version takes precedence over the new timestamp
+// admission rule.
+func TestHtlcIncomingResolverTimestampSettleCached(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	ctx := newIncomingResolverTestContext(t, true)
+	ctx.resolver.htlcExpiry = maxValidLockTimeHeight
+	ctx.witnessBeacon.lookupPreimage[testResHash] = testResPreimage
+
+	ctx.resolve()
+	ctx.waitForResult(true)
+	require.Zero(t, ctx.registry.notifyCalls.Load())
+}
+
+// TestHtlcIncomingResolverTimestampSettleInvoice verifies that an ordinary
+// invoice preimage is recovered only after this exact HTLC released it.
+func TestHtlcIncomingResolverTimestampSettleInvoice(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	ctx := newIncomingResolverTestContext(t, true)
+	ctx.resolver.htlcExpiry = maxValidLockTimeHeight
+	ctx.registry.invoices = map[lntypes.Hash]invoices.Invoice{
+		testResHash: {
+			Terms: invoices.ContractTerm{
+				PaymentPreimage: &testResPreimage,
+			},
+			Htlcs: map[models.CircuitKey]*invoices.InvoiceHTLC{
+				testResCircuitKey: {
+					State: invoices.HtlcStatePendingSettle,
+				},
+			},
+		},
+	}
+
+	ctx.resolve()
+	ctx.waitForResult(true)
+	require.Zero(t, ctx.registry.notifyCalls.Load())
+}
+
+// TestLookupInvoicePreimageRequiresRelease verifies that an unpublished
+// invoice secret is not considered available for on-chain recovery.
+func TestLookupInvoicePreimageRequiresRelease(t *testing.T) {
+	t.Parallel()
+
+	invoiceHtlc := &invoices.InvoiceHTLC{
+		State: invoices.HtlcStateAccepted,
+	}
+	registry := &mockRegistry{
+		invoices: map[lntypes.Hash]invoices.Invoice{
+			testResHash: {
+				Terms: invoices.ContractTerm{
+					PaymentPreimage: &testResPreimage,
+				},
+				Htlcs: map[models.CircuitKey]*invoices.InvoiceHTLC{
+					testResCircuitKey: invoiceHtlc,
+				},
+			},
+		},
+	}
+
+	_, ok, err := lookupInvoicePreimage(
+		registry, testResHash, testResCircuitKey,
+	)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	invoiceHtlc.State = invoices.HtlcStatePendingSettle
+	preimage, ok, err := lookupInvoicePreimage(
+		registry, testResHash, testResCircuitKey,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, testResPreimage, preimage)
 }
 
 // TestHtlcIncomingResolverAMPSettlesAfterLaunch asserts that Resolve retries

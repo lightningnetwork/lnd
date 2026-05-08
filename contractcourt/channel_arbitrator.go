@@ -1540,8 +1540,14 @@ func (c *ChannelArbitrator) findCommitmentDeadlineAndValue(heightHint uint32,
 		value := htlc.Amt.ToSatoshis()
 		totalValue += value
 
-		if htlc.RefundTimeout < deadlineMinHeight {
-			deadlineMinHeight = htlc.RefundTimeout
+		// A timestamp-range timelock (see isTimestampExpiry) is clamped
+		// to the current height so the deadline collapses to one block
+		// and we bump the commitment at maximum urgency.
+		htlcExpiry := effectiveExpiryHeight(
+			htlc.RefundTimeout, heightHint,
+		)
+		if htlcExpiry < deadlineMinHeight {
+			deadlineMinHeight = htlcExpiry
 
 			log.Tracef("ChannelArbitrator(%v): incoming HTLC has "+
 				"deadline=%v, amt=%v", c.cfg.ChanPoint,
@@ -1827,6 +1833,13 @@ func (c ChainActionMap) Merge(actions ChainActionMap) {
 // sweep, the commitment is already confirmed.
 func (c *ChannelArbitrator) shouldGoOnChain(htlc channeldb.HTLC,
 	broadcastDelta, currentHeight uint32) bool {
+	// A timestamp-range timelock is not a block height. An incoming HTLC is
+	// urgent only when it has an enforceable output and its preimage is
+	// available, which the caller checks before deciding to close. Historical
+	// outgoing timestamp expiries are outside this recovery path.
+	if isTimestampExpiry(htlc.RefundTimeout) {
+		return htlc.Incoming && htlc.OutputIndex >= 0
+	}
 
 	// We'll calculate the broadcast cut off for this HTLC. This is the
 	// height that (based on our current fee estimation) we should
@@ -2071,26 +2084,36 @@ func (c *ChannelArbitrator) incomingPreimageAvailable(
 		return true, nil
 	}
 
-	// Then check if we have an invoice that can be settled by this HTLC.
-	//
-	// TODO(joostjager): Check that there are still more blocks remaining
-	// than the invoice cltv delta. We don't want to go to chain only to
-	// have the incoming contest resolver decide that we don't want to
-	// settle this invoice.
-	invoice, err := c.cfg.Registry.LookupInvoice(
-		context.Background(), htlc.RHash,
-	)
-	switch {
-	case err == nil:
-		if invoice.Terms.PaymentPreimage != nil {
-			return true, nil
+	if isTimestampExpiry(htlc.RefundTimeout) {
+		// A historical timestamp HTLC must already have released its
+		// preimage before it can trigger the new urgent-close path.
+		_, preimageAvailable, err := lookupInvoicePreimage(
+			c.cfg.Registry, htlc.RHash, models.CircuitKey{
+				ChanID: c.cfg.ShortChanID,
+				HtlcID: htlc.HtlcIndex,
+			},
+		)
+		if err != nil || preimageAvailable {
+			return preimageAvailable, err
 		}
+	} else {
+		// A normal block-height HTLC can still settle an open invoice on
+		// chain with its invoice-level preimage.
+		invoice, err := c.cfg.Registry.LookupInvoice(
+			context.Background(), htlc.RHash,
+		)
+		switch {
+		case err == nil:
+			if invoice.Terms.PaymentPreimage != nil {
+				return true, nil
+			}
 
-	case errors.Is(err, invoices.ErrInvoiceNotFound) ||
-		errors.Is(err, invoices.ErrNoInvoicesCreated):
+		case errors.Is(err, invoices.ErrInvoiceNotFound) ||
+			errors.Is(err, invoices.ErrNoInvoicesCreated):
 
-	default:
-		return false, err
+		default:
+			return false, err
+		}
 	}
 
 	// Finally, check the settled AMP child preimage stored on the invoice

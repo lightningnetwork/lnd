@@ -7793,6 +7793,86 @@ func TestInvalidHTLCAmt(t *testing.T) {
 	}
 }
 
+// TestHTLCExpiryIsBlockHeight verifies that the channel state machine rejects
+// timestamp-range expiries before either update log is mutated.
+func TestHTLCExpiryIsBlockHeight(t *testing.T) {
+	t.Parallel()
+
+	const threshold = uint32(txscript.LockTimeThreshold)
+	testCases := []struct {
+		name   string
+		expiry uint32
+		valid  bool
+	}{
+		{
+			name:   "largest block height",
+			expiry: threshold - 1,
+			valid:  true,
+		},
+		{
+			name:   "timestamp threshold",
+			expiry: threshold,
+		},
+		{
+			name:   "maximum timestamp",
+			expiry: ^uint32(0),
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			aliceChannel, bobChannel, err := CreateTestChannels(
+				t, channeldb.SingleFunderTweaklessBit,
+			)
+			require.NoError(t, err)
+
+			htlc, _ := createHTLC(
+				0, lnwire.NewMSatFromSatoshis(10_000),
+			)
+			htlc.Expiry = testCase.expiry
+
+			localLog := aliceChannel.updateLogs.Local
+			localLogIndex := localLog.logIndex
+			localHtlcCounter := localLog.htlcCounter
+
+			remoteLog := bobChannel.updateLogs.Remote
+			remoteLogIndex := remoteLog.logIndex
+			remoteHtlcCounter := remoteLog.htlcCounter
+
+			_, addErr := aliceChannel.AddHTLC(htlc, nil)
+			_, receiveErr := bobChannel.ReceiveHTLC(htlc)
+
+			if testCase.valid {
+				require.NoError(t, addErr)
+				require.NoError(t, receiveErr)
+				require.Equal(t, localLogIndex+1, localLog.logIndex)
+				require.Equal(
+					t, localHtlcCounter+1, localLog.htlcCounter,
+				)
+				require.Equal(t, remoteLogIndex+1, remoteLog.logIndex)
+				require.Equal(
+					t, remoteHtlcCounter+1, remoteLog.htlcCounter,
+				)
+
+				return
+			}
+
+			require.ErrorContains(t, addErr, "is not a block height")
+			require.ErrorContains(
+				t, receiveErr, "is not a block height",
+			)
+			require.Equal(t, localLogIndex, localLog.logIndex)
+			require.Equal(t, localHtlcCounter, localLog.htlcCounter)
+			require.Equal(t, remoteLogIndex, remoteLog.logIndex)
+			require.Equal(t, remoteHtlcCounter, remoteLog.htlcCounter)
+			require.Zero(t, localLog.Len())
+			require.Zero(t, remoteLog.Len())
+		})
+	}
+}
+
 // TestNewBreachRetributionSkipsDustHtlcs ensures that in the case of a
 // contract breach, all dust HTLCs are ignored and not reflected in the
 // produced BreachRetribution struct. We ignore these HTLCs as they aren't

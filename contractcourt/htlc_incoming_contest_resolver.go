@@ -204,6 +204,17 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 	log.Debugf("%T(%v): Resolving incoming HTLC(expiry=%v, height=%v)", h,
 		h.htlcResolution.ClaimOutpoint, h.htlcExpiry, currentHeight)
 
+	// Recover a settlement made before timestamp expiries were rejected.
+	if isTimestampExpiry(h.htlcExpiry) {
+		applied, err := h.findAndapplyPreimage()
+		if err != nil {
+			return nil, err
+		}
+		if applied {
+			return h.htlcSuccessResolver, nil
+		}
+	}
+
 	// If this final-hop HTLC does not match the expected final-hop details,
 	// keep the on-chain path aligned with link-level handling by recording
 	// a failed final outcome and leaving timeout resolution to the remote
@@ -725,6 +736,44 @@ func lookupAMPPreimage(registry Registry, payload *hop.Payload,
 	)
 }
 
+// lookupInvoicePreimage returns the preimage only when this exact ordinary
+// invoice HTLC has already released it.
+func lookupInvoicePreimage(registry Registry, hash lntypes.Hash,
+	circuitKey models.CircuitKey) (lntypes.Preimage, bool, error) {
+
+	invoice, err := registry.LookupInvoice(context.Background(), hash)
+	switch {
+	case errors.Is(err, invoices.ErrInvoiceNotFound),
+		errors.Is(err, invoices.ErrNoInvoicesCreated):
+
+		return lntypes.Preimage{}, false, nil
+
+	case err != nil:
+		return lntypes.Preimage{}, false, err
+
+	case invoice.IsAMP():
+		return lntypes.Preimage{}, false, nil
+	}
+
+	htlc, ok := invoice.Htlcs[circuitKey]
+	if !ok || !htlc.State.PreimageReleased() {
+		return lntypes.Preimage{}, false, nil
+	}
+
+	preimage := invoice.Terms.PaymentPreimage
+	if preimage == nil {
+		return lntypes.Preimage{}, false, errors.New(
+			"settled invoice missing payment preimage",
+		)
+	}
+	if !preimage.Matches(hash) {
+		return lntypes.Preimage{}, false,
+			invoices.ErrInvoicePreimageMismatch
+	}
+
+	return *preimage, true, nil
+}
+
 // A compile time assertion to ensure htlcIncomingContestResolver meets the
 // ContractResolver interface.
 var _ htlcContractResolver = (*htlcIncomingContestResolver)(nil)
@@ -747,7 +796,8 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 	// If the preimage is known, we'll apply it.
 	if ok {
 		if err == nil &&
-			h.invalidFinalHtlc(payload, h.broadcastHeight) {
+			h.invalidFinalHtlc(payload, h.broadcastHeight) &&
+			!isTimestampExpiry(h.htlcExpiry) {
 
 			return false, nil
 		}
@@ -775,9 +825,27 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 		return false, nil
 	}
 
-	// If this final-hop HTLC does not match the expected final-hop details,
-	// let Resolve record the failed final outcome.
-	if h.invalidFinalHtlc(payload, h.broadcastHeight) {
+	if isTimestampExpiry(h.htlcExpiry) {
+		preimage, ok, err := lookupInvoicePreimage(
+			h.Registry, h.htlc.RHash, models.CircuitKey{
+				ChanID: h.ShortChanID,
+				HtlcID: h.htlc.HtlcIndex,
+			},
+		)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, h.applyPreimage(preimage)
+		}
+	}
+
+	// Current policy still rejects ordinary invalid final-hop HTLCs. The
+	// timestamp exception exists only to recover a settlement made by an
+	// older version before this admission rule existed.
+	if h.invalidFinalHtlc(payload, h.broadcastHeight) &&
+		!isTimestampExpiry(h.htlcExpiry) {
+
 		return false, nil
 	}
 

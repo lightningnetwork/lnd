@@ -2925,6 +2925,15 @@ func TestFindCommitmentDeadlineAndValue(t *testing.T) {
 		RefundTimeout: heightHint,
 		Amt:           htlcAmt,
 	}
+	// htlcTimestampExpiry carries a cltv_expiry in the BIP65 timestamp
+	// range. Its block-height reading is ~9,700 years out, so we fall back
+	// to treating the deadline as already reached.
+	htlcTimestampExpiry := channeldb.HTLC{
+		HtlcIndex:     htlcIndexBase + 6,
+		RefundTimeout: maxValidLockTimeHeight,
+		RHash:         rHash,
+		Amt:           htlcAmt,
+	}
 
 	makeHTLCSet := func(incoming, outgoing channeldb.HTLC) htlcSet {
 		return htlcSet{
@@ -3040,6 +3049,29 @@ func TestFindCommitmentDeadlineAndValue(t *testing.T) {
 			},
 			expectedBudget: htlcAmt.ToSatoshis(),
 		},
+		{
+			// An incoming HTLC whose cltv_expiry is in the BIP65
+			// timestamp range, with a known preimage, must collapse
+			// the deadline to conf target 1 so we bump the
+			// commitment at maximum urgency rather than reading its
+			// timeout as ~9,700 years away.
+			name: "timestamp expiry forces urgency",
+			htlcs: makeHTLCSet(
+				htlcTimestampExpiry, htlcLargeExpiry,
+			),
+			err:      nil,
+			deadline: fn.Some(int32(1)),
+			mockFindOutgoingHTLCDeadline: func() {
+				chanArb.cfg.FindOutgoingHTLCDeadline = func(
+					htlc channeldb.HTLC) fn.Option[int32] {
+
+					return fn.Some(int32(
+						htlcLargeExpiry.RefundTimeout,
+					))
+				}
+			},
+			expectedBudget: htlcAmt.ToSatoshis(),
+		},
 	}
 
 	for _, tc := range testCases {
@@ -3057,6 +3089,64 @@ func TestFindCommitmentDeadlineAndValue(t *testing.T) {
 			require.Equal(t, tc.expectedBudget, budget)
 		})
 	}
+}
+
+// TestShouldGoOnChainTimestampExpiry asserts that an incoming HTLC carrying a
+// cltv_expiry in the BIP65 timestamp range forces us on chain immediately,
+// whereas a naive block-height reading of the same value (~9,700 years away)
+// would keep us off chain indefinitely.
+func TestShouldGoOnChainTimestampExpiry(t *testing.T) {
+	t.Parallel()
+
+	log := &mockArbitratorLog{
+		state:     StateDefault,
+		newStates: make(chan ArbitratorState, 5),
+	}
+	chanArbCtx, err := createTestChannelArbitrator(t, log)
+	require.NoError(t, err, "unable to create ChannelArbitrator")
+
+	chanArb := chanArbCtx.chanArb
+
+	const (
+		currentHeight  = uint32(800_000)
+		broadcastDelta = uint32(10)
+	)
+
+	// An incoming HTLC with a timestamp-range expiry must send us on chain
+	// right away.
+	timestampExpiry := channeldb.HTLC{
+		RefundTimeout: maxValidLockTimeHeight,
+		Incoming:      true,
+	}
+	require.True(
+		t, chanArb.shouldGoOnChain(
+			timestampExpiry, broadcastDelta, currentHeight,
+		),
+	)
+	require.True(
+		t, chanArb.shouldGoOnChain(
+			timestampExpiry, broadcastDelta, 0,
+		),
+		"timestamp expiry must not underflow at a low chain height",
+	)
+	timestampExpiry.OutputIndex = -1
+	require.False(
+		t, chanArb.shouldGoOnChain(
+			timestampExpiry, broadcastDelta, currentHeight,
+		),
+		"dust HTLC has no enforceable commitment output",
+	)
+
+	// A block-height HTLC whose timeout is still far off should not.
+	healthy := channeldb.HTLC{
+		RefundTimeout: currentHeight + 1000,
+		Incoming:      true,
+	}
+	require.False(
+		t, chanArb.shouldGoOnChain(
+			healthy, broadcastDelta, currentHeight,
+		),
+	)
 }
 
 // TestSweepAnchors checks the sweep transactions are created using the

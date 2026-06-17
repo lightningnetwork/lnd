@@ -13538,3 +13538,64 @@ func TestSigHashDefaultResolutionSweepAmount(t *testing.T) {
 	require.NotNil(t, incoming.SignedSuccessTx)
 	assertSweepDesc(incoming.SignedSuccessTx, incoming.SweepSignDesc)
 }
+
+// TestReceiveHTLCMaxInFlightOverflow ensures that a remote peer cannot bypass
+// the max-in-flight (MaxPendingAmount) constraint by crafting a chain of two
+// HTLCs whose msat amounts overflow the uint64 accumulator in
+// validateCommitmentSanity.
+//
+// The first HTLC carries a small, legitimate amount A. The second HTLC carries
+// an amount H chosen so that A + H wraps modulo 2^64 to a tiny value that
+// passes the `amtInFlight > MaxPendingAmount` guard, even though the true
+// in-flight value is ~2^64 msat (far above the channel capacity). The same
+// near-2^64 magnitude also defeats the int64 balance-underflow guard in
+// computeView (int64(H) is a small negative number, so the receiver's balance
+// barely moves instead of underflowing).
+//
+// Before the fix, ReceiveHTLC accepts the second HTLC and corrupts channel
+// state. After the fix (overflow-checked accumulation plus a per-HTLC upper
+// bound), ReceiveHTLC must reject it with ErrMaxPendingAmount.
+func TestReceiveHTLCMaxInFlightOverflow(t *testing.T) {
+	t.Parallel()
+
+	_, bobChannel, err := CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit,
+	)
+	require.NoError(t, err, "unable to create test channels")
+
+	// A is a normal, well-formed HTLC amount.
+	const A lnwire.MilliSatoshi = 1000
+
+	// V is the value the wrapped sum should collapse to: small enough to
+	// pass the MaxPendingAmount guard, but non-zero.
+	const V lnwire.MilliSatoshi = 500
+
+	// H = 2^64 - A + V. Since MilliSatoshi is a uint64, 2^64 is
+	// expressed as (^0 + 1). Then A + H == V (mod 2^64).
+	H := ^lnwire.MilliSatoshi(0) - A + 1 + V
+
+	htlc1 := &lnwire.UpdateAddHTLC{
+		ID:          0,
+		PaymentHash: sha256.Sum256([]byte("htlc-1")),
+		Amount:      A,
+		Expiry:      uint32(5),
+	}
+	_, err = bobChannel.ReceiveHTLC(htlc1)
+	require.NoError(t, err, "bob should accept the first, normal HTLC")
+
+	htlc2 := &lnwire.UpdateAddHTLC{
+		ID:          1,
+		PaymentHash: sha256.Sum256([]byte("htlc-2")),
+		Amount:      H,
+		Expiry:      uint32(5),
+	}
+
+	// Sanity check the construction: the accumulator wraps to V, which is
+	// far below the channel's MaxPendingAmount.
+	require.Equal(t, V, A+H, "test setup: A + H must wrap to V")
+
+	// The overflow HTLC must be rejected for blowing past the
+	// max-in-flight constraint, not silently accepted.
+	_, err = bobChannel.ReceiveHTLC(htlc2)
+	require.ErrorIs(t, err, ErrMaxPendingAmount)
+}

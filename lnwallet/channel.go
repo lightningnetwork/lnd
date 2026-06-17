@@ -4369,7 +4369,15 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 		for _, entry := range updates {
 			if entry.isAdd() {
 				// An HTLC is being added, this will add to the
-				// number and amount in flight.
+				// number and amount in flight. Use an
+				// overflow-checked addition so a crafted set of
+				// HTLCs cannot wrap the accumulator and bypass
+				// the MaxPendingAmount guard below.
+				remaining := constraints.MaxPendingAmount -
+					amtInFlight
+				if entry.Amount > remaining {
+					return ErrMaxPendingAmount
+				}
 				amtInFlight += entry.Amount
 				numInFlight++
 

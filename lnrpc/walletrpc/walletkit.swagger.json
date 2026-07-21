@@ -1497,7 +1497,7 @@
         "sat_per_byte": {
           "type": "integer",
           "format": "int64",
-          "description": "Deprecated, use sat_per_vbyte.\nThe fee rate, expressed in sat/vbyte, that should be used to spend the input\nwith."
+          "description": "Removed, use sat_per_vbyte."
         },
         "force": {
           "type": "boolean",

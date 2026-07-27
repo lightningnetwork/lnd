@@ -227,3 +227,7 @@ replace github.com/lightningnetwork/lnd/kvdb => ./kvdb
 // which adds support for programmatic migrations. Replace directives only apply
 // in the main module, so we need to mirror neutrino's replace here.
 replace github.com/golang-migrate/migrate/v4 => github.com/lightninglabs/migrate/v4 v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789
+
+// TODO(roasbeef): remove once a sqldb release containing
+// PostgresConfig.TxIsolation is tagged.
+replace github.com/lightningnetwork/lnd/sqldb => ./sqldb

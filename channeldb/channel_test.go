@@ -3,6 +3,7 @@ package channeldb
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"math/rand"
 	"net"
 	"reflect"
@@ -28,6 +29,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/shachain"
+	"github.com/lightningnetwork/lnd/sqldb"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
@@ -1965,4 +1967,138 @@ func TestOnionBlobIncorrectLength(t *testing.T) {
 
 	_, err := DeserializeHtlcs(&b)
 	require.ErrorIs(t, err, ErrOnionBlobLength)
+}
+
+// failPutBackend wraps a kvdb.Backend and injects an error on bucket Put calls
+// matching shouldFail.
+type failPutBackend struct {
+	kvdb.Backend
+
+	shouldFail func(key []byte) bool
+	failErr    error
+}
+
+// Update wraps the read-write transaction so bucket Put calls can be
+// intercepted.
+func (b *failPutBackend) Update(f func(tx kvdb.RwTx) error,
+	reset func()) error {
+
+	return b.Backend.Update(func(tx kvdb.RwTx) error {
+		return f(&failPutTx{
+			RwTx:       tx,
+			shouldFail: b.shouldFail,
+			failErr:    b.failErr,
+		})
+	}, reset)
+}
+
+type failPutTx struct {
+	kvdb.RwTx
+
+	shouldFail func(key []byte) bool
+	failErr    error
+}
+
+func (t *failPutTx) ReadWriteBucket(key []byte) kvdb.RwBucket {
+	bucket := t.RwTx.ReadWriteBucket(key)
+	if bucket == nil {
+		return nil
+	}
+
+	return &failPutBucket{
+		RwBucket:   bucket,
+		shouldFail: t.shouldFail,
+		failErr:    t.failErr,
+	}
+}
+
+type failPutBucket struct {
+	kvdb.RwBucket
+
+	shouldFail func(key []byte) bool
+	failErr    error
+}
+
+func (b *failPutBucket) NestedReadWriteBucket(key []byte) kvdb.RwBucket {
+	bucket := b.RwBucket.NestedReadWriteBucket(key)
+	if bucket == nil {
+		return nil
+	}
+
+	return &failPutBucket{
+		RwBucket:   bucket,
+		shouldFail: b.shouldFail,
+		failErr:    b.failErr,
+	}
+}
+
+func (b *failPutBucket) Put(key, value []byte) error {
+	if b.shouldFail(key) {
+		return b.failErr
+	}
+
+	return b.RwBucket.Put(key, value)
+}
+
+// TestUpdateChannelCommitmentPreservesDBErrorChain verifies that
+// UpdateChannelCommitment preserves the underlying database error chain via %w
+// so callers can recognize local DB infrastructure errors with
+// sqldb.IsInternalDBError.
+func TestUpdateChannelCommitmentPreservesDBErrorChain(t *testing.T) {
+	t.Parallel()
+
+	dbErr := sqldb.MapSQLError(errors.New("ERROR: could not serialize " +
+		"access due to read/write dependencies among transactions " +
+		"(SQLSTATE 40001)"))
+
+	tests := []struct {
+		name       string
+		shouldFail func(key []byte) bool
+		expSubstr  string
+	}{
+		{
+			name: "putChanCommitment failure preserves error chain",
+			shouldFail: func(key []byte) bool {
+				return bytes.HasPrefix(
+					key, []byte("chan-commitment-key"),
+				)
+			},
+			expSubstr: "unable to store chan revocations",
+		},
+		{
+			name: "unsignedAckedUpdates failure keeps error chain",
+			shouldFail: func(key []byte) bool {
+				return bytes.Equal(key, unsignedAckedUpdatesKey)
+			},
+			expSubstr: "unable to store dangline remote updates",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			fullDB, err := MakeTestDB(t)
+			require.NoError(t, err)
+
+			cdb := fullDB.ChannelStateDB()
+			state := createTestChannel(t, cdb)
+
+			wrappedDB := &ChannelStateDB{
+				backend: &failPutBackend{
+					Backend:    cdb.backend,
+					shouldFail: test.shouldFail,
+					failErr:    dbErr,
+				},
+			}
+
+			_, err = wrappedDB.UpdateChannelCommitment(
+				state, &state.LocalCommitment, nil,
+			)
+			require.Error(t, err)
+			require.ErrorContains(t, err, test.expSubstr)
+			require.ErrorIs(t, err, dbErr)
+			require.True(t, sqldb.IsInternalDBError(err))
+		})
+	}
 }

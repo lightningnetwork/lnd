@@ -84,3 +84,9 @@ func IsSerializationError(err error) bool {
 	var serializationError *ErrSerializationError
 	return errors.As(err, &serializationError)
 }
+
+// isSQLiteInternalError returns false on builds that do not include the SQLite
+// driver.
+func isSQLiteInternalError(_ error) bool {
+	return false
+}

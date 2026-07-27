@@ -159,3 +159,57 @@ func TestUpdateChanCacheBatchSkipsStaleGen(t *testing.T) {
 	store.cacheMu.RUnlock()
 	require.True(t, inChanCache)
 }
+
+// TestDeleteNodeTakesCacheMutex asserts that DeleteNode acquires the store's
+// cache mutex before it opens its write transaction. It removes a node from the
+// graph just like PruneGraphNodes does, so it needs the same exclusion against
+// the batched channel edge insertion path.
+func TestDeleteNodeTakesCacheMutex(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	backend, backendCleanup, err := kvdb.GetTestBackend(t.TempDir(), "cgr")
+	require.NoError(t, err)
+	t.Cleanup(backendCleanup)
+
+	store, err := NewKVStore(backend)
+	require.NoError(t, err)
+
+	// Add the node we're about to delete. This has to happen before we take
+	// the mutex below, since the node insertion path goes through the batch
+	// scheduler, which takes the very same mutex.
+	node := createTestVertex(t, lnwire.GossipVersion1)
+	require.NoError(t, store.AddNode(ctx, node))
+
+	// With the cache mutex held, a delete must not be able to make any
+	// progress.
+	store.cacheMu.Lock()
+
+	deleteErr := make(chan error, 1)
+	go func() {
+		deleteErr <- store.DeleteNode(
+			ctx, lnwire.GossipVersion1, node.PubKeyBytes,
+		)
+	}()
+
+	select {
+	case err := <-deleteErr:
+		t.Fatalf("DeleteNode did not wait for the cache "+
+			"mutex: %v", err)
+
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Once we release the mutex, the delete should be able to run to
+	// completion.
+	store.cacheMu.Unlock()
+
+	select {
+	case err := <-deleteErr:
+		require.NoError(t, err)
+
+	case <-time.After(time.Minute):
+		t.Fatal("DeleteNode did not complete")
+	}
+}

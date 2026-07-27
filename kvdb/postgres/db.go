@@ -28,6 +28,7 @@ func newSQLBaseConfig(config *Config, prefix string) *sqlbase.Config {
 		SQLiteCmdReplacements: sqliteCmdReplacements,
 		WithTxLevelLock:       config.WithGlobalLock,
 		WriteTxRepeatableRead: config.WriteTxRepeatableRead,
+		Quit:                  config.Quit,
 	}
 }
 

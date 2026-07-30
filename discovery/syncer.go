@@ -168,10 +168,6 @@ const (
 	// process for a single QueryChannelRange request.
 	maxQueryChanRangeReplies = 500
 
-	// maxQueryChanRangeRepliesZlibFactor specifies the factor applied to
-	// the maximum number of replies allowed for zlib encoded replies.
-	maxQueryChanRangeRepliesZlibFactor = 4
-
 	// maxChanRangeReplySCIDs is the maximum number of short channel IDs
 	// we'll process for a single QueryChannelRange request.
 	maxChanRangeReplySCIDs = 100_000
@@ -1158,9 +1154,6 @@ func (g *GossipSyncer) bufferChanRangeReply(_ context.Context,
 	switch msg.EncodingType {
 	case lnwire.EncodingSortedPlain:
 		replyCount = 1
-
-	case lnwire.EncodingSortedZlib:
-		replyCount = maxQueryChanRangeRepliesZlibFactor
 
 	default:
 		return fmt.Errorf(

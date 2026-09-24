@@ -34,6 +34,7 @@ type Querier interface {
 	DeleteNodeFeature(ctx context.Context, arg DeleteNodeFeatureParams) error
 	DeletePayment(ctx context.Context, id int64) error
 	DeletePruneLogEntriesInRange(ctx context.Context, arg DeletePruneLogEntriesInRangeParams) error
+	DeleteReputationChannel(ctx context.Context, channelID []byte) (int64, error)
 	DeleteUnconnectedNodes(ctx context.Context) ([][]byte, error)
 	DeleteZombieChannel(ctx context.Context, arg DeleteZombieChannelParams) (sql.Result, error)
 	// DisableOffer marks the offer with the given offer hash as disabled and
@@ -81,6 +82,7 @@ type Querier interface {
 	// The parent-state pending filter cannot recover those duplicate payments.
 	// id_cursor is an exclusive lower bound for cursor-based pagination.
 	FetchPendingSettleInvoices(ctx context.Context, arg FetchPendingSettleInvoicesParams) ([]Invoice, error)
+	FetchReputationChannels(ctx context.Context) ([]ReputationChannel, error)
 	FetchRouteLevelFirstHopCustomRecords(ctx context.Context, htlcAttemptIndices []int64) ([]PaymentAttemptFirstHopCustomRecord, error)
 	FetchSettledAMPSubInvoices(ctx context.Context, arg FetchSettledAMPSubInvoicesParams) ([]FetchSettledAMPSubInvoicesRow, error)
 	// FilterInvoicesByAddIndex returns invoices whose add_index (primary key id)
@@ -292,6 +294,7 @@ type Querier interface {
 	// Priority: v2 announced > v1 announced > v2 shell > v1 shell.
 	UpsertPreferredNode(ctx context.Context, pubKey []byte) error
 	UpsertPruneLogEntry(ctx context.Context, arg UpsertPruneLogEntryParams) error
+	UpsertReputationChannel(ctx context.Context, arg UpsertReputationChannelParams) error
 	// We use a separate upsert for our own node since we want to be less strict
 	// about the last_update field. For our own node, we always want to
 	// update the record even if the last_update is the same as what we have.

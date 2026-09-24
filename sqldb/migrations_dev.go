@@ -10,13 +10,13 @@ package sqldb
 // migrations.go) with the next free versions when its schema is final.
 var migrationAdditions = []MigrationConfig{
 	{
-		Name:          "000017_offers",
-		Version:       20,
-		SchemaVersion: 17,
-	},
-	{
-		Name:          "000018_bolt12_invoices",
+		Name:          "000018_offers",
 		Version:       21,
 		SchemaVersion: 18,
+	},
+	{
+		Name:          "000019_bolt12_invoices",
+		Version:       22,
+		SchemaVersion: 19,
 	},
 }

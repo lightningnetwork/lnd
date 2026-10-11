@@ -137,7 +137,8 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 	auxDataParser fn.Option[AuxDataParser],
 	invoiceHtlcModifier *invoices.HtlcModificationInterceptor,
 	offerCreator fn.Option[invoicesrpc.OfferCreator],
-	bolt12Backend fn.Option[invoicesrpc.Bolt12Backend]) error {
+	bolt12Backend fn.Option[invoicesrpc.Bolt12Backend],
+	nextPaymentID func() (uint64, error)) error {
 
 	// First, we'll use reflect to obtain a version of the config struct
 	// that allows us to programmatically inspect its fields.
@@ -363,6 +364,15 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 
 			subCfgValue.FieldByName("AttemptStore").Set(
 				reflect.ValueOf(htlcSwitch.AttemptStore()),
+			)
+
+			externalStore := htlcSwitch.ExternalAttemptStore()
+			subCfgValue.FieldByName("ExternalAttemptStore").Set(
+				reflect.ValueOf(externalStore),
+			)
+
+			subCfgValue.FieldByName("NextAttemptID").Set(
+				reflect.ValueOf(nextPaymentID),
 			)
 
 			subCfgValue.FieldByName("RemoteRouterController").Set(

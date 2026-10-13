@@ -26,7 +26,7 @@ import (
 type Handler struct {
 	offerStore         offers.Store
 	replier            OnionReplier
-	signer             NodeSigner
+	signer             Signer
 	pathIDKey          PathIDKey
 	paymentPathBuilder PaymentPathBuilder
 	clock              clock.Clock
@@ -68,7 +68,7 @@ type Handler struct {
 // must be at least routing.MinCLTVDelta. It must also leave room for
 // routing.BlockPadding in a uint16.
 func NewHandler(offerStore offers.Store, replier OnionReplier,
-	signer NodeSigner, pathIDKey PathIDKey,
+	signer Signer, pathIDKey PathIDKey,
 	paymentPathBuilder PaymentPathBuilder, clk clock.Clock,
 	activeChain [32]byte, finalCLTVDelta uint16) (*Handler, error) {
 

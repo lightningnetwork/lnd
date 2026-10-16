@@ -859,9 +859,9 @@ func ReadElement(r io.Reader, element interface{}) error {
 		}
 		length := binary.BigEndian.Uint16(addrLen[:])
 
-		var addrBytes [deliveryAddressMaxSize]byte
+		var addrBytes [DeliveryAddressMaxSize]byte
 
-		if length > deliveryAddressMaxSize {
+		if length > DeliveryAddressMaxSize {
 			return fmt.Errorf(
 				"cannot read %d bytes into addrBytes", length,
 			)

@@ -122,8 +122,9 @@ var errNoReplyPath = errors.New("invoice request has no reply path")
 // message with TLV type 64 (invoice request) arrives.
 //
 // pathKey is the route-blinding ephemeral key the request arrived under, or
-// nil when it reached us unblinded. An offer that published offer_paths
-// answers only a request that arrived under one of its paths.
+// nil when it reached us unblinded. The invoice for an offer that published
+// offer_paths is signed under the blinded identity that this key gives, which
+// is the identity the payer expects.
 func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 	replyPath *sphinx.BlindedPath, pathKey *btcec.PublicKey) error {
 
@@ -168,7 +169,7 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 		PathBuilder:    h.paymentPathBuilder,
 		Clock:          h.clock,
 		FinalCLTVDelta: h.finalCLTVDelta,
-	}, ir, offer.Hash)
+	}, ir, offer.Hash, pathKey)
 	if err != nil {
 		return fmt.Errorf("generate invoice: %w", err)
 	}

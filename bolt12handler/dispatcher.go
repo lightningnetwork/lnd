@@ -164,7 +164,9 @@ type incomingRequest struct {
 	// replyPath is the path for the reply.
 	replyPath *lnwire.BlindedPath
 
-	// pathKey is the route-blinding key the message arrived under.
+	// pathKey is the route-blinding key the message arrived under. An
+	// invoice for an offer published as offer_paths is signed under the
+	// blinded identity that this key gives.
 	pathKey *btcec.PublicKey
 }
 

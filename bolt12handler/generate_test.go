@@ -38,7 +38,7 @@ func TestGenerateInvoice_HappyPath(t *testing.T) {
 	ir := testInvoiceRequest(t, offer, payerKey, 10000)
 
 	result, err := GenerateInvoice(
-		t.Context(), testInvoiceConfig(nodeKey), ir, [32]byte{},
+		t.Context(), testInvoiceConfig(nodeKey), ir, [32]byte{}, nil,
 	)
 	require.NoError(t, err)
 
@@ -185,7 +185,7 @@ func TestGenerateInvoiceAmount(t *testing.T) {
 
 			result, err := GenerateInvoice(
 				t.Context(), testInvoiceConfig(nodeKey), ir,
-				[32]byte{},
+				[32]byte{}, nil,
 			)
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
@@ -221,7 +221,7 @@ func TestGenerateInvoice_BlindedPath(t *testing.T) {
 	ir := testInvoiceRequest(t, offer, payerKey, 10000)
 
 	result, err := GenerateInvoice(
-		t.Context(), testInvoiceConfig(nodeKey), ir, [32]byte{},
+		t.Context(), testInvoiceConfig(nodeKey), ir, [32]byte{}, nil,
 	)
 	require.NoError(t, err)
 
@@ -341,7 +341,7 @@ func TestGenerateInvoicePathBuilder(t *testing.T) {
 			cfg.PathBuilder = builder
 
 			result, err := GenerateInvoice(
-				t.Context(), cfg, ir, [32]byte{},
+				t.Context(), cfg, ir, [32]byte{}, nil,
 			)
 			require.NoError(t, err)
 
@@ -369,27 +369,68 @@ func TestGenerateInvoicePathBuilder(t *testing.T) {
 	}
 }
 
-// TestGenerateInvoiceIssuerID verifies that GenerateInvoice signs an invoice
-// for an offer with offer_issuer_id, and refuses an offer with offer_paths and
-// no offer_issuer_id, because the invoice would carry the node identity key.
+// TestGenerateInvoiceIssuerID verifies the identity that signs the invoice of
+// an offer with offer_paths. With offer_issuer_id it is the node key. Without
+// it, it is the blinded node key of the arrival path.
 func TestGenerateInvoiceIssuerID(t *testing.T) {
 	t.Parallel()
 
+	nodeKey := testKey(t)
+	pathKey := testSeededKey(t, 200).PubKey()
+	blindedID, err := blindedNodeID(newPrivKeySigner(nodeKey), pathKey)
+	require.NoError(t, err)
+
 	tests := []struct {
-		name     string
-		issuerID bool
-		wantErr  error
+		name      string
+		issuerID  *btcec.PublicKey
+		pathKey   *btcec.PublicKey
+		noBuilder bool
+		ownPath   bool
+		peerPath  bool
+		wantNode  *btcec.PublicKey
+		wantErr   error
 	}{
 		// lnd never creates an offer with both fields, but another
 		// implementation can. The issuer id then binds the invoice to
 		// the node key, and the paths only route the request.
 		{
 			name:     "offer paths with issuer id",
-			issuerID: true,
+			issuerID: nodeKey.PubKey(),
+			wantNode: nodeKey.PubKey(),
 		},
 		{
-			name:    "offer paths without issuer id",
-			wantErr: errOfferWithoutIssuerID,
+			name:     "issuer id of another key",
+			issuerID: testKey2(t).PubKey(),
+			wantErr:  errIssuerIDMismatch,
+		},
+		{
+			name:     "known path key",
+			pathKey:  pathKey,
+			peerPath: true,
+			wantNode: blindedID,
+		},
+		{
+			name:     "own path dropped",
+			pathKey:  pathKey,
+			ownPath:  true,
+			peerPath: true,
+			wantNode: blindedID,
+		},
+		{
+			name:    "only own path",
+			pathKey: pathKey,
+			ownPath: true,
+			wantErr: errNoBlindedOfferPath,
+		},
+		{
+			name:    "unknown path key",
+			wantErr: errNoArrivalPathKey,
+		},
+		{
+			name:      "no multi-hop path",
+			pathKey:   pathKey,
+			noBuilder: true,
+			wantErr:   errNoBlindedOfferPath,
 		},
 	}
 
@@ -397,7 +438,6 @@ func TestGenerateInvoiceIssuerID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			nodeKey := testKey(t)
 			offer := testOffer(t, nodeKey, 10000)
 
 			path, err := buildSingleHopBlindedPath(
@@ -414,10 +454,15 @@ func TestGenerateInvoiceIssuerID(t *testing.T) {
 					},
 				),
 			)
-			if !tc.issuerID {
-				offer.OfferIssuerID = tlv.OptionalRecordT[
-					tlv.TlvType22, *btcec.PublicKey,
-				]{}
+			offer.OfferIssuerID = tlv.OptionalRecordT[
+				tlv.TlvType22, *btcec.PublicKey,
+			]{}
+			if tc.issuerID != nil {
+				offer.OfferIssuerID = tlv.SomeRecordT(
+					tlv.NewPrimitiveRecord[tlv.TlvType22](
+						tc.issuerID,
+					),
+				)
 			}
 
 			var payerSeed [32]byte
@@ -426,9 +471,40 @@ func TestGenerateInvoiceIssuerID(t *testing.T) {
 
 			ir := testInvoiceRequest(t, offer, payerKey, 0)
 
+			// The builder returns a path that starts at a peer, a
+			// path that starts at our node, or both. Without a
+			// blinded node, the path to our node is kept.
+			peerPath, err := buildSingleHopBlindedPath(
+				testKey2(t).PubKey(), []byte{1}, nil,
+			)
+			require.NoError(t, err)
+
+			pathResult := &PaymentPathResult{}
+			addPath := func(p lnwire.BlindedPath) {
+				pathResult.Paths = append(pathResult.Paths, p)
+				pathResult.PayInfos = append(
+					pathResult.PayInfos,
+					bolt12.BlindedPayInfo{
+						HtlcMaximumMsat: 10000,
+					},
+				)
+			}
+			if tc.ownPath || tc.pathKey == nil {
+				addPath(path)
+			}
+			if tc.peerPath {
+				addPath(peerPath)
+			}
+
+			cfg := testInvoiceConfig(nodeKey)
+			if !tc.noBuilder {
+				cfg.PathBuilder = &fakePathBuilder{
+					result: pathResult,
+				}
+			}
+
 			result, err := GenerateInvoice(
-				t.Context(), testInvoiceConfig(nodeKey), ir,
-				[32]byte{},
+				t.Context(), cfg, ir, [32]byte{}, tc.pathKey,
 			)
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
@@ -437,9 +513,28 @@ func TestGenerateInvoiceIssuerID(t *testing.T) {
 			require.NoError(t, err)
 
 			require.Equal(
-				t, nodeKey.PubKey(),
+				t, tc.wantNode,
 				result.Invoice.InvoiceNodeID.UnwrapOrFailV(t),
 			)
+
+			// A blinded invoice has no path from our node.
+			paths := result.Invoice.InvoicePaths.UnwrapOrFailV(t)
+			ourNode := nodeKey.PubKey().SerializeCompressed()
+			for _, p := range paths.Paths {
+				if tc.pathKey != nil {
+					require.NotEqual(
+						t, ourNode,
+						p.IntroductionNode.Bytes(),
+					)
+				}
+			}
+
+			// The reader checks the signature against
+			// invoice_node_id.
+			_, err = bolt12.DecodeInvoiceString(
+				result.Encoded, time.Now(), testChainHash(),
+			)
+			require.NoError(t, err)
 		})
 	}
 }
@@ -459,7 +554,7 @@ func TestGenerateInvoiceMissingPayerID(t *testing.T) {
 	]{}
 
 	_, err := GenerateInvoice(
-		t.Context(), testInvoiceConfig(nodeKey), ir, [32]byte{},
+		t.Context(), testInvoiceConfig(nodeKey), ir, [32]byte{}, nil,
 	)
 	require.ErrorIs(t, err, errMissingPayerID)
 }
@@ -484,7 +579,7 @@ func TestGenerateInvoiceEnvelope(t *testing.T) {
 	cfg.PathBuilder = builder
 	offerHash := [32]byte{0x09}
 
-	result, err := GenerateInvoice(t.Context(), cfg, ir, offerHash)
+	result, err := GenerateInvoice(t.Context(), cfg, ir, offerHash, nil)
 	require.NoError(t, err)
 
 	data, err := envelope.Decode(builder.gotEnvelope)
@@ -514,7 +609,7 @@ func TestGenerateInvoicePathID(t *testing.T) {
 	cfg := testInvoiceConfig(nodeKey)
 	cfg.PathBuilder = builder
 
-	result, err := GenerateInvoice(t.Context(), cfg, ir, [32]byte{})
+	result, err := GenerateInvoice(t.Context(), cfg, ir, [32]byte{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, result.PathID[:], builder.gotPathID)
 
@@ -540,7 +635,7 @@ func TestGenerateInvoiceFallbackEnvelope(t *testing.T) {
 	cfg := testInvoiceConfig(nodeKey)
 	cfg.PathBuilder = builder
 
-	result, err := GenerateInvoice(t.Context(), cfg, ir, [32]byte{})
+	result, err := GenerateInvoice(t.Context(), cfg, ir, [32]byte{}, nil)
 	require.NoError(t, err)
 
 	path := result.Invoice.InvoicePaths.UnwrapOrFailV(t).Paths[0]
@@ -575,7 +670,7 @@ func TestGenerateInvoiceZeroPathIDKey(t *testing.T) {
 	cfg := testInvoiceConfig(nodeKey)
 	cfg.PathIDKey = PathIDKey{}
 
-	_, err := GenerateInvoice(t.Context(), cfg, ir, [32]byte{})
+	_, err := GenerateInvoice(t.Context(), cfg, ir, [32]byte{}, nil)
 	require.ErrorContains(t, err, "no path id key")
 }
 
@@ -629,7 +724,7 @@ func TestGenerateInvoicePayerNote(t *testing.T) {
 			cfg.PathBuilder = builder
 
 			result, err := GenerateInvoice(
-				t.Context(), cfg, ir, [32]byte{},
+				t.Context(), cfg, ir, [32]byte{}, nil,
 			)
 			require.NoError(t, err)
 
@@ -668,14 +763,14 @@ func TestGenerateInvoiceContext(t *testing.T) {
 	cfg := testInvoiceConfig(nodeKey)
 	cfg.PathBuilder = builder
 
-	_, err := GenerateInvoice(ctx, cfg, ir, [32]byte{})
+	_, err := GenerateInvoice(ctx, cfg, ir, [32]byte{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "request", builder.gotCtxValue)
 
 	cancel()
 	builder.err = ctx.Err()
 
-	result, err := GenerateInvoice(ctx, cfg, ir, [32]byte{})
+	result, err := GenerateInvoice(ctx, cfg, ir, [32]byte{}, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, result)
 }

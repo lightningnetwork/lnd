@@ -10,6 +10,7 @@ import (
 	"math"
 	"sync/atomic"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/clock"
@@ -119,8 +120,11 @@ var errNoReplyPath = errors.New("invoice request has no reply path")
 
 // HandleInvoiceRequest is the top-level entry point called when an onion
 // message with TLV type 64 (invoice request) arrives.
+//
+// pathKey is the route-blinding ephemeral key the request arrived under, or
+// nil when it reached us unblinded.
 func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
-	replyPath *sphinx.BlindedPath) error {
+	replyPath *sphinx.BlindedPath, pathKey *btcec.PublicKey) error {
 
 	// Check the reply path first, so that a request without one costs no
 	// decode and no signature.

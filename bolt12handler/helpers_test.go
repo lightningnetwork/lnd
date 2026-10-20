@@ -212,3 +212,15 @@ func tweakPrivKey(nodeKey *btcec.PrivateKey,
 
 	return privKey, nil
 }
+
+// blindedNodeID returns the blinded_node_id of this node for pathKey.
+func blindedNodeID(signer Signer,
+	pathKey *btcec.PublicKey) (*btcec.PublicKey, error) {
+
+	key, err := blindedKeyRef(signer, pathKey)
+	if err != nil {
+		return nil, err
+	}
+
+	return signer.PubKey(key)
+}

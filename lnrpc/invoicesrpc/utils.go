@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -227,6 +228,11 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 		IsAmp:       isAMP,
 		IsBlinded:   invoice.IsBlinded(),
 	}
+
+	if invoice.IsBolt12 {
+		rpcInvoice.Bolt12Detail = marshalBolt12Detail(invoice)
+	}
+
 	rpcInvoice.PreimageReleased = preimageReleased
 
 	rpcInvoice.AmpInvoiceState = make(map[string]*lnrpc.AMPInvoiceState)
@@ -266,6 +272,23 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 	}
 
 	return rpcInvoice, nil
+}
+
+// marshalBolt12Detail maps the offer hash, payer id and quantity of a BOLT 12
+// invoice to its RPC detail.
+func marshalBolt12Detail(invoice *invoices.Invoice) *lnrpc.OfferInvoiceDetail {
+	// A proto string must be valid UTF-8, and the codec does not check
+	// the payer note.
+	payerNote := strings.ToValidUTF8(
+		string(invoice.InvreqPayerNote), "\uFFFD",
+	)
+
+	return &lnrpc.OfferInvoiceDetail{
+		OfferHash:     invoice.OfferHash,
+		InvreqPayerId: invoice.InvreqPayerID,
+		Quantity:      invoice.InvreqQuantity,
+		PayerNote:     payerNote,
+	}
 }
 
 // CreateRPCFeatures maps a feature vector into a list of lnrpc.Features.

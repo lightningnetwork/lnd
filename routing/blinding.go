@@ -36,6 +36,11 @@ var (
 	// HTLC maximum and minimum values.
 	ErrHTLCRestrictions = errors.New("invalid htlc minimum and maximum")
 
+	// errBlindedPathOverlap is returned when a blinded node appears in
+	// more than one path, or also appears as an introduction node. Such an
+	// overlap lets path finding stitch edges from different blinded paths.
+	errBlindedPathOverlap = errors.New("blinded paths overlap")
+
 	// BlindedPathNUMSKey is a NUMS key (nothing up my sleeves number) that
 	// has no known private key.
 	BlindedPathNUMSKey = input.MustParsePubKey(BlindedPathNUMSHex)
@@ -172,12 +177,61 @@ func NewBlindedPaymentPathSet(paths []*BlindedPayment) (*BlindedPaymentPathSet,
 		)
 	}
 
+	if err := validateBlindedPathSet(pathSet); err != nil {
+		return nil, err
+	}
+
 	return &BlindedPaymentPathSet{
 		paths:        pathSet,
 		targetPubKey: targetPub,
 		features:     features,
 		finalCLTV:    finalCLTVDelta,
 	}, nil
+}
+
+// validateBlindedPathSet ensures that path finding cannot enter one blinded
+// path and continue along another one. Paths may share an introduction node,
+// but their blinded nodes must otherwise be disjoint.
+func validateBlindedPathSet(paths []*BlindedPayment) error {
+	introNodes := make(map[route.Vertex]struct{}, len(paths))
+	for _, path := range paths {
+		if path.BlindedPath.IntroductionPoint == nil {
+			continue
+		}
+
+		intro := route.NewVertex(path.BlindedPath.IntroductionPoint)
+		introNodes[intro] = struct{}{}
+	}
+
+	blindedNodes := make(map[route.Vertex]struct{})
+	for _, path := range paths {
+		for i := 1; i < len(path.BlindedPath.BlindedHops); i++ {
+			hop := path.BlindedPath.BlindedHops[i]
+			if hop.BlindedNodePub == nil {
+				continue
+			}
+			if IsBlindedRouteNUMSTargetKey(
+				hop.BlindedNodePub.SerializeCompressed(),
+			) {
+
+				continue
+			}
+
+			node := route.NewVertex(hop.BlindedNodePub)
+			if _, ok := introNodes[node]; ok {
+				return fmt.Errorf("%w: blinded node is an "+
+					"introduction node", errBlindedPathOverlap)
+			}
+			if _, ok := blindedNodes[node]; ok {
+				return fmt.Errorf("%w: duplicate blinded node",
+					errBlindedPathOverlap)
+			}
+
+			blindedNodes[node] = struct{}{}
+		}
+	}
+
+	return nil
 }
 
 // TargetPubKey returns the public key to be used as the destination node's

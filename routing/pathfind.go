@@ -113,6 +113,15 @@ var (
 	// attempts.
 	DefaultAttemptCostPPM = int64(1000)
 
+	// errBlindedPaymentMix is returned when a route is found that contains
+	// hops belonging to more than one blinded path of the payment's
+	// blinded path set. Such a route isn't coherent: the encrypted data
+	// only makes sense for a single blinded path, and stitching together
+	// pieces of different paths can also index past the hops of the
+	// path that was chosen to source the encrypted data.
+	errBlindedPaymentMix = errors.New("route mixes multiple " +
+		"blinded paths")
+
 	// DefaultMinRouteProbability is the default minimum probability for routes
 	// returned from findPath.
 	DefaultMinRouteProbability = float64(0.01)
@@ -230,7 +239,20 @@ func newRoute(sourceVertex route.Vertex,
 		// by extracting the corresponding blinded payment from the
 		// edge.
 		isBlindedEdge := pathEdges[i].blindedPayment != nil
-		if isBlindedEdge && blindedPayment == nil {
+		if isBlindedEdge {
+			// All blinded edges in the route must belong to the same
+			// blinded payment. The path finding graph doesn't distinguish
+			// between the blinded paths of the payment's path set, so a
+			// route that stitches together edges from two different
+			// paths can be selected. We reject such a route here, since
+			// the encrypted data of one path cannot be used for the
+			// hops of another.
+			if blindedPayment != nil &&
+				pathEdges[i].blindedPayment != blindedPayment {
+
+				return nil, errBlindedPaymentMix
+			}
+
 			blindedPayment = pathEdges[i].blindedPayment
 		}
 
@@ -398,6 +420,19 @@ func newRoute(sourceVertex route.Vertex,
 			// route.
 			if !inBlindedRoute {
 				continue
+			}
+
+			// This should never happen, because the blind portion of the
+			// route cannot be longer than the hops of the blinded path
+			// itself. It can if a route mixes edges from multiple blinded
+			// paths, which the route construction above rejects. We still
+			// guard the index here so that an unexpected route fails the
+			// payment attempt instead of panicking the daemon.
+			if dataIndex >= len(blindedPath.BlindedHops) {
+				return nil, fmt.Errorf(
+					"route has more hops (%v) than the blinded path",
+					dataIndex,
+				)
 			}
 
 			payload := blindedPath.BlindedHops[dataIndex].CipherText

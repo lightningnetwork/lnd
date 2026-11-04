@@ -15,6 +15,7 @@ import (
 	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/routing"
 	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/lightningnetwork/lnd/zpay32"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,6 +34,15 @@ var (
 
 	node2 = route.Vertex{11}
 )
+
+// TestBuildBlindedPathSetRejectsEmptyPath verifies that invoice-provided
+// blinded paths are validated before their introduction node is accessed.
+func TestBuildBlindedPathSetRejectsEmptyPath(t *testing.T) {
+	t.Parallel()
+
+	_, err := BuildBlindedPathSet([]*zpay32.BlindedPaymentPath{{}})
+	require.ErrorIs(t, err, routing.ErrInsufficientBlindedHops)
+}
 
 // TestUnmarshallHopBlindedFieldsRequireEncryptedData verifies that callers
 // cannot submit partial blinded-hop data through SendToRouteV2.

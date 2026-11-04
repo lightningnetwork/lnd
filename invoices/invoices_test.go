@@ -13,6 +13,7 @@ import (
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/clock"
 	"github.com/lightningnetwork/lnd/feature"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	invpkg "github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -2255,6 +2256,52 @@ func TestHTLCSet(t *testing.T) {
 	}
 }
 
+// TestInvoiceIsKeysend verifies that only an invoice without a payment request
+// that is neither AMP nor BOLT 12 counts as a keysend invoice.
+func TestInvoiceIsKeysend(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		invoice invpkg.Invoice
+		want    bool
+	}{
+		{
+			name: "no payment request",
+			want: true,
+		},
+		{
+			name: "payment request",
+			invoice: invpkg.Invoice{
+				PaymentRequest: []byte("lnbc1test"),
+			},
+		},
+		{
+			name: "AMP",
+			invoice: invpkg.Invoice{
+				Terms: invpkg.ContractTerm{
+					Features: ampFeatures,
+				},
+			},
+		},
+		{
+			name:    "BOLT 12",
+			invoice: invpkg.Invoice{IsBolt12: true},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if tc.invoice.Terms.Features == nil {
+				tc.invoice.Terms.Features = emptyFeatures
+			}
+			require.Equal(t, tc.want, tc.invoice.IsKeysend())
+		})
+	}
+}
+
 // testAddInvoiceWithHTLCs asserts that you can't insert an invoice that already
 // has HTLCs.
 func testAddInvoiceWithHTLCs(t *testing.T,
@@ -3051,4 +3098,50 @@ func testFinalizeHtlcs(t *testing.T,
 	pendingSettle, err = db.FetchPendingSettleInvoices(ctxb)
 	require.NoError(t, err)
 	require.NotContains(t, pendingSettle, payHash)
+}
+
+// TestCopyInvoiceBolt12 verifies that CopyInvoice keeps the BOLT 12 fields,
+// so an update callback does not see a BOLT 12 invoice as a keysend invoice,
+// and that the copy shares no slice with the source.
+func TestCopyInvoiceBolt12(t *testing.T) {
+	t.Parallel()
+
+	src := &invpkg.Invoice{
+		Terms:           invpkg.ContractTerm{Features: emptyFeatures},
+		IsBolt12:        true,
+		OfferID:         fn.Some(int64(7)),
+		Bolt12Envelope:  []byte{1, 2, 3},
+		OfferHash:       []byte{4, 5},
+		InvreqPayerID:   []byte{6, 7},
+		InvreqQuantity:  3,
+		InvreqPayerNote: []byte("tip"),
+	}
+
+	dest, err := invpkg.CopyInvoice(src)
+	require.NoError(t, err)
+	require.True(t, dest.IsBolt12)
+	require.False(t, dest.IsKeysend())
+	require.Equal(t, src.OfferID, dest.OfferID)
+	require.Equal(t, src.Bolt12Envelope, dest.Bolt12Envelope)
+	require.Equal(t, src.OfferHash, dest.OfferHash)
+	require.Equal(t, src.InvreqPayerID, dest.InvreqPayerID)
+	require.Equal(t, src.InvreqQuantity, dest.InvreqQuantity)
+	require.Equal(t, src.InvreqPayerNote, dest.InvreqPayerNote)
+
+	dest.Bolt12Envelope[0] = 9
+	dest.OfferHash[0] = 9
+	dest.InvreqPayerID[0] = 9
+	dest.InvreqPayerNote[0] = 'x'
+	require.Equal(t, []byte{1, 2, 3}, src.Bolt12Envelope)
+	require.Equal(t, []byte{4, 5}, src.OfferHash)
+	require.Equal(t, []byte{6, 7}, src.InvreqPayerID)
+	require.Equal(t, []byte("tip"), src.InvreqPayerNote)
+
+	// A BOLT 11 invoice keeps nil BOLT 12 fields in its copy.
+	bolt11, err := invpkg.CopyInvoice(&invpkg.Invoice{
+		Terms: invpkg.ContractTerm{Features: emptyFeatures},
+	})
+	require.NoError(t, err)
+	require.Nil(t, bolt11.Bolt12Envelope)
+	require.Nil(t, bolt11.InvreqPayerNote)
 }

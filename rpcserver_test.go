@@ -2,6 +2,7 @@ package lnd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -309,6 +310,126 @@ func TestRpcCommitmentType(t *testing.T) {
 			require.Equal(
 				t, tt.want, rpcCommitmentType(tt.chanType),
 			)
+		})
+	}
+}
+
+// recoveryReaderMock observes the wallet query without introducing another
+// production interface or storing a duplicate copy of recovery progress.
+type recoveryReaderMock struct {
+	mock.Mock
+}
+
+// GetRecoveryInfo returns the test's current recovery result for one RPC.
+func (m *recoveryReaderMock) GetRecoveryInfo() (bool, float64, error) {
+	args := m.Called()
+	progress, _ := args.Get(1).(float64)
+
+	return args.Bool(0), progress, args.Error(2)
+}
+
+// TestStopDaemonRecoveryGuard enforces live wallet recovery state before signer
+// readiness, covering active rescan refusal, completed recovery shutdown, and
+// recovery-query error propagation.
+func TestStopDaemonRecoveryGuard(t *testing.T) {
+	cases := []struct {
+		name       string
+		recovering bool
+		progress   float64
+		backendErr error
+		wantCode   codes.Code
+	}{
+		{
+			name:       "rescan before signer readiness",
+			recovering: true,
+			progress:   0.5,
+			wantCode:   codes.FailedPrecondition,
+		},
+		{
+			name:       "completed recovery",
+			recovering: true,
+			progress:   1,
+			wantCode:   codes.OK,
+		},
+		{
+			name:       "recovery query failure",
+			backendErr: errors.New("wallet query failed"),
+			wantCode:   codes.Unknown,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange a real signal interceptor and publish a
+			// single-call mock recovery reader on an rpcServer
+			// whose full server dependencies are not yet wired.
+			// Wait for the previous subtest's deferred global
+			// signal reset before intercepting again.
+			var interceptor signal.Interceptor
+			require.Eventually(t, func() bool {
+				var err error
+				interceptor, err = signal.Intercept()
+
+				return err == nil
+			}, time.Second, time.Millisecond)
+			t.Cleanup(func() {
+				interceptor.RequestShutdown()
+				<-interceptor.ShutdownChannel()
+			})
+
+			r := &rpcServer{
+				interceptor: interceptor,
+			}
+			reader := &recoveryReaderMock{}
+			reader.On("GetRecoveryInfo").Return(
+				tc.recovering, tc.progress, tc.backendErr,
+			).Once()
+			r.setRecoveryReader(reader.GetRecoveryInfo)
+
+			// Act by calling StopDaemon before addDeps populates
+			// r.server so the published recovery callback drives
+			// the shutdown decision during startup.
+			response, err := r.StopDaemon(
+				t.Context(), &lnrpc.StopRequest{},
+			)
+
+			// Assert the live recovery query ran exactly once,
+			// refusals carry the expected gRPC code and cause, and
+			// only permitted shutdown reaches the signal handler.
+			reader.AssertExpectations(t)
+			require.Equal(t, tc.wantCode, status.Code(err))
+
+			if tc.wantCode != codes.OK {
+				require.Nil(t, response)
+				if tc.backendErr != nil {
+					require.ErrorIs(t, err, tc.backendErr)
+				}
+
+				select {
+				case <-interceptor.ShutdownChannel():
+					require.Fail(
+						t, "rejected shutdown reached "+
+							"signal handler",
+					)
+
+				case <-time.After(10 * time.Millisecond):
+				}
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, response)
+
+			select {
+			case <-interceptor.ShutdownChannel():
+
+			case <-time.After(time.Second):
+				require.Fail(
+					t, "permitted shutdown did not reach "+
+						"signal handler",
+				)
+			}
 		})
 	}
 }

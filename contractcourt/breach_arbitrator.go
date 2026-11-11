@@ -59,6 +59,12 @@ var (
 	// commitment outputs, and the taptweak needed to sweep each HTLC (one
 	// for the first and one for the second level).
 	taprootRetributionBucket = []byte("tap-retribution")
+
+	// errSecondLevelOutputNotFound is returned when the second-level
+	// output of a breached aux channel HTLC cannot be located in the
+	// transaction that took the HTLC to the second level.
+	errSecondLevelOutputNotFound = errors.New("no unclaimed output " +
+		"matching the expected second-level taproot pkScript")
 )
 
 // ContractBreachEvent is an event the BreachArbitrator will receive in case a
@@ -165,6 +171,11 @@ type BreachConfig struct {
 	// DeadlineHTLC capped by the dust floor, while to_remote reuses
 	// ToLocal.
 	Budget BudgetConfig
+
+	// AuxResolver is an optional interface for resolving auxiliary
+	// contract data. It is used to resolve the blob of a revoked HTLC of
+	// an aux channel again once the HTLC was taken to the second level.
+	AuxResolver fn.Option[lnwallet.AuxContractResolver]
 }
 
 // BreachArbitrator is a special subsystem which is responsible for watching and
@@ -556,31 +567,152 @@ func (b *BreachArbitrator) waitForSpendEvent(breachInfo *retributionInfo,
 	}
 }
 
+// findSecondLevelOutputIndex searches the outputs of the transaction that took
+// an HTLC of an aux channel to the second level for the one that carries the
+// expected second-level script. The index of the spending input does not have
+// to be the index of that output, as the transaction may carry further inputs
+// that shift the two apart.
+//
+// Several HTLCs of one commitment can share a second-level script, as it only
+// depends on keys, the CSV delay and the aux leaf. The script alone then does
+// not tell their outputs apart, so outputs that already belong to another
+// breached output (as reported by claimed) are skipped, and among the rest
+// the output at the index of the spending input is preferred, which is where
+// a second-level tx that pairs inputs with outputs puts it.
+func findSecondLevelOutputIndex(bo *breachedOutput, spendingTx *wire.MsgTx,
+	spenderInputIndex uint32,
+	claimed func(wire.OutPoint) bool) (uint32, error) {
+
+	isTaproot := txscript.IsPayToTaproot(bo.signDesc.Output.PkScript)
+	if !isTaproot || bo.signDesc.DoubleTweak == nil {
+		return 0, fmt.Errorf("cannot derive expected pkScript: " +
+			"non-taproot or missing DoubleTweak")
+	}
+
+	// The second-level output is keyed by the revocation key, which we
+	// derive from the revocation base point and the commitment secret,
+	// tweaked with the second-level tap tweak.
+	commitPoint := bo.signDesc.DoubleTweak.PubKey()
+	revokeKey := input.DeriveRevocationPubkey(
+		bo.signDesc.KeyDesc.PubKey, commitPoint,
+	)
+	expectedOutputKey := txscript.ComputeTaprootOutputKey(
+		revokeKey, bo.secondLevelTapTweak[:],
+	)
+	expectedPkScript, err := input.PayToTaprootScript(expectedOutputKey)
+	if err != nil {
+		return 0, fmt.Errorf("unable to compute expected pkScript: %w",
+			err)
+	}
+
+	// An output is a candidate if it carries the expected script and no
+	// other breached output has been assigned to it yet.
+	txHash := spendingTx.TxHash()
+	isCandidate := func(idx uint32) bool {
+		if int(idx) >= len(spendingTx.TxOut) {
+			return false
+		}
+
+		txOut := spendingTx.TxOut[idx]
+		if !bytes.Equal(txOut.PkScript, expectedPkScript) {
+			return false
+		}
+
+		return !claimed(wire.OutPoint{Hash: txHash, Index: idx})
+	}
+
+	if isCandidate(spenderInputIndex) {
+		return spenderInputIndex, nil
+	}
+	for i := range spendingTx.TxOut {
+		if isCandidate(uint32(i)) {
+			return uint32(i), nil
+		}
+	}
+
+	brarLog.Warnf("Expected second-level pkScript %x (revokeKey=%x, "+
+		"tapTweak=%x) not found among the unclaimed outputs of the "+
+		"%d outputs of tx %s", expectedPkScript,
+		revokeKey.SerializeCompressed(), bo.secondLevelTapTweak[:],
+		len(spendingTx.TxOut), txHash)
+
+	return 0, fmt.Errorf("%w in tx %s", errSecondLevelOutputNotFound,
+		txHash)
+}
+
 // convertToSecondLevelRevoke takes a breached output, and a transaction that
 // spends it to the second level, and mutates the breach output into one that
 // is able to properly sweep that second level output. We'll use this function
 // when we go to sweep a breached commitment transaction, but the cheating
 // party has already attempted to take it to the second level.
+//
+// Everything is worked out first and only then committed to the breached
+// output, so an error leaves the output exactly as it was. The only error is
+// errSecondLevelOutputNotFound, returned when the second-level output of an
+// aux channel HTLC cannot be located in the spending transaction.
 func convertToSecondLevelRevoke(bo *breachedOutput, breachInfo *retributionInfo,
-	spendDetails *chainntnfs.SpendDetail) {
+	spendDetails *chainntnfs.SpendDetail,
+	auxResolver fn.Option[lnwallet.AuxContractResolver]) error {
 
 	// In this case, we'll modify the witness type of this output to
 	// actually prepare for a second level revoke.
-	isTaproot := txscript.IsPayToTaproot(bo.signDesc.Output.PkScript)
-	if isTaproot {
-		bo.witnessType = input.TaprootHtlcSecondLevelRevoke
-	} else {
-		bo.witnessType = input.HtlcSecondLevelRevoke
+	witnessType := input.HtlcSecondLevelRevoke
+	if txscript.IsPayToTaproot(bo.signDesc.Output.PkScript) {
+		witnessType = input.TaprootHtlcSecondLevelRevoke
 	}
 
-	// We'll also redirect the outpoint to this second level output, so the
-	// spending transaction updates it inputs accordingly.
+	// Next, we locate the second-level output in the spending
+	// transaction. For a regular channel it sits at the index of the
+	// spending input. The second-level transaction of an aux channel may
+	// carry further inputs, so there the output is located by its script.
+	//
+	// The resolution request template is only populated for channels with
+	// a tapscript root, so a missing template tells us that this is not
+	// an aux channel.
 	spendingTx := spendDetails.SpendingTx
-	spendInputIndex := spendDetails.SpenderInputIndex
+	isAuxChannel := bo.resolveReq != nil
+
+	outputIndex := spendDetails.SpenderInputIndex
+	if isAuxChannel {
+		idx, err := findSecondLevelOutputIndex(
+			bo, spendingTx, spendDetails.SpenderInputIndex,
+			breachInfo.claimsOutpoint,
+		)
+		if err != nil {
+			return err
+		}
+		outputIndex = idx
+	}
+
+	// The blob we hold was resolved for the output on the commitment,
+	// which is spent now, so it must not be carried over to the
+	// second-level output. We resolve the contract again, this time
+	// against the second-level transaction. If the resolver fails, the
+	// output is still converted and swept for its BTC value, just without
+	// a blob: one HTLC the resolver cannot handle must not hold up the
+	// claims of all the other outputs.
+	resolutionBlob := bo.resolutionBlob
+	if isAuxChannel {
+		blob, err := reresolveAuxBlobForSecondLevel(
+			bo, spendDetails, auxResolver,
+		)
+		if err != nil {
+			brarLog.Errorf("Unable to re-resolve second-level "+
+				"HTLC blob for %v of ChannelPoint(%v), "+
+				"sweeping it without aux resolution: %v",
+				bo.outpoint, breachInfo.chanPoint, err)
+		}
+		resolutionBlob = blob
+	}
+
+	// With everything worked out, we commit the conversion. We'll
+	// redirect the outpoint to the second level output, so the spending
+	// transaction updates it inputs accordingly.
 	oldOp := bo.outpoint
+	bo.witnessType = witnessType
 	bo.outpoint = wire.OutPoint{
 		Hash:  spendingTx.TxHash(),
-		Index: spendInputIndex,
+		Index: outputIndex,
 	}
 
 	// Anchor the second-level output's confirmation height directly to the
@@ -594,7 +726,7 @@ func convertToSecondLevelRevoke(bo *breachedOutput, breachInfo *retributionInfo,
 	// off some funds to fees). We allocate a new output instead of
 	// updating the existing one in place, as other copies of the sign
 	// descriptor may still point to it.
-	newOutput := spendingTx.TxOut[spendInputIndex]
+	newOutput := spendingTx.TxOut[outputIndex]
 	bo.amt = btcutil.Amount(newOutput.Value)
 	bo.signDesc.Output = &wire.TxOut{
 		Value:    newOutput.Value,
@@ -612,15 +744,63 @@ func convertToSecondLevelRevoke(bo *breachedOutput, breachInfo *retributionInfo,
 	// SignDescriptor.
 	bo.signDesc.WitnessScript = bo.secondLevelWitnessScript
 
+	bo.resolutionBlob = resolutionBlob
+
 	brarLog.Warnf("HTLC(%v) for ChannelPoint(%v) has been spent to the "+
 		"second-level, adjusting -> %v", oldOp, breachInfo.chanPoint,
 		bo.outpoint)
+
+	return nil
+}
+
+// reresolveAuxBlobForSecondLevel resolves the aux contract of a breached HTLC
+// against the transaction that took it to the second level and returns the
+// resolution blob for the second-level output. The breached output is not
+// modified. On error no blob is returned: the one resolved for the commitment
+// output does not apply to the second-level output.
+func reresolveAuxBlobForSecondLevel(bo *breachedOutput,
+	spendDetails *chainntnfs.SpendDetail,
+	auxResolver fn.Option[lnwallet.AuxContractResolver]) (
+	fn.Option[tlv.Blob], error) {
+
+	none := fn.None[tlv.Blob]()
+
+	if bo.resolveReq == nil || bo.resolveReq.KeyRing == nil {
+		return none, errors.New("no resolve request template")
+	}
+
+	secondLevelReq := *bo.resolveReq
+	if bo.resolveReq.CommitTx != nil {
+		secondLevelReq.CommitTx = bo.resolveReq.CommitTx.Copy()
+	}
+	secondLevelReq.Type = input.TaprootHtlcSecondLevelRevoke
+	secondLevelReq.SecondLevel = fn.Some(lnwallet.SecondLevelInfo{
+		Tx:          spendDetails.SpendingTx,
+		BlockHeight: uint32(spendDetails.SpendingHeight),
+	})
+
+	brarLog.Infof("Re-resolving HTLC blob for second-level revoke, "+
+		"htlcID=%v, incoming=%v, htlcAmt=%v", secondLevelReq.HtlcID,
+		secondLevelReq.HtlcIncoming, secondLevelReq.HtlcAmt)
+
+	resolveBlob := fn.MapOptionZ(
+		auxResolver,
+		func(a lnwallet.AuxContractResolver) fn.Result[tlv.Blob] {
+			return a.ResolveContract(secondLevelReq)
+		},
+	)
+	if err := resolveBlob.Err(); err != nil {
+		return none, err
+	}
+
+	return resolveBlob.OkToSome(), nil
 }
 
 // updateBreachInfo mutates the passed breachInfo by removing or converting any
 // outputs among the spends. It also counts the total and revoked funds swept
 // by our justice spends.
-func updateBreachInfo(breachInfo *retributionInfo, spends []spend) (
+func updateBreachInfo(breachInfo *retributionInfo, spends []spend,
+	auxResolver fn.Option[lnwallet.AuxContractResolver]) (
 	btcutil.Amount, btcutil.Amount) {
 
 	inputs := breachInfo.breachedOutputs
@@ -667,9 +847,26 @@ func updateBreachInfo(breachInfo *retributionInfo, spends []spend) (
 			// spend to instead point to the second level
 			// output, and update the sign descriptor in the
 			// process.
-			convertToSecondLevelRevoke(
+			err = convertToSecondLevelRevoke(
 				breachedOutput, breachInfo, s.detail,
+				auxResolver,
 			)
+			if err == nil {
+				continue
+			}
+
+			// The second-level output could not be located, so
+			// there is nothing we could sweep for this HTLC
+			// anymore. The output is dropped so the remaining
+			// ones can proceed, but its value is not reported as
+			// claimed: it was not.
+			brarLog.Errorf("BUG: abandoning %s(%v) of "+
+				"ChannelPoint(%v), spent to the second level "+
+				"by %v: %v", breachedOutput.witnessType,
+				breachedOutput.outpoint, breachInfo.chanPoint,
+				s.detail.SpenderTxHash, err)
+
+			doneOutputs[s.index] = struct{}{}
 
 			continue
 		}
@@ -1227,7 +1424,9 @@ func (s *breachSweepSession) handleSpends(spends []spend,
 		delete(s.claims, op)
 	}
 
-	total, revoked := updateBreachInfo(s.breachInfo, spends)
+	total, revoked := updateBreachInfo(
+		s.breachInfo, spends, s.arbiter.cfg.AuxResolver,
+	)
 	s.totalFunds += total
 	s.revokedFunds += revoked
 
@@ -1548,6 +1747,12 @@ type breachedOutput struct {
 	secondLevelWitnessScript []byte
 	secondLevelTapTweak      [32]byte
 
+	// resolveReq is the resolution request the aux blob of a breached
+	// HTLC was resolved with at breach detection. It is only set for the
+	// HTLCs of aux channels, and serves as the template to resolve the
+	// contract again once the HTLC was taken to the second level.
+	resolveReq *lnwallet.ResolutionReq
+
 	witnessFunc input.WitnessGenerator
 
 	resolutionBlob fn.Option[tlv.Blob]
@@ -1663,6 +1868,9 @@ func (bo *breachedOutput) detachedCopy() *breachedOutput {
 	cp.witnessFunc = nil
 	cp.resolutionBlob = fn.MapOption(bytes.Clone)(bo.resolutionBlob)
 
+	// The sweeper has no use for the resolution request template.
+	cp.resolveReq = nil
+
 	return &cp
 }
 
@@ -1776,6 +1984,18 @@ type retributionInfo struct {
 	remoteDelay  uint32
 
 	breachedOutputs []breachedOutput
+}
+
+// claimsOutpoint returns true if one of the breached outputs currently sits
+// at the given outpoint.
+func (ret *retributionInfo) claimsOutpoint(op wire.OutPoint) bool {
+	for i := range ret.breachedOutputs {
+		if ret.breachedOutputs[i].outpoint == op {
+			return true
+		}
+	}
+
+	return false
 }
 
 // newRetributionInfo constructs a retributionInfo containing all the
@@ -1929,9 +2149,10 @@ func newRetributionInfo(chanPoint *wire.OutPoint,
 		)
 
 		// For taproot outputs, we also need to hold onto the second
-		// level tap tweak as well.
+		// level tap tweak and the resolution request template.
 		//nolint:ll
 		htlcOutput.secondLevelTapTweak = breachedHtlc.SecondLevelTapTweak
+		htlcOutput.resolveReq = breachedHtlc.ResolveReq
 
 		breachedOutputs = append(breachedOutputs, htlcOutput)
 	}

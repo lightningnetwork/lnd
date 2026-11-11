@@ -667,8 +667,9 @@ func convertToSecondLevelRevoke(bo *breachedOutput, breachInfo *retributionInfo,
 	// carry further inputs, so there the output is located by its script.
 	//
 	// The resolution request template is only populated for channels with
-	// a tapscript root, so a missing template tells us that this is not
-	// an aux channel.
+	// a tapscript root, and restored from the retribution store after a
+	// restart, so a missing template tells us that this is not an aux
+	// channel.
 	spendingTx := spendDetails.SpendingTx
 	isAuxChannel := bo.resolveReq != nil
 
@@ -2238,6 +2239,21 @@ func taprootBriefcaseFromRetInfo(retInfo *retributionInfo) *taprootBriefcase {
 
 			//nolint:ll
 			tapCase.TapTweaks.Val.BreachedSecondLevelHltcTweaks[resID] = secondLevelTweak
+
+			// The aux resolution blob of the HTLC is only known
+			// at breach detection time, so it has to be stored
+			// to still be able to sweep the HTLC's aux value
+			// after a restart.
+			bo.resolutionBlob.WhenSome(func(blob tlv.Blob) {
+				blobsOpt := tapCase.HtlcBlobs.ValOpt()
+				htlcBlobs := blobsOpt.UnwrapOr(
+					newAuxHtlcBlobs(),
+				)
+				htlcBlobs[resID] = blob
+				tapCase.HtlcBlobs = tlv.SomeRecordT(
+					tlv.NewRecordT[tlv.TlvType4](htlcBlobs),
+				)
+			})
 		}
 	}
 
@@ -2303,6 +2319,12 @@ func applyTaprootRetInfo(tapCase *taprootBriefcase,
 					"tweak for: %v", bo.OutPoint())
 			}
 			bo.secondLevelTapTweak = tap2
+
+			tapCase.HtlcBlobs.WhenSomeV(func(blobs htlcAuxBlobs) {
+				if blob, ok := blobs[resID]; ok {
+					bo.resolutionBlob = fn.Some(blob)
+				}
+			})
 		}
 
 		retInfo.breachedOutputs[i] = bo
@@ -2340,6 +2362,14 @@ func (rs *RetributionStore) Add(ret *retributionInfo) error {
 		}
 
 		err = retBucket.Put(outBuf.Bytes(), retBuf.Bytes())
+		if err != nil {
+			return err
+		}
+
+		// For aux channels, store what we need to resolve the HTLCs
+		// again after a restart. This is a no-op for every other
+		// channel.
+		err = putAuxBreachContext(tx, outBuf.Bytes(), ret)
 		if err != nil {
 			return err
 		}
@@ -2434,6 +2464,11 @@ func (rs *RetributionStore) Remove(chanPoint *wire.OutPoint) error {
 			return err
 		}
 
+		err = deleteAuxBreachContext(tx, chanBytes)
+		if err != nil {
+			return err
+		}
+
 		return tapRetBucket.Delete(chanBytes)
 	}, func() {})
 }
@@ -2478,6 +2513,14 @@ func (rs *RetributionStore) ForAll(cb func(*retributionInfo) error,
 				if err != nil {
 					return err
 				}
+			}
+
+			// Restore the aux resolution context, if any was
+			// stored. This needs the fully restored sign
+			// descriptors, so it comes last.
+			err = fetchAuxBreachContext(tx, k, ret)
+			if err != nil {
+				return err
 			}
 
 			return cb(ret)

@@ -4943,6 +4943,14 @@ func (p *Brontide) initRbfChanCloser(
 
 	link := p.fetchLinkFromKeyAndCid(chanID)
 
+	// Without a link, a dirty channel cannot report final balances or
+	// receive a flush event. Refuse to create a closer that would stall.
+	if link == nil && !channel.IsChannelClean() {
+		return nil, fmt.Errorf("ChannelPoint(%v): cannot initialize RBF "+
+			"closer for dirty channel without a link",
+			channel.ChannelPoint())
+	}
+
 	_, startingHeight, err := p.cfg.ChainIO.GetBestBlock()
 	if err != nil {
 		return nil, fmt.Errorf("cannot obtain best block: %w", err)

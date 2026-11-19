@@ -152,9 +152,9 @@ func (l *chanObserver) FinalBalances() fn.Option[chancloser.ShutdownBalances] {
 
 		fallthrough
 
-	// If we don't have a link, then this is a restart case, so the
-	// balances are final.
-	case l.link == nil:
+	// A missing link can also result from a failure or force close, so
+	// it is not sufficient evidence that the channel has been flushed.
+	case l.link == nil && chanClean:
 		snapshot := l.chanView.StateSnapshot()
 
 		return fn.Some(chancloser.ShutdownBalances{
@@ -162,8 +162,8 @@ func (l *chanObserver) FinalBalances() fn.Option[chancloser.ShutdownBalances] {
 			RemoteBalance: snapshot.RemoteBalance,
 		})
 
-	// Otherwise, the link is still active and not flushed, so the balances
-	// aren't yet final.
+	// A dirty channel or an active link that has not flushed cannot report
+	// final balances.
 	default:
 		return fn.None[chancloser.ShutdownBalances]()
 	}

@@ -4699,13 +4699,21 @@ func (f *Manager) handleChannelReadyReceived(channel *chanstate.OpenChannel,
 		// We'll need to wait until channel_ready has been received and
 		// the peer lets us know the alias they want to use for the
 		// channel. With this information, we can then construct a
-		// ChannelUpdate for them.  If an alias does not yet exist,
-		// we'll just return, letting the next iteration of the loop
-		// check again.
-		var defaultAlias lnwire.ShortChannelID
-		chanID := lnwire.NewChanIDFromOutPoint(channel.FundingOutpoint)
-		foundAlias, _ := f.cfg.AliasManager.GetPeerAlias(chanID)
-		if foundAlias == defaultAlias {
+		// ChannelUpdate for them.
+		foundAlias, err := f.cfg.AliasManager.GetPeerAlias(chanID)
+		if err != nil || foundAlias.IsDefault() {
+			// The peer's alias isn't available yet, so we'll
+			// return without advancing the state and let the
+			// caller retry. The caller re-runs this step with no
+			// other throttle, so we wait here first: returning
+			// immediately would spin the funding goroutine at
+			// full speed for as long as the alias stays missing.
+			select {
+			case <-time.After(checkPeerChannelReadyInterval):
+			case <-f.quit:
+				return ErrFundingManagerShuttingDown
+			}
+
 			return nil
 		}
 

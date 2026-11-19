@@ -6059,6 +6059,15 @@ func validatePeerAlias(outpoint wire.OutPoint,
 	alias lnwire.ShortChannelID, lookup chanAliasLookup,
 ) error {
 
+	// The all-zero SCID is not a channel ID at all, so a peer naming it
+	// gets nothing from us. It is also the value we use internally to mean
+	// "no peer alias", so accepting it would store a sentinel that a later
+	// lookup reports as missing and that the zero-conf funding flow would
+	// then wait on forever.
+	if alias.IsDefault() {
+		return fmt.Errorf("peer alias is the zero scid")
+	}
+
 	// Aliases inside the reserved alias range are always accepted: each
 	// node allocates its own aliases from that range independently, so
 	// two peers can legitimately use the same alias SCID. Only a collision

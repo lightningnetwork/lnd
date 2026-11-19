@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -156,14 +157,29 @@ func (m *mockChanFunder) ProvisionChannel(r *chanfunding.Request) (
 
 type mockAliasMgr struct {
 	peerAliasWrites atomic.Int32
+
+	// peerAliasReads counts calls to GetPeerAlias, so a test can assert
+	// that a waiting funding flow is not polling in a busy loop.
+	peerAliasReads atomic.Int64
+
+	// noPeerAlias makes GetPeerAlias report the peer alias as missing, the
+	// way the alias manager does for a channel whose peer never sent a
+	// usable alias.
+	noPeerAlias atomic.Bool
 }
 
 func (m *mockAliasMgr) RequestAlias() (lnwire.ShortChannelID, error) {
 	return alias, nil
 }
 
-func (m *mockAliasMgr) PutPeerAlias(lnwire.ChannelID,
-	lnwire.ShortChannelID) error {
+func (m *mockAliasMgr) PutPeerAlias(_ lnwire.ChannelID,
+	peerAlias lnwire.ShortChannelID) error {
+
+	// Mirror the alias manager's own rejection so a test driving the
+	// wire path sees the same behaviour as production.
+	if peerAlias.IsDefault() {
+		return errors.New("peer alias is the zero scid")
+	}
 
 	m.peerAliasWrites.Add(1)
 	return nil
@@ -171,6 +187,12 @@ func (m *mockAliasMgr) PutPeerAlias(lnwire.ChannelID,
 
 func (m *mockAliasMgr) GetPeerAlias(lnwire.ChannelID) (lnwire.ShortChannelID,
 	error) {
+
+	m.peerAliasReads.Add(1)
+
+	if m.noPeerAlias.Load() {
+		return lnwire.ShortChannelID{}, aliasmgr.ErrAliasNotFound
+	}
 
 	return alias, nil
 }
@@ -6710,6 +6732,93 @@ func TestFundingManagerProposedCommitFeeRate(t *testing.T) {
 			assertCommitFeeRate(t, bob, tc.expected)
 		})
 	}
+}
+
+// TestFundingManagerZeroConfMissingPeerAliasWaits verifies the channel opening
+// loop waits between missing alias reads and exits immediately on shutdown.
+func TestFundingManagerZeroConfMissingPeerAliasWaits(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		aliasMgr := &mockAliasMgr{}
+		aliasMgr.noPeerAlias.Store(true)
+		manager := &Manager{
+			cfg:  &Config{AliasManager: aliasMgr},
+			quit: make(chan struct{}),
+		}
+		channel := &chanstate.OpenChannel{
+			ChanType: chanstate.ZeroConfBit |
+				chanstate.ScidAliasFeatureBit,
+		}
+		scid := lnwire.NewShortChanIDFromInt(1)
+
+		const iterations = 3
+		start := time.Now()
+		for range iterations {
+			require.NoError(t, manager.handleChannelReadyReceived(
+				channel, &scid, PendingChanID{}, nil,
+			))
+		}
+		require.Equal(t, iterations*checkPeerChannelReadyInterval,
+			time.Since(start))
+		require.EqualValues(t, iterations, aliasMgr.peerAliasReads.Load())
+
+		start = time.Now()
+		done := make(chan error, 1)
+		go func() {
+			done <- manager.handleChannelReadyReceived(
+				channel, &scid, PendingChanID{}, nil,
+			)
+		}()
+		synctest.Wait()
+		require.Empty(t, done)
+		close(manager.quit)
+		require.ErrorIs(t, <-done, ErrFundingManagerShuttingDown)
+		require.Equal(t, start, time.Now())
+	})
+}
+
+// TestFundingManagerRejectsZeroPeerAlias asserts that a peer cannot store the
+// all-zero short channel ID as its alias. The zero SCID is the alias
+// manager's own "absent" sentinel, so storing it would leave a zero-conf
+// channel waiting for an alias that has already arrived.
+func TestFundingManagerRejectsZeroPeerAlias(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	aliasMgr, ok := alice.fundingMgr.cfg.AliasManager.(*mockAliasMgr)
+	require.True(t, ok)
+
+	channel := &chanstate.OpenChannel{
+		ChanType: chanstate.ZeroConfBit | chanstate.ScidAliasFeatureBit,
+		FundingOutpoint: wire.OutPoint{
+			Index: 1,
+		},
+	}
+	chanID := lnwire.NewChanIDFromOutPoint(channel.FundingOutpoint)
+
+	zeroAlias := lnwire.ShortChannelID{}
+	msg := lnwire.NewChannelReady(chanID, bobPubKey)
+	msg.AliasScid = &zeroAlias
+
+	// The message must be rejected outright, and nothing may be stored.
+	require.False(t, alice.fundingMgr.handleChannelReadyAlias(
+		bob, channel, msg, nil,
+	))
+	require.EqualValues(t, 0, aliasMgr.peerAliasWrites.Load())
+
+	// A usable alias for the same channel is still accepted, so the
+	// rejection is specific to the zero alias and not to the channel.
+	validAlias := alias
+	msg.AliasScid = &validAlias
+	require.True(t, alice.fundingMgr.handleChannelReadyAlias(
+		bob, channel, msg, nil,
+	))
+	require.EqualValues(t, 1, aliasMgr.peerAliasWrites.Load())
 }
 
 // TestFundingManagerZeroConf tests that the fundingmanager properly handles

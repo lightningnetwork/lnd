@@ -47,6 +47,7 @@ func isAlias(scid lnwire.ShortChannelID) bool {
 type mockPreimageCache struct {
 	sync.Mutex
 	preimageMap map[lntypes.Hash]lntypes.Preimage
+	addErr      error
 }
 
 func newMockPreimageCache() *mockPreimageCache {
@@ -68,6 +69,10 @@ func (m *mockPreimageCache) LookupPreimage(
 func (m *mockPreimageCache) AddPreimages(preimages ...lntypes.Preimage) error {
 	m.Lock()
 	defer m.Unlock()
+
+	if m.addErr != nil {
+		return m.addErr
+	}
 
 	for _, preimage := range preimages {
 		m.preimageMap[preimage.Hash()] = preimage

@@ -4821,6 +4821,22 @@ func (l *channelLink) processRemoteError(msg *lnwire.Error) {
 	)
 }
 
+// persistPreimage durably adds the preimage to the preimage cache unless it is
+// already known.
+func (l *channelLink) persistPreimage(preimage lntypes.Preimage) error {
+	cached, ok := l.cfg.PreimageCache.LookupPreimage(preimage.Hash())
+	switch {
+	case ok && cached == preimage:
+		return nil
+
+	case ok:
+		return errors.New("cached preimage does not match settle " +
+			"preimage")
+	}
+
+	return l.cfg.PreimageCache.AddPreimages(preimage)
+}
+
 // processLocalUpdateFulfillHTLC takes an `UpdateFulfillHTLC` from the local and
 // processes it.
 func (l *channelLink) processLocalUpdateFulfillHTLC(ctx context.Context,
@@ -4836,9 +4852,27 @@ func (l *channelLink) processLocalUpdateFulfillHTLC(ctx context.Context,
 		return
 	}
 
+	// Settles that originate inside our node, such as an HTLC interceptor
+	// settling a held forward, never passed through an outgoing link that
+	// would have persisted the preimage. Persist it before revealing it to
+	// our peer, otherwise the channel arbitrator can't go on-chain to claim
+	// the HTLC if the peer stalls the commitment exchange.
+	inKey := pkt.inKey()
+	if pkt.isResolution {
+		err := l.persistPreimage(htlc.PaymentPreimage)
+		if err != nil {
+			// Don't ack the packet, so the settle is retried once
+			// the link restarts and resets its mailbox.
+			l.failf(LinkFailureError{code: ErrInternalError},
+				"unable to persist preimage for "+
+					"circuit-key=%v: %v", inKey, err)
+
+			return
+		}
+	}
+
 	// An HTLC we forward to the switch has just settled somewhere upstream.
 	// Therefore we settle the HTLC within our local state machine.
-	inKey := pkt.inKey()
 	err := l.channel.SettleHTLC(
 		htlc.PaymentPreimage, pkt.incomingHTLCID, pkt.sourceRef,
 		pkt.destRef, &inKey,

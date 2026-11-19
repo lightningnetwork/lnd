@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	prand "math/rand"
@@ -8240,4 +8241,173 @@ func TestChannelLinkUpdateShortChanIDStaleWrite(t *testing.T) {
 	diskChan, err := harness.aliceRestore()
 	require.NoError(t, err)
 	require.Equal(t, realScid, diskChan.State().ZeroConfRealScid())
+}
+
+// TestChannelLinkResolutionSettlePersistsPreimage asserts that a settle which
+// originates inside our node, such as an HTLC interceptor settling a held
+// forward, persists the preimage before it is revealed to the peer, and that
+// the settle is not sent if the preimage can't be persisted.
+func TestChannelLinkResolutionSettlePersistsPreimage(t *testing.T) {
+	if !build.IsDevBuild() {
+		t.Fatalf("htlcswitch tests must be run with '-tags dev")
+	}
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		cacheErr  error
+		expSettle bool
+	}{
+		{
+			name:      "preimage persisted",
+			expSettle: true,
+		},
+		{
+			name:      "persist failure",
+			cacheErr:  errors.New("witness cache unavailable"),
+			expSettle: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			testResolutionSettlePersistsPreimage(
+				t, tc.cacheErr, tc.expSettle,
+			)
+		})
+	}
+}
+
+func testResolutionSettlePersistsPreimage(t *testing.T, cacheErr error,
+	expSettle bool) {
+
+	const chanAmt = btcutil.SatoshiPerBitcoin * 5
+
+	harness, err := newSingleLinkTestHarness(t, chanAmt, 0)
+	require.NoError(t, err)
+	coreLink, ok := harness.aliceLink.(*channelLink)
+	require.True(t, ok)
+	linkErrors := make(chan LinkFailureError, 1)
+	coreLink.cfg.OnChannelFailure = func(_ lnwire.ChannelID,
+		_ lnwire.ShortChannelID, linkErr LinkFailureError) {
+
+		linkErrors <- linkErr
+	}
+	peer, ok := coreLink.cfg.Peer.(*mockPeer)
+	require.True(t, ok)
+	aliceMsgs := peer.sentMsgs
+	pCache, ok := coreLink.cfg.PreimageCache.(*mockPreimageCache)
+	require.True(t, ok)
+
+	// Keep Alice from settling the incoming HTLC herself, so that the
+	// settle can only come from the switch packet below.
+	coreLink.cfg.HodlMask = hodl.MaskFromFlags(hodl.ExitSettle)
+	require.NoError(t, harness.start())
+	t.Cleanup(harness.aliceLink.Stop)
+
+	// Bob adds an HTLC to Alice and locks it in.
+	htlcAmt := lnwire.NewMSatFromSatoshis(10_000)
+	htlcAmt, totalTimelock, hops := generateHops(
+		htlcAmt, testStartingHeight, coreLink,
+	)
+	blob, err := generateRoute(hops...)
+	require.NoError(t, err)
+	invoice, htlc, _, err := generatePayment(
+		htlcAmt, htlcAmt, totalTimelock, blob,
+	)
+	require.NoError(t, err)
+	registry, ok := coreLink.cfg.Registry.(*mockInvoiceRegistry)
+	require.True(t, ok)
+	err = registry.AddInvoice(t.Context(), *invoice, htlc.PaymentHash)
+	require.NoError(t, err)
+
+	htlc.ID = 0
+	_, err = harness.bobChannel.AddHTLC(htlc, nil)
+	require.NoError(t, err)
+	harness.aliceLink.HandleChannelUpdate(htlc)
+	require.NoError(t, updateState(
+		harness.aliceBatchTicker, coreLink, harness.bobChannel, false,
+	))
+
+	addPkt := htlcPacket{
+		htlc:           htlc,
+		incomingChanID: harness.aliceLink.ShortChanID(),
+		incomingHTLCID: 0,
+		obfuscator:     NewMockObfuscator(),
+	}
+	circuit := makePaymentCircuit(&htlc.PaymentHash, &addPkt)
+	_, err = harness.aliceSwitch.commitCircuits(&circuit)
+	require.NoError(t, err)
+
+	addPkt.outgoingChanID = lnwire.NewShortChanIDFromInt(3)
+	addPkt.outgoingHTLCID = 0
+	require.NoError(t, coreLink.cfg.Circuits.OpenCircuits(
+		addPkt.keystone(),
+	))
+
+	pCache.Lock()
+	pCache.addErr = cacheErr
+	pCache.Unlock()
+
+	// Settle the HTLC with an internally sourced resolution, just like
+	// the HTLC interceptor does. No outgoing link has persisted the
+	// preimage.
+	preimage := *invoice.Terms.PaymentPreimage
+	settlePkt := htlcPacket{
+		incomingChanID: harness.aliceLink.ShortChanID(),
+		incomingHTLCID: 0,
+		circuit:        &circuit,
+		outgoingChanID: addPkt.outgoingChanID,
+		outgoingHTLCID: addPkt.outgoingHTLCID,
+		isResolution:   true,
+		htlc: &lnwire.UpdateFulfillHTLC{
+			PaymentPreimage: preimage,
+		},
+		obfuscator: NewMockObfuscator(),
+	}
+	require.NoError(t, harness.aliceLink.handleSwitchPacket(&settlePkt))
+
+	if !expSettle {
+		// Wait for the queued settlement to reach the persistence
+		// failure.
+		select {
+		case linkErr := <-linkErrors:
+			require.Equal(t, ErrInternalError, linkErr.code)
+		case <-time.After(15 * time.Second):
+			t.Fatal("expected persistence failure")
+		}
+
+		// The unacknowledged resolution remains available for replay.
+		require.True(t, coreLink.mailBox.HasPacket(settlePkt.inKey()))
+		_, cached := pCache.LookupPreimage(preimage.Hash())
+		require.False(t, cached)
+
+		// The failed link must not have revealed the preimage.
+		for {
+			select {
+			case msg := <-aliceMsgs:
+				_, isSettle := msg.(*lnwire.UpdateFulfillHTLC)
+				require.False(t, isSettle, "settle sent "+
+					"without persisted preimage")
+			default:
+				return
+			}
+		}
+	}
+
+	var msg lnwire.Message
+	select {
+	case msg = <-aliceMsgs:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("did not receive message")
+	}
+	settleMsg, ok := msg.(*lnwire.UpdateFulfillHTLC)
+	require.True(t, ok, "expected UpdateFulfillHTLC, got %T", msg)
+	require.Equal(t, preimage, lntypes.Preimage(settleMsg.PaymentPreimage))
+
+	cached, ok := pCache.LookupPreimage(preimage.Hash())
+	require.True(t, ok, "preimage revealed before it was persisted")
+	require.Equal(t, preimage, cached)
 }

@@ -12,6 +12,7 @@ import (
 	"testing/quick"
 	"time"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/amp"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
@@ -577,6 +578,10 @@ func TestInvoiceRegistry(t *testing.T) {
 		{
 			name: "SettleInvoicePaymentAddrRequiredOptionalGrace",
 			test: testSettleInvoicePaymentAddrRequiredOptionalGrace,
+		},
+		{
+			name: "BlindedInvoiceWithoutPathID",
+			test: testBlindedInvoiceWithoutPathID,
 		},
 		{
 			name: "AMPWithoutMPPPayload",
@@ -3117,6 +3122,87 @@ func testSettleInvoicePaymentAddrRequiredOptionalGrace(t *testing.T,
 	case <-time.After(testTimeout):
 		t.Fatal("no update received")
 	}
+}
+
+// testBlindedInvoiceWithoutPathID asserts that an HTLC that carries neither an
+// MPP record nor a path ID cannot settle a blinded invoice. Such an invoice
+// only advertises an optional payment address, so a plain HTLC that knows the
+// payment hash would otherwise be settled, handing the preimage to a party that
+// never used the blinded path.
+func testBlindedInvoiceWithoutPathID(t *testing.T,
+	makeDB func(t *testing.T) (invpkg.InvoiceDB, *clock.TestClock)) {
+
+	t.Parallel()
+	defer timeout()()
+
+	ctx := newTestContext(t, nil, makeDB)
+	ctxb := t.Context()
+
+	// The invoice carries a payment address that the HTLC will not
+	// present, so only the blinded invoice type check can reject it. It
+	// advertises the payment address as optional, exactly as the RPC server
+	// does for a blinded invoice.
+	paymentAddr := [32]byte{9}
+	invoice := newInvoice(t, false, false)
+	invoice.Terms.Features = lnwire.NewFeatureVector(
+		lnwire.NewRawFeatureVector(
+			lnwire.TLVOnionPayloadOptional,
+			lnwire.PaymentAddrOptional,
+			lnwire.RouteBlindingOptional,
+			lnwire.Bolt11BlindedPathsRequired,
+		),
+		lnwire.Features,
+	)
+	invoice.Terms.PaymentAddr = paymentAddr
+	require.True(t, invoice.IsBlinded())
+
+	_, err := ctx.registry.AddInvoice(
+		ctxb, invoice, testInvoicePaymentHash,
+	)
+	require.NoError(t, err)
+
+	// The payload has no MPP record and no path ID, which routes the HTLC
+	// to the legacy update path.
+	payload := &mockPayload{}
+	require.Nil(t, payload.MultiPath())
+	require.Nil(t, payload.PathID())
+
+	hodlChan := make(chan interface{}, 1)
+	resolution, err := ctx.registry.NotifyExitHopHtlc(
+		testInvoicePaymentHash, invoice.Terms.Value, testHtlcExpiry,
+		testCurrentHeight, getCircuitKey(10), hodlChan, nil, payload,
+	)
+	require.NoError(t, err)
+	checkFailResolution(
+		t, resolution, invpkg.ResultHtlcInvoiceTypeMismatch,
+	)
+
+	// The invoice must remain open and untouched, so the preimage is not
+	// released and a well-formed blinded payment can still settle it.
+	storedInvoice, err := ctx.registry.LookupInvoice(
+		ctxb, testInvoicePaymentHash,
+	)
+	require.NoError(t, err)
+	require.Equal(t, invpkg.ContractOpen, storedInvoice.State)
+	require.Empty(t, storedInvoice.Htlcs)
+
+	// A payment that does carry the path ID settles the invoice through
+	// the MPP update path, which is what the guard must not break.
+	pathID := chainhash.Hash(paymentAddr)
+	settlePayload := &mockPayload{
+		pathID:       &pathID,
+		totalAmtMsat: invoice.Terms.Value,
+	}
+	resolution, err = ctx.registry.NotifyExitHopHtlc(
+		testInvoicePaymentHash, invoice.Terms.Value, testHtlcExpiry,
+		testCurrentHeight, getCircuitKey(11), hodlChan, nil,
+		settlePayload,
+	)
+	require.NoError(t, err)
+	settleResolution := checkSettleResolution(
+		t, resolution, testInvoicePreimage,
+	)
+	require.Equal(t, invpkg.ResultSettled, settleResolution.Outcome)
 }
 
 // testAMPWithoutMPPPayload asserts that we correctly reject an AMP HTLC that

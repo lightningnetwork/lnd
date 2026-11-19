@@ -497,6 +497,19 @@ func updateLegacy(ctx *invoiceUpdateCtx,
 		return nil, ctx.failRes(ResultHtlcInvoiceTypeMismatch), nil
 	}
 
+	// Blinded invoices use the MPP update path as well, where the path ID
+	// recovered from the final hop's encrypted recipient data is what
+	// authorizes the payment. Such an invoice only has an optional payment
+	// address, so the payment address check further down cannot stand in
+	// for a credential and an HTLC reaching this path carries no
+	// credential at all.
+	if inv.IsBlinded() {
+		log.Warnf("Payment to blinded invoice pay_hash=%v doesn't "+
+			"include a path ID, rejecting", ctx.hash)
+
+		return nil, ctx.failRes(ResultHtlcInvoiceTypeMismatch), nil
+	}
+
 	// If the invoice is already canceled, there is no further
 	// checking to do.
 	if inv.State == ContractCanceled {

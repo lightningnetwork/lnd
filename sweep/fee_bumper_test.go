@@ -614,6 +614,7 @@ func TestCreateRBFCompliantTx(t *testing.T) {
 		name        string
 		setupMock   func()
 		expectedErr error
+		feeRefusal  error
 	}{
 		{
 			// When testmempoolaccept accepts the tx, no error
@@ -652,6 +653,7 @@ func TestCreateRBFCompliantTx(t *testing.T) {
 					false, errDummy).Once()
 			},
 			expectedErr: errDummy,
+			feeRefusal:  lnwallet.ErrMempoolFee,
 		},
 		{
 			// Test that after one round of increasing the feerate
@@ -746,6 +748,9 @@ func TestCreateRBFCompliantTx(t *testing.T) {
 
 			// Check the result is as expected.
 			require.ErrorIs(t, err, tc.expectedErr)
+			if tc.feeRefusal != nil {
+				require.ErrorIs(t, err, tc.feeRefusal)
+			}
 
 			if tc.expectedErr != nil {
 				return
@@ -1330,6 +1335,129 @@ func TestInitialMempoolConflictIsolatesInput(t *testing.T) {
 	require.ErrorIs(t, result.Err, chain.ErrMempoolConflict)
 	require.NotNil(t, result.BadInput)
 	require.Equal(t, req.Inputs[0].OutPoint(), *result.BadInput)
+}
+
+// TestTimeoutMempoolConflict checks that pre-publication fee exhaustion
+// isolates an outgoing timeout only when the observed spend is incompatible.
+func TestTimeoutMempoolConflict(t *testing.T) {
+	t.Parallel()
+
+	const lockTime = uint32(100)
+	outpoint := wire.OutPoint{Index: 1}
+	requiredOutput := &wire.TxOut{Value: 1_000, PkScript: []byte{0x51}}
+	presigned := input.MakeHtlcSecondLevelTimeoutAnchorInput(
+		&wire.MsgTx{
+			LockTime: lockTime,
+			TxIn: []*wire.TxIn{
+				{PreviousOutPoint: outpoint},
+			},
+			TxOut: []*wire.TxOut{requiredOutput},
+		},
+		&input.SignDetails{}, 0,
+	)
+	direct := input.NewCsvInputWithCltv(
+		&outpoint, input.HtlcOfferedRemoteTimeout,
+		&input.SignDescriptor{}, 0, 0, lockTime,
+	)
+	sibling := createTestInput(10_000, input.WitnessKeyHash)
+
+	compatible := wire.MsgTx{
+		LockTime: lockTime,
+		TxIn:     []*wire.TxIn{{PreviousOutPoint: outpoint}},
+		TxOut:    []*wire.TxOut{requiredOutput},
+	}
+	otherOutput := compatible
+	otherOutput.TxOut = []*wire.TxOut{{Value: requiredOutput.Value}}
+	lowerLockTime := compatible
+	lowerLockTime.LockTime--
+	unrelated := otherOutput
+	unrelated.TxIn = []*wire.TxIn{{PreviousOutPoint: sibling.OutPoint()}}
+	compatibleAtSecondIndex := compatible
+	compatibleAtSecondIndex.TxIn = []*wire.TxIn{
+		{PreviousOutPoint: sibling.OutPoint()},
+		{PreviousOutPoint: outpoint},
+	}
+	compatibleAtSecondIndex.TxOut = []*wire.TxOut{
+		otherOutput.TxOut[0], requiredOutput,
+	}
+
+	testCases := []struct {
+		name     string
+		input    input.Input
+		spend    fn.Option[wire.MsgTx]
+		conflict bool
+	}{
+		{
+			name:     "incompatible output",
+			input:    &presigned,
+			spend:    fn.Some(otherOutput),
+			conflict: true,
+		},
+		{
+			name:     "incompatible direct timeout locktime",
+			input:    direct,
+			spend:    fn.Some(lowerLockTime),
+			conflict: true,
+		},
+		{
+			name:  "matching output at the observed input index",
+			input: &presigned,
+			spend: fn.Some(compatibleAtSecondIndex),
+		},
+		{
+			name:  "no observed spend",
+			input: &presigned,
+		},
+		{
+			name:  "unrelated observed spend",
+			input: &presigned,
+			spend: fn.Some(unrelated),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tp, m := createTestPublisherNoAux(t)
+			watcher := chainntnfs.NewMockMempoolWatcher()
+			watcher.On("LookupInputMempoolSpend", outpoint).
+				Return(tc.spend).Once()
+			t.Cleanup(func() { watcher.AssertExpectations(t) })
+			tp.cfg.Notifier = struct {
+				chainntnfs.ChainNotifier
+				chainntnfs.MempoolWatcher
+			}{m.notifier, watcher}
+
+			record, results := createBadInputTestRecord(
+				tp, &BumpRequest{
+					Inputs: []input.Input{tc.input, &sibling},
+				}, m.feeFunc,
+			)
+			if !tc.conflict {
+				m.feeFunc.On("FeeRate").
+					Return(chainfee.SatPerKWeight(1_000))
+				m.feeFunc.On("Increment").
+					Return(false, ErrMaxPosition).Once()
+			}
+			tp.handleInitialTxError(record, fmt.Errorf(
+				"%w: %w", ErrMaxPosition, chain.ErrInsufficientFee,
+			))
+
+			require.Len(t, results, 1)
+			result := <-results
+			require.Equal(t, TxFailed, result.Event)
+			require.Nil(t, result.Tx)
+			if tc.conflict {
+				require.Equal(t, &outpoint, result.BadInput)
+				require.ErrorIs(
+					t, result.Err, chain.ErrMempoolConflict,
+				)
+			} else {
+				require.Nil(t, result.BadInput)
+				require.ErrorIs(t, result.Err, ErrMaxPosition)
+			}
+		})
+	}
 }
 
 // TestInitialConflictWithUntestableFunding preserves reversible evidence

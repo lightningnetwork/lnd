@@ -1,6 +1,7 @@
 package sweep
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"sync"
@@ -605,6 +606,79 @@ func isMempoolFeeError(err error) bool {
 		errors.Is(err, chain.ErrMempoolMinFeeNotMet)
 }
 
+// timeoutMempoolConflict identifies a competing spend of an outgoing HTLC
+// timeout before initial publication. Ordinary fee policy applies when the
+// lookup is unavailable or the observed spend is compatible with our sweep.
+func (t *TxPublisher) timeoutMempoolConflict(r *monitorRecord) *BumpResult {
+	watcher, ok := t.cfg.Notifier.(chainntnfs.MempoolWatcher)
+	if !ok || len(r.req.Inputs) < 2 {
+		return nil
+	}
+
+	for _, inp := range r.req.Inputs {
+		switch inp.WitnessType() {
+		case input.HtlcOfferedTimeoutSecondLevelInputConfirmed,
+			input.TaprootHtlcLocalOfferedTimeout,
+			input.HtlcOfferedRemoteTimeout,
+			input.TaprootHtlcOfferedRemoteTimeout,
+			input.TaprootHtlcOfferedRemoteTimeoutFinal:
+
+		default:
+			continue
+		}
+
+		outpoint := inp.OutPoint()
+		spend := watcher.LookupInputMempoolSpend(outpoint)
+		if spend.IsNone() {
+			continue
+		}
+		spender := spend.UnsafeFromSome()
+		if !incompatibleTimeoutSpend(inp, &spender) {
+			continue
+		}
+
+		return &BumpResult{
+			Event:     TxFailed,
+			Err:       chain.ErrMempoolConflict,
+			BadInput:  &outpoint,
+			requestID: r.requestID,
+		}
+	}
+
+	return nil
+}
+
+// incompatibleTimeoutSpend checks the constraints a local timeout transaction
+// must satisfy. A matching output and locktime do not establish ownership.
+func incompatibleTimeoutSpend(inp input.Input, spender *wire.MsgTx) bool {
+	outpoint := inp.OutPoint()
+	for index, txIn := range spender.TxIn {
+		if txIn.PreviousOutPoint != outpoint {
+			continue
+		}
+
+		if lockTime, ok := inp.RequiredLockTime(); ok &&
+			spender.LockTime < lockTime {
+
+			return true
+		}
+
+		required := inp.RequiredTxOut()
+		if required == nil {
+			return false
+		}
+		if index >= len(spender.TxOut) {
+			return true
+		}
+
+		out := spender.TxOut[index]
+		return out.Value != required.Value ||
+			!bytes.Equal(out.PkScript, required.PkScript)
+	}
+
+	return false
+}
+
 // createRBFCompliantTx creates a tx that is compliant with RBF rules. It does
 // so by creating a tx, validate it using `TestMempoolAccept`, and bump its fee
 // and redo the process until the tx is valid, or return an error when non-RBF
@@ -662,9 +736,10 @@ func (t *TxPublisher) createRBFCompliantTx(
 				// indicating this tx cannot be made. The
 				// sweeper should handle this error and try to
 				// cluster these inputs differently.
-				increased, err = f.Increment()
-				if err != nil {
-					return nil, err
+				var feeErr error
+				increased, feeErr = f.Increment()
+				if feeErr != nil {
+					return nil, fmt.Errorf("%w: %w", feeErr, err)
 				}
 			}
 
@@ -1694,6 +1769,18 @@ func (t *TxPublisher) handleBadInputs(r *monitorRecord,
 // handleInitialTxError maps initialization failures to retry or terminal
 // results. Backend uncertainty retains inputs and the next retry fee.
 func (t *TxPublisher) handleInitialTxError(r *monitorRecord, err error) {
+	// A fee refusal only justifies splitting a batch if the backend can
+	// attribute it to a competing spend of a particular timeout.
+	if errors.Is(err, ErrMaxPosition) &&
+		(errors.Is(err, chain.ErrInsufficientFee) ||
+			errors.Is(err, lnwallet.ErrMempoolFee)) {
+
+		if conflict := t.timeoutMempoolConflict(r); conflict != nil {
+			t.handleResult(conflict)
+			return
+		}
+	}
+
 	// Create a bump result to be sent to the sweeper.
 	result := &BumpResult{
 		Err:       err,

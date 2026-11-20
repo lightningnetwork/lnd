@@ -6029,6 +6029,17 @@ func (r *rpcServer) AddInvoice(ctx context.Context,
 	}, nil
 }
 
+// parseAuxData runs the configured aux data parser, if any, on the given
+// message.
+func (r *rpcServer) parseAuxData(msg proto.Message) error {
+	return fn.MapOptionZ(
+		r.server.implCfg.AuxDataParser,
+		func(parser AuxDataParser) error {
+			return parser.InlineParseCustomData(msg)
+		},
+	)
+}
+
 // LookupInvoice attempts to look up an invoice according to its payment hash.
 // The passed payment hash *must* be exactly 32 bytes, if not an error is
 // returned.
@@ -6084,16 +6095,9 @@ func (r *rpcServer) LookupInvoice(ctx context.Context,
 
 	// Give the aux data parser a chance to format the custom data in the
 	// invoice HTLCs.
-	err = fn.MapOptionZ(
-		r.server.implCfg.AuxDataParser,
-		func(parser AuxDataParser) error {
-			return parser.InlineParseCustomData(rpcInvoice)
-		},
+	rpcInvoice = invoicesrpc.ParseAuxDataOrKeepRaw(
+		r.parseAuxData, rpcInvoice,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing custom data: %w",
-			err)
-	}
 
 	return rpcInvoice, nil
 }
@@ -6153,18 +6157,9 @@ func (r *rpcServer) ListInvoices(ctx context.Context,
 
 		// Give the aux data parser a chance to format the custom data
 		// in the invoice HTLCs.
-		err = fn.MapOptionZ(
-			r.server.implCfg.AuxDataParser,
-			func(parser AuxDataParser) error {
-				return parser.InlineParseCustomData(
-					resp.Invoices[i],
-				)
-			},
+		resp.Invoices[i] = invoicesrpc.ParseAuxDataOrKeepRaw(
+			r.parseAuxData, resp.Invoices[i],
 		)
-		if err != nil {
-			return nil, fmt.Errorf("error parsing custom data: %w",
-				err)
-		}
 	}
 
 	return resp, nil
@@ -6198,18 +6193,9 @@ func (r *rpcServer) SubscribeInvoices(req *lnrpc.InvoiceSubscription,
 
 			// Give the aux data parser a chance to format the
 			// custom data in the invoice HTLCs.
-			err = fn.MapOptionZ(
-				r.server.implCfg.AuxDataParser,
-				func(parser AuxDataParser) error {
-					return parser.InlineParseCustomData(
-						rpcInvoice,
-					)
-				},
+			rpcInvoice = invoicesrpc.ParseAuxDataOrKeepRaw(
+				r.parseAuxData, rpcInvoice,
 			)
-			if err != nil {
-				return fmt.Errorf("error parsing custom data: "+
-					"%w", err)
-			}
 
 			if err := updateStream.Send(rpcInvoice); err != nil {
 				return err
@@ -6228,18 +6214,9 @@ func (r *rpcServer) SubscribeInvoices(req *lnrpc.InvoiceSubscription,
 
 			// Give the aux data parser a chance to format the
 			// custom data in the invoice HTLCs.
-			err = fn.MapOptionZ(
-				r.server.implCfg.AuxDataParser,
-				func(parser AuxDataParser) error {
-					return parser.InlineParseCustomData(
-						rpcInvoice,
-					)
-				},
+			rpcInvoice = invoicesrpc.ParseAuxDataOrKeepRaw(
+				r.parseAuxData, rpcInvoice,
 			)
-			if err != nil {
-				return fmt.Errorf("error parsing custom data: "+
-					"%w", err)
-			}
 
 			if err := updateStream.Send(rpcInvoice); err != nil {
 				return err

@@ -13,7 +13,34 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/zpay32"
+	"google.golang.org/protobuf/proto"
 )
+
+// ParseAuxDataOrKeepRaw gives the aux data parser a chance to format the custom
+// data in the invoice HTLCs. The formatting is informational only, so a parse
+// failure (for example caused by a malformed custom record that a payer
+// attached to an HTLC) is logged and the invoice is left with its raw custom
+// data instead of failing the calling RPC.
+//
+// The parser's contract doesn't guarantee what state it leaves the message in
+// when it returns an error. Parse a private clone so a partial mutation cannot
+// change custom-record maps shared with the registry or another subscriber.
+func ParseAuxDataOrKeepRaw(parse func(proto.Message) error,
+	invoice *lnrpc.Invoice) *lnrpc.Invoice {
+
+	formatted := proto.Clone(invoice).(*lnrpc.Invoice)
+
+	err := parse(formatted)
+	if err == nil {
+		return formatted
+	}
+
+	log.Warnf("Unable to parse custom data of invoice (add_index=%d, "+
+		"payment_hash=%x), returning raw custom data: %v",
+		invoice.AddIndex, invoice.RHash, err)
+
+	return invoice
+}
 
 // decodePayReq decodes the invoice payment request if present. This is needed,
 // because not all information is stored in dedicated invoice fields. If there

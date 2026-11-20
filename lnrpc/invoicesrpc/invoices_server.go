@@ -301,11 +301,9 @@ func (s *Server) SubscribeSingleInvoice(req *SubscribeSingleInvoiceRequest,
 
 			// Give the aux data parser a chance to format the
 			// custom data in the invoice HTLCs.
-			err = s.cfg.ParseAuxData(rpcInvoice)
-			if err != nil {
-				return fmt.Errorf("error parsing custom data: "+
-					"%w", err)
-			}
+			rpcInvoice = ParseAuxDataOrKeepRaw(
+				s.cfg.ParseAuxData, rpcInvoice,
+			)
 
 			if err := updateStream.Send(rpcInvoice); err != nil {
 				return err
@@ -504,10 +502,7 @@ func (s *Server) LookupInvoiceV2(ctx context.Context,
 
 	// Give the aux data parser a chance to format the custom data in the
 	// invoice HTLCs.
-	err = s.cfg.ParseAuxData(rpcInvoice)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing custom data: %w", err)
-	}
+	rpcInvoice = ParseAuxDataOrKeepRaw(s.cfg.ParseAuxData, rpcInvoice)
 
 	return rpcInvoice, nil
 }

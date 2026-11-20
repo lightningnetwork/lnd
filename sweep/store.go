@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -51,8 +52,29 @@ type TxRecord struct {
 	// Fee is the fee of the sweeping tx, unit is sat.
 	Fee uint64
 
-	// Published indicates whether the tx has been published.
+	// Published distinguishes a completed publication result from a durable
+	// pre-publication intent.
 	Published bool
+
+	// WalletInputs are the confirmed wallet outputs that the sweeper added
+	// to fund this transaction. Older records leave this empty.
+	WalletInputs []wire.OutPoint
+
+	// Inputs are the tracked sweep inputs included in this transaction.
+	// Wallet funding inputs are recorded separately above.
+	Inputs []wire.OutPoint
+
+	// Replaces identifies the prior accepted sweep transaction in this
+	// record's replacement lineage. A zero hash means this is the root.
+	Replaces chainhash.Hash
+
+	// DeliveryAddress is the wallet script used for the ordinary sweep
+	// change output. It is needed to resume the fee curve after restart.
+	DeliveryAddress []byte
+
+	// AuxSweeper records that transaction reconstruction depends on an
+	// external output derivation whose key metadata is not persisted here.
+	AuxSweeper bool
 }
 
 // toTlvStream converts TxRecord into a tlv representation.
@@ -66,16 +88,132 @@ func (t *TxRecord) toTlvStream() (*tlv.Stream, error) {
 		// changes.
 		//
 		// NOTE: Txid is stored as the key, so it's not included here.
-		feeRateType tlv.Type = 0
-		feeType     tlv.Type = 1
-		boolType    tlv.Type = 2
+		feeRateType  tlv.Type = 0
+		feeType      tlv.Type = 1
+		boolType     tlv.Type = 2
+		walletType   tlv.Type = 3
+		inputsType   tlv.Type = 5
+		replacesType tlv.Type = 7
+		deliveryType tlv.Type = 9
+		auxType      tlv.Type = 11
 	)
 
 	return tlv.NewStream(
 		tlv.MakeBigSizeRecord(feeRateType, &t.FeeRate),
 		tlv.MakeBigSizeRecord(feeType, &t.Fee),
 		tlv.MakePrimitiveRecord(boolType, &t.Published),
+		makeOutpointsRecord(walletType, &t.WalletInputs),
+		makeOutpointsRecord(inputsType, &t.Inputs),
+		tlv.MakePrimitiveRecord(replacesType, (*[32]byte)(&t.Replaces)),
+		tlv.MakeDynamicRecord(
+			deliveryType, &t.DeliveryAddress,
+			func() uint64 { return uint64(len(t.DeliveryAddress)) },
+			tlv.EVarBytes, decodeDeliveryAddress,
+		),
+		tlv.MakePrimitiveRecord(auxType, &t.AuxSweeper),
 	)
+}
+
+const serializedOutpointSize = 36
+
+const maxStoredDeliveryAddressSize = 10_000
+
+// makeOutpointsRecord creates an optional odd TLV record containing a compact
+// sequence of outpoints. Odd types allow older releases to skip the added
+// provenance during a downgrade.
+func makeOutpointsRecord(typ tlv.Type, outpoints *[]wire.OutPoint) tlv.Record {
+	return tlv.MakeDynamicRecord(
+		typ, outpoints, func() uint64 {
+			return uint64(len(*outpoints) * serializedOutpointSize)
+		}, encodeOutpoints, decodeOutpoints,
+	)
+}
+
+// encodeOutpoints serializes each outpoint as its hash followed by its index.
+func encodeOutpoints(w io.Writer, val interface{}, buf *[8]byte) error {
+	outpoints, ok := val.(*[]wire.OutPoint)
+	if !ok {
+		return fmt.Errorf("unexpected outpoint value %T", val)
+	}
+
+	for _, outpoint := range *outpoints {
+		if _, err := w.Write(outpoint.Hash[:]); err != nil {
+			return err
+		}
+
+		binary.BigEndian.PutUint32(buf[:4], outpoint.Index)
+		if _, err := w.Write(buf[:4]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// decodeOutpoints decodes a bounded sequence of serialized outpoints.
+func decodeOutpoints(r io.Reader, val interface{}, buf *[8]byte,
+	l uint64) error {
+
+	outpoints, ok := val.(*[]wire.OutPoint)
+	if !ok {
+		return fmt.Errorf("unexpected outpoint value %T", val)
+	}
+	if l%serializedOutpointSize != 0 {
+		return fmt.Errorf("invalid outpoint record length %d", l)
+	}
+
+	const maxStoredSweepInputs = 10_000
+	count := l / serializedOutpointSize
+	if count > maxStoredSweepInputs {
+		return fmt.Errorf("too many stored sweep inputs: %d", count)
+	}
+	if count == 0 {
+		*outpoints = nil
+
+		return nil
+	}
+
+	decoded := make([]wire.OutPoint, 0, count)
+	for i := uint64(0); i < count; i++ {
+		var outpoint wire.OutPoint
+		if _, err := io.ReadFull(r, outpoint.Hash[:]); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(r, buf[:4]); err != nil {
+			return err
+		}
+		outpoint.Index = binary.BigEndian.Uint32(buf[:4])
+		decoded = append(decoded, outpoint)
+	}
+
+	*outpoints = decoded
+	return nil
+}
+
+// decodeDeliveryAddress reads a bounded delivery script before allocating it.
+func decodeDeliveryAddress(r io.Reader, val interface{}, _ *[8]byte,
+	l uint64) error {
+
+	deliveryAddress, ok := val.(*[]byte)
+	if !ok {
+		return fmt.Errorf("unexpected delivery address value %T", val)
+	}
+	if l > maxStoredDeliveryAddressSize {
+		return fmt.Errorf("delivery address too large: %d", l)
+	}
+	if l == 0 {
+		*deliveryAddress = nil
+
+		return nil
+	}
+
+	decoded := make([]byte, l)
+	if _, err := io.ReadFull(r, decoded); err != nil {
+		return err
+	}
+
+	*deliveryAddress = decoded
+	return nil
 }
 
 // serializeTxRecord serializes a TxRecord based on tlv format.
@@ -123,7 +261,7 @@ type SweeperStore interface {
 	// hash.
 	IsOurTx(hash chainhash.Hash) bool
 
-	// StoreTx stores a tx hash we are about to publish.
+	// StoreTx stores a sweep transaction intent or completed publication.
 	StoreTx(*TxRecord) error
 
 	// ListSweeps lists all the sweeps we have successfully published.

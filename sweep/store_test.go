@@ -8,6 +8,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/kvdb"
+	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -97,6 +98,16 @@ func TestTxRecord(t *testing.T) {
 		FeeRate:   1000,
 		Fee:       10000,
 		Published: true,
+		WalletInputs: []wire.OutPoint{
+			{Hash: chainhash.Hash{1}, Index: 2},
+		},
+		Inputs: []wire.OutPoint{
+			{Hash: chainhash.Hash{3}, Index: 4},
+			{Hash: chainhash.Hash{5}, Index: 6},
+		},
+		Replaces:        chainhash.Hash{7},
+		DeliveryAddress: []byte{0x51, 0x20},
+		AuxSweeper:      true,
 	}
 
 	var b bytes.Buffer
@@ -111,6 +122,58 @@ func TestTxRecord(t *testing.T) {
 
 	// Assert the deserialized record is equal to the original.
 	require.Equal(t, tr, result)
+}
+
+// TestTxRecordLegacyTLV asserts that records written before provenance was
+// added still decode with empty optional fields.
+func TestTxRecordLegacyTLV(t *testing.T) {
+	t.Parallel()
+
+	var (
+		feeRate   uint64 = 1000
+		fee       uint64 = 2000
+		published        = true
+	)
+	stream, err := tlv.NewStream(
+		tlv.MakeBigSizeRecord(0, &feeRate),
+		tlv.MakeBigSizeRecord(1, &fee),
+		tlv.MakePrimitiveRecord(2, &published),
+	)
+	require.NoError(t, err)
+
+	var encoded bytes.Buffer
+	require.NoError(t, stream.Encode(&encoded))
+
+	record, err := deserializeTxRecord(&encoded)
+	require.NoError(t, err)
+	require.Equal(t, feeRate, record.FeeRate)
+	require.Equal(t, fee, record.Fee)
+	require.True(t, record.Published)
+	require.Empty(t, record.WalletInputs)
+	require.Empty(t, record.Inputs)
+	require.Zero(t, record.Replaces)
+	require.Empty(t, record.DeliveryAddress)
+	require.False(t, record.AuxSweeper)
+}
+
+// TestTxRecordRejectsOversizedDeliveryAddress checks that decoding enforces
+// the persisted script bound before allocating the payload.
+func TestTxRecordRejectsOversizedDeliveryAddress(t *testing.T) {
+	t.Parallel()
+
+	deliveryAddress := make([]byte, maxStoredDeliveryAddressSize+1)
+	stream, err := tlv.NewStream(tlv.MakeDynamicRecord(
+		9, &deliveryAddress,
+		func() uint64 { return uint64(len(deliveryAddress)) },
+		tlv.EVarBytes, tlv.DVarBytes,
+	))
+	require.NoError(t, err)
+
+	var encoded bytes.Buffer
+	require.NoError(t, stream.Encode(&encoded))
+
+	_, err = deserializeTxRecord(&encoded)
+	require.ErrorContains(t, err, "delivery address too large")
 }
 
 // TestGetTx asserts that the GetTx method behaves as expected.

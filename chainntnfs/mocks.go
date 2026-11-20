@@ -21,6 +21,7 @@ func NewMockMempoolWatcher() *MockMempoolWatcher {
 
 // Compile-time check to ensure MockMempoolWatcher implements MempoolWatcher.
 var _ MempoolWatcher = (*MockMempoolWatcher)(nil)
+var _ MempoolWatcherWithError = (*MockMempoolWatcher)(nil)
 
 // SubscribeMempoolSpent implements the MempoolWatcher interface.
 func (m *MockMempoolWatcher) SubscribeMempoolSpent(
@@ -50,6 +51,19 @@ func (m *MockMempoolWatcher) LookupInputMempoolSpend(
 	args := m.Called(op)
 
 	return args.Get(0).(fn.Option[wire.MsgTx])
+}
+
+// LookupMempoolSpendsErr looks up a batch while preserving a mocked backend
+// error.
+func (m *MockMempoolWatcher) LookupMempoolSpendsErr(
+	outpoints []wire.OutPoint) (map[wire.OutPoint]wire.MsgTx, error) {
+
+	args := m.Called(outpoints)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).(map[wire.OutPoint]wire.MsgTx), args.Error(1)
 }
 
 // MockNotifier is a mock implementation of the ChainNotifier interface.

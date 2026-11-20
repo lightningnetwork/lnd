@@ -1001,3 +1001,17 @@ type MempoolWatcher interface {
 	// found.
 	LookupInputMempoolSpend(op wire.OutPoint) fn.Option[wire.MsgTx]
 }
+
+// MempoolWatcherWithError extends MempoolWatcher with a strict batch lookup
+// that distinguishes absent spenders from backend lookup failures.
+type MempoolWatcherWithError interface {
+	MempoolWatcher
+
+	// LookupMempoolSpendsErr returns the current mempool spender for each
+	// requested outpoint that has one. A missing map entry proves the
+	// backend currently considers that outpoint unspent. Confirmed spends,
+	// ambiguous results, backend failures, and decoding failures return an
+	// error.
+	LookupMempoolSpendsErr(outpoints []wire.OutPoint) (
+		map[wire.OutPoint]wire.MsgTx, error)
+}

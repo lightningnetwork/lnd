@@ -119,6 +119,10 @@ type BudgetInputSet struct {
 	// considering their economical contribution.
 	inputs []*SweeperInput
 
+	// walletInputs records the exact confirmed wallet outputs appended to
+	// fund this set. Their order matches selection order.
+	walletInputs []wire.OutPoint
+
 	// deadlineHeight is the height which the inputs in this set must be
 	// confirmed by.
 	deadlineHeight int32
@@ -284,9 +288,83 @@ func (b *BudgetInputSet) addWalletTxInput(walletInput input.Input,
 		},
 	}
 	b.addInput(pi)
+	b.walletInputs = append(b.walletInputs, walletInput.OutPoint())
 
 	log.Debugf("Added wallet input to input set: op=%v, amt=%v",
 		pi.OutPoint(), value)
+}
+
+// WalletInputOutpoints returns the confirmed wallet outputs appended to this
+// set in selection order.
+func (b *BudgetInputSet) WalletInputOutpoints() []wire.OutPoint {
+	return append([]wire.OutPoint(nil), b.walletInputs...)
+}
+
+// WalletInputs returns the wallet input objects appended to this set.
+func (b *BudgetInputSet) WalletInputs() []input.Input {
+	walletOutpoints := fn.NewSet(b.walletInputs...)
+	walletInputs := make([]input.Input, 0, len(b.walletInputs))
+	for _, sweeperInput := range b.inputs {
+		if walletOutpoints.Contains(sweeperInput.OutPoint()) {
+			walletInputs = append(walletInputs, sweeperInput.Input)
+		}
+	}
+
+	return walletInputs
+}
+
+// addPreservedWalletInputs adds previously selected wallet fee inputs to a
+// replacement set while applying the current relay-value and standard-weight
+// checks. It returns the number of inputs added.
+func (b *BudgetInputSet) addPreservedWalletInputs(
+	walletInputs []input.Input, relayFeeRate chainfee.SatPerKWeight,
+	excludedInputs fn.Set[wire.OutPoint], addAll bool) (int, error) {
+
+	var estimator input.TxWeightEstimator
+	for _, inp := range b.inputs {
+		if err := inp.WitnessType().AddWeightEstimation(&estimator); err != nil {
+			return 0, fmt.Errorf("estimate input weight: %w", err)
+		}
+		if txOut := inp.RequiredTxOut(); txOut != nil {
+			estimator.AddTxOutput(txOut)
+		}
+	}
+	estimator.AddP2TROutput()
+
+	maxWeight := maxStandardTxWeight - sweepTxWeightMargin
+	added := 0
+	for _, walletInput := range walletInputs {
+		if excludedInputs.Contains(walletInput.OutPoint()) {
+			continue
+		}
+
+		trial := estimator
+		if err := walletInput.WitnessType().AddWeightEstimation(
+			&trial,
+		); err != nil {
+
+			return added, fmt.Errorf("estimate wallet input weight: %w",
+				err)
+		}
+
+		weight := trial.Weight() - estimator.Weight()
+		value := btcutil.Amount(walletInput.SignDesc().Output.Value)
+		if value <= relayFeeRate.FeeForWeight(weight) {
+			continue
+		}
+		if trial.Weight() > maxWeight {
+			continue
+		}
+
+		b.addWalletTxInput(walletInput, value)
+		estimator = trial
+		added++
+		if !addAll && !b.NeedWalletInput() {
+			break
+		}
+	}
+
+	return added, nil
 }
 
 // NeedWalletInput returns true if the input set needs more wallet inputs.

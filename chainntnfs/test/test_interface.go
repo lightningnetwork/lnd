@@ -275,6 +275,64 @@ func checkNotificationFields(ntfn *chainntnfs.SpendDetail,
 	}
 }
 
+// testStrictMempoolSpendLookup verifies that strict backend lookup
+// distinguishes an unspent output from its exact mempool spender and fails
+// closed after the spender confirms.
+func testStrictMempoolSpendLookup(t *testing.T, miner *rpctest.Harness,
+	notifier chainntnfs.TestChainNotifier) {
+
+	t.Helper()
+
+	watcher, ok := notifier.(chainntnfs.MempoolWatcherWithError)
+	require.True(t, ok, "notifier lacks strict mempool lookup")
+
+	outpoint, output, privKey := chainntnfs.CreateSpendableOutput(t, miner)
+	spends, err := watcher.LookupMempoolSpendsErr(
+		[]wire.OutPoint{*outpoint},
+	)
+	require.NoError(t, err)
+	require.Empty(t, spends)
+
+	spendingTx := chainntnfs.CreateSpendTx(t, outpoint, output, privKey)
+	spenderHash, err := miner.Client.SendRawTransaction(spendingTx, true)
+	require.NoError(t, err)
+	require.NoError(t, chainntnfs.WaitForMempoolTx(miner, spenderHash))
+
+	var (
+		found   wire.MsgTx
+		lastErr error
+	)
+	require.Eventually(t, func() bool {
+		spends, lastErr = watcher.LookupMempoolSpendsErr(
+			[]wire.OutPoint{*outpoint},
+		)
+		if lastErr != nil {
+			return false
+		}
+
+		var present bool
+		found, present = spends[*outpoint]
+
+		return present
+	}, 10*time.Second, 100*time.Millisecond,
+		"strict spender lookup did not converge")
+	require.NoError(t, lastErr)
+	require.Equal(t, *spenderHash, found.TxHash())
+
+	// Leave the shared miner mempool empty for the following interface
+	// cases, some of which assert the exact number of block transactions.
+	_, err = miner.Client.Generate(1)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, err := watcher.LookupMempoolSpendsErr(
+			[]wire.OutPoint{*outpoint},
+		)
+
+		return err != nil
+	}, 10*time.Second, 100*time.Millisecond,
+		"confirmed spend remained conclusive to the mempool lookup")
+}
+
 func testSpendNotification(miner *rpctest.Harness,
 	notifier chainntnfs.TestChainNotifier, scriptDispatch bool, t *testing.T) {
 
@@ -2058,6 +2116,10 @@ func TestInterfaces(t *testing.T, targetBackEnd string) {
 		}
 
 		if notifierType != "neutrino" {
+			t.Run("strict mempool spender lookup", func(t *testing.T) {
+				testStrictMempoolSpendLookup(t, miner, notifier)
+			})
+
 			t.Run("indexed Taproot spend", func(t *testing.T) {
 				if notifierType != "btcd" {
 					testIndexedTaprootSpend(t, miner, notifier)

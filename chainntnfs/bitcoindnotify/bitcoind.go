@@ -85,7 +85,7 @@ var _ chainntnfs.ChainNotifier = (*BitcoindNotifier)(nil)
 
 // Ensure BitcoindNotifier implements the MempoolWatcher interface at compile
 // time.
-var _ chainntnfs.MempoolWatcher = (*BitcoindNotifier)(nil)
+var _ chainntnfs.MempoolWatcherWithError = (*BitcoindNotifier)(nil)
 
 // New returns a new BitcoindNotifier instance. This function assumes the
 // bitcoind node detailed in the passed configuration is already running, and
@@ -1113,18 +1113,70 @@ func (b *BitcoindNotifier) CancelMempoolSpendEvent(
 func (b *BitcoindNotifier) LookupInputMempoolSpend(
 	op wire.OutPoint) fn.Option[wire.MsgTx] {
 
-	// Find the spending txid.
 	txid, found := b.chainConn.LookupInputMempoolSpend(op)
 	if !found {
 		return fn.None[wire.MsgTx]()
 	}
 
-	// Query the spending tx using the id.
 	tx, err := b.chainConn.GetRawTransaction(&txid)
 	if err != nil {
-		// TODO(yy): enable logging errors in this package.
 		return fn.None[wire.MsgTx]()
 	}
 
 	return fn.Some(*tx.MsgTx().Copy())
+}
+
+// LookupMempoolSpendsErr queries each known outpoint against the backend and
+// returns its current mempool spender. A non-nil gettxout result proves the
+// output is currently unspent. Otherwise the notifier's mempool index must
+// identify a spender; an absent index entry is inconclusive and fails closed.
+//
+// NOTE: part of the MempoolWatcherWithError interface.
+func (b *BitcoindNotifier) LookupMempoolSpendsErr(
+	outpoints []wire.OutPoint) (map[wire.OutPoint]wire.MsgTx, error) {
+
+	spends := make(map[wire.OutPoint]wire.MsgTx)
+	transactions := make(map[chainhash.Hash]wire.MsgTx)
+	for _, outpoint := range outpoints {
+		utxo, err := b.chainConn.GetTxOut(
+			&outpoint.Hash, outpoint.Index, true,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if utxo != nil {
+			continue
+		}
+
+		spendHash, found := b.chainConn.LookupInputMempoolSpend(outpoint)
+		if !found {
+			return nil, fmt.Errorf("spender lookup inconclusive for %v",
+				outpoint)
+		}
+
+		spend, ok := transactions[spendHash]
+		if !ok {
+			tx, err := b.chainConn.GetRawTransaction(&spendHash)
+			if err != nil {
+				return nil, err
+			}
+			spend = *tx.MsgTx().Copy()
+			transactions[spendHash] = spend
+		}
+
+		found = false
+		for _, txIn := range spend.TxIn {
+			if txIn.PreviousOutPoint == outpoint {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("transaction %v does not spend %v",
+				spendHash, outpoint)
+		}
+		spends[outpoint] = spend
+	}
+
+	return spends, nil
 }

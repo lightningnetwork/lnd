@@ -1,6 +1,7 @@
 package sweep
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
+	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/chainio"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -902,23 +904,51 @@ func (s *UtxoSweeper) signalResult(pi *SweeperInput, result Result) {
 func (s *UtxoSweeper) sweep(set InputSet,
 	walletConflicts fn.Set[wire.OutPoint]) error {
 
-	// Generate an output script if there isn't an unused script available.
-	if s.currentOutputScript.IsNone() {
-		addr, err := s.cfg.GenSweepScript().Unpack()
-		if err != nil {
-			return fmt.Errorf("gen sweep script: %w", err)
-		}
-		s.currentOutputScript = fn.Some(addr)
-
-		log.Debugf("Created sweep DeliveryAddress %x",
-			addr.DeliveryAddress)
-	}
-
-	sweepAddr, err := s.currentOutputScript.UnwrapOrErr(
-		fmt.Errorf("none sweep script"),
+	return s.sweepRequest(
+		set, walletConflicts, chainhash.Hash{}, false, nil,
 	)
-	if err != nil {
-		return err
+}
+
+type acceptedSweep struct {
+	tx        *wire.MsgTx
+	record    *TxRecord
+	atCeiling bool
+}
+
+// sweepRequest implements ordinary and provenance-recovery publication.
+func (s *UtxoSweeper) sweepRequest(set InputSet,
+	walletConflicts fn.Set[wire.OutPoint], replacesTxid chainhash.Hash,
+	forceImmediate bool, resume *acceptedSweep) error {
+
+	var sweepAddr lnwallet.AddrWithKey
+	if resume != nil {
+		if resume.tx == nil || len(resume.record.DeliveryAddress) == 0 {
+			return fmt.Errorf("accepted sweep has no delivery address")
+		}
+		sweepAddr.DeliveryAddress = append(
+			[]byte(nil), resume.record.DeliveryAddress...,
+		)
+	} else {
+		// Generate an output script if there isn't an unused script
+		// available.
+		if s.currentOutputScript.IsNone() {
+			addr, err := s.cfg.GenSweepScript().Unpack()
+			if err != nil {
+				return fmt.Errorf("gen sweep script: %w", err)
+			}
+			s.currentOutputScript = fn.Some(addr)
+
+			log.Debugf("Created sweep DeliveryAddress %x",
+				addr.DeliveryAddress)
+		}
+
+		var err error
+		sweepAddr, err = s.currentOutputScript.UnwrapOrErr(
+			fmt.Errorf("none sweep script"),
+		)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Create a fee bump request and ask the publisher to broadcast it. The
@@ -931,8 +961,36 @@ func (s *UtxoSweeper) sweep(set InputSet,
 		DeliveryAddress: sweepAddr,
 		MaxFeeRate:      s.cfg.MaxFeeRate.FeePerKWeight(),
 		StartingFeeRate: set.StartingFeeRate(),
-		Immediate:       set.Immediate(),
+		Immediate:       forceImmediate || set.Immediate(),
 		// TODO(yy): pass the strategy here.
+	}
+	if resume != nil {
+		resumeFeeRate := chainfee.SatPerKWeight(resume.record.FeeRate)
+		if resume.atCeiling {
+			req.MaxFeeRate = resumeFeeRate
+		}
+		req.StartingFeeRate = fn.Some(resumeFeeRate)
+		req.resumeTx = resume.tx
+		req.resumeFeeRate = resumeFeeRate
+		req.resumeFee = btcutil.Amount(resume.record.Fee)
+		req.resumeAtCeiling = resume.atCeiling
+	}
+	if s.cfg.Store != nil {
+		req.replacesTxid = replacesTxid
+		req.persistTx = func(tx *wire.MsgTx,
+			feeRate chainfee.SatPerKWeight, fee btcutil.Amount,
+			replaces chainhash.Hash, deliveryAddress []byte,
+			auxSweeper bool) error {
+
+			return s.storeSweepTx(&TxRecord{
+				Txid:            tx.TxHash(),
+				FeeRate:         uint64(feeRate),
+				Fee:             uint64(fee),
+				Replaces:        replaces,
+				DeliveryAddress: append([]byte(nil), deliveryAddress...),
+				AuxSweeper:      auxSweeper,
+			}, set, false)
+		}
 	}
 
 	// Retain group identity before publication; a later failed attempt
@@ -958,7 +1016,9 @@ func (s *UtxoSweeper) sweep(set InputSet,
 	// subscribing to the result chan and listen for future updates about
 	// this tx.
 	s.wg.Add(1)
-	go s.monitorFeeBumpResult(set, resp, walletConflicts)
+	go s.monitorFeeBumpResult(
+		set, resp, walletConflicts, replacesTxid, resume,
+	)
 
 	return nil
 }
@@ -999,17 +1059,55 @@ func (s *UtxoSweeper) markInputsPendingPublish(set InputSet) {
 	}
 }
 
-// markInputsPublished updates the sweeping tx in db and marks the list of
-// inputs as published.
-func (s *UtxoSweeper) markInputsPublished(tr *TxRecord, set InputSet) error {
-	// Mark this tx in db once successfully published.
-	//
-	// NOTE: this will behave as an overwrite, which is fine as the record
-	// is small.
-	tr.Published = true
+// storeSweepTx persists ownership and exact input provenance before a
+// transaction is published.
+func (s *UtxoSweeper) storeSweepTx(tr *TxRecord, set InputSet,
+	published bool) error {
+	walletInputs := fn.NewSet[wire.OutPoint]()
+	if set != nil {
+		if walletSet, ok := set.(interface {
+			WalletInputOutpoints() []wire.OutPoint
+		}); ok {
+			tr.WalletInputs = walletSet.WalletInputOutpoints()
+			walletInputs = fn.NewSet(tr.WalletInputs...)
+		}
+
+		tr.Inputs = tr.Inputs[:0]
+		for _, inp := range set.Inputs() {
+			if !walletInputs.Contains(inp.OutPoint()) {
+				tr.Inputs = append(tr.Inputs, inp.OutPoint())
+			}
+		}
+	}
+
+	// StoreTx behaves as an overwrite, which is fine as the record is
+	// small. A pre-publication intent remains distinguishable from an
+	// accepted transaction across a crash.
+	tr.Published = published
 	err := s.cfg.Store.StoreTx(tr)
 	if err != nil {
 		return fmt.Errorf("store tx: %w", err)
+	}
+
+	return nil
+}
+
+// markInputsPublished confirms that the sweeping tx is durable, then marks
+// the list of inputs as published.
+func (s *UtxoSweeper) markInputsPublished(tr *TxRecord, set InputSet) error {
+	if err := s.storeSweepTx(tr, set, true); err != nil {
+		return err
+	}
+	s.markInputStatesPublished(tr, set)
+
+	return nil
+}
+
+// markInputStatesPublished updates tracked input state after ownership is
+// durable.
+func (s *UtxoSweeper) markInputStatesPublished(tr *TxRecord, set InputSet) {
+	if set == nil {
+		return
 	}
 
 	// Reschedule sweep.
@@ -1041,8 +1139,6 @@ func (s *UtxoSweeper) markInputsPublished(tr *TxRecord, set InputSet) error {
 		// Update the input's latest fee rate.
 		pi.lastFeeRate = chainfee.SatPerKWeight(tr.FeeRate)
 	}
-
-	return nil
 }
 
 // markInputsPublishFailed marks the list of inputs as failed to be published.
@@ -1725,6 +1821,26 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 		}
 
 		if err != nil {
+			// A restart can leave every confirmed wallet funder reserved
+			// by an accepted aggregate that also contains a now-conflicted
+			// timeout. Recover only from complete persisted provenance, and
+			// only after the coin-selection lock has been released.
+			if errors.Is(err, ErrNotEnoughInputs) {
+				current := make(InputsMap)
+				for _, inp := range set.Inputs() {
+					if pending, ok := inputs[inp.OutPoint()]; ok {
+						current[inp.OutPoint()] = pending
+					}
+				}
+
+				if s.tryPublishedTimeoutRecovery(
+					current, walletConflicts,
+				) {
+
+					continue
+				}
+			}
+
 			log.Errorf("Failed to sweep %v: %v", set, err)
 		}
 	}
@@ -1744,6 +1860,13 @@ type bumpResp struct {
 	// retries of this set. Each continuation copies it before adding an
 	// outpoint, so independent monitors never share mutable history.
 	walletConflicts fn.Set[wire.OutPoint]
+
+	// replacesTxid is the accepted aggregate replaced by this subset.
+	replacesTxid chainhash.Hash
+
+	// resumeRecord preserves original accepted provenance when this response
+	// restores a monitor instead of publishing a new transaction.
+	resumeRecord *TxRecord
 }
 
 // monitorFeeBumpResult subscribes to the passed result chan to listen for
@@ -1752,7 +1875,8 @@ type bumpResp struct {
 // NOTE: must run as a goroutine.
 func (s *UtxoSweeper) monitorFeeBumpResult(set InputSet,
 	resultChan <-chan *BumpResult,
-	walletConflicts fn.Set[wire.OutPoint]) {
+	walletConflicts fn.Set[wire.OutPoint],
+	replacesTxid chainhash.Hash, resume *acceptedSweep) {
 
 	defer s.wg.Done()
 
@@ -1771,10 +1895,16 @@ func (s *UtxoSweeper) monitorFeeBumpResult(set InputSet,
 			if r.Event != TxFailed {
 				walletConflicts = nil
 			}
+			var resumeRecord *TxRecord
+			if resume != nil {
+				resumeRecord = resume.record
+			}
 			resp := &bumpResp{
 				result:          r,
 				set:             set,
 				walletConflicts: walletConflicts,
+				replacesTxid:    replacesTxid,
+				resumeRecord:    resumeRecord,
 			}
 
 			// Send the result back to the main event loop.
@@ -1888,6 +2018,26 @@ func (s *UtxoSweeper) handleBumpEventBadInputs(resp *bumpResp) {
 		// alternate batches forever and prevent a healthy sibling from
 		// being published.
 		pending := s.updateSweeperInputs()
+		preferred := chainhash.Hash{}
+		if r.Tx != nil {
+			preferred = r.Tx.TxHash()
+		}
+		for _, recovery := range s.publishedTimeoutRecoveries(
+			pending, preferred,
+		) {
+			walletConflicts := resp.walletConflicts.Copy()
+			walletConflicts.Add(badInput)
+			err := s.publishTimeoutRecovery(
+				recovery, walletConflicts,
+			)
+			if err == nil {
+				return
+			}
+
+			log.Warnf("Unable to recover published timeout batch for "+
+				"input=%v: %v", badInput, err)
+		}
+
 		retryInputs := make(InputsMap, len(inputs))
 		for _, inp := range inputs {
 			op := inp.OutPoint()
@@ -1941,9 +2091,12 @@ func (s *UtxoSweeper) handleBumpEventTxReplaced(resp *bumpResp) error {
 
 	// Prepare a new record to replace the old one.
 	tr := &TxRecord{
-		Txid:    newTx.TxHash(),
-		FeeRate: uint64(r.FeeRate),
-		Fee:     uint64(r.Fee),
+		Txid:            newTx.TxHash(),
+		FeeRate:         uint64(r.FeeRate),
+		Fee:             uint64(r.Fee),
+		Replaces:        oldTx.TxHash(),
+		DeliveryAddress: append([]byte(nil), r.deliveryAddress...),
+		AuxSweeper:      r.auxSweeper,
 	}
 
 	// Get the old record for logging purpose.
@@ -1961,19 +2114,15 @@ func (s *UtxoSweeper) handleBumpEventTxReplaced(resp *bumpResp) error {
 		"tx=%v(fee=%v sats, feerate=%v sats/kw)", record.Txid,
 		record.Fee, record.FeeRate, tr.Txid, tr.Fee, tr.FeeRate)
 
-	// The old sweeping tx has been replaced by a new one, we will update
-	// the tx record in the sweeper db.
+	// Retain the old sweeping record so a late confirmation is still
+	// recognized as ours and the replacement lineage remains available
+	// after restart.
 	//
 	// TODO(yy): we may also need to update the inputs in this tx to a new
 	// state. Suppose a replacing tx only spends a subset of the inputs
 	// here, we'd end up with the rest being marked as `Published` and
 	// won't be aggregated in the next sweep. Atm it's fine as we always
 	// RBF the same input set.
-	if err := s.cfg.Store.DeleteTx(oldTxid); err != nil {
-		log.Errorf("Delete tx record for %v: %v", oldTxid, err)
-		return err
-	}
-
 	// Mark the inputs as published using the replacing tx.
 	return s.markInputsPublished(tr, resp.set)
 }
@@ -1984,16 +2133,37 @@ func (s *UtxoSweeper) handleBumpEventTxPublished(resp *bumpResp) error {
 	r := resp.result
 	tx := r.Tx
 	tr := &TxRecord{
-		Txid:    tx.TxHash(),
-		FeeRate: uint64(r.FeeRate),
-		Fee:     uint64(r.Fee),
+		Txid:            tx.TxHash(),
+		FeeRate:         uint64(r.FeeRate),
+		Fee:             uint64(r.Fee),
+		Replaces:        resp.replacesTxid,
+		DeliveryAddress: append([]byte(nil), r.deliveryAddress...),
+		AuxSweeper:      r.auxSweeper,
 	}
 
-	// Inputs have been successfully published so we update their
-	// states.
-	err := s.markInputsPublished(tr, resp.set)
-	if err != nil {
-		return err
+	if resp.resumeRecord != nil {
+		tr.Replaces = resp.resumeRecord.Replaces
+		tr.Inputs = append(
+			[]wire.OutPoint(nil), resp.resumeRecord.Inputs...,
+		)
+		tr.WalletInputs = append(
+			[]wire.OutPoint(nil), resp.resumeRecord.WalletInputs...,
+		)
+		tr.DeliveryAddress = append(
+			[]byte(nil), resp.resumeRecord.DeliveryAddress...,
+		)
+		tr.AuxSweeper = resp.resumeRecord.AuxSweeper
+		tr.Published = true
+		if err := s.cfg.Store.StoreTx(tr); err != nil {
+			return fmt.Errorf("store resumed tx: %w", err)
+		}
+		s.markInputStatesPublished(tr, resp.set)
+	} else {
+		// Inputs have been successfully published so we update their
+		// states.
+		if err := s.markInputsPublished(tr, resp.set); err != nil {
+			return err
+		}
 	}
 
 	log.Debugf("Published sweep tx %v, num_inputs=%v, height=%v",
@@ -2002,9 +2172,614 @@ func (s *UtxoSweeper) handleBumpEventTxPublished(resp *bumpResp) error {
 	// If there's no error, remove the output script. Otherwise keep it so
 	// that it can be reused for the next transaction and causes no address
 	// inflation.
-	s.currentOutputScript = fn.None[lnwallet.AddrWithKey]()
+	if resp.resumeRecord == nil {
+		s.currentOutputScript = fn.None[lnwallet.AddrWithKey]()
+	}
 
 	return nil
+}
+
+type walletOutputFetcher interface {
+	FetchOutpointInfo(*wire.OutPoint) (*lnwallet.Utxo, error)
+}
+
+type walletTransactionLister interface {
+	ListTransactionDetails(startHeight, endHeight int32,
+		accountFilter string, indexOffset uint32,
+		maxTransactions uint32) ([]*lnwallet.TransactionDetail, uint64,
+		uint64, error)
+}
+
+type walletLockLister interface {
+	LockedOutpoints() []*wire.OutPoint
+}
+
+type walletLeaseLister interface {
+	ListLeasedOutputs() ([]*base.ListLeasedOutputResult, error)
+}
+
+type timeoutRecovery struct {
+	tip           *TxRecord
+	allowed       fn.Set[chainhash.Hash]
+	walletLineage map[chainhash.Hash]*TxRecord
+	current       InputsMap
+	atCeiling     bool
+}
+
+// uniqueOutpoints reports whether an outpoint slice has no duplicate members.
+func uniqueOutpoints(outpoints []wire.OutPoint) bool {
+	return uint(len(outpoints)) == fn.NewSet(outpoints...).Size()
+}
+
+// outpointSubset reports whether child and parent are unique and every child
+// member appears in parent.
+func outpointSubset(child, parent []wire.OutPoint) bool {
+	childSet := fn.NewSet(child...)
+	parentSet := fn.NewSet(parent...)
+
+	return uint(len(child)) == childSet.Size() &&
+		uint(len(parent)) == parentSet.Size() && childSet.Subset(parentSet)
+}
+
+// recordMatchesTx reports whether a transaction spends exactly the tracked
+// and wallet inputs recorded for it.
+func recordMatchesTx(record *TxRecord, tx *wire.MsgTx) bool {
+	if record == nil || tx == nil {
+		return false
+	}
+
+	expected := fn.NewSet(record.Inputs...)
+	for _, funder := range record.WalletInputs {
+		expected.Add(funder)
+	}
+	if uint(len(record.Inputs)+len(record.WalletInputs)) != expected.Size() ||
+		len(tx.TxIn) != int(expected.Size()) {
+
+		return false
+	}
+
+	actual := fn.NewSet[wire.OutPoint]()
+	for _, txIn := range tx.TxIn {
+		actual.Add(txIn.PreviousOutPoint)
+	}
+
+	return uint(len(tx.TxIn)) == actual.Size() && actual.Equal(expected)
+}
+
+// walletFunderSpenders validates every unmined wallet transaction that spends
+// a preserved funder and returns the spenders grouped by funder. Historical
+// lineage members may be absent, but every live wallet spender must match an
+// exact persisted lineage record.
+func walletFunderSpenders(details []*lnwallet.TransactionDetail,
+	recovery *timeoutRecovery) (map[wire.OutPoint]fn.Set[chainhash.Hash], error) {
+
+	spenders := make(map[wire.OutPoint]fn.Set[chainhash.Hash])
+	for _, funder := range recovery.tip.WalletInputs {
+		spenders[funder] = fn.NewSet[chainhash.Hash]()
+	}
+	for _, detail := range details {
+		var tx wire.MsgTx
+		if err := tx.Deserialize(bytes.NewReader(detail.RawTx)); err != nil {
+			return nil, err
+		}
+		txid := tx.TxHash()
+		if txid != detail.Hash {
+			return nil, fmt.Errorf("wallet transaction hash mismatch: "+
+				"record=%v, transaction=%v", detail.Hash, txid)
+		}
+		for _, txIn := range tx.TxIn {
+			set, relevant := spenders[txIn.PreviousOutPoint]
+			if !relevant {
+				continue
+			}
+			record, known := recovery.walletLineage[txid]
+			if !known || !recordMatchesTx(record, &tx) {
+				return nil, fmt.Errorf("wallet funder %v has "+
+					"unauthorized spender %v",
+					txIn.PreviousOutPoint, txid)
+			}
+			set.Add(txid)
+		}
+	}
+
+	return spenders, nil
+}
+
+// inputSetMatchesRecord reports whether a rebuilt set preserves every tracked
+// and wallet input in an accepted transaction record.
+func inputSetMatchesRecord(set *BudgetInputSet, record *TxRecord) bool {
+	if set == nil || record == nil {
+		return false
+	}
+
+	walletInputs := set.WalletInputOutpoints()
+	walletSet := fn.NewSet(walletInputs...)
+	trackedSet := fn.NewSet[wire.OutPoint]()
+	trackedCount := 0
+	for _, inp := range set.Inputs() {
+		if !walletSet.Contains(inp.OutPoint()) {
+			trackedSet.Add(inp.OutPoint())
+			trackedCount++
+		}
+	}
+
+	return len(walletInputs) == len(record.WalletInputs) &&
+		uint(len(walletInputs)) == walletSet.Size() &&
+		walletSet.Equal(fn.NewSet(record.WalletInputs...)) &&
+		trackedCount == len(record.Inputs) &&
+		uint(trackedCount) == trackedSet.Size() &&
+		trackedSet.Equal(fn.NewSet(record.Inputs...))
+}
+
+// publishedTimeoutRecoveries reconstructs provenance-bearing accepted tips.
+// A live handoff supplies preferred to restrict recovery to its exact failed
+// transaction. Restart recovery may return multiple disjoint lineages.
+// Legacy, overlapping, cyclic, or incomplete lineages fail closed.
+func (s *UtxoSweeper) publishedTimeoutRecoveries(current InputsMap,
+	preferred chainhash.Hash) []*timeoutRecovery {
+
+	watcher, ok := s.cfg.Mempool.(chainntnfs.MempoolWatcherWithError)
+	if !ok {
+		return nil
+	}
+
+	timeouts := make([]wire.OutPoint, 0)
+	for outpoint, pending := range current {
+		if !pending.terminated() && isOutgoingTimeout(pending.Input) {
+			timeouts = append(timeouts, outpoint)
+		}
+	}
+	hashes, err := s.cfg.Store.ListSweeps()
+	if err != nil {
+		return nil
+	}
+	records := make(map[chainhash.Hash]*TxRecord, len(hashes))
+	for _, hash := range hashes {
+		record, err := s.cfg.Store.GetTx(hash)
+		if err != nil {
+			return nil
+		}
+		if record == nil || record.Txid != hash {
+			return nil
+		}
+		records[hash] = record
+	}
+
+	preliminary := fn.NewSet[wire.OutPoint]()
+	uncertain := fn.NewSet[wire.OutPoint]()
+	for _, outpoint := range timeouts {
+		spends, err := watcher.LookupMempoolSpendsErr(
+			[]wire.OutPoint{outpoint},
+		)
+		if err != nil {
+			uncertain.Add(outpoint)
+			continue
+		}
+		spender, spent := spends[outpoint]
+		pending, ok := current[outpoint]
+		if spent && ok && incompatibleTimeoutSpend(pending.Input, &spender) {
+			preliminary.Add(outpoint)
+		}
+	}
+
+	// Limit unresolved intents to records that still own a current tracked
+	// input. Historical rows cannot influence this recovery.
+	unresolved := make(map[chainhash.Hash]*TxRecord)
+	for hash, record := range records {
+		if record.Published || len(record.WalletInputs) == 0 {
+			continue
+		}
+		for _, outpoint := range record.Inputs {
+			pending, ok := current[outpoint]
+			if ok && !pending.terminated() {
+				unresolved[hash] = record
+				break
+			}
+		}
+	}
+
+	// A completed result marks an accepted record directly. For an
+	// interrupted intent, strict backend evidence must show its exact
+	// transaction spending every funder. Wallet history alone is
+	// insufficient because btcwallet stores before backend publication.
+	// Each lookup is isolated so one ambiguous lineage cannot suppress
+	// another.
+	accepted := fn.NewSet[chainhash.Hash]()
+	for hash, record := range records {
+		if record.Published {
+			accepted.Add(hash)
+			continue
+		}
+		if _, relevant := unresolved[hash]; !relevant {
+			continue
+		}
+
+		funderSpends, err := watcher.LookupMempoolSpendsErr(
+			record.WalletInputs,
+		)
+		if err != nil {
+			continue
+		}
+		allSpent := true
+		for _, funder := range record.WalletInputs {
+			spender, spent := funderSpends[funder]
+			if !spent || spender.TxHash() != hash {
+				allSpent = false
+				break
+			}
+		}
+		if allSpent {
+			accepted.Add(hash)
+		}
+	}
+	referenced := fn.NewSet[chainhash.Hash]()
+	for hash := range accepted {
+		if replaced := records[hash].Replaces; replaced != (chainhash.Hash{}) {
+
+			referenced.Add(replaced)
+		}
+	}
+
+	type candidate struct {
+		tip     *TxRecord
+		allowed fn.Set[chainhash.Hash]
+		claimed fn.Set[wire.OutPoint]
+	}
+	var candidates []candidate
+	for _, tip := range records {
+		if !accepted.Contains(tip.Txid) || referenced.Contains(tip.Txid) ||
+			len(tip.WalletInputs) == 0 || tip.FeeRate == 0 || tip.Fee == 0 ||
+			len(tip.DeliveryAddress) == 0 || tip.AuxSweeper ||
+			preferred != (chainhash.Hash{}) && tip.Txid != preferred {
+
+			continue
+		}
+		var (
+			hasConflict, hasSurvivor bool
+			hasCurrent, hasTimeout   bool
+			hasUncertain             bool
+		)
+		allCurrent := true
+		for _, outpoint := range tip.Inputs {
+			pending, ready := current[outpoint]
+			if !ready || pending.terminated() {
+				allCurrent = false
+				continue
+			}
+			hasCurrent = true
+			if isOutgoingTimeout(pending.Input) {
+				hasTimeout = true
+			}
+			if uncertain.Contains(outpoint) {
+				hasUncertain = true
+			}
+			if preliminary.Contains(outpoint) {
+				hasConflict = true
+			} else {
+				hasSurvivor = true
+			}
+		}
+		if hasUncertain || hasConflict && !hasSurvivor ||
+			!hasConflict && (!hasCurrent || !allCurrent) {
+
+			continue
+		}
+
+		allowed := fn.NewSet[chainhash.Hash]()
+		child := tip
+		valid := true
+		shrunkLineage := false
+		for {
+			if !accepted.Contains(child.Txid) || allowed.Contains(child.Txid) ||
+				!uniqueOutpoints(child.Inputs) ||
+				!uniqueOutpoints(child.WalletInputs) {
+
+				valid = false
+				break
+			}
+			tracked := fn.NewSet(child.Inputs...)
+			for _, funder := range child.WalletInputs {
+				if tracked.Contains(funder) {
+					valid = false
+					break
+				}
+			}
+			if !valid {
+				break
+			}
+			allowed.Add(child.Txid)
+			if child.Replaces == (chainhash.Hash{}) {
+				break
+			}
+
+			parent, ok := records[child.Replaces]
+			if !ok || !outpointSubset(child.Inputs, parent.Inputs) ||
+				!outpointSubset(
+					child.WalletInputs, parent.WalletInputs,
+				) {
+
+				valid = false
+				break
+			}
+			if len(child.Inputs) < len(parent.Inputs) {
+				shrunkLineage = true
+			}
+			child = parent
+		}
+		if valid && (hasTimeout || shrunkLineage) {
+			claimed := fn.NewSet(tip.Inputs...)
+			for _, funder := range tip.WalletInputs {
+				claimed.Add(funder)
+			}
+			candidates = append(candidates, candidate{
+				tip: tip, allowed: allowed, claimed: claimed,
+			})
+		}
+	}
+
+	recoveries := make([]*timeoutRecovery, 0, len(candidates))
+	for i, candidate := range candidates {
+		ambiguous := false
+		for j, other := range candidates {
+			if i != j && !candidate.claimed.Intersect(other.claimed).IsEmpty() {
+				ambiguous = true
+				break
+			}
+		}
+		if ambiguous {
+			continue
+		}
+
+		walletLineage := make(map[chainhash.Hash]*TxRecord)
+		for hash := range candidate.allowed {
+			walletLineage[hash] = records[hash]
+		}
+		for hash, record := range records {
+			if record.Published || record.Replaces != candidate.tip.Txid ||
+				!uniqueOutpoints(record.Inputs) ||
+				!uniqueOutpoints(record.WalletInputs) ||
+				!outpointSubset(record.Inputs, candidate.tip.Inputs) ||
+				!outpointSubset(
+					record.WalletInputs, candidate.tip.WalletInputs,
+				) {
+
+				continue
+			}
+			walletLineage[hash] = record
+		}
+
+		recoveries = append(recoveries, &timeoutRecovery{
+			tip:           candidate.tip,
+			allowed:       candidate.allowed,
+			walletLineage: walletLineage,
+			current:       current,
+			atCeiling:     preferred != (chainhash.Hash{}),
+		})
+	}
+
+	return recoveries
+}
+
+// publishTimeoutRecovery revalidates every authority boundary under the coin
+// selection lock and publishes the survivor set immediately.
+func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
+	walletConflicts fn.Set[wire.OutPoint]) error {
+
+	watcher, ok := s.cfg.Mempool.(chainntnfs.MempoolWatcherWithError)
+	if !ok {
+		return fmt.Errorf("strict mempool lookup unavailable")
+	}
+	fetcher, ok := s.cfg.Wallet.(walletOutputFetcher)
+	if !ok {
+		return fmt.Errorf("wallet output lookup unavailable")
+	}
+	lister, ok := s.cfg.Wallet.(walletTransactionLister)
+	if !ok {
+		return fmt.Errorf("wallet transaction lookup unavailable")
+	}
+	lockLister, ok := s.cfg.Wallet.(walletLockLister)
+	if !ok {
+		return fmt.Errorf("wallet lock lookup unavailable")
+	}
+	leaseLister, ok := s.cfg.Wallet.(walletLeaseLister)
+	if !ok {
+		return fmt.Errorf("wallet lease lookup unavailable")
+	}
+
+	relayFeeRate := s.cfg.FeeEstimator.RelayFeePerKW()
+	return s.cfg.Wallet.WithCoinSelectLock(func() error {
+		targets := append(
+			[]wire.OutPoint(nil), recovery.tip.WalletInputs...,
+		)
+		for _, outpoint := range recovery.tip.Inputs {
+			if pending, ok := recovery.current[outpoint]; ok &&
+				!pending.terminated() && isOutgoingTimeout(pending.Input) {
+
+				targets = append(targets, outpoint)
+			}
+		}
+		spends, err := watcher.LookupMempoolSpendsErr(targets)
+		if err != nil {
+			return err
+		}
+
+		disputed := fn.NewSet[wire.OutPoint]()
+		for _, outpoint := range recovery.tip.Inputs {
+			pending, ok := recovery.current[outpoint]
+			if !ok || pending.terminated() ||
+				!isOutgoingTimeout(pending.Input) {
+
+				continue
+			}
+			spender, ok := spends[outpoint]
+			if ok && !recovery.allowed.Contains(spender.TxHash()) &&
+				incompatibleTimeoutSpend(pending.Input, &spender) {
+
+				disputed.Add(outpoint)
+			}
+		}
+		survivors := make(InputsMap)
+		for _, outpoint := range recovery.tip.Inputs {
+			if disputed.Contains(outpoint) {
+				continue
+			}
+			if pending, ok := recovery.current[outpoint]; ok &&
+				!pending.terminated() {
+
+				survivors[outpoint] = pending
+			}
+		}
+		sets := s.cfg.Aggregator.ClusterInputs(survivors)
+		if len(sets) != 1 {
+			return fmt.Errorf("expected one survivor set, got %d",
+				len(sets))
+		}
+		set, ok := sets[0].(*BudgetInputSet)
+		if !ok {
+			return fmt.Errorf("unexpected survivor set type %T", sets[0])
+		}
+
+		locked := fn.NewSet[wire.OutPoint]()
+		for _, outpoint := range lockLister.LockedOutpoints() {
+			if outpoint != nil {
+				locked.Add(*outpoint)
+			}
+		}
+		leases, err := leaseLister.ListLeasedOutputs()
+		if err != nil {
+			return err
+		}
+		for _, lease := range leases {
+			if lease != nil && lease.LockedOutput != nil {
+				locked.Add(lease.Outpoint)
+			}
+		}
+
+		details, _, _, err := lister.ListTransactionDetails(
+			-1, -1, "", 0, 0,
+		)
+		if err != nil {
+			return err
+		}
+		walletSpenders, err := walletFunderSpenders(details, recovery)
+		if err != nil {
+			return err
+		}
+
+		preserved := make([]input.Input, 0, len(recovery.tip.WalletInputs))
+		for _, funder := range recovery.tip.WalletInputs {
+			spender, spent := spends[funder]
+			if locked.Contains(funder) ||
+				!walletSpenders[funder].Contains(recovery.tip.Txid) {
+
+				return fmt.Errorf("wallet funder %v is unavailable", funder)
+			}
+			if disputed.IsEmpty() {
+				if !spent || spender.TxHash() != recovery.tip.Txid {
+					return fmt.Errorf("wallet funder %v is not spent "+
+						"by accepted sweep", funder)
+				}
+			} else if spent {
+				return fmt.Errorf("wallet funder %v remained spent "+
+					"after aggregate eviction", funder)
+			}
+			utxo, err := fetcher.FetchOutpointInfo(&funder)
+			if err != nil {
+				return fmt.Errorf("fetch wallet funder %v: %w", funder,
+					err)
+			}
+			if utxo == nil || utxo.Confirmations <= 0 {
+				return fmt.Errorf("wallet funder %v is not confirmed", funder)
+			}
+			walletInput, err := createWalletTxInput(utxo)
+			if err != nil {
+				return err
+			}
+			preserved = append(preserved, walletInput)
+		}
+
+		tipTx, err := s.cfg.Wallet.FetchTx(recovery.tip.Txid)
+		if err != nil {
+			return fmt.Errorf("fetch accepted sweep %v: %w",
+				recovery.tip.Txid, err)
+		}
+		if tipTx == nil {
+			return fmt.Errorf("accepted sweep %v not found",
+				recovery.tip.Txid)
+		}
+		if !recordMatchesTx(recovery.tip, tipTx) {
+			return fmt.Errorf("accepted sweep inputs do not match record")
+		}
+
+		excluded := s.excludedWalletInputs.Union(walletConflicts)
+		_, err = set.addPreservedWalletInputs(
+			preserved, relayFeeRate, excluded, disputed.IsEmpty(),
+		)
+		if err != nil {
+			return err
+		}
+		if set.NeedWalletInput() {
+			preservedOutpoints := fn.NewSet(recovery.tip.WalletInputs...)
+			if err := set.AddWalletInputs(
+				s.cfg.Wallet, relayFeeRate,
+				excluded.Union(preservedOutpoints),
+			); err != nil {
+
+				return err
+			}
+		}
+
+		if disputed.IsEmpty() {
+			if !inputSetMatchesRecord(set, recovery.tip) {
+				return fmt.Errorf("accepted sweep input set changed")
+			}
+		}
+
+		for outpoint := range disputed {
+			if pending, ok := s.inputs[outpoint]; ok &&
+				!pending.terminated() {
+
+				pending.state = PublishFailed
+			}
+		}
+
+		if disputed.IsEmpty() {
+			return s.sweepRequest(
+				set, walletConflicts, recovery.tip.Replaces, true,
+				&acceptedSweep{
+					tx:        tipTx,
+					record:    recovery.tip,
+					atCeiling: recovery.atCeiling,
+				},
+			)
+		}
+
+		return s.sweepRequest(
+			set, walletConflicts, recovery.tip.Txid, true, nil,
+		)
+	})
+}
+
+// tryPublishedTimeoutRecovery starts one immediate provenance-verified retry.
+func (s *UtxoSweeper) tryPublishedTimeoutRecovery(current InputsMap,
+	walletConflicts fn.Set[wire.OutPoint]) bool {
+
+	handled := false
+	for _, recovery := range s.publishedTimeoutRecoveries(
+		current, chainhash.Hash{},
+	) {
+		if err := s.publishTimeoutRecovery(
+			recovery, walletConflicts,
+		); err != nil {
+
+			log.Warnf("Unable to recover published timeout batch: %v", err)
+			continue
+		}
+
+		handled = true
+	}
+
+	return handled
 }
 
 // handleBumpEventTxFatal handles the case where there's an unexpected error
@@ -2097,6 +2872,7 @@ func (s *UtxoSweeper) handleBumpEvent(r *bumpResp) error {
 	// the sweeper db and mark the inputs as failed.
 	case TxFatal:
 		return s.handleBumpEventTxFatal(r)
+
 	}
 
 	return nil

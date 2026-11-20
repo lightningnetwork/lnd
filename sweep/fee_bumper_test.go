@@ -375,9 +375,10 @@ func TestUpdateRecord(t *testing.T) {
 	// Call the method under test.
 	tp.updateRecord(record, sweepCtx)
 
-	// Read the saved record and compare.
-	record, ok := tp.records.Load(initialCounter)
-	require.True(t, ok)
+	// Updating accepted state does not make a new record visible. Initial
+	// publication controls that ordering after its first result is queued.
+	_, ok := tp.records.Load(initialCounter)
+	require.False(t, ok)
 	require.Equal(t, tx, record.tx)
 	require.Equal(t, feeFunc, record.feeFunction)
 	require.Equal(t, fee, record.fee)
@@ -394,6 +395,14 @@ type mockers struct {
 
 	feeFunc *MockFeeFunction
 }
+
+type strictMockNotifier struct {
+	*chainntnfs.MockChainNotifier
+	*chainntnfs.MockMempoolWatcher
+}
+
+var _ chainntnfs.ChainNotifier = (*strictMockNotifier)(nil)
+var _ chainntnfs.MempoolWatcherWithError = (*strictMockNotifier)(nil)
 
 // createTestPublisherWithAux creates a new tx publisher using the provided
 // mockers and aux sweeper option.
@@ -584,6 +593,69 @@ func createTestBumpRequest() *BumpRequest {
 		Inputs:          []input.Input{&inp},
 		Budget:          btcutil.Amount(1000),
 	}
+}
+
+// TestImmediateBroadcastHiddenUntilInitialized verifies that the block loop
+// cannot observe an immediate request before its initial result is queued.
+func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
+	t.Parallel()
+
+	tp, mocks := createTestPublisherNoAux(t)
+	req := createTestBumpRequest()
+	req.Immediate = true
+	req.DeadlineHeight = 10
+	req.MaxFeeRate = 5_000
+	req.StartingFeeRate = fn.Some(chainfee.SatPerKWeight(1_000))
+
+	mocks.signer.On(
+		"ComputeInputScript", mock.Anything, mock.Anything,
+	).Return(&input.Script{}, nil).Once()
+	mocks.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(nil).Once()
+	publishing := make(chan struct{})
+	release := make(chan struct{})
+	mocks.wallet.On(
+		"PublishTransaction", mock.Anything, mock.Anything,
+	).Run(func(mock.Arguments) {
+		close(publishing)
+		<-release
+	}).Return(nil).Once()
+
+	resultChan := make(chan *BumpResult, 1)
+	go func() {
+		resultChan <- <-tp.Broadcast(req)
+	}()
+	select {
+	case <-publishing:
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for immediate publication")
+	}
+
+	tp.processRecords()
+	count := 0
+	tp.records.ForEach(func(_ uint64, _ *monitorRecord) error {
+		count++
+		return nil
+	})
+	require.Zero(t, count)
+	close(release)
+
+	select {
+	case result := <-resultChan:
+		require.Equal(t, TxPublished, result.Event)
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for immediate publication")
+	}
+	require.Eventually(t, func() bool {
+		count = 0
+		tp.records.ForEach(func(_ uint64, _ *monitorRecord) error {
+			count++
+			return nil
+		})
+
+		return count == 1
+	}, time.Second, 10*time.Millisecond)
 }
 
 // TestCreateRBFCompliantTx checks that `createRBFCompliantTx` behaves as
@@ -1460,6 +1532,290 @@ func TestTimeoutMempoolConflict(t *testing.T) {
 	}
 }
 
+// TestPublishedTimeoutMempoolConflict checks that a published aggregate is
+// handed off only for an incompatible external timeout spend with strict
+// backend evidence.
+func TestPublishedTimeoutMempoolConflict(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name            string
+		spendAccepted   bool
+		compatibleSpend bool
+		lookupErr       error
+		missingSpend    bool
+		expectConflict  bool
+	}{
+		{
+			name:           "external incompatible spend",
+			expectConflict: true,
+		},
+		{
+			name:          "accepted lineage spend",
+			spendAccepted: true,
+		},
+		{
+			name:            "compatible timeout spend",
+			compatibleSpend: true,
+		},
+		{
+			name:      "lookup error",
+			lookupErr: errDummy,
+		},
+		{
+			name:         "no current spender",
+			missingSpend: true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			watcher := chainntnfs.NewMockMempoolWatcher()
+			notifier := &strictMockNotifier{
+				MockChainNotifier:  watcherNotifier(),
+				MockMempoolWatcher: watcher,
+			}
+			feeFunc := &MockFeeFunction{}
+			t.Cleanup(func() {
+				watcher.AssertExpectations(t)
+				feeFunc.AssertExpectations(t)
+			})
+
+			tp := NewTxPublisher(TxPublisherConfig{
+				Notifier: notifier,
+			})
+
+			timeoutOp := wire.OutPoint{
+				Hash: chainhash.Hash{1}, Index: 1,
+			}
+			requiredOut := &wire.TxOut{
+				Value: 10_000, PkScript: []byte{0x51},
+			}
+			timeout := &input.MockInput{}
+			timeout.On("WitnessType").Return(
+				input.HtlcOfferedRemoteTimeout,
+			).Once()
+			timeout.On("OutPoint").Return(timeoutOp)
+			timeout.On("RequiredLockTime").Return(
+				uint32(10), true,
+			).Maybe()
+			timeout.On("RequiredTxOut").Return(requiredOut).Maybe()
+			t.Cleanup(func() {
+				timeout.AssertExpectations(t)
+			})
+
+			sibling := createTestInput(20_000, input.WitnessKeyHash)
+			acceptedTx := &wire.MsgTx{LockTime: 10}
+			acceptedTx.AddTxIn(&wire.TxIn{
+				PreviousOutPoint: timeoutOp,
+			})
+			acceptedTx.AddTxOut(requiredOut)
+
+			spender := &wire.MsgTx{LockTime: 9}
+			spender.AddTxIn(&wire.TxIn{
+				PreviousOutPoint: timeoutOp,
+			})
+			spender.AddTxOut(&wire.TxOut{
+				Value: 1, PkScript: []byte{0x51},
+			})
+			if testCase.compatibleSpend {
+				spender.LockTime = 10
+				spender.TxOut[0] = requiredOut
+			}
+			if testCase.spendAccepted {
+				spender = acceptedTx
+			}
+
+			spends := map[wire.OutPoint]wire.MsgTx{
+				timeoutOp: *spender,
+			}
+			if testCase.missingSpend || testCase.lookupErr != nil {
+				spends = nil
+			}
+			watcher.On(
+				"LookupMempoolSpendsErr", []wire.OutPoint{timeoutOp},
+			).Return(spends, testCase.lookupErr).Once()
+
+			if testCase.expectConflict {
+				feeFunc.On("FeeRate").Return(
+					chainfee.SatPerKWeight(1000),
+				).Once()
+			}
+
+			record := &monitorRecord{
+				requestID: 7,
+				tx:        acceptedTx,
+				req: &BumpRequest{
+					Inputs: []input.Input{timeout, &sibling},
+				},
+				feeFunction: feeFunc,
+			}
+
+			result := tp.publishedTimeoutMempoolConflict(record)
+			if !testCase.expectConflict {
+				require.Nil(t, result)
+
+				return
+			}
+
+			require.NotNil(t, result)
+			require.Equal(t, TxFailed, result.Event)
+			require.Same(t, acceptedTx, result.Tx)
+			require.Equal(t, timeoutOp, *result.BadInput)
+			require.ErrorIs(t, result.Err, chain.ErrMempoolConflict)
+		})
+	}
+}
+
+// TestIsOutgoingTimeout enumerates the pre-confirmation timeout paths where a
+// competing spend can invalidate an accepted aggregate.
+func TestIsOutgoingTimeout(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		witness  input.WitnessType
+		expected bool
+	}{
+		{input.HtlcOfferedTimeoutSecondLevelInputConfirmed, true},
+		{input.TaprootHtlcLocalOfferedTimeout, true},
+		{input.HtlcOfferedRemoteTimeout, true},
+		{input.TaprootHtlcOfferedRemoteTimeout, true},
+		{input.TaprootHtlcOfferedRemoteTimeoutFinal, true},
+		{input.HtlcOfferedTimeoutSecondLevel, false},
+		{input.LeaseHtlcOfferedTimeoutSecondLevel, false},
+		{input.TaprootHtlcOfferedTimeoutSecondLevel, false},
+		{input.TaprootHtlcOfferedTimeoutSecondLevelFinal, false},
+		{input.WitnessKeyHash, false},
+	}
+
+	for _, testCase := range testCases {
+		testCase := testCase
+		t.Run(testCase.witness.String(), func(t *testing.T) {
+			t.Parallel()
+
+			inp := createTestInput(10_000, testCase.witness)
+			require.Equal(t, testCase.expected, isOutgoingTimeout(&inp))
+		})
+	}
+}
+
+// TestPublishedTimeoutConflictAtFeeCeiling checks both fee-function ceiling
+// forms that can trigger a published conflict handoff.
+func TestPublishedTimeoutConflictAtFeeCeiling(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		increased bool
+		err       error
+	}{
+		{
+			name: "explicit max position",
+			err:  ErrMaxPosition,
+		},
+		{
+			name: "rounded deadline position",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			wallet := &MockWallet{}
+			watcher := chainntnfs.NewMockMempoolWatcher()
+			notifier := &strictMockNotifier{
+				MockChainNotifier:  watcherNotifier(),
+				MockMempoolWatcher: watcher,
+			}
+			feeFunc := &MockFeeFunction{}
+			t.Cleanup(func() {
+				wallet.AssertExpectations(t)
+				watcher.AssertExpectations(t)
+				feeFunc.AssertExpectations(t)
+			})
+
+			tp := NewTxPublisher(TxPublisherConfig{
+				Wallet:   wallet,
+				Notifier: notifier,
+			})
+
+			timeoutOp := wire.OutPoint{
+				Hash: chainhash.Hash{10}, Index: 1,
+			}
+			timeout := &input.MockInput{}
+			timeout.On("WitnessType").Return(
+				input.HtlcOfferedRemoteTimeout,
+			).Once()
+			timeout.On("OutPoint").Return(timeoutOp)
+			timeout.On("RequiredLockTime").Return(
+				uint32(10), true,
+			).Once()
+			t.Cleanup(func() {
+				timeout.AssertExpectations(t)
+			})
+
+			competitor := wire.MsgTx{LockTime: 9}
+			competitor.AddTxIn(&wire.TxIn{
+				PreviousOutPoint: timeoutOp,
+			})
+			watcher.On(
+				"LookupMempoolSpendsErr", []wire.OutPoint{timeoutOp},
+			).Return(map[wire.OutPoint]wire.MsgTx{
+				timeoutOp: competitor,
+			}, nil).Once()
+
+			feeFunc.On(
+				"IncreaseFeeRate", uint32(1),
+			).Return(testCase.increased, testCase.err).Once()
+			feeFunc.On("FeeRate").Return(
+				chainfee.SatPerKWeight(1000),
+			).Once()
+
+			accepted := &wire.MsgTx{LockTime: 10}
+			accepted.AddTxIn(&wire.TxIn{
+				PreviousOutPoint: timeoutOp,
+			})
+			sibling := createTestInput(20_000, input.WitnessKeyHash)
+			record := &monitorRecord{
+				requestID: 8,
+				tx:        accepted,
+				req: &BumpRequest{
+					Inputs:         []input.Input{timeout, &sibling},
+					DeadlineHeight: 100,
+				},
+				feeFunction: feeFunc,
+			}
+			results := make(chan *BumpResult, 1)
+			tp.records.Store(record.requestID, record)
+			tp.subscriberChans.Store(record.requestID, results)
+
+			tp.wg.Add(1)
+			tp.handleFeeBumpTx(record, 99)
+
+			select {
+			case result := <-results:
+				require.Equal(t, TxFailed, result.Event)
+				require.Equal(t, timeoutOp, *result.BadInput)
+				require.ErrorIs(
+					t, result.Err, chain.ErrMempoolConflict,
+				)
+			case <-time.After(time.Second):
+				t.Fatal("timeout waiting for conflict handoff")
+			}
+
+			_, ok := tp.records.Load(record.requestID)
+			require.False(t, ok)
+		})
+	}
+}
+
+func watcherNotifier() *chainntnfs.MockChainNotifier {
+	return &chainntnfs.MockChainNotifier{}
+}
+
 // TestInitialConflictWithUntestableFunding preserves reversible evidence
 // after an earlier singleton construction failure without blaming its target.
 func TestInitialConflictWithUntestableFunding(t *testing.T) {
@@ -2090,6 +2446,11 @@ func TestTxPublisherBroadcast(t *testing.T) {
 				FeeRate:   feerate,
 				Err:       errDummy,
 				requestID: requestID,
+				deliveryAddress: append(
+					[]byte(nil),
+					req.DeliveryAddress.DeliveryAddress...,
+				),
+				auxSweeper: true,
 			},
 		},
 		{
@@ -2108,6 +2469,11 @@ func TestTxPublisherBroadcast(t *testing.T) {
 				FeeRate:   feerate,
 				Err:       nil,
 				requestID: requestID,
+				deliveryAddress: append(
+					[]byte(nil),
+					req.DeliveryAddress.DeliveryAddress...,
+				),
+				auxSweeper: true,
 			},
 		},
 	}
@@ -2124,6 +2490,539 @@ func TestTxPublisherBroadcast(t *testing.T) {
 			require.Equal(t, tc.expectedResult, result)
 		})
 	}
+}
+
+// TestBroadcastPersistsBeforePublish verifies that ownership is durable before
+// a transaction can become visible to the wallet or network.
+func TestBroadcastPersistsBeforePublish(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		persistErr    error
+		publishErr    error
+		expectPublish bool
+	}{
+		{
+			name:       "persistence failure",
+			persistErr: errDummy,
+		},
+		{
+			name:          "persistence precedes publication",
+			expectPublish: true,
+		},
+		{
+			name:          "publication failure retains ownership",
+			publishErr:    errDummy,
+			expectPublish: true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			tp, mocks := createTestPublisherNoAux(t)
+			tx := &wire.MsgTx{LockTime: 1}
+			feeRate := chainfee.SatPerKWeight(1_000)
+			fee := btcutil.Amount(500)
+			replaces := chainhash.Hash{9}
+			persisted := false
+
+			request := &BumpRequest{
+				DeliveryAddress: changePkScript,
+				persistTx: func(gotTx *wire.MsgTx,
+					gotRate chainfee.SatPerKWeight,
+					gotFee btcutil.Amount,
+					gotReplaces chainhash.Hash, gotDelivery []byte,
+					gotAux bool) error {
+
+					require.Same(t, tx, gotTx)
+					require.Equal(t, feeRate, gotRate)
+					require.Equal(t, fee, gotFee)
+					require.Equal(t, replaces, gotReplaces)
+					require.Equal(t,
+						[]byte(changePkScript.DeliveryAddress), gotDelivery)
+					require.False(t, gotAux)
+					persisted = true
+
+					return testCase.persistErr
+				},
+			}
+			mocks.feeFunc.On("FeeRate").Return(feeRate)
+			if testCase.expectPublish {
+				mocks.wallet.On(
+					"PublishTransaction", tx, mock.Anything,
+				).Run(func(mock.Arguments) {
+					require.True(t, persisted)
+				}).Return(testCase.publishErr).Once()
+			}
+
+			record := &monitorRecord{
+				tx:           tx,
+				req:          request,
+				feeFunction:  mocks.feeFunc,
+				fee:          fee,
+				replacesTxid: replaces,
+			}
+			result, err := tp.broadcast(record)
+			if testCase.persistErr != nil {
+				require.ErrorIs(t, err, testCase.persistErr)
+				require.Nil(t, result)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				if testCase.publishErr != nil {
+					require.Equal(t, TxFailed, result.Event)
+					require.ErrorIs(t, result.Err, testCase.publishErr)
+				} else {
+					require.Equal(t, TxPublished, result.Event)
+				}
+			}
+
+			require.True(t, persisted)
+		})
+	}
+}
+
+// TestResumeAcceptedTxRetainsFeeCurve verifies that restart recovery restores
+// an accepted transaction at its persisted rate without discarding the
+// remaining deadline-driven fee budget.
+func TestResumeAcceptedTxRetainsFeeCurve(t *testing.T) {
+	t.Parallel()
+
+	tp, mocks := createTestPublisherNoAux(t)
+	tp.currentHeight.Store(100)
+	req := createTestBumpRequest()
+	req.DeadlineHeight = 104
+	req.MaxFeeRate = 5_000
+	req.StartingFeeRate = fn.Some(chainfee.SatPerKWeight(1_000))
+	req.Immediate = true
+	req.resumeFeeRate = 1_000
+	req.resumeFee = 500
+	req.resumeTx = wire.NewMsgTx(2)
+	req.resumeTx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: req.Inputs[0].OutPoint(),
+	})
+	req.resumeTx.AddTxOut(&wire.TxOut{
+		Value: 500, PkScript: changePkScript.DeliveryAddress,
+	})
+
+	results := tp.Broadcast(req)
+	result := <-results
+	require.Equal(t, TxPublished, result.Event)
+	require.Equal(t, req.resumeTx.TxHash(), result.Tx.TxHash())
+
+	var record *monitorRecord
+	tp.records.ForEach(func(_ uint64, current *monitorRecord) error {
+		record = current
+		return nil
+	})
+	require.NotNil(t, record)
+	require.Equal(t, chainfee.SatPerKWeight(1_000),
+		record.feeFunction.FeeRate())
+	mocks.signer.On(
+		"ComputeInputScript", mock.Anything, mock.Anything,
+	).Return(&input.Script{}, nil).Once()
+	mocks.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(nil).Once()
+	mocks.wallet.On(
+		"PublishTransaction", mock.MatchedBy(func(tx *wire.MsgTx) bool {
+			return tx.TxHash() != req.resumeTx.TxHash()
+		}), mock.Anything,
+	).Return(nil).Once()
+
+	// Advance one block through the ordinary publisher path. The resumed
+	// record must construct and publish a higher-fee replacement rather than
+	// remaining pinned to its persisted rate.
+	tp.wg.Add(1)
+	tp.handleFeeBumpTx(record, 101)
+	select {
+	case replacement := <-results:
+		require.Equal(t, TxReplaced, replacement.Event)
+		require.Equal(t, req.resumeTx.TxHash(),
+			replacement.ReplacedTx.TxHash())
+		require.Greater(t, replacement.FeeRate,
+			chainfee.SatPerKWeight(1_000))
+
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for resumed fee replacement")
+	}
+}
+
+// TestResumeAcceptedTxAtDeadlineRetriesRejectedReplacement verifies that a
+// persisted lower-rate transaction can reach its budget at the deadline while
+// the exact accepted transaction remains monitored across a policy rejection.
+func TestResumeAcceptedTxAtDeadlineRetriesRejectedReplacement(t *testing.T) {
+	t.Parallel()
+
+	for _, confTarget := range []int32{1, 0} {
+		confTarget := confTarget
+		t.Run(fmt.Sprintf("target_%d", confTarget), func(t *testing.T) {
+			t.Parallel()
+
+			tp, mocks := createTestPublisherNoAux(t)
+			tp.currentHeight.Store(100)
+
+			largeInput := createTestInput(
+				100_000, input.WitnessKeyHash,
+			)
+			req := createTestBumpRequest()
+			req.Inputs = []input.Input{&largeInput}
+			req.Budget = 10_000
+			req.DeadlineHeight = 100 + confTarget
+			req.MaxFeeRate = 5_000
+			req.StartingFeeRate = fn.Some(
+				chainfee.SatPerKWeight(1_000),
+			)
+			req.Immediate = true
+			req.resumeFeeRate = 1_000
+			req.resumeFee = 500
+			req.resumeTx = wire.NewMsgTx(2)
+			req.resumeTx.AddTxIn(&wire.TxIn{
+				PreviousOutPoint: largeInput.OutPoint(),
+			})
+			req.resumeTx.AddTxOut(&wire.TxOut{
+				Value:    99_500,
+				PkScript: changePkScript.DeliveryAddress,
+			})
+
+			results := tp.Broadcast(req)
+			initial := <-results
+			require.Equal(t, TxPublished, initial.Event)
+			require.Equal(t, req.resumeTx.TxHash(), initial.Tx.TxHash())
+
+			var record *monitorRecord
+			tp.records.ForEach(
+				func(_ uint64, current *monitorRecord) error {
+					record = current
+					return nil
+				},
+			)
+			require.NotNil(t, record)
+			require.Equal(t, chainfee.SatPerKWeight(1_000),
+				record.feeFunction.FeeRate())
+
+			mocks.signer.On(
+				"ComputeInputScript", mock.Anything, mock.Anything,
+			).Return(&input.Script{}, nil).Twice()
+			mocks.wallet.On(
+				"CheckMempoolAcceptance", mock.Anything,
+			).Return(chain.ErrInsufficientFee).Once()
+			mocks.wallet.On(
+				"CheckMempoolAcceptance", mock.Anything,
+			).Return(nil).Once()
+			mocks.wallet.On(
+				"PublishTransaction", mock.Anything, mock.Anything,
+			).Return(nil).Once()
+
+			// The first candidate is rejected. The accepted tx remains the
+			// monitor authority and no result is emitted.
+			tp.wg.Add(1)
+			tp.handleFeeBumpTx(record, 100)
+			require.Equal(t, req.resumeTx.TxHash(), record.tx.TxHash())
+			require.Greater(t, record.attemptedFeeRate.Load(),
+				record.acceptedFeeRate.Load())
+			select {
+			case unexpected := <-results:
+				t.Fatalf("unexpected rejected result: %v", unexpected)
+			default:
+			}
+
+			// The next block retries the terminal-rate candidate without
+			// advancing away from it.
+			tp.wg.Add(1)
+			tp.handleFeeBumpTx(record, 101)
+			select {
+			case replacement := <-results:
+				require.Equal(t, TxReplaced, replacement.Event)
+				require.Equal(t, req.resumeTx.TxHash(),
+					replacement.ReplacedTx.TxHash())
+				require.Greater(t, replacement.FeeRate,
+					chainfee.SatPerKWeight(1_000))
+
+			case <-time.After(time.Second):
+				t.Fatal("timeout waiting for terminal replacement")
+			}
+		})
+	}
+}
+
+// TestResumeRejectedReplacementYieldsToTimeoutConflict verifies that a
+// retained policy rejection cannot hide later positive timeout attribution at
+// the terminal rate.
+func TestResumeRejectedReplacementYieldsToTimeoutConflict(t *testing.T) {
+	t.Parallel()
+
+	wallet := &MockWallet{}
+	signer := &input.MockInputSigner{}
+	watcher := chainntnfs.NewMockMempoolWatcher()
+	notifier := &strictMockNotifier{
+		MockChainNotifier:  watcherNotifier(),
+		MockMempoolWatcher: watcher,
+	}
+	t.Cleanup(func() {
+		wallet.AssertExpectations(t)
+		signer.AssertExpectations(t)
+		watcher.AssertExpectations(t)
+	})
+
+	tp := NewTxPublisher(TxPublisherConfig{
+		Signer:   signer,
+		Wallet:   wallet,
+		Notifier: notifier,
+	})
+	tp.currentHeight.Store(100)
+
+	timeoutSeed := createTestInput(
+		50_000, input.HtlcOfferedRemoteTimeout,
+	)
+	timeoutOutpoint := timeoutSeed.OutPoint()
+	timeout := input.NewCsvInputWithCltv(
+		&timeoutOutpoint, input.HtlcOfferedRemoteTimeout,
+		timeoutSeed.SignDesc(), 1, 0, 10,
+	)
+	sibling := createTestInput(50_000, input.WitnessKeyHash)
+	req := &BumpRequest{
+		Inputs:          []input.Input{timeout, &sibling},
+		Budget:          10_000,
+		DeadlineHeight:  101,
+		DeliveryAddress: changePkScript,
+		MaxFeeRate:      5_000,
+		StartingFeeRate: fn.Some(chainfee.SatPerKWeight(1_000)),
+		Immediate:       true,
+		resumeFeeRate:   1_000,
+		resumeFee:       500,
+	}
+	req.resumeTx = wire.NewMsgTx(2)
+	for _, inp := range req.Inputs {
+		req.resumeTx.AddTxIn(&wire.TxIn{
+			PreviousOutPoint: inp.OutPoint(),
+		})
+	}
+	req.resumeTx.AddTxOut(&wire.TxOut{
+		Value:    99_500,
+		PkScript: changePkScript.DeliveryAddress,
+	})
+
+	results := tp.Broadcast(req)
+	require.Equal(t, TxPublished, (<-results).Event)
+
+	var record *monitorRecord
+	tp.records.ForEach(func(_ uint64, current *monitorRecord) error {
+		record = current
+		return nil
+	})
+	require.NotNil(t, record)
+	signer.On(
+		"ComputeInputScript", mock.Anything, mock.Anything,
+	).Return(&input.Script{}, nil).Once()
+	signer.On(
+		"SignOutputRaw", mock.Anything, mock.Anything,
+	).Return(&ecdsa.Signature{}, nil).Once()
+	wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(chain.ErrScriptVerifyFlag).Once()
+
+	tp.wg.Add(1)
+	tp.handleFeeBumpTx(record, 100)
+	require.True(t, record.retainedReplacement.Load())
+	require.Equal(t, req.resumeTx.TxHash(), record.tx.TxHash())
+
+	competitor := wire.MsgTx{LockTime: 9}
+	competitor.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: timeout.OutPoint(),
+	})
+	watcher.On(
+		"LookupMempoolSpendsErr",
+		[]wire.OutPoint{timeout.OutPoint()},
+	).Return(map[wire.OutPoint]wire.MsgTx{
+		timeout.OutPoint(): competitor,
+	}, nil).Once()
+
+	tp.wg.Add(1)
+	tp.handleFeeBumpTx(record, 101)
+	select {
+	case result := <-results:
+		require.Equal(t, TxFailed, result.Event)
+		require.ErrorIs(t, result.Err, chain.ErrMempoolConflict)
+		require.Equal(t, timeout.OutPoint(), *result.BadInput)
+		require.Equal(t, req.resumeTx.TxHash(), result.Tx.TxHash())
+
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for timeout conflict")
+	}
+}
+
+// TestResumeOverlappingBlocksPreserveAttemptedRate verifies that a slow
+// lower-rate publication serializes the next block's terminal attempt. A
+// rejected terminal rate must remain distinct from the accepted lower rate.
+func TestResumeOverlappingBlocksPreserveAttemptedRate(t *testing.T) {
+	t.Parallel()
+
+	tp, mocks := createTestPublisherNoAux(t)
+	tp.currentHeight.Store(100)
+	largeInput := createTestInput(100_000, input.WitnessKeyHash)
+	req := &BumpRequest{
+		Inputs:          []input.Input{&largeInput},
+		Budget:          10_000,
+		DeadlineHeight:  103,
+		DeliveryAddress: changePkScript,
+		MaxFeeRate:      5_000,
+		StartingFeeRate: fn.Some(chainfee.SatPerKWeight(1_000)),
+		Immediate:       true,
+		resumeFeeRate:   1_000,
+		resumeFee:       500,
+	}
+	req.resumeTx = wire.NewMsgTx(2)
+	req.resumeTx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: largeInput.OutPoint(),
+	})
+	req.resumeTx.AddTxOut(&wire.TxOut{
+		Value:    99_500,
+		PkScript: changePkScript.DeliveryAddress,
+	})
+
+	results := tp.Broadcast(req)
+	require.Equal(t, TxPublished, (<-results).Event)
+	var record *monitorRecord
+	tp.records.ForEach(func(_ uint64, current *monitorRecord) error {
+		record = current
+		return nil
+	})
+	require.NotNil(t, record)
+
+	var signCalls atomic.Int32
+	mocks.signer.On(
+		"ComputeInputScript", mock.Anything, mock.Anything,
+	).Run(func(mock.Arguments) {
+		signCalls.Add(1)
+	}).Return(&input.Script{}, nil).Times(3)
+	mocks.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(nil).Once()
+	mocks.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(chain.ErrInsufficientFee).Once()
+	mocks.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(nil).Once()
+
+	publishStarted := make(chan struct{})
+	releasePublish := make(chan struct{})
+	mocks.wallet.On(
+		"PublishTransaction", mock.Anything, mock.Anything,
+	).Run(func(mock.Arguments) {
+		close(publishStarted)
+		<-releasePublish
+	}).Return(nil).Once()
+	mocks.wallet.On(
+		"PublishTransaction", mock.Anything, mock.Anything,
+	).Return(nil).Once()
+
+	// Hold the lower-rate wallet response while the next block queues a
+	// terminal attempt for the same record.
+	tp.wg.Add(1)
+	go tp.handleFeeBumpTx(record, 101)
+	select {
+	case <-publishStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for lower-rate publication")
+	}
+	require.Equal(t, int32(1), signCalls.Load())
+	lowerAttempt := record.attemptedFeeRate.Load()
+	require.Greater(t, lowerAttempt, int64(1_000))
+	require.Less(t, lowerAttempt, int64(5_000))
+
+	tp.wg.Add(1)
+	go tp.handleFeeBumpTx(record, 102)
+	require.Never(t, func() bool {
+		return signCalls.Load() > 1
+	}, 100*time.Millisecond, 5*time.Millisecond)
+	require.Equal(t, lowerAttempt, record.attemptedFeeRate.Load())
+
+	close(releasePublish)
+	first := <-results
+	require.Equal(t, TxReplaced, first.Event)
+	require.Equal(t, chainfee.SatPerKWeight(lowerAttempt), first.FeeRate)
+	tp.wg.Wait()
+	require.Equal(t, lowerAttempt, record.acceptedFeeRate.Load())
+	require.Equal(t, int64(5_000), record.attemptedFeeRate.Load())
+
+	// The unpaid terminal rate remains eligible and succeeds on the next
+	// retry without advancing the already exhausted curve.
+	tp.wg.Add(1)
+	go tp.handleFeeBumpTx(record, 103)
+	select {
+	case terminal := <-results:
+		require.Equal(t, TxReplaced, terminal.Event)
+		require.Equal(t, chainfee.SatPerKWeight(5_000),
+			terminal.FeeRate)
+
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for terminal retry")
+	}
+}
+
+// TestResumeQueuedBlockStopsAfterTerminalResult verifies that a callback
+// waiting behind a terminal publication result cannot sign, publish, or
+// resurrect the retired monitor record.
+func TestResumeQueuedBlockStopsAfterTerminalResult(t *testing.T) {
+	t.Parallel()
+
+	tp, _ := createTestPublisherNoAux(t)
+	tp.currentHeight.Store(100)
+	largeInput := createTestInput(100_000, input.WitnessKeyHash)
+	req := &BumpRequest{
+		Inputs:          []input.Input{&largeInput},
+		Budget:          10_000,
+		DeadlineHeight:  103,
+		DeliveryAddress: changePkScript,
+		MaxFeeRate:      5_000,
+		StartingFeeRate: fn.Some(chainfee.SatPerKWeight(1_000)),
+		Immediate:       true,
+		resumeFeeRate:   1_000,
+		resumeFee:       500,
+	}
+	req.resumeTx = wire.NewMsgTx(2)
+	req.resumeTx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: largeInput.OutPoint(),
+	})
+	req.resumeTx.AddTxOut(&wire.TxOut{
+		Value:    99_500,
+		PkScript: changePkScript.DeliveryAddress,
+	})
+
+	results := tp.Broadcast(req)
+	require.Equal(t, TxPublished, (<-results).Event)
+	var record *monitorRecord
+	tp.records.ForEach(func(_ uint64, current *monitorRecord) error {
+		record = current
+		return nil
+	})
+	require.NotNil(t, record)
+
+	record.bumpMu.Lock()
+	tp.wg.Add(1)
+	go tp.handleFeeBumpTx(record, 101)
+	tp.handleResult(&BumpResult{
+		Event:     TxFailed,
+		Tx:        record.tx,
+		Err:       errDummy,
+		requestID: record.requestID,
+	})
+	record.bumpMu.Unlock()
+
+	terminal := <-results
+	require.Equal(t, TxFailed, terminal.Event)
+	require.ErrorIs(t, terminal.Err, errDummy)
+	tp.wg.Wait()
+	require.True(t, record.retired.Load())
+	_, monitored := tp.records.Load(record.requestID)
+	_, subscribed := tp.subscriberChans.Load(record.requestID)
+	require.False(t, monitored)
+	require.False(t, subscribed)
 }
 
 // TestRemoveResult checks the records and subscriptions are removed when a tx
@@ -2182,6 +3081,7 @@ func TestRemoveResult(t *testing.T) {
 				}
 
 				tp.updateRecord(record, sweepCtx)
+				tp.records.Store(rid, record)
 				tp.subscriberChans.Store(rid, nil)
 
 				return rid
@@ -2206,6 +3106,7 @@ func TestRemoveResult(t *testing.T) {
 				}
 
 				tp.updateRecord(record, sweepCtx)
+				tp.records.Store(rid, record)
 				tp.subscriberChans.Store(rid, nil)
 
 				return rid
@@ -2231,6 +3132,7 @@ func TestRemoveResult(t *testing.T) {
 				}
 
 				tp.updateRecord(record, sweepCtx)
+				tp.records.Store(rid, record)
 				tp.subscriberChans.Store(rid, nil)
 
 				return rid
@@ -2931,12 +3833,20 @@ func TestCreateAndPublishSuccess(t *testing.T) {
 
 	// Create a testing monitor record.
 	req := createTestBumpRequest()
-	record := &monitorRecord{
-		requestID:   requestID,
-		req:         req,
-		feeFunction: m.feeFunc,
-		tx:          &wire.MsgTx{},
+	oldTx := &wire.MsgTx{LockTime: 99}
+	oldFee := btcutil.Amount(321)
+	oldIndexes := map[wire.OutPoint]int{
+		req.Inputs[0].OutPoint(): 0,
 	}
+	record := &monitorRecord{
+		requestID:         requestID,
+		req:               req,
+		feeFunction:       m.feeFunc,
+		tx:                oldTx,
+		fee:               oldFee,
+		outpointToTxIndex: oldIndexes,
+	}
+	tp.records.Store(requestID, record)
 
 	// Mock the signer to always return a valid script.
 	//
@@ -2947,25 +3857,33 @@ func TestCreateAndPublishSuccess(t *testing.T) {
 	m.signer.On("ComputeInputScript", mock.Anything,
 		mock.Anything).Return(script, nil)
 
-	// Mock the testmempoolaccept to return nil.
-	m.wallet.On("CheckMempoolAcceptance", mock.Anything).Return(nil)
+	// The first candidate passes its acceptance check but reports an
+	// ambiguous publication error. The retry observes the exact candidate
+	// already in the backend and must adopt it through idempotent
+	// publication.
+	m.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(nil).Once()
+	m.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(fmt.Errorf("check: %w", chain.ErrTxAlreadyInMempool)).Once()
 
 	// Mock the wallet to publish and return an error.
 	m.wallet.On("PublishTransaction",
 		mock.Anything, mock.Anything).Return(errDummy).Once()
 
-	// Call the createAndPublish method and expect a failure result.
+	// An ambiguous publication error retains the accepted transaction and
+	// schedules the candidate rate for retry without emitting TxFailed.
 	resultOpt := tp.createAndPublishTx(record)
-	result := resultOpt.UnwrapOrFail(t)
+	require.True(t, resultOpt.IsNone())
+	require.True(t, record.retryCandidate.Load())
 
-	// We expect the result to be TxFailed and the error is set.
-	require.Equal(t, TxFailed, result.Event)
-	require.ErrorIs(t, result.Err, errDummy)
-
-	// Although the replacement tx was failed to be published, the record
-	// should be stored.
-	require.NotNil(t, result.Tx)
-	require.NotNil(t, result.ReplacedTx)
+	// A rejected replacement must leave every accepted-candidate field on
+	// the old transaction until another publication succeeds.
+	require.Same(t, oldTx, record.tx)
+	require.Equal(t, oldFee, record.fee)
+	require.Equal(t, oldIndexes, record.outpointToTxIndex)
+	require.True(t, record.req.ExtraTxOut.IsNone())
 	_, found := tp.records.Load(requestID)
 	require.True(t, found)
 
@@ -2977,7 +3895,7 @@ func TestCreateAndPublishSuccess(t *testing.T) {
 
 	// Call the createAndPublish method and expect a success result.
 	resultOpt = tp.createAndPublishTx(record)
-	result = resultOpt.UnwrapOrFail(t)
+	result := resultOpt.UnwrapOrFail(t)
 	require.True(t, resultOpt.IsSome())
 
 	// We expect the result to be TxReplaced and the error is nil.
@@ -3034,6 +3952,7 @@ func TestHandleTxConfirmed(t *testing.T) {
 	}
 
 	tp.updateRecord(record, sweepCtx)
+	tp.records.Store(requestID, record)
 	record, ok := tp.records.Load(requestID)
 	require.True(t, ok)
 
@@ -3124,6 +4043,7 @@ func TestHandleFeeBumpTx(t *testing.T) {
 	}
 
 	tp.updateRecord(record, sweepCtx)
+	tp.records.Store(requestID, record)
 
 	// Create a subscription to the event.
 	subscriber := make(chan *BumpResult, 1)

@@ -1,10 +1,10 @@
 package tlv
 
 import (
-	"bytes"
 	"errors"
 	"io"
 	"math"
+	"slices"
 )
 
 // MaxRecordSize is the maximum size of a particular record that will be parsed
@@ -20,6 +20,13 @@ var ErrStreamNotCanonical = errors.New("tlv stream is not canonical")
 // ErrRecordTooLarge signals that a decoded record has a length that is too
 // long to parse.
 var ErrRecordTooLarge = errors.New("record is too large")
+
+// unknownValueChunkSize bounds the number of bytes read in a single step
+// when decoding the value of an unknown record. The value buffer is grown
+// one chunk at a time as bytes are actually read from the stream, so a
+// corrupt or malicious length prefix cannot force an allocation of the full
+// declared record length.
+const unknownValueChunkSize = 32 * 1024
 
 // Stream defines a TLV stream that can be used for encoding or decoding a set
 // of TLV Records.
@@ -173,6 +180,14 @@ func (s *Stream) decode(r io.Reader, parsedTypes TypeMap, p2p bool) (TypeMap,
 		min       Type
 		recordIdx int
 		overflow  bool
+
+		// unknownValues accumulates the values of all unknown records
+		// decoded in the case that parsedTypes is set. Every record is
+		// handed a capacity-capped sub-slice of this shared buffer, so
+		// the memory retained for a stream of unknown records stays
+		// proportional to the records' combined size rather than the
+		// growth quantum of a per-record buffer.
+		unknownValues []byte
 	)
 
 	// Iterate through all possible type identifiers. As types are read from
@@ -264,16 +279,29 @@ func (s *Stream) decode(r io.Reader, parsedTypes TypeMap, p2p bool) (TypeMap,
 		// Otherwise, the record type is unknown and is odd, discard the
 		// number of bytes specified by length.
 		default:
-			// If the caller provided an initialized TypeMap, record
-			// the encoded bytes.
-			var b *bytes.Buffer
-			writer := io.Discard
+			var (
+				value []byte
+				err   error
+			)
+
+			// If the caller provided an initialized TypeMap, retain
+			// the record's value in the shared unknown value
+			// buffer. Otherwise, discard the value's bytes.
 			if parsedTypes != nil {
-				b = bytes.NewBuffer(nil)
-				writer = b
+				offset := len(unknownValues)
+
+				err = readUnknownValue(r, &unknownValues, length)
+
+				// Hand out a sub-slice of the shared buffer with
+				// the capacity capped at the record's length, so
+				// that appending to the value can never overwrite
+				// a neighboring record's bytes.
+				end := len(unknownValues)
+				value = unknownValues[offset:end:end]
+			} else {
+				_, err = io.CopyN(io.Discard, r, int64(length))
 			}
 
-			_, err := io.CopyN(writer, r, int64(length))
 			switch {
 
 			// We'll convert any EOFs to ErrUnexpectedEOF, since this
@@ -287,7 +315,14 @@ func (s *Stream) decode(r io.Reader, parsedTypes TypeMap, p2p bool) (TypeMap,
 			}
 
 			if parsedTypes != nil {
-				parsedTypes[typ] = b.Bytes()
+				// A zero-length value is stored as a non-nil
+				// empty slice, which callers rely on to tell an
+				// unknown record apart from a known one (nil).
+				if value == nil {
+					value = []byte{}
+				}
+
+				parsedTypes[typ] = value
 			}
 		}
 
@@ -305,6 +340,38 @@ func (s *Stream) decode(r io.Reader, parsedTypes TypeMap, p2p bool) (TypeMap,
 		// Finally, set our lower bound on the next accepted type.
 		min = typ + 1
 	}
+}
+
+// readUnknownValue reads length bytes from r into the shared scratch buffer,
+// growing the buffer one chunk at a time as bytes are actually read. Growing
+// the buffer lazily, rather than reserving the full declared length up front,
+// bounds the allocation that a corrupt or malicious length prefix can force
+// to a single chunk. The scratch buffer's length is extended by exactly the
+// number of bytes read.
+func readUnknownValue(r io.Reader, scratch *[]byte, length uint64) error {
+	for remaining := length; remaining > 0; {
+		chunk := remaining
+		if chunk > unknownValueChunkSize {
+			chunk = unknownValueChunkSize
+		}
+
+		// Extend the scratch buffer and read the next chunk directly
+		// into the new region. If the read falls short, the region is
+		// truncated back to the bytes actually read.
+		offset := len(*scratch)
+		*scratch = slices.Grow(*scratch, int(chunk))[:offset+int(chunk)]
+
+		n, err := io.ReadFull(r, (*scratch)[offset:])
+		*scratch = (*scratch)[:offset+n]
+
+		if err != nil {
+			return err
+		}
+
+		remaining -= uint64(n)
+	}
+
+	return nil
 }
 
 // getRecord searches for a record matching typ known to the stream. The boolean

@@ -3034,6 +3034,74 @@ func TestUpdateFeeMultipleUpdates(t *testing.T) {
 	require.NoError(t, err, "bob unable to process alice's revocation")
 }
 
+// TestWorstCaseCommitBoundsUnrevokedChains asserts that both ends of both
+// commitment chains contribute to the fee-rate and absolute-fee bounds.
+func TestWorstCaseCommitBoundsUnrevokedChains(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name  string
+		party lntypes.ChannelParty
+		tail  bool
+	}{
+		{
+			name:  "local tail",
+			party: lntypes.Local,
+			tail:  true,
+		},
+		{
+			name:  "local tip",
+			party: lntypes.Local,
+		},
+		{
+			name:  "remote tail",
+			party: lntypes.Remote,
+			tail:  true,
+		},
+		{
+			name:  "remote tip",
+			party: lntypes.Remote,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			channel, _, err := CreateTestChannels(
+				t, channeldb.SingleFunderTweaklessBit,
+			)
+			require.NoError(t, err)
+
+			chain := channel.commitChains.GetForParty(tc.party)
+			baseRate := chain.tip().feePerKw
+			highRate := baseRate * 10
+			highFee := chain.tip().fee * 10
+
+			if tc.tail {
+				chain.tail().feePerKw = highRate
+				chain.tail().fee = highFee
+				newTip := *chain.tip()
+				newTip.feePerKw = baseRate
+				newTip.fee = highFee / 10
+				chain.addCommitment(&newTip)
+			} else {
+				newTip := *chain.tip()
+				newTip.feePerKw = highRate
+				newTip.fee = highFee
+				chain.addCommitment(&newTip)
+			}
+
+			require.Equal(
+				t, highRate, channel.WorstCaseFeeRate(),
+			)
+			require.Equal(
+				t, highFee, channel.WorstCaseCommitFee(),
+			)
+		})
+	}
+}
+
 // TestAddHTLCNegativeBalance tests that if enough HTLC's are added to the
 // state machine to drive the balance to zero, then the next HTLC attempted to
 // be added will result in an error being returned.
@@ -9661,6 +9729,7 @@ func TestEvaluateView(t *testing.T) {
 			// processing level.
 			result, uncommitted, _, err := lc.evaluateHTLCView(
 				view, test.whoseCommitChain, nextHeight,
+				test.mutateState,
 			)
 
 			if err != nil {
@@ -12390,11 +12459,51 @@ func TestEvaluateNoOpHtlc(t *testing.T) {
 		}
 
 		aliceChan.evaluateNoOpHtlc(
-			tc.entry, tc.receiver, tc.balanceDeltas,
+			tc.entry, tc.receiver, tc.balanceDeltas, true,
 		)
 
 		require.Equal(t, tc.expectedDeltas, tc.balanceDeltas)
 	}
+}
+
+// TestEvaluateNoOpHtlcDryRunDoesNotPersist asserts that a read-only commitment
+// projection does not mark a custom-channel settle as effective.
+func TestEvaluateNoOpHtlcDryRunDoesNotPersist(t *testing.T) {
+	t.Parallel()
+
+	chanType := channeldb.SimpleTaprootFeatureBit |
+		channeldb.AnchorOutputsBit | channeldb.ZeroHtlcTxFeeBit |
+		channeldb.SingleFunderTweaklessBit |
+		channeldb.TapscriptRootBit
+	aliceChan, bobChan, err := CreateTestChannels(t, chanType)
+	require.NoError(t, err, "unable to create test channels")
+
+	htlc, preimage := createHTLC(0, 10_000)
+	noopRecord := tlv.NewPrimitiveRecord[NoOpHtlcTLVType, bool](true)
+	records, err := tlv.RecordsToMap([]tlv.Record{noopRecord.Record()})
+	require.NoError(t, err)
+	htlc.CustomRecords = records
+
+	aliceHtlcIndex, err := aliceChan.AddHTLC(htlc, nil)
+	require.NoError(t, err)
+	bobHtlcIndex, err := bobChan.ReceiveHTLC(htlc)
+	require.NoError(t, err)
+	require.NoError(t, ForceStateTransition(aliceChan, bobChan))
+
+	require.NoError(t, bobChan.SettleHTLC(
+		preimage, bobHtlcIndex, nil, nil, nil,
+	))
+	require.NoError(t, aliceChan.ReceiveHTLCSettle(
+		preimage, aliceHtlcIndex,
+	))
+
+	settleEntry := aliceChan.updateLogs.Remote.Back().Value
+	require.Equal(t, Settle, settleEntry.EntryType)
+	require.False(t, settleEntry.noOpSettle)
+
+	_, _, err = aliceChan.CommitFeeTotalAt(aliceChan.CommitFeeRate())
+	require.NoError(t, err)
+	require.False(t, settleEntry.noOpSettle)
 }
 
 // taprootOverlayChanType is the channel type of a taproot overlay channel. The

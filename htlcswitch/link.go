@@ -2322,19 +2322,6 @@ func (l *channelLink) getDustClosure() dustClosure {
 		l.channel.IsChanSigHashDefault())
 }
 
-// getCommitFee returns either the local or remote CommitFee in satoshis. This
-// is used so that the Switch can have access to the commitment fee without
-// needing to have a *LightningChannel. This doesn't include dust.
-//
-// NOTE: Part of the dustHandler interface.
-func (l *channelLink) getCommitFee(remote bool) btcutil.Amount {
-	if remote {
-		return l.channel.State().RemoteCommitment.CommitFee
-	}
-
-	return l.channel.State().LocalCommitment.CommitFee
-}
-
 // exceedsFeeExposureLimit returns whether or not the new proposed fee-rate
 // increases the total dust and fees within the channel past the configured
 // fee threshold. It first calculates the dust sum over every update in the
@@ -2397,6 +2384,12 @@ func (l *channelLink) exceedsFeeExposureLimit(
 // also adds to the overall dust sum by an increase in fees. If the dust sum on
 // either commitment exceeds the configured fee threshold, this function
 // returns true.
+//
+// Every part of the evaluation uses the same fee-rate: the worst-case rate is
+// passed as the dry-run fee to the dust sums, and the commitment fees are
+// computed at that rate rather than read off the currently signed commitments.
+// A stale rate in any of those would let the total dust and fee exceed the
+// threshold that this check exists to enforce.
 func (l *channelLink) isOverexposedWithHtlc(htlc *lnwire.UpdateAddHTLC,
 	incoming bool) bool {
 
@@ -2410,20 +2403,29 @@ func (l *channelLink) isOverexposedWithHtlc(htlc *lnwire.UpdateAddHTLC,
 	isLocalDust := dustClosure(feeRate, incoming, lntypes.Local, amount)
 	isRemoteDust := dustClosure(feeRate, incoming, lntypes.Remote, amount)
 
-	// Calculate the dust sum for the local and remote commitments.
-	localDustSum := l.getDustSum(
-		lntypes.Local, fn.None[chainfee.SatPerKWeight](),
-	)
-	remoteDustSum := l.getDustSum(
-		lntypes.Remote, fn.None[chainfee.SatPerKWeight](),
-	)
+	// Calculate the dust sum for the local and remote commitments at the
+	// worst-case fee-rate, over every update in the update log.
+	dryRunFee := fn.Some(feeRate)
+	localDustSum := l.getDustSum(lntypes.Local, dryRunFee)
+	remoteDustSum := l.getDustSum(lntypes.Remote, dryRunFee)
 
-	// Grab the larger of the local and remote commitment fees w/o dust.
-	commitFee := l.getCommitFee(false)
+	// Grab the larger of the local and remote commitment fees w/o dust,
+	// again evaluated at the worst-case fee-rate. A failure here means we
+	// cannot bound the exposure, so we treat the HTLC as overexposed.
+	localCommitFee, remoteCommitFee, err := l.channel.CommitFeeTotalAt(
+		feeRate,
+	)
+	if err != nil {
+		l.log.Errorf("Unable to calculate commit fee at feerate %v: %v",
+			feeRate, err)
 
-	if l.getCommitFee(true) > commitFee {
-		commitFee = l.getCommitFee(true)
+		return true
 	}
+
+	commitFee := max(
+		localCommitFee, remoteCommitFee,
+		l.channel.WorstCaseCommitFee(),
+	)
 
 	commitFeeMSat := lnwire.NewMSatFromSatoshis(commitFee)
 

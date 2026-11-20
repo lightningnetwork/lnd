@@ -864,10 +864,6 @@ func (f *mockChannelLink) getDustClosure() dustClosure {
 	)
 }
 
-func (f *mockChannelLink) getCommitFee(remote bool) btcutil.Amount {
-	return 0
-}
-
 func (f *mockChannelLink) HandleChannelUpdate(lnwire.Message) {
 }
 

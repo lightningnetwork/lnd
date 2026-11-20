@@ -3319,8 +3319,9 @@ func fundingTxIn(chanState *chanstate.OpenChannel) wire.TxIn {
 // 2. A Dual of the updates which have not yet been committed in
 // 'whoseCommitChain's commitment chain.
 func (lc *LightningChannel) evaluateHTLCView(view *HtlcView,
-	whoseCommitChain lntypes.ChannelParty, nextHeight uint64) (*HtlcView,
-	lntypes.Dual[[]*paymentDescriptor], lntypes.Dual[int64], error) {
+	whoseCommitChain lntypes.ChannelParty, nextHeight uint64,
+	updateState bool) (*HtlcView, lntypes.Dual[[]*paymentDescriptor],
+	lntypes.Dual[int64], error) {
 
 	// We initialize the view's fee rate to the fee rate of the unfiltered
 	// view. If any fee updates are found when evaluating the view, it will
@@ -3402,6 +3403,7 @@ func (lc *LightningChannel) evaluateHTLCView(view *HtlcView,
 
 					lc.evaluateNoOpHtlc(
 						entry, party, &balanceDeltas,
+						updateState,
 					)
 
 				// If an incoming HTLC is being settled, then
@@ -3615,7 +3617,8 @@ func balanceAboveReserve(party lntypes.ChannelParty, delta int64,
 // considered effective. This depends on whether the receiver is already above
 // the channel reserve.
 func (lc *LightningChannel) evaluateNoOpHtlc(entry *paymentDescriptor,
-	party lntypes.ChannelParty, balanceDeltas *lntypes.Dual[int64]) {
+	party lntypes.ChannelParty, balanceDeltas *lntypes.Dual[int64],
+	updateState bool) {
 
 	channel := lc.channelState
 	delta := balanceDeltas.GetForParty(party)
@@ -3633,7 +3636,9 @@ func (lc *LightningChannel) evaluateNoOpHtlc(entry *paymentDescriptor,
 		// credit the amount back to the sender. Let's mark this as it
 		// may be needed later when processing the settle entry, where
 		// we won't be able to perform the above check again.
-		entry.noOpSettle = true
+		if updateState {
+			entry.noOpSettle = true
+		}
 	}
 
 	d := int64(entry.Amount)
@@ -5214,7 +5219,7 @@ func (lc *LightningChannel) computeView(view *HtlcView,
 	// updates are found in the logs, the commitment fee rate should be
 	// changed, so we'll also set the feePerKw to this new value.
 	filteredHTLCView, uncommitted, deltas, err := lc.evaluateHTLCView(
-		view, whoseCommitChain, nextHeight,
+		view, whoseCommitChain, nextHeight, updateState,
 	)
 	if err != nil {
 		return 0, 0, 0, nil, err
@@ -9966,8 +9971,8 @@ func (lc *LightningChannel) UpdateFee(feePerKw chainfee.SatPerKWeight) error {
 	return nil
 }
 
-// CommitFeeTotalAt applies a proposed feerate to the channel and returns the
-// commitment fee with this new feerate. It does not modify the underlying
+// CommitFeeTotalAt applies a proposed fee rate to the channel and returns the
+// projected commitment fees. It does not modify the underlying
 // LightningChannel.
 func (lc *LightningChannel) CommitFeeTotalAt(
 	feePerKw chainfee.SatPerKWeight) (btcutil.Amount, btcutil.Amount,
@@ -10598,20 +10603,57 @@ func (lc *LightningChannel) CommitFeeRate() chainfee.SatPerKWeight {
 	return chainfee.SatPerKWeight(lc.channelState.LocalCommitment.FeePerKw)
 }
 
-// WorstCaseFeeRate returns the higher feerate from either the local commitment
-// or the remote commitment.
+// WorstCaseFeeRate returns the highest fee rate that may end up on any
+// unrevoked commitment transaction. This includes both ends of the local and
+// remote commitment chains and the newest update_fee logged by the channel
+// opener. The latter may not be signed into either commitment yet, but the
+// opener is free to sign a commitment applying it at any point.
 func (lc *LightningChannel) WorstCaseFeeRate() chainfee.SatPerKWeight {
 	lc.RLock()
 	defer lc.RUnlock()
 
-	localFeeRate := lc.channelState.LocalCommitment.FeePerKw
-	remoteFeeRate := lc.channelState.RemoteCommitment.FeePerKw
+	feeRate := max(
+		lc.commitChains.Local.tail().feePerKw,
+		lc.commitChains.Local.tip().feePerKw,
+		lc.commitChains.Remote.tail().feePerKw,
+		lc.commitChains.Remote.tip().feePerKw,
+	)
 
-	if localFeeRate > remoteFeeRate {
-		return chainfee.SatPerKWeight(localFeeRate)
+	// BOLT 2 only permits the channel opener to send update_fee, so the
+	// next commitment's feerate is decided by the newest fee update in the
+	// opener's update log. This is the same fee selection that
+	// evaluateHTLCView performs, which is what actually builds the next
+	// commitment.
+	openerLog := lc.updateLogs.GetForParty(lc.channelState.Initiator())
+	for e := openerLog.Back(); e != nil; e = e.Prev() {
+		pd := e.Value
+		if pd.EntryType != FeeUpdate {
+			continue
+		}
+
+		feeRate = max(
+			feeRate,
+			chainfee.SatPerKWeight(pd.Amount.ToSatoshis()),
+		)
+
+		break
 	}
 
-	return chainfee.SatPerKWeight(remoteFeeRate)
+	return chainfee.SatPerKWeight(feeRate)
+}
+
+// WorstCaseCommitFee returns the highest transaction fee on any currently
+// unrevoked local or remote commitment. This excludes trimmed HTLC value.
+func (lc *LightningChannel) WorstCaseCommitFee() btcutil.Amount {
+	lc.RLock()
+	defer lc.RUnlock()
+
+	return max(
+		lc.commitChains.Local.tail().fee,
+		lc.commitChains.Local.tip().fee,
+		lc.commitChains.Remote.tail().fee,
+		lc.commitChains.Remote.tip().fee,
+	)
 }
 
 // IsPending returns true if the channel's funding transaction has been fully

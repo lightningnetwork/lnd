@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -29,11 +30,14 @@ import (
 	"github.com/lightningnetwork/lnd/lntest/channels"
 	"github.com/lightningnetwork/lnd/lntest/mock"
 	"github.com/lightningnetwork/lnd/lntest/wait"
+	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/shachain"
+	"github.com/lightningnetwork/lnd/sweep"
 	"github.com/lightningnetwork/lnd/tlv"
+	testifymock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1235,6 +1239,581 @@ func TestBreachCreateJusticeTx(t *testing.T) {
 	require.Len(t, justiceTxs.spendSecondLevelHTLCs, 1)
 }
 
+type justiceAuxNotification struct {
+	req *sweep.BumpRequest
+	tx  *wire.MsgTx
+	fee btcutil.Amount
+}
+
+type justiceTestAuxSweeper struct {
+	output       sweep.SweepOutput
+	notification *justiceAuxNotification
+	noOutput     bool
+	deriveCalls  int
+}
+
+func (j *justiceTestAuxSweeper) DeriveSweepAddr(_ []input.Input,
+	_ lnwallet.AddrWithKey) fn.Result[sweep.SweepOutput] {
+
+	j.deriveCalls++
+	if j.noOutput {
+		return fn.Err[sweep.SweepOutput](nil)
+	}
+
+	return fn.Ok(j.output)
+}
+
+func (j *justiceTestAuxSweeper) ExtraBudgetForInputs(
+	_ []input.Input) fn.Result[btcutil.Amount] {
+
+	return fn.Ok(btcutil.Amount(0))
+}
+
+func (j *justiceTestAuxSweeper) NotifyBroadcast(req *sweep.BumpRequest,
+	tx *wire.MsgTx, fee btcutil.Amount,
+	_ map[wire.OutPoint]int) error {
+
+	j.notification = &justiceAuxNotification{
+		req: req,
+		tx:  tx,
+		fee: fee,
+	}
+
+	return nil
+}
+
+// TestSelectJusticeInputsEconomicHTLCs verifies that every ordinary revoked
+// HTLC pays for its full marginal input weight, while custom outputs are kept
+// because their Bitcoin amount does not express their asset value.
+func TestSelectJusticeInputsEconomicHTLCs(t *testing.T) {
+	signDesc := breachedOutputs[0].signDesc
+
+	newOutput := func(index uint32, witnessType input.StandardWitnessType,
+		value btcutil.Amount, blob fn.Option[tlv.Blob]) breachedOutput {
+
+		op := breachedOutputs[0].outpoint
+		op.Index = index
+
+		sd := signDesc
+		txOut := *signDesc.Output
+		txOut.Value = int64(value)
+		sd.Output = &txOut
+
+		return makeBreachedOutput(
+			&op, witnessType, nil, &sd, 1, blob,
+		)
+	}
+
+	const feeRate = chainfee.SatPerKWeight(12_500)
+	commitInput := newOutput(
+		900, input.CommitmentNoDelay, btcutil.Amount(5e9),
+		fn.None[tlv.Blob](),
+	)
+
+	testCases := []struct {
+		name        string
+		witnessType input.StandardWitnessType
+	}{
+		{
+			name:        "accepted htlc",
+			witnessType: input.HtlcAcceptedRevoke,
+		},
+		{
+			name:        "offered htlc",
+			witnessType: input.HtlcOfferedRevoke,
+		},
+		{
+			name:        "taproot accepted htlc",
+			witnessType: input.TaprootHtlcAcceptedRevoke,
+		},
+		{
+			name:        "taproot offered htlc",
+			witnessType: input.TaprootHtlcOfferedRevoke,
+		},
+		{
+			name:        "second-level htlc",
+			witnessType: input.HtlcSecondLevelRevoke,
+		},
+		{
+			name:        "taproot second-level htlc",
+			witnessType: input.TaprootHtlcSecondLevelRevoke,
+		},
+	}
+
+	for i, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var baseEstimate input.TxWeightEstimator
+			baseEstimate.AddP2TROutput()
+			require.NoError(
+				t, commitInput.WitnessType().AddWeightEstimation(
+					&baseEstimate,
+				),
+			)
+
+			htlc := newOutput(
+				uint32(901+i), tc.witnessType, 1,
+				fn.None[tlv.Blob](),
+			)
+			trialEstimate := baseEstimate
+			require.NoError(t, addJusticeInputWeight(&trialEstimate, &htlc))
+			marginalWeight := trialEstimate.Weight() -
+				baseEstimate.Weight()
+
+			// This value pays the witness fee but not the input's base
+			// bytes. The incomplete private candidate admitted it.
+			witnessOnlyWeight := marginalWeight - lntypes.WeightUnit(
+				input.InputSize*blockchain.WitnessScaleFactor,
+			)
+			witnessOnlyValue := feeRate.FeeForWeight(
+				witnessOnlyWeight,
+			) + 1
+			htlc = newOutput(
+				uint32(901+i), tc.witnessType, witnessOnlyValue,
+				fn.None[tlv.Blob](),
+			)
+
+			selected, _ := selectJusticeInputs(
+				feeRate, &commitInput, &htlc,
+			)
+			require.Len(t, selected, 1)
+			require.Equal(
+				t, commitInput.outpoint, selected[0].OutPoint(),
+			)
+
+			// One satoshi above the full marginal fee is included.
+			htlcValue := feeRate.FeeForWeight(marginalWeight) + 1
+			htlc = newOutput(
+				uint32(901+i), tc.witnessType, htlcValue,
+				fn.None[tlv.Blob](),
+			)
+			selected, _ = selectJusticeInputs(
+				feeRate, &commitInput, &htlc,
+			)
+			require.Len(t, selected, 2)
+		})
+	}
+
+	// A custom HTLC at the same uneconomical Bitcoin value is retained.
+	customHTLC := newOutput(
+		999, input.TaprootHtlcAcceptedRevoke, 1,
+		fn.Some(tlv.Blob{1}),
+	)
+	selected, _ := selectJusticeInputs(
+		feeRate, &commitInput, &customHTLC,
+	)
+	require.Len(t, selected, 2)
+}
+
+// TestJusticeInputWeightAnchorHTLC verifies that a confirmed legacy HTLC uses
+// its actual three-byte-longer witness script for both economic selection and
+// construction, then executes the resulting revocation witness.
+func TestJusticeInputWeightAnchorHTLC(t *testing.T) {
+	brar, _, _, _, _ := initBreachedState(t)
+
+	alicePriv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	alicePub := alicePriv.PubKey()
+	revokePub := input.DeriveRevocationPubkey(alicePub, alicePub)
+	witnessScript, err := input.ReceiverHTLCScript(
+		500, alicePub, alicePub, revokePub, make([]byte, 32), true,
+	)
+	require.NoError(t, err)
+	pkScript, err := input.WitnessScriptHash(witnessScript)
+	require.NoError(t, err)
+
+	op := breachedOutputs[0].outpoint
+	op.Index = 4000
+	txOut := &wire.TxOut{
+		Value:    1_000_000,
+		PkScript: pkScript,
+	}
+	signDesc := input.SignDescriptor{
+		KeyDesc: keychain.KeyDescriptor{
+			PubKey: alicePub,
+		},
+		DoubleTweak:   alicePriv,
+		WitnessScript: witnessScript,
+		Output:        txOut,
+		HashType:      txscript.SigHashAll,
+	}
+	htlc := makeBreachedOutput(
+		&op, input.HtlcOfferedRevoke, nil, &signDesc, 1,
+		fn.None[tlv.Blob](),
+	)
+
+	var baseEstimate input.TxWeightEstimator
+	baseEstimate.AddP2TROutput()
+	genericEstimate := baseEstimate
+	require.NoError(
+		t, htlc.WitnessType().AddWeightEstimation(&genericEstimate),
+	)
+	exactEstimate := baseEstimate
+	require.NoError(t, addJusticeInputWeight(&exactEstimate, &htlc))
+	require.Equal(
+		t, lntypes.WeightUnit(
+			len(witnessScript)-input.OfferedHtlcScriptSize,
+		),
+		exactEstimate.Weight()-genericEstimate.Weight(),
+	)
+
+	// A value just above the non-anchor marginal fee is still below the
+	// actual confirmed-script marginal fee and must be deferred.
+	const feeRate = chainfee.SatPerKWeight(12_500)
+	genericMarginal := genericEstimate.Weight() - baseEstimate.Weight() -
+		input.WitnessHeaderSize
+	txOut.Value = int64(feeRate.FeeForWeight(genericMarginal) + 1)
+	htlc.amt = btcutil.Amount(txOut.Value)
+	selected, _ := selectJusticeInputs(feeRate, &htlc)
+	require.Empty(t, selected)
+
+	// Restore an economic value, construct the signed transaction, and
+	// validate the witness against the actual anchor HTLC output.
+	txOut.Value = 1_000_000
+	htlc.amt = btcutil.Amount(txOut.Value)
+	sweepTx, err := brar.createSweepTx(feeRate, &htlc)
+	require.NoError(t, err)
+	require.NotNil(t, sweepTx)
+	require.Len(t, sweepTx.justiceTx.TxIn, 1)
+
+	witnessSize := sweepTx.justiceTx.TxIn[0].Witness.SerializeSize()
+	expectedUpperBound := wire.VarIntSerializeSize(3) +
+		wire.VarIntSerializeSize(73) + 73 +
+		wire.VarIntSerializeSize(33) + 33 +
+		wire.VarIntSerializeSize(uint64(len(witnessScript))) +
+		len(witnessScript)
+	require.LessOrEqual(t, witnessSize, expectedUpperBound)
+
+	prevOutFetcher := txscript.NewCannedPrevOutputFetcher(
+		txOut.PkScript, txOut.Value,
+	)
+	hashCache := txscript.NewTxSigHashes(
+		sweepTx.justiceTx, prevOutFetcher,
+	)
+	vm, err := txscript.NewEngine(
+		txOut.PkScript, sweepTx.justiceTx, 0,
+		txscript.StandardVerifyFlags, nil, hashCache, txOut.Value,
+		prevOutFetcher,
+	)
+	require.NoError(t, err)
+	require.NoError(t, vm.Execute())
+}
+
+// TestSelectJusticeInputsCompactSizeBoundary verifies that the marginal fee
+// includes the input-count encoding growth when the 253rd input is added.
+func TestSelectJusticeInputsCompactSizeBoundary(t *testing.T) {
+	const feeRate = chainfee.SatPerKWeight(12_500)
+
+	signDesc := breachedOutputs[0].signDesc
+	newOutput := func(index uint32,
+		witnessType input.StandardWitnessType,
+		value btcutil.Amount) breachedOutput {
+
+		op := breachedOutputs[0].outpoint
+		op.Index = index
+
+		sd := signDesc
+		txOut := *signDesc.Output
+		txOut.Value = int64(value)
+		sd.Output = &txOut
+
+		return makeBreachedOutput(
+			&op, witnessType, nil, &sd, 1, fn.None[tlv.Blob](),
+		)
+	}
+
+	// Calculate the marginal weight immediately before the CompactSize
+	// boundary, when adding the 252nd input still uses a one-byte count.
+	var beforeBoundary input.TxWeightEstimator
+	beforeBoundary.AddP2TROutput()
+	for i := 0; i < 251; i++ {
+		require.NoError(
+			t, input.CommitmentNoDelay.AddWeightEstimation(
+				&beforeBoundary,
+			),
+		)
+	}
+	withoutBoundary := beforeBoundary
+	require.NoError(
+		t, input.TaprootHtlcAcceptedRevoke.AddWeightEstimation(
+			&withoutBoundary,
+		),
+	)
+	preBoundaryWeight := withoutBoundary.Weight() - beforeBoundary.Weight()
+
+	// The candidate pays one satoshi more than that pre-boundary fee. It
+	// must still be rejected as the 253rd input because that addition also
+	// expands the input-count encoding.
+	htlcValue := feeRate.FeeForWeight(preBoundaryWeight) + 1
+	inputs := make([]input.Input, 0, 253)
+	for i := 0; i < 252; i++ {
+		commitInput := newOutput(
+			uint32(1000+i), input.CommitmentNoDelay,
+			btcutil.Amount(5e9),
+		)
+		inputs = append(inputs, &commitInput)
+	}
+	htlc := newOutput(2000, input.TaprootHtlcAcceptedRevoke, htlcValue)
+	inputs = append(inputs, &htlc)
+
+	selected, _ := selectJusticeInputs(feeRate, inputs...)
+	require.Len(t, selected, 252)
+}
+
+// TestSelectJusticeInputsAttackShape verifies that the maximum legacy HTLC
+// shape cannot charge its input fees to the retained commitment balance.
+func TestSelectJusticeInputsAttackShape(t *testing.T) {
+	const (
+		feeRate     = chainfee.SatPerKWeight(7_500)
+		htlcValue   = btcutil.Amount(354)
+		htlcPerSide = 483
+	)
+
+	signDesc := breachedOutputs[0].signDesc
+	newOutput := func(index uint32,
+		witnessType input.StandardWitnessType,
+		value btcutil.Amount) breachedOutput {
+
+		op := breachedOutputs[0].outpoint
+		op.Index = index
+
+		sd := signDesc
+		txOut := *signDesc.Output
+		txOut.Value = int64(value)
+		sd.Output = &txOut
+
+		return makeBreachedOutput(
+			&op, witnessType, nil, &sd, 1, fn.None[tlv.Blob](),
+		)
+	}
+
+	commitInput := newOutput(
+		3000, input.CommitmentNoDelay, btcutil.Amount(5e9),
+	)
+	inputs := make([]input.Input, 0, 1+2*htlcPerSide)
+	inputs = append(inputs, &commitInput)
+	for i := 0; i < htlcPerSide; i++ {
+		accepted := newOutput(
+			uint32(3001+i), input.HtlcAcceptedRevoke, htlcValue,
+		)
+		offered := newOutput(
+			uint32(3001+htlcPerSide+i),
+			input.HtlcOfferedRevoke, htlcValue,
+		)
+		inputs = append(inputs, &accepted, &offered)
+	}
+
+	selected, _ := selectJusticeInputs(feeRate, inputs...)
+	require.Len(t, selected, 1)
+	require.Equal(t, commitInput.outpoint, selected[0].OutPoint())
+}
+
+// TestSelectJusticeInputsSharesWitnessHeader verifies that an HTLC-only batch
+// treats the SegWit marker and flag as one fixed transaction cost instead of
+// charging the same two weight units to every first candidate.
+func TestSelectJusticeInputsSharesWitnessHeader(t *testing.T) {
+	const (
+		feeRate = chainfee.SatPerKWeight(12_500)
+		nInputs = 200
+	)
+
+	witnessType := input.TaprootHtlcAcceptedRevoke
+	witnessWeight, _, err := witnessType.SizeUpperBound()
+	require.NoError(t, err)
+	inputWeight := lntypes.WeightUnit(
+		input.InputSize*blockchain.WitnessScaleFactor,
+	) + witnessWeight
+	value := feeRate.FeeForWeight(inputWeight) + 20
+
+	signDesc := breachedOutputs[0].signDesc
+	inputs := make([]input.Input, 0, nInputs)
+	for i := 0; i < nInputs; i++ {
+		op := breachedOutputs[0].outpoint
+		op.Index = uint32(5000 + i)
+
+		sd := signDesc
+		txOut := *signDesc.Output
+		txOut.Value = int64(value)
+		sd.Output = &txOut
+		htlc := makeBreachedOutput(
+			&op, witnessType, nil, &sd, 1, fn.None[tlv.Blob](),
+		)
+		inputs = append(inputs, &htlc)
+	}
+
+	selected, txWeight := selectJusticeInputs(feeRate, inputs...)
+	require.Len(t, selected, nInputs)
+	totalValue := btcutil.Amount(nInputs) * value
+	change := totalValue - feeRate.FeeForWeight(txWeight)
+	require.GreaterOrEqual(
+		t, change, lnwallet.DustLimitForSize(input.P2TRSize),
+	)
+}
+
+// TestCreateSweepTxDefersDustHTLCSet verifies that an HTLC which pays its
+// marginal input fee is still deferred when it cannot also fund the fixed
+// transaction cost and a non-dust sweep output.
+func TestCreateSweepTxDefersDustHTLCSet(t *testing.T) {
+	brar, _, _, _, _ := initBreachedState(t)
+	var scriptCalls int
+	brar.cfg.GenSweepScript = func() fn.Result[lnwallet.AddrWithKey] {
+		scriptCalls++
+
+		return fn.Ok(lnwallet.AddrWithKey{})
+	}
+
+	const feeRate = chainfee.SatPerKWeight(12_500)
+	witnessType := input.HtlcAcceptedRevoke
+
+	op := breachedOutputs[0].outpoint
+	op.Index = 2001
+	signDesc := breachedOutputs[0].signDesc
+	txOut := *signDesc.Output
+	signDesc.Output = &txOut
+	htlc := makeBreachedOutput(
+		&op, witnessType, nil, &signDesc, 1, fn.None[tlv.Blob](),
+	)
+
+	var weightEstimate input.TxWeightEstimator
+	weightEstimate.AddP2TROutput()
+	require.NoError(t, addJusticeInputWeight(&weightEstimate, &htlc))
+
+	// Production justice sweeps derive a P2TR delivery script, which is
+	// also the output type included in the weight estimate.
+	dustLimit := lnwallet.DustLimitForSize(input.P2TRSize)
+	value := feeRate.FeeForWeight(weightEstimate.Weight()) + dustLimit - 1
+	txOut.Value = int64(value)
+	htlc.amt = value
+
+	selected, _ := selectJusticeInputs(feeRate, &htlc)
+	require.Len(t, selected, 1)
+
+	sweepTx, err := brar.createSweepTx(feeRate, &htlc)
+	require.NoError(t, err)
+	require.Nil(t, sweepTx)
+	require.Zero(t, scriptCalls)
+}
+
+// TestCreateSweepTxCachesAddressForDeferredAuxSet verifies that a configured
+// auxiliary provider which returns no output cannot consume a fresh wallet
+// address on every deferred retry.
+func TestCreateSweepTxCachesAddressForDeferredAuxSet(t *testing.T) {
+	brar, _, _, _, _ := initBreachedState(t)
+
+	var scriptCalls int
+	deliveryScript := bytes.Repeat([]byte{0x51}, input.P2TRSize)
+	brar.cfg.GenSweepScript = func() fn.Result[lnwallet.AddrWithKey] {
+		scriptCalls++
+
+		return fn.Ok(lnwallet.AddrWithKey{
+			DeliveryAddress: deliveryScript,
+		})
+	}
+	auxSweeper := &justiceTestAuxSweeper{noOutput: true}
+	brar.cfg.AuxSweeper = fn.Some[sweep.AuxSweeper](auxSweeper)
+
+	const feeRate = chainfee.SatPerKWeight(12_500)
+	witnessType := input.HtlcAcceptedRevoke
+	op := breachedOutputs[0].outpoint
+	op.Index = 2003
+	signDesc := breachedOutputs[0].signDesc
+	txOut := *signDesc.Output
+	signDesc.Output = &txOut
+	htlc := makeBreachedOutput(
+		&op, witnessType, nil, &signDesc, 1, fn.None[tlv.Blob](),
+	)
+
+	var weightEstimate input.TxWeightEstimator
+	weightEstimate.AddP2TROutput()
+	require.NoError(t, addJusticeInputWeight(&weightEstimate, &htlc))
+	value := feeRate.FeeForWeight(weightEstimate.Weight()) +
+		lnwallet.DustLimitForSize(input.P2TRSize) - 1
+	txOut.Value = int64(value)
+	htlc.amt = value
+
+	sweepAddr := fn.None[lnwallet.AddrWithKey]()
+	for i := 0; i < 2; i++ {
+		sweepTx, err := brar.createSweepTxWithSweepAddr(
+			feeRate, &sweepAddr, &htlc,
+		)
+		require.NoError(t, err)
+		require.Nil(t, sweepTx)
+	}
+	require.Equal(t, 1, scriptCalls)
+	require.Equal(t, 2, auxSweeper.deriveCalls)
+}
+
+// TestCreateSweepTxPreservesAuxiliaryOutput verifies that a dust Bitcoin
+// remainder is added to the fee without dropping the required auxiliary
+// output, and that publication reports the exact candidate to the auxiliary
+// sweeper.
+func TestCreateSweepTxPreservesAuxiliaryOutput(t *testing.T) {
+	brar, _, _, _, _ := initBreachedState(t)
+
+	auxOutput := sweep.SweepOutput{
+		TxOut: wire.TxOut{
+			Value:    1_000,
+			PkScript: bytes.Repeat([]byte{0x51}, input.P2TRSize),
+		},
+		IsExtra: true,
+	}
+	auxSweeper := &justiceTestAuxSweeper{output: auxOutput}
+	brar.cfg.AuxSweeper = fn.Some[sweep.AuxSweeper](auxSweeper)
+
+	aliceKeyPriv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	signDesc := breachedOutputs[0].signDesc
+	signDesc.KeyDesc.PubKey = aliceKeyPriv.PubKey()
+	signDesc.DoubleTweak = aliceKeyPriv
+
+	op := breachedOutputs[0].outpoint
+	op.Index = 2002
+	txOut := *signDesc.Output
+	signDesc.Output = &txOut
+	customInput := makeBreachedOutput(
+		&op, input.CommitmentNoDelay, nil, &signDesc, 1,
+		fn.Some(tlv.Blob{1}),
+	)
+
+	const feeRate = chainfee.SatPerKWeight(12_500)
+	_, txWeight := selectJusticeInputs(feeRate, &customInput)
+	txOut.Value = int64(
+		feeRate.FeeForWeight(txWeight) +
+			btcutil.Amount(auxOutput.Value),
+	)
+	customInput.amt = btcutil.Amount(txOut.Value)
+
+	sweepTx, err := brar.createSweepTx(feeRate, &customInput)
+	require.NoError(t, err)
+	require.NotNil(t, sweepTx)
+	require.Len(t, sweepTx.justiceTx.TxOut, 1)
+	require.Equal(t, auxOutput.TxOut, *sweepTx.justiceTx.TxOut[0])
+	require.Equal(
+		t, btcutil.Amount(txOut.Value-auxOutput.Value), sweepTx.fee,
+	)
+
+	var published *wire.MsgTx
+	brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
+		require.NotNil(t, auxSweeper.notification)
+		published = tx
+
+		return nil
+	}
+	require.NoError(t, brar.publishJusticeTx(sweepTx, "justice"))
+	require.Same(t, sweepTx.justiceTx, published)
+
+	notification := auxSweeper.notification
+	require.NotNil(t, notification)
+	require.Same(t, sweepTx.justiceTx, notification.tx)
+	require.Equal(t, sweepTx.fee, notification.fee)
+	require.Len(t, notification.req.Inputs, 1)
+	require.Equal(
+		t, customInput.outpoint, notification.req.Inputs[0].OutPoint(),
+	)
+	require.Equal(t, sweepTx.sweepAddr, notification.req.DeliveryAddress)
+	require.True(t, notification.req.ExtraTxOut.IsSome())
+	require.Equal(
+		t, auxOutput, notification.req.ExtraTxOut.UnwrapOr(auxOutput),
+	)
+}
+
 type publAssertion func(*testing.T, map[wire.OutPoint]struct{},
 	chan *wire.MsgTx, chainhash.Hash) *wire.MsgTx
 
@@ -1978,6 +2557,192 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 	assertBrarCleanup(
 		t, brar, &chanPoint, testChannelStateDB(t, alice.State()),
 	)
+}
+
+// TestBreachDeferredJusticeOutputReconsideredAfterRestart verifies that a
+// restored breach worker keeps its spend and block watches active when every
+// remaining HTLC is uneconomical, and publishes the claim once a lower fee
+// makes it economical.
+func TestBreachDeferredJusticeOutputReconsideredAfterRestart(t *testing.T) {
+	brar, alice, _, bobClose, contractBreaches := initBreachedState(t)
+	channelDB := testChannelStateDB(t, alice.State()).GetParentDB()
+
+	const (
+		highFeeRate = chainfee.SatPerKWeight(12_500)
+		lowFeeRate  = chainfee.SatPerKWeight(253)
+	)
+	estimator := &chainfee.MockEstimator{}
+	highFeeCalls := make(chan struct{}, 2)
+	estimator.On("EstimateFeePerKW", uint32(justiceTxConfTarget)).
+		Return(highFeeRate, nil).Twice().
+		Run(func(_ testifymock.Arguments) {
+			highFeeCalls <- struct{}{}
+		})
+	estimator.On("EstimateFeePerKW", uint32(justiceTxConfTarget)).
+		Return(lowFeeRate, nil).Once()
+
+	published := make(chan *wire.MsgTx, 3)
+
+	height := bobClose.ChanSnapshot.CommitHeight
+	forceCloseTx := bobClose.CloseTx
+	chanPoint := alice.ChannelPoint()
+	retribution, err := lnwallet.NewBreachRetribution(
+		alice.State(), height, 1, forceCloseTx,
+		fn.Some[lnwallet.AuxLeafStore](&lnwallet.MockAuxLeafStore{}),
+		fn.Some[lnwallet.AuxContractResolver](
+			&lnwallet.MockAuxContractResolver{},
+		),
+	)
+	require.NoError(t, err)
+	require.Len(t, retribution.HtlcRetributions, 1)
+	require.NotNil(t, retribution.RemoteOutputSignDesc)
+
+	// Keep one commitment output so the first transaction can confirm,
+	// then leave only an HTLC that is uneconomical at the high fee rate.
+	retribution.LocalOutputSignDesc = nil
+	htlcRetribution := &retribution.HtlcRetributions[0]
+	htlcRetribution.SignDesc.Output.Value = 1000
+	forceCloseTx.TxOut[htlcRetribution.OutPoint.Index].Value = 1000
+
+	// The amount change alters the commitment transaction hash, so update
+	// every retribution outpoint to continue describing the actual fixture.
+	breachHash := forceCloseTx.TxHash()
+	retribution.BreachTxHash = breachHash
+	retribution.RemoteOutpoint.Hash = breachHash
+	htlcRetribution.OutPoint.Hash = breachHash
+	expectedRetInfo := newRetributionInfo(&chanPoint, retribution)
+	var expectedHtlc *breachedOutput
+	for i := range expectedRetInfo.breachedOutputs {
+		output := &expectedRetInfo.breachedOutputs[i]
+		if output.outpoint == htlcRetribution.OutPoint {
+			expectedHtlc = output
+			break
+		}
+	}
+	require.NotNil(t, expectedHtlc)
+	_, lowFeeWeight := selectJusticeInputs(lowFeeRate, expectedHtlc)
+	expectedLowFee := lowFeeRate.FeeForWeight(lowFeeWeight)
+
+	assertJusticeSpend := func(tx *wire.MsgTx, op wire.OutPoint) {
+		t.Helper()
+		require.Len(t, tx.TxIn, 1)
+		require.Equal(t, op, tx.TxIn[0].PreviousOutPoint)
+
+		prevOut := forceCloseTx.TxOut[op.Index]
+		prevOutFetcher := txscript.NewCannedPrevOutputFetcher(
+			prevOut.PkScript, prevOut.Value,
+		)
+		hashCache := txscript.NewTxSigHashes(tx, prevOutFetcher)
+		vm, err := txscript.NewEngine(
+			prevOut.PkScript, tx, 0, txscript.StandardVerifyFlags,
+			nil, hashCache, prevOut.Value, prevOutFetcher,
+		)
+		require.NoError(t, err)
+		require.NoError(t, vm.Execute())
+	}
+
+	processACK := make(chan error, 1)
+	contractBreaches <- &ContractBreachEvent{
+		ChanPoint: chanPoint,
+		ProcessACK: func(brarErr error) {
+			processACK <- brarErr
+		},
+		BreachRetribution: retribution,
+	}
+	require.NoError(t, <-processACK)
+
+	state := alice.State()
+	require.NoError(t, state.CloseChannel(&channeldb.ChannelCloseSummary{
+		ChanPoint:               state.FundingOutpoint,
+		ChainHash:               state.ChainHash,
+		RemotePub:               state.IdentityPub,
+		CloseType:               channeldb.BreachClose,
+		Capacity:                state.Capacity,
+		IsPending:               true,
+		ShortChanID:             state.ShortChanID(),
+		RemoteCurrentRevocation: state.RemoteCurrentRevocation,
+		RemoteNextRevocation:    state.RemoteNextRevocation,
+		LocalChanConfig:         state.LocalChanCfg,
+	}))
+
+	// Stop the original arbiter before confirmation, then restore the
+	// persisted retribution through the normal startup path.
+	require.NoError(t, brar.Stop())
+	brar, err = createTestArbiter(
+		t, make(chan *ContractBreachEvent), channelDB,
+	)
+	require.NoError(t, err)
+	brar.cfg.Estimator = estimator
+	brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
+		published <- tx
+
+		return nil
+	}
+
+	notifier := brar.cfg.Notifier.(*mock.SpendNotifier)
+	notifier.ConfChan <- &chainntnfs.TxConfirmation{}
+
+	var firstTx *wire.MsgTx
+	select {
+	case firstTx = <-published:
+	case <-time.After(defaultTimeout):
+		t.Fatal("initial justice transaction was not published")
+	}
+	assertJusticeSpend(firstTx, retribution.RemoteOutpoint)
+	select {
+	case <-highFeeCalls:
+	case <-time.After(defaultTimeout):
+		t.Fatal("initial fee estimate was not observed")
+	}
+
+	remoteSpend := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: retribution.RemoteOutpoint,
+		}},
+		TxOut: []*wire.TxOut{{Value: 1}},
+	}
+	notifier.Spend(&retribution.RemoteOutpoint, 2, remoteSpend)
+
+	// Wait for the worker to rebuild after the commitment spend. Once the
+	// second high-fee estimate returns, any incorrect publication would
+	// already be buffered in published.
+	select {
+	case <-highFeeCalls:
+	case <-time.After(defaultTimeout):
+		t.Fatal("high-fee justice rebuild was not observed")
+	}
+
+	// The only remaining HTLC is deferred rather than producing an invalid
+	// transaction or terminating the breach worker.
+	select {
+	case tx := <-published:
+		t.Fatalf("unexpected high-fee transaction published: %v", tx)
+	default:
+	}
+
+	select {
+	case notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: 2}:
+	case <-time.After(defaultTimeout):
+		t.Fatal("breach worker did not receive the retry epoch")
+	}
+
+	select {
+	case tx := <-published:
+		assertJusticeSpend(tx, htlcRetribution.OutPoint)
+		var outputValue btcutil.Amount
+		for _, txOut := range tx.TxOut {
+			outputValue += btcutil.Amount(txOut.Value)
+		}
+		actualFee := btcutil.Amount(
+			forceCloseTx.TxOut[htlcRetribution.OutPoint.Index].Value,
+		) - outputValue
+		require.Equal(t, expectedLowFee, actualFee)
+	case <-time.After(defaultTimeout):
+		t.Fatal("deferred HTLC was not reconsidered")
+	}
+	require.Zero(t, len(published))
+
+	estimator.AssertExpectations(t)
 }
 
 // findInputIndex returns the index of the input that spends from the given

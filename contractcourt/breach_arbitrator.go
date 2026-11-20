@@ -733,46 +733,35 @@ func (b *BreachArbitrator) exactRetribution(
 
 	// Compute both the total value of funds being swept and the
 	// amount of funds that were revoked from the counter party.
-	var totalFunds, revokedFunds btcutil.Amount
+	var (
+		totalFunds, revokedFunds btcutil.Amount
+		sweepAddr                = fn.None[lnwallet.AddrWithKey]()
+	)
 
 justiceTxBroadcast:
 	// With the breach transaction confirmed, we now create the
 	// justice tx which will claim ALL the funds within the
 	// channel.
-	justiceTxs, err := b.createJusticeTx(breachInfo.breachedOutputs)
+	justiceTxs, err := b.createJusticeTxWithSweepAddr(
+		breachInfo.breachedOutputs, &sweepAddr,
+	)
 	if err != nil {
 		brarLog.Errorf("Unable to create justice tx: %v", err)
 		return
 	}
 	finalTx := justiceTxs.spendAll
-
-	brarLog.Debugf("Broadcasting justice tx: %v", lnutils.SpewLogClosure(
-		finalTx))
-
-	// As we're about to broadcast our breach transaction, we'll notify the
-	// aux sweeper of our broadcast attempt first.
-	err = fn.MapOptionZ(b.cfg.AuxSweeper, func(aux sweep.AuxSweeper) error {
-		bumpReq := sweep.BumpRequest{
-			Inputs:          finalTx.inputs,
-			DeliveryAddress: finalTx.sweepAddr,
-			ExtraTxOut:      finalTx.extraTxOut,
-		}
-
-		return aux.NotifyBroadcast(
-			&bumpReq, finalTx.justiceTx, finalTx.fee, nil,
-		)
-	})
-	if err != nil {
-		brarLog.Errorf("unable to notify broadcast: %w", err)
-		return
-	}
-
-	// We'll now attempt to broadcast the transaction which finalized the
-	// channel's retribution against the cheating counter party.
 	label := labels.MakeLabel(labels.LabelTypeJusticeTransaction, nil)
-	err = b.cfg.PublishTransaction(finalTx.justiceTx, label)
-	if err != nil {
-		brarLog.Errorf("Unable to broadcast justice tx: %v", err)
+
+	if finalTx == nil {
+		brarLog.Infof("No economical justice inputs for ChannelPoint(%v); "+
+			"keeping spend and block watches active", breachInfo.chanPoint)
+	} else {
+		brarLog.Debugf("Broadcasting justice tx: %v",
+			lnutils.SpewLogClosure(finalTx))
+
+		if err := b.publishJusticeTx(finalTx, label); err != nil {
+			brarLog.Errorf("Unable to broadcast justice tx: %v", err)
+		}
 	}
 
 	// Regardless of publication succeeded or not, we now wait for any of
@@ -858,6 +847,38 @@ Loop:
 				return
 			}
 
+			// A set containing only uneconomical HTLCs stays owned by
+			// the breach worker. Reconsider it on every block so a lower
+			// fee estimate can make the deferred claims economical.
+			if finalTx == nil {
+				retryTxs, retryErr := b.createJusticeTxWithSweepAddr(
+					breachInfo.breachedOutputs, &sweepAddr,
+				)
+				if retryErr != nil {
+					brarLog.Errorf("Unable to reconsider deferred "+
+						"justice inputs: %v", retryErr)
+
+					continue Loop
+				}
+
+				justiceTxs = retryTxs
+				finalTx = justiceTxs.spendAll
+				if finalTx != nil {
+					brarLog.Infof("Deferred justice inputs for "+
+						"ChannelPoint(%v) became economical at "+
+						"height %v", breachInfo.chanPoint,
+						epoch.Height)
+
+					if err := b.publishJusticeTx(
+						finalTx, label,
+					); err != nil {
+
+						brarLog.Errorf("Unable to broadcast "+
+							"reconsidered justice tx: %v", err)
+					}
+				}
+			}
+
 			// If less than four blocks have passed since the
 			// breach confirmed, we'll continue waiting. It was
 			// published with a 2-block fee estimate, so it's not
@@ -880,9 +901,6 @@ Loop:
 			// mitigate the case where our "spend all" justice TX
 			// doesn't propagate because the HTLC outputs have been
 			// pinned by low fee HTLC txs.
-			label := labels.MakeLabel(
-				labels.LabelTypeJusticeTransaction, nil,
-			)
 			if justiceTxs.spendCommitOuts != nil {
 				tx := justiceTxs.spendCommitOuts
 
@@ -890,9 +908,7 @@ Loop:
 					"spending commitment outs: %v",
 					lnutils.SpewLogClosure(tx))
 
-				err = b.cfg.PublishTransaction(
-					tx.justiceTx, label,
-				)
+				err = b.publishJusticeTx(tx, label)
 				if err != nil {
 					brarLog.Warnf("Unable to broadcast "+
 						"commit out spending justice "+
@@ -907,9 +923,7 @@ Loop:
 					"spending HTLC outs: %v",
 					lnutils.SpewLogClosure(tx))
 
-				err = b.cfg.PublishTransaction(
-					tx.justiceTx, label,
-				)
+				err = b.publishJusticeTx(tx, label)
 				if err != nil {
 					brarLog.Warnf("Unable to broadcast "+
 						"HTLC out spending justice "+
@@ -923,9 +937,7 @@ Loop:
 					"spending second-level HTLC output: %v",
 					lnutils.SpewLogClosure(tx))
 
-				err = b.cfg.PublishTransaction(
-					tx.justiceTx, label,
-				)
+				err = b.publishJusticeTx(tx, label)
 				if err != nil {
 					brarLog.Warnf("Unable to broadcast "+
 						"second-level HTLC out "+
@@ -1447,6 +1459,29 @@ type justiceTxVariants struct {
 func (b *BreachArbitrator) createJusticeTx(
 	breachedOutputs []breachedOutput) (*justiceTxVariants, error) {
 
+	sweepAddr := fn.None[lnwallet.AddrWithKey]()
+
+	return b.createJusticeTxWithSweepAddr(breachedOutputs, &sweepAddr)
+}
+
+// createJusticeTxWithSweepAddr creates the justice variants while reusing one
+// lazily derived wallet address. The breach worker keeps this cache across
+// deferred retries so a persistent dust set cannot consume a new address on
+// every block.
+func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
+	breachedOutputs []breachedOutput,
+	sweepAddr *fn.Option[lnwallet.AddrWithKey]) (*justiceTxVariants, error) {
+
+	// Use one fee rate for input selection and every justice variant. A
+	// second estimate during construction could make an input uneconomical
+	// after it had already been selected.
+	feePerKw, err := b.cfg.Estimator.EstimateFeePerKW(
+		justiceTxConfTarget,
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	var (
 		allInputs         []input.Input
 		commitInputs      []input.Input
@@ -1478,24 +1513,27 @@ func (b *BreachArbitrator) createJusticeTx(
 		}
 	}
 
-	var (
-		txs = &justiceTxVariants{}
-		err error
-	)
+	txs := &justiceTxVariants{}
 
 	// For each group of inputs, create a tx that spends them.
-	txs.spendAll, err = b.createSweepTx(allInputs...)
+	txs.spendAll, err = b.createSweepTxWithSweepAddr(
+		feePerKw, sweepAddr, allInputs...,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	txs.spendCommitOuts, err = b.createSweepTx(commitInputs...)
+	txs.spendCommitOuts, err = b.createSweepTxWithSweepAddr(
+		feePerKw, sweepAddr, commitInputs...,
+	)
 	if err != nil {
 		brarLog.Errorf("could not create sweep tx for commitment "+
 			"outputs: %v", err)
 	}
 
-	txs.spendHTLCs, err = b.createSweepTx(htlcInputs...)
+	txs.spendHTLCs, err = b.createSweepTxWithSweepAddr(
+		feePerKw, sweepAddr, htlcInputs...,
+	)
 	if err != nil {
 		brarLog.Errorf("could not create sweep tx for HTLC outputs: %v",
 			err)
@@ -1505,7 +1543,9 @@ func (b *BreachArbitrator) createJusticeTx(
 
 	secondLevelSweeps := make([]*justiceTxCtx, 0, len(secondLevelInputs))
 	for _, input := range secondLevelInputs {
-		sweepTx, err := b.createSweepTx(input)
+		sweepTx, err := b.createSweepTxWithSweepAddr(
+			feePerKw, sweepAddr, input,
+		)
 		if err != nil {
 			brarLog.Errorf("could not create sweep tx for "+
 				"second-level HTLC output: %v", err)
@@ -1513,7 +1553,9 @@ func (b *BreachArbitrator) createJusticeTx(
 			continue
 		}
 
-		secondLevelSweeps = append(secondLevelSweeps, sweepTx)
+		if sweepTx != nil {
+			secondLevelSweeps = append(secondLevelSweeps, sweepTx)
+		}
 	}
 	txs.spendSecondLevelHTLCs = secondLevelSweeps
 
@@ -1534,42 +1576,83 @@ type justiceTxCtx struct {
 	inputs []input.Input
 }
 
+// publishJusticeTx notifies the auxiliary sweeper about the exact candidate
+// before publishing it. This applies to aggregate, split, and reconsidered
+// justice transactions.
+func (b *BreachArbitrator) publishJusticeTx(tx *justiceTxCtx,
+	label string) error {
+
+	if tx == nil {
+		return nil
+	}
+
+	err := fn.MapOptionZ(
+		b.cfg.AuxSweeper, func(aux sweep.AuxSweeper) error {
+			bumpReq := sweep.BumpRequest{
+				Inputs:          tx.inputs,
+				DeliveryAddress: tx.sweepAddr,
+				ExtraTxOut:      tx.extraTxOut,
+			}
+
+			return aux.NotifyBroadcast(
+				&bumpReq, tx.justiceTx, tx.fee, nil,
+			)
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("notify auxiliary sweeper: %w", err)
+	}
+
+	return b.cfg.PublishTransaction(tx.justiceTx, label)
+}
+
 // createSweepTx creates a tx that sweeps the passed inputs back to our wallet.
-func (b *BreachArbitrator) createSweepTx(
+func (b *BreachArbitrator) createSweepTx(feePerKw chainfee.SatPerKWeight,
+	inputs ...input.Input) (*justiceTxCtx, error) {
+
+	sweepAddr := fn.None[lnwallet.AddrWithKey]()
+
+	return b.createSweepTxWithSweepAddr(
+		feePerKw, &sweepAddr, inputs...,
+	)
+}
+
+func (b *BreachArbitrator) createSweepTxWithSweepAddr(
+	feePerKw chainfee.SatPerKWeight,
+	sweepAddr *fn.Option[lnwallet.AddrWithKey],
 	inputs ...input.Input) (*justiceTxCtx, error) {
 
 	if len(inputs) == 0 {
 		return nil, nil
 	}
 
-	// We will assemble the breached outputs into a slice of spendable
-	// outputs, while simultaneously computing the estimated weight of the
-	// transaction.
-	var (
-		spendableOutputs []input.Input
-		weightEstimate   input.TxWeightEstimator
-	)
+	spendableOutputs, txWeight := selectJusticeInputs(feePerKw, inputs...)
+	if len(spendableOutputs) == 0 {
+		return nil, nil
+	}
 
-	// Allocate enough space to potentially hold each of the breached
-	// outputs in the retribution info.
-	spendableOutputs = make([]input.Input, 0, len(inputs))
+	return b.sweepSpendableOutputsTxn(
+		txWeight, feePerKw, sweepAddr, spendableOutputs...,
+	)
+}
+
+// selectJusticeInputs selects the inputs whose value exceeds their full
+// marginal fee and returns the resulting transaction weight. Commitment and
+// custom outputs are retained because their urgency or asset value is not
+// expressed by the same Bitcoin-only economic test.
+func selectJusticeInputs(feePerKw chainfee.SatPerKWeight,
+	inputs ...input.Input) ([]input.Input, lntypes.WeightUnit) {
+
+	spendableOutputs := make([]input.Input, 0, len(inputs))
+	var (
+		weightEstimate     input.TxWeightEstimator
+		selectedInputCount int
+	)
 
 	// The justice transaction we construct will be a segwit transaction
 	// that pays to a p2tr output. Components such as the version,
 	// nLockTime, and output are already included in the TxWeightEstimator.
 	weightEstimate.AddP2TROutput()
-
-	// If any of our inputs has a resolution blob, then we'll add another
-	// P2TR _output_, since we'll want to separate the custom channel
-	// outputs from the regular, BTC only outputs. So we only need one such
-	// output, which'll carry the custom channel "valuables" from both the
-	// breached commitment and HTLC outputs.
-	hasBlobs := fn.Any(inputs, func(i input.Input) bool {
-		return i.ResolutionBlob().IsSome()
-	})
-	if hasBlobs {
-		weightEstimate.AddP2TROutput()
-	}
 
 	// Next, we iterate over the breached outputs contained in the
 	// retribution info.  For each, we switch over the witness type such
@@ -1579,41 +1662,108 @@ func (b *BreachArbitrator) createSweepTx(
 		// Grab locally scoped reference to breached output.
 		inp := inputs[i]
 
-		// First, determine the appropriate estimated witness weight
-		// for the give witness type of this breached output. If the
-		// witness weight cannot be estimated, we will omit it from the
-		// transaction.
-		witnessWeight, _, err := inp.WitnessType().SizeUpperBound()
-		if err != nil {
-			brarLog.Warnf("could not determine witness weight "+
-				"for breached output in retribution info: %v",
-				err)
+		// Build a trial estimator so the marginal weight includes the
+		// input's non-witness bytes and any CompactSize transition.
+		trialEstimate := weightEstimate
+		if err := addJusticeInputWeight(&trialEstimate, inp); err != nil {
+
+			brarLog.Warnf("could not determine input weight for "+
+				"breached output in retribution info: %v", err)
+
 			continue
 		}
-		weightEstimate.AddWitnessInput(witnessWeight)
+
+		// Only sweep an ordinary revoked HTLC if it recovers more than
+		// the fee for its full marginal weight. This applies to direct
+		// and converted second-level claims. Custom outputs are retained
+		// because their Bitcoin amount does not express the value carried
+		// by their resolution blob.
+		switch inp.WitnessType() {
+		case input.HtlcAcceptedRevoke, input.HtlcOfferedRevoke,
+			input.TaprootHtlcAcceptedRevoke,
+			input.TaprootHtlcOfferedRevoke,
+			input.HtlcSecondLevelRevoke,
+			input.TaprootHtlcSecondLevelRevoke:
+
+			marginalWeight := trialEstimate.Weight() -
+				weightEstimate.Weight()
+
+			// The SegWit marker and flag are a fixed transaction
+			// cost. Do not charge them to every candidate tried from
+			// an empty set; the final affordability check includes them
+			// once if any input is selected.
+			if selectedInputCount == 0 {
+				marginalWeight -= input.WitnessHeaderSize
+			}
+
+			marginalFee := feePerKw.FeeForWeight(marginalWeight)
+			value := btcutil.Amount(inp.SignDesc().Output.Value)
+			if inp.ResolutionBlob().IsNone() && value <= marginalFee {
+
+				brarLog.Infof("Deferring uneconomical breached "+
+					"HTLC output %v: value=%v, marginal_fee=%v, "+
+					"marginal_weight=%v", inp.OutPoint(), value,
+					marginalFee, marginalWeight)
+				continue
+			}
+		}
+
+		weightEstimate = trialEstimate
+		selectedInputCount++
 
 		// Finally, append this input to our list of spendable outputs.
 		spendableOutputs = append(spendableOutputs, inp)
 	}
 
-	txWeight := weightEstimate.Weight()
+	return spendableOutputs, weightEstimate.Weight()
+}
 
-	return b.sweepSpendableOutputsTxn(txWeight, spendableOutputs...)
+// addJusticeInputWeight adds an upper-bound weight for a justice input. Legacy
+// penalty witness scripts vary across anchor and lease channel types, so their
+// actual script length must replace the fixed non-anchor witness constants.
+func addJusticeInputWeight(weightEstimate *input.TxWeightEstimator,
+	inp input.Input) error {
+
+	const (
+		maxSignatureWithHashType = 73
+		compressedPubKeySize     = 33
+	)
+
+	witnessScriptSize := len(inp.SignDesc().WitnessScript)
+	var witnessSize int
+	switch inp.WitnessType() {
+	case input.HtlcAcceptedRevoke, input.HtlcOfferedRevoke:
+		witnessSize = wire.VarIntSerializeSize(3) +
+			wire.VarIntSerializeSize(maxSignatureWithHashType) +
+			maxSignatureWithHashType +
+			wire.VarIntSerializeSize(compressedPubKeySize) +
+			compressedPubKeySize +
+			wire.VarIntSerializeSize(uint64(witnessScriptSize)) +
+			witnessScriptSize
+
+	case input.CommitmentRevoke, input.HtlcSecondLevelRevoke:
+		witnessSize = wire.VarIntSerializeSize(3) +
+			wire.VarIntSerializeSize(maxSignatureWithHashType) +
+			maxSignatureWithHashType +
+			wire.VarIntSerializeSize(1) + 1 +
+			wire.VarIntSerializeSize(uint64(witnessScriptSize)) +
+			witnessScriptSize
+
+	default:
+		return inp.WitnessType().AddWeightEstimation(weightEstimate)
+	}
+
+	weightEstimate.AddWitnessInput(lntypes.WeightUnit(witnessSize))
+
+	return nil
 }
 
 // sweepSpendableOutputsTxn creates a signed transaction from a sequence of
 // spendable outputs by sweeping the funds into a single p2wkh output.
-func (b *BreachArbitrator) sweepSpendableOutputsTxn(txWeight lntypes.WeightUnit,
+func (b *BreachArbitrator) sweepSpendableOutputsTxn(
+	txWeight lntypes.WeightUnit, feePerKw chainfee.SatPerKWeight,
+	sweepAddr *fn.Option[lnwallet.AddrWithKey],
 	inputs ...input.Input) (*justiceTxCtx, error) {
-
-	// First, we obtain a new public key script from the wallet which we'll
-	// sweep the funds to.
-	// TODO(roasbeef): possibly create many outputs to minimize change in
-	// the future?
-	pkScript, err := b.cfg.GenSweepScript().Unpack()
-	if err != nil {
-		return nil, err
-	}
 
 	// Compute the total amount contained in the inputs.
 	var totalAmt btcutil.Amount
@@ -1621,13 +1771,39 @@ func (b *BreachArbitrator) sweepSpendableOutputsTxn(txWeight lntypes.WeightUnit,
 		totalAmt += btcutil.Amount(inp.SignDesc().Output.Value)
 	}
 
-	// We'll actually attempt to target inclusion within the next two
-	// blocks as we'd like to sweep these funds back into our wallet ASAP.
-	feePerKw, err := b.cfg.Estimator.EstimateFeePerKW(justiceTxConfTarget)
+	txFee := feePerKw.FeeForWeight(txWeight)
+
+	// The production sweep generator always derives a P2TR address. Avoid
+	// deriving and discarding a new wallet address on every block when a
+	// regular sweep cannot produce a non-dust output at this fee rate.
+	if b.cfg.AuxSweeper.IsNone() {
+		dustLimit := lnwallet.DustLimitForSize(input.P2TRSize)
+		if totalAmt-txFee < dustLimit {
+			brarLog.Infof("Deferring justice inputs with dust sweep "+
+				"output: amount=%v, dust_limit=%v",
+				totalAmt-txFee, dustLimit)
+
+			return nil, nil
+		}
+	}
+
+	// Obtain a new public key script from the wallet once the transaction
+	// can create an output. Custom-channel inputs need the address even when
+	// their regular Bitcoin remainder is dust, because the auxiliary sweeper
+	// derives its required output from it.
+	// TODO(roasbeef): possibly create many outputs to minimize change in
+	// the future?
+	pkScript, err := sweepAddr.UnwrapOrFuncErr(func() (
+		lnwallet.AddrWithKey, error) {
+
+		return b.cfg.GenSweepScript().Unpack()
+	})
 	if err != nil {
 		return nil, err
 	}
-	txFee := feePerKw.FeeForWeight(txWeight)
+	if sweepAddr.IsNone() {
+		*sweepAddr = fn.Some(pkScript)
+	}
 
 	// At this point, we'll check to see if we have any extra outputs to
 	// add from the aux sweeper.
@@ -1641,8 +1817,60 @@ func (b *BreachArbitrator) sweepSpendableOutputsTxn(txWeight lntypes.WeightUnit,
 		return nil, err
 	}
 
-	// TODO(roasbeef): already start to siphon their funds into fees
+	// Calculate the regular sweep amount after reserving the auxiliary
+	// output, if one was derived. The auxiliary output is required to
+	// preserve any custom-channel principal carried by these inputs.
+	extraTxOut := fn.None[sweep.SweepOutput]()
+	if b.cfg.AuxSweeper.IsSome() {
+		extraTxOut = extraChangeOut.OkToSome()
+	}
+
+	// The selector accounts only for the regular P2TR sweep output. Once
+	// the provider returns an exact auxiliary output, add its serialized
+	// weight and calculate the fee for the transaction that can actually be
+	// constructed.
+	extraTxOut.WhenSome(func(o sweep.SweepOutput) {
+		txWeight += lntypes.WeightUnit(
+			o.TxOut.SerializeSize() * blockchain.WitnessScaleFactor,
+		)
+	})
+	txFee = feePerKw.FeeForWeight(txWeight)
+
 	sweepAmt := int64(totalAmt - txFee)
+	var extraValue btcutil.Amount
+	extraTxOut.WhenSome(func(o sweep.SweepOutput) {
+		extraValue = btcutil.Amount(o.Value)
+		sweepAmt -= o.Value
+	})
+
+	// A fee spike can leave an otherwise selected HTLC set unable to fund
+	// its fixed transaction cost. An auxiliary-only transaction can still
+	// be affordable because it omits the regular P2TR output. Evaluate that
+	// exact shape before deferring the inputs.
+	if sweepAmt < 0 {
+		if extraTxOut.IsSome() {
+			regularOutputWeight := lntypes.WeightUnit(
+				input.P2TROutputSize *
+					blockchain.WitnessScaleFactor,
+			)
+			auxOnlyFee := feePerKw.FeeForWeight(
+				txWeight - regularOutputWeight,
+			)
+			availableFee := totalAmt - extraValue
+			if availableFee >= auxOnlyFee {
+				txFee = availableFee
+				sweepAmt = 0
+			}
+		}
+
+		if sweepAmt < 0 {
+			brarLog.Infof("Deferring justice inputs with insufficient "+
+				"value: input_sum=%v, fee=%v, auxiliary_value=%v",
+				totalAmt, txFee, extraValue)
+
+			return nil, nil
+		}
+	}
 
 	// With the fee calculated, we can now create the transaction using the
 	// information gathered above and the provided retribution information.
@@ -1650,19 +1878,33 @@ func (b *BreachArbitrator) sweepSpendableOutputsTxn(txWeight lntypes.WeightUnit,
 
 	// First, we'll add the extra sweep output if it exists, subtracting the
 	// amount from the sweep amt.
-	if b.cfg.AuxSweeper.IsSome() {
-		extraChangeOut.WhenOk(func(o sweep.SweepOutput) {
-			sweepAmt -= o.Value
+	extraTxOut.WhenSome(func(o sweep.SweepOutput) {
+		txn.AddTxOut(&o.TxOut)
+	})
 
-			txn.AddTxOut(&o.TxOut)
-		})
-	}
-
-	// Next, we'll add the output to which our funds will be deposited.
-	txn.AddTxOut(&wire.TxOut{
+	// Next, add the output to which our funds will be deposited when it is
+	// economical. Without an auxiliary output, a dust remainder would
+	// produce a transaction with no standard output, so defer the inputs.
+	// With an auxiliary output, preserve it and add the dust remainder to
+	// the transaction fee.
+	sweepOut := &wire.TxOut{
 		PkScript: pkScript.DeliveryAddress,
 		Value:    sweepAmt,
-	})
+	}
+	dustLimit := lnwallet.DustLimitForSize(len(sweepOut.PkScript))
+	switch {
+	case btcutil.Amount(sweepAmt) < dustLimit && extraTxOut.IsNone():
+		brarLog.Infof("Deferring justice inputs with dust sweep output: "+
+			"amount=%v, dust_limit=%v", sweepAmt, dustLimit)
+
+		return nil, nil
+
+	case btcutil.Amount(sweepAmt) < dustLimit:
+		txFee += btcutil.Amount(sweepAmt)
+
+	default:
+		txn.AddTxOut(sweepOut)
+	}
 
 	// TODO(roasbeef): add other output change modify sweep amt
 
@@ -1724,7 +1966,7 @@ func (b *BreachArbitrator) sweepSpendableOutputsTxn(txWeight lntypes.WeightUnit,
 	return &justiceTxCtx{
 		justiceTx:  txn,
 		sweepAddr:  pkScript,
-		extraTxOut: extraChangeOut.OkToSome(),
+		extraTxOut: extraTxOut,
 		fee:        txFee,
 		inputs:     inputs,
 	}, nil

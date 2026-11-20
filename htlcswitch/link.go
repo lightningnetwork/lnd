@@ -38,6 +38,13 @@ import (
 )
 
 const (
+	// maxHtlcCustomRecords limits the number of custom records retained by
+	// a newly offered HTLC. The wire message size already bounds the record
+	// values, but a large number of tiny records amplifies the map and slice
+	// bookkeeping retained in channel state. This is an admission policy for
+	// fresh adds only; historical records remain decodable.
+	maxHtlcCustomRecords = 256
+
 	// DefaultMaxOutgoingCltvExpiry is the maximum outgoing time lock that
 	// the node accepts for forwarded payments. The value is relative to the
 	// current block height. The reason to have a maximum is to prevent
@@ -1672,6 +1679,16 @@ func (l *channelLink) handleDownstreamUpdateAdd(ctx context.Context,
 	htlc, ok := pkt.htlc.(*lnwire.UpdateAddHTLC)
 	if !ok {
 		return errors.New("not an UpdateAddHTLC packet")
+	}
+
+	if err := validateHtlcCustomRecords(htlc); err != nil {
+		l.log.Debugf("Unable to handle downstream HTLC: %v", err)
+		l.mailBox.FailAdd(pkt)
+
+		return NewDetailedLinkError(
+			lnwire.NewTemporaryChannelFailure(nil),
+			OutgoingFailureDownstreamHtlcAdd,
+		)
 	}
 
 	// If we are flushing the link in the outgoing direction or we have
@@ -4414,6 +4431,17 @@ func (l *channelLink) processRemoteUpdateAddHTLC(
 		"assigning index: %v", msg.PaymentHash[:], index)
 
 	return nil
+}
+
+// validateHtlcCustomRecords enforces the per-HTLC custom-record admission
+// policy before a fresh add enters either party's update log.
+func validateHtlcCustomRecords(msg *lnwire.UpdateAddHTLC) error {
+	if len(msg.CustomRecords) <= maxHtlcCustomRecords {
+		return nil
+	}
+
+	return fmt.Errorf("HTLC has too many custom records: %d exceeds %d",
+		len(msg.CustomRecords), maxHtlcCustomRecords)
 }
 
 // processRemoteUpdateFulfillHTLC takes an `UpdateFulfillHTLC` msg sent from the

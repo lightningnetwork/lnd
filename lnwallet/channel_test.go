@@ -3337,6 +3337,79 @@ func restartChannel(channelOld *LightningChannel) (*LightningChannel, error) {
 	return channelNew, nil
 }
 
+// TestHistoricalCustomRecordsCommitRetransmission asserts that an add above
+// the new local admission limit can still complete if it was signed by an old
+// peer before the receiver restarted without the proposed commitment.
+func TestHistoricalCustomRecordsCommitRetransmission(t *testing.T) {
+	t.Parallel()
+
+	const numRecords = 257
+	aliceChannel, bobChannel, err := CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit,
+	)
+	require.NoError(t, err)
+
+	customRecords := make(lnwire.CustomRecords, numRecords)
+	for i := range numRecords {
+		customRecords[lnwire.MinCustomRecordsTlvType+uint64(i)] =
+			[]byte{byte(i)}
+	}
+
+	add := &lnwire.UpdateAddHTLC{
+		Amount:        lnwire.NewMSatFromSatoshis(20_000),
+		CustomRecords: customRecords,
+	}
+	htlcID, err := aliceChannel.AddHTLC(add, nil)
+	require.NoError(t, err)
+	add.ID = htlcID
+	_, err = bobChannel.ReceiveHTLC(add)
+	require.NoError(t, err)
+
+	originalCommit, err := aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err)
+
+	// Neither the add nor the commitment signature reached durable state
+	// on Bob. Restarting both sides therefore requires Alice to retransmit
+	// the exact add and commitment.
+	aliceChannel, err = restartChannel(aliceChannel)
+	require.NoError(t, err)
+	bobChannel, err = restartChannel(bobChannel)
+	require.NoError(t, err)
+
+	aliceSync, err := aliceChannel.channelState.ChanSyncMsg()
+	require.NoError(t, err)
+	bobSync, err := bobChannel.channelState.ChanSyncMsg()
+	require.NoError(t, err)
+
+	bobMsgs, _, _, err := bobChannel.ProcessChanSyncMsg(ctxb, aliceSync)
+	require.NoError(t, err)
+	require.Empty(t, bobMsgs)
+
+	aliceMsgs, _, _, err := aliceChannel.ProcessChanSyncMsg(ctxb, bobSync)
+	require.NoError(t, err)
+	require.Len(t, aliceMsgs, 2)
+
+	replayedAdd, ok := aliceMsgs[0].(*lnwire.UpdateAddHTLC)
+	require.True(t, ok)
+	require.Equal(t, customRecords, replayedAdd.CustomRecords)
+	_, err = bobChannel.ReceiveHTLC(replayedAdd)
+	require.NoError(t, err)
+
+	replayedCommit, ok := aliceMsgs[1].(*lnwire.CommitSig)
+	require.True(t, ok)
+	require.Equal(t, originalCommit.CommitSig, replayedCommit.CommitSig)
+	auxBlob, err := replayedCommit.CustomRecords.Serialize()
+	require.NoError(t, err)
+
+	err = bobChannel.ReceiveNewCommitment(&CommitSigs{
+		CommitSig:  replayedCommit.CommitSig,
+		HtlcSigs:   replayedCommit.HtlcSigs,
+		PartialSig: replayedCommit.PartialSig,
+		AuxSigBlob: auxBlob,
+	})
+	require.NoError(t, err)
+}
+
 // testChanSyncOweCommitment tests that if Bob restarts (and then Alice) before
 // he receives Alice's CommitSig message, then Alice concludes that she needs
 // to re-send the CommitDiff. After the diff has been sent, both nodes should

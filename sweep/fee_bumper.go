@@ -266,7 +266,8 @@ func (r *BumpRequest) MaxFeeRateAllowed() (chainfee.SatPerKWeight, error) {
 	// sets the budget to be proportional to the input value, the fee rate
 	// can be very high and we need to make sure it doesn't exceed the max
 	// fee rate.
-	maxFeeRateAllowed := chainfee.NewSatPerKWeight(r.Budget, size)
+	maxFeeRateAllowed := feeRateForBudget(r.Budget, size)
+
 	if maxFeeRateAllowed > r.MaxFeeRate {
 		log.Debugf("Budget feerate %v exceeds MaxFeeRate %v, use "+
 			"MaxFeeRate instead, txWeight=%v", maxFeeRateAllowed,
@@ -279,6 +280,19 @@ func (r *BumpRequest) MaxFeeRateAllowed() (chainfee.SatPerKWeight, error) {
 		"instead, txWeight=%v", maxFeeRateAllowed, r.MaxFeeRate, size)
 
 	return maxFeeRateAllowed, nil
+}
+
+// feeRateForBudget returns the greatest nearest-rounded fee rate whose
+// integral fee does not exceed the supplied budget.
+func feeRateForBudget(budget btcutil.Amount,
+	weight lntypes.WeightUnit) chainfee.SatPerKWeight {
+
+	feeRate := chainfee.NewSatPerKWeight(budget, weight)
+	if feeRate.FeeForWeight(weight) > budget {
+		feeRate--
+	}
+
+	return feeRate
 }
 
 // calcSweepTxWeight calculates the weight of the sweep tx. It assumes a
@@ -852,6 +866,17 @@ func isKnownTransaction(err error) bool {
 		errors.Is(err, chain.ErrTxAlreadyConfirmed)
 }
 
+// checkFeeBudget verifies that transaction construction did not spend more
+// than the request budget after folding trimmed change into the fee.
+func checkFeeBudget(budget, fee btcutil.Amount) error {
+	if fee > budget {
+		return fmt.Errorf("%w: budget=%v, fee=%v", ErrNotEnoughBudget,
+			budget, fee)
+	}
+
+	return nil
+}
+
 // createAndCheckTx creates a tx based on the given inputs, change output
 // script, and the fee rate. In addition, it validates the tx's mempool
 // acceptance before returning a tx that can be published directly, along with
@@ -871,9 +896,8 @@ func (t *TxPublisher) createAndCheckTx(r *monitorRecord) (*sweepTxCtx, error) {
 	}
 
 	// Sanity check the budget still covers the fee.
-	if sweepCtx.fee > req.Budget {
-		return sweepCtx, fmt.Errorf("%w: budget=%v, fee=%v",
-			ErrNotEnoughBudget, req.Budget, sweepCtx.fee)
+	if err := checkFeeBudget(req.Budget, sweepCtx.fee); err != nil {
+		return sweepCtx, err
 	}
 
 	// Validate the tx's mempool acceptance.

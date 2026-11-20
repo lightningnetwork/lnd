@@ -1746,7 +1746,7 @@ func TestPublishTimeoutRecoveryRearmsAcceptedTip(t *testing.T) {
 			Input: inp,
 			state: PublishFailed,
 			params: Params{
-				Budget:         15_000,
+				Budget:         40_000,
 				DeadlineHeight: fn.Some(int32(200)),
 			},
 			DeadlineHeight: 200,
@@ -1849,6 +1849,16 @@ func TestPublishTimeoutRecoveryRearmsAcceptedTip(t *testing.T) {
 		OutPoint: funder,
 	}, nil).Once()
 	walletMock.On("FetchTx", tipTx.TxHash()).Return(tipTx, nil).Once()
+	walletMock.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return([]*lnwallet.Utxo{{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       100_000,
+		OutPoint: wire.OutPoint{
+			Hash: chainhash.Hash{46}, Index: 3,
+		},
+	}}, nil).Maybe()
 	estimator.On("RelayFeePerKW").Return(chainfee.FeePerKwFloor).Once()
 	store.On("StoreTx", mock.MatchedBy(func(record *TxRecord) bool {
 		return record.Txid == tipTx.TxHash() && record.Published &&
@@ -1888,6 +1898,10 @@ func TestPublishTimeoutRecoveryRearmsAcceptedTip(t *testing.T) {
 		recovery, fn.NewSet[wire.OutPoint](),
 	)
 	require.NoError(t, err)
+	walletMock.AssertNotCalled(
+		t, "ListUnspentWitnessFromDefaultAccount", int32(1),
+		int32(math.MaxInt32),
+	)
 	require.False(t, wallet.locked)
 	require.Equal(t, PendingPublish, timeoutPending.state)
 	require.Equal(t, PendingPublish, siblingPending.state)
@@ -2339,10 +2353,10 @@ func TestHandleBumpEventTxFailedConflict(t *testing.T) {
 	for _, inp := range []*input.MockInput{in1, in2} {
 		inp.On("RequiredTxOut").Return(
 			(*wire.TxOut)(nil),
-		).Once()
+		).Twice()
 		inp.On("SignDesc").Return(&input.SignDescriptor{
 			Output: &wire.TxOut{Value: 10_000},
-		}).Once()
+		}).Twice()
 	}
 	remaining := &BudgetInputSet{inputs: good}
 	matchesInputs := func(inputs InputsMap) bool {

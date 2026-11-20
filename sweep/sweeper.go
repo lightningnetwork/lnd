@@ -956,7 +956,7 @@ func (s *UtxoSweeper) sweepRequest(set InputSet,
 	// potential fee bump.
 	req := &BumpRequest{
 		Inputs:          set.Inputs(),
-		Budget:          set.Budget(),
+		Budget:          feeBudget(set, sweepAddr.DeliveryAddress),
 		DeadlineHeight:  set.DeadlineHeight(),
 		DeliveryAddress: sweepAddr,
 		MaxFeeRate:      s.cfg.MaxFeeRate.FeePerKWeight(),
@@ -1810,6 +1810,10 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 	}
 
 	for _, set := range sets {
+		if budgetSet, ok := set.(*BudgetInputSet); ok {
+			budgetSet.maxFeeRate = s.cfg.MaxFeeRate.FeePerKWeight()
+		}
+
 		var err error
 		if set.NeedWalletInput() {
 			// Sweep the set of inputs that need the wallet inputs.
@@ -2638,6 +2642,7 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 		if !ok {
 			return fmt.Errorf("unexpected survivor set type %T", sets[0])
 		}
+		set.maxFeeRate = s.cfg.MaxFeeRate.FeePerKWeight()
 
 		locked := fn.NewSet[wire.OutPoint]()
 		for _, outpoint := range lockLister.LockedOutpoints() {
@@ -2718,7 +2723,11 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 		if err != nil {
 			return err
 		}
-		if set.NeedWalletInput() {
+		if disputed.IsEmpty() {
+			if !inputSetMatchesRecord(set, recovery.tip) {
+				return fmt.Errorf("accepted sweep input set changed")
+			}
+		} else if set.NeedWalletInput() {
 			preservedOutpoints := fn.NewSet(recovery.tip.WalletInputs...)
 			if err := set.AddWalletInputs(
 				s.cfg.Wallet, relayFeeRate,
@@ -2726,12 +2735,6 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 			); err != nil {
 
 				return err
-			}
-		}
-
-		if disputed.IsEmpty() {
-			if !inputSetMatchesRecord(set, recovery.tip) {
-				return fmt.Errorf("accepted sweep input set changed")
 			}
 		}
 

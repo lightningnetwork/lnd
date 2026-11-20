@@ -190,6 +190,9 @@ func TestNeedWalletInput(t *testing.T) {
 	// Create a mock input that has required outputs.
 	mockInputRequireOutput := &input.MockInput{}
 	mockInputRequireOutput.On("RequiredTxOut").Return(&wire.TxOut{})
+	mockInputRequireOutput.On("SignDesc").Return(&input.SignDescriptor{
+		Output: &wire.TxOut{},
+	})
 	mockInputRequireOutput.On("OutPoint").Return(
 		wire.OutPoint{Hash: chainhash.Hash{2}},
 	)
@@ -229,8 +232,8 @@ func TestNeedWalletInput(t *testing.T) {
 			err:  errEmptyInputs,
 		},
 		{
-			// When there's no required output, we don't need a
-			// wallet input.
+			// When a normal-only sweep covers both its fee budget and
+			// its output reserve, it doesn't need a wallet input.
 			name: "no required outputs",
 			setupInputs: func() []SweeperInput {
 				// Create a sign descriptor to be used in the
@@ -238,7 +241,11 @@ func TestNeedWalletInput(t *testing.T) {
 				// be borrowed.
 				sd := &input.SignDescriptor{
 					Output: &wire.TxOut{
-						Value: budget,
+						Value: budget + int64(
+							lnwallet.DustLimitForSize(
+								len(dummyChangePkScript),
+							),
+						),
 					},
 				}
 				mockInput.On("SignDesc").Return(sd).Once()
@@ -363,27 +370,20 @@ func TestNeedWalletInput(t *testing.T) {
 			// Setup testing inputs.
 			inputs := tc.setupInputs()
 
-			// If an extra budget is set, then we'll update the mock
-			// to expect the extra budget.
-			mockAuxSweeper := &MockAuxSweeper{}
-			mockAuxSweeper.On("ExtraBudgetForInputs").Return(
-				fn.Ok(tc.extraBudget),
-			)
-
 			// Initialize an input set, which adds the testing
 			// inputs.
 			set, err := NewBudgetInputSet(
-				inputs, 0, fn.Some[AuxSweeper](mockAuxSweeper),
+				inputs, 0, fn.None[AuxSweeper](),
 			)
 			if err != nil {
 				require.ErrorIs(t, err, tc.err)
 				return
 			}
+			set.extraBudget = tc.extraBudget
 
 			result := set.NeedWalletInput()
 
 			require.Equal(t, tc.need, result)
-			mockAuxSweeper.AssertExpectations(t)
 		})
 	}
 }
@@ -464,10 +464,11 @@ func TestAddWalletInputsNotEnoughInputs(t *testing.T) {
 
 	// Create a mock input that has required outputs.
 	mockInput := &input.MockInput{}
-	mockInput.On("RequiredTxOut").Return(&wire.TxOut{})
+	mockInput.On("RequiredTxOut").Return(&wire.TxOut{Value: budget})
 
 	// Mock methods used when weighting the input.
 	mockInput.On("WitnessType").Return(input.WitnessKeyHash)
+	mockInput.On("OutPoint").Return(wire.OutPoint{}).Maybe()
 	mockInput.On("UnconfParent").Return(nil).Maybe()
 	defer mockInput.AssertExpectations(t)
 
@@ -476,7 +477,7 @@ func TestAddWalletInputsNotEnoughInputs(t *testing.T) {
 			Value: budget,
 		},
 	}
-	mockInput.On("SignDesc").Return(sd).Once()
+	mockInput.On("SignDesc").Return(sd).Maybe()
 
 	// Create a pending input that requires 10k satoshis.
 	pi := &SweeperInput{
@@ -528,7 +529,9 @@ func TestAddWalletInputsEmptyWalletSuccess(t *testing.T) {
 	mockInput1 := &input.MockInput{}
 	defer mockInput1.AssertExpectations(t)
 
-	mockInput1.On("RequiredTxOut").Return(&wire.TxOut{}).Times(3)
+	mockInput1.On("RequiredTxOut").Return(
+		&wire.TxOut{Value: budget},
+	).Maybe()
 
 	// Mock methods used when weighting the input.
 	mockInput1.On("WitnessType").Return(input.WitnessKeyHash)
@@ -539,7 +542,7 @@ func TestAddWalletInputsEmptyWalletSuccess(t *testing.T) {
 			Value: budget,
 		},
 	}
-	mockInput1.On("SignDesc").Return(sd).Once()
+	mockInput1.On("SignDesc").Return(sd).Maybe()
 
 	// Create a pending input that requires 10k satoshis.
 	pi1 := &SweeperInput{
@@ -551,7 +554,7 @@ func TestAddWalletInputsEmptyWalletSuccess(t *testing.T) {
 	mockInput2 := &input.MockInput{}
 	defer mockInput2.AssertExpectations(t)
 
-	mockInput2.On("RequiredTxOut").Return(nil).Times(3)
+	mockInput2.On("RequiredTxOut").Return(nil).Maybe()
 
 	// Mock methods used when weighting the input.
 	mockInput2.On("WitnessType").Return(input.WitnessKeyHash)
@@ -601,7 +604,10 @@ func TestAddWalletInputsLargestFirst(t *testing.T) {
 	// Create an input whose required output prevents it from paying its own
 	// budget.
 	mockInput := &input.MockInput{}
-	mockInput.On("RequiredTxOut").Return(&wire.TxOut{})
+	mockInput.On("RequiredTxOut").Return(&wire.TxOut{Value: budget})
+	mockInput.On("SignDesc").Return(&input.SignDescriptor{
+		Output: &wire.TxOut{Value: budget},
+	})
 
 	// Mock methods used when weighting the input.
 	mockInput.On("WitnessType").Return(input.WitnessKeyHash)
@@ -682,10 +688,9 @@ func TestAddWalletInputsManySmallUtxos(t *testing.T) {
 	require.False(t, set.NeedWalletInput())
 }
 
-// TestAddWalletInputsWeightLimit checks that when a wallet holds many small
-// UTXOs that cannot cover the budget, wallet inputs are only added while the
-// sweep transaction stays below the standardness weight limit.
-func TestAddWalletInputsWeightLimit(t *testing.T) {
+// TestAddWalletInputsCompactSizeBoundary checks that marginal weight is
+// recalculated when the serialized input count grows from one byte to three.
+func TestAddWalletInputsCompactSizeBoundary(t *testing.T) {
 	t.Parallel()
 
 	wallet := &MockWallet{}
@@ -693,7 +698,7 @@ func TestAddWalletInputsWeightLimit(t *testing.T) {
 
 	const (
 		budget    = 10_000_000
-		numUtxos  = 2_000
+		numUtxos  = 300
 		utxoValue = 1_000
 	)
 
@@ -704,44 +709,107 @@ func TestAddWalletInputsWeightLimit(t *testing.T) {
 		}},
 	}
 
-	// Each UTXO pays for its own weight at the relay fee rate, but all
-	// of them together would make the sweep exceed the weight limit.
+	// Each UTXO has the same initial density. The input that would cross
+	// the CompactSize boundary has a larger actual marginal weight.
 	wallet.On(
 		"ListUnspentWitnessFromDefaultAccount",
 		int32(1), int32(math.MaxInt32),
 	).Return(newP2WKHUtxos(numUtxos, utxoValue, 0), nil).Once()
 
-	// The set is still swept with the inputs that fit, as at least one of
-	// them can pay fees.
 	require.NoError(t, set.AddWalletInputs(
 		wallet, chainfee.FeePerKwFloor, fn.NewSet[wire.OutPoint](),
 	))
 
-	// Some wallet inputs are added, but the weight limit stops the
-	// selection before the wallet is exhausted.
-	numWallet := len(set.inputs) - 1
-	require.Positive(t, numWallet)
-	require.Less(t, numWallet, numUtxos)
+	// One original input plus 251 wallet inputs uses the one-byte count.
+	// The 252nd wallet input would make the total input count 253 and is
+	// rejected because its extra count weight lowers the reachable rate.
+	require.Len(t, set.inputs, 252)
 	require.True(t, set.NeedWalletInput())
 
-	// Recompute the weight of the final input set and assert it stays
-	// within the standardness weight limit, leaving the reserved margin,
-	// and that one more wallet input would not have fit.
-	weightEstimate := newWeightEstimator(chainfee.FeePerKwFloor, 0)
+	var initialEstimator input.TxWeightEstimator
+	require.NoError(t, set.inputs[0].WitnessType().AddWeightEstimation(
+		&initialEstimator,
+	))
+	initialEstimator.AddTxOutput(set.inputs[0].RequiredTxOut())
+	initialEstimator.AddP2TROutput()
+	initialTrial := initialEstimator
+	require.NoError(t, set.inputs[1].WitnessType().AddWeightEstimation(
+		&initialTrial,
+	))
+	initialMarginal := initialTrial.Weight() - initialEstimator.Weight()
+
+	var finalEstimator input.TxWeightEstimator
 	for _, inp := range set.inputs {
-		require.NoError(t, weightEstimate.add(inp.Input))
+		require.NoError(t,
+			inp.WitnessType().AddWeightEstimation(&finalEstimator))
 
 		if txOut := inp.RequiredTxOut(); txOut != nil {
-			weightEstimate.addOutput(txOut)
+			finalEstimator.AddTxOutput(txOut)
 		}
 	}
-	weightEstimate.addP2TROutput()
+	finalEstimator.AddP2TROutput()
+	finalTrial := finalEstimator
+	require.NoError(t, set.inputs[1].WitnessType().AddWeightEstimation(
+		&finalTrial,
+	))
+	finalMarginal := finalTrial.Weight() - finalEstimator.Weight()
+	require.Equal(t, initialMarginal+8, finalMarginal)
 
+	currentBudget := set.effectiveBudget(dummyChangePkScript)
+	require.False(t, productGreaterOrEqual(
+		uint64(utxoValue), uint64(finalEstimator.Weight()),
+		uint64(currentBudget), uint64(finalMarginal),
+	))
+}
+
+// TestAddWalletInputsWeightLimit checks that the standardness bound remains a
+// hard limit even when a candidate would improve the affordable fee rate.
+func TestAddWalletInputsWeightLimit(t *testing.T) {
+	t.Parallel()
+
+	const inputValue = btcutil.Amount(1_000)
 	maxWeight := maxStandardTxWeight - sweepTxWeightMargin
-	require.LessOrEqual(t, weightEstimate.weight(), maxWeight)
 
-	require.NoError(t, weightEstimate.add(set.inputs[1].Input))
-	require.Greater(t, weightEstimate.weight(), maxWeight)
+	var estimator input.TxWeightEstimator
+	estimator.AddP2TROutput()
+	inputs := make([]*SweeperInput, 0, 1_500)
+	for {
+		inp := createP2WKHInput(inputValue)
+		trial := estimator
+		require.NoError(t,
+			inp.WitnessType().AddWeightEstimation(&trial))
+		if trial.Weight() > maxWeight {
+			break
+		}
+
+		inputs = append(inputs, &SweeperInput{
+			Input:  inp,
+			params: Params{Budget: inputValue * 2},
+		})
+		estimator = trial
+	}
+
+	wallet := &MockWallet{}
+	t.Cleanup(func() { wallet.AssertExpectations(t) })
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return([]*lnwallet.Utxo{{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       50_000,
+	}}, nil).Once()
+
+	set := BudgetInputSet{inputs: inputs}
+	require.NoError(t, set.AddWalletInputs(
+		wallet, chainfee.FeePerKwFloor, fn.NewSet[wire.OutPoint](),
+	))
+	require.Len(t, set.inputs, len(inputs))
+	require.LessOrEqual(t, estimator.Weight(), maxWeight)
+
+	trial := estimator
+	require.NoError(t,
+		input.WitnessKeyHash.AddWeightEstimation(&trial))
+	require.Greater(t, trial.Weight(), maxWeight)
 }
 
 // TestAddWalletInputsSmallUtxosOnly checks that small wallet UTXOs are added
@@ -761,7 +829,7 @@ func TestAddWalletInputsSmallUtxosOnly(t *testing.T) {
 	// Create an input whose required output prevents it from paying its
 	// own budget, so it cannot pay fees itself.
 	mockInput := &input.MockInput{}
-	mockInput.On("RequiredTxOut").Return(&wire.TxOut{})
+	mockInput.On("RequiredTxOut").Return(&wire.TxOut{Value: budget})
 	mockInput.On("WitnessType").Return(input.WitnessKeyHash)
 	mockInput.On("UnconfParent").Return(nil).Maybe()
 	defer mockInput.AssertExpectations(t)
@@ -862,6 +930,9 @@ func TestAddWalletInputsRelayFeeBoundary(t *testing.T) {
 			mockInput.On("WitnessType").Return(
 				input.WitnessKeyHash,
 			)
+			mockInput.On("SignDesc").Return(&input.SignDescriptor{
+				Output: &wire.TxOut{},
+			})
 			defer mockInput.AssertExpectations(t)
 
 			budget := walletInputFee + 1
@@ -900,9 +971,9 @@ func TestAddWalletInputsRelayFeeBoundary(t *testing.T) {
 	}
 }
 
-// TestAddWalletInputsSuccess checks that when there are enough wallet utxos,
-// they are added to the input set.
-func TestAddWalletInputsSuccess(t *testing.T) {
+// TestAddWalletInputsStopsAtEffectiveBudget checks that selection stops before
+// an input whose credited value would lower the affordable fee rate.
+func TestAddWalletInputsStopsAtEffectiveBudget(t *testing.T) {
 	t.Parallel()
 
 	// Arrange a required output and two wallet coins that meet its budget.
@@ -918,7 +989,10 @@ func TestAddWalletInputsSuccess(t *testing.T) {
 
 	// Create a mock input that has required outputs.
 	mockInput := &input.MockInput{}
-	mockInput.On("RequiredTxOut").Return(&wire.TxOut{}).Times(3)
+	mockInput.On("RequiredTxOut").Return(&wire.TxOut{Value: budget})
+	mockInput.On("SignDesc").Return(&input.SignDescriptor{
+		Output: &wire.TxOut{Value: budget},
+	})
 	defer mockInput.AssertExpectations(t)
 
 	// Create a pending input that requires 10k satoshis.
@@ -963,24 +1037,635 @@ func TestAddWalletInputsSuccess(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Check that the budget set is updated.
-	require.Len(t, set.inputs, 3)
+	// The first wallet input contributes nearly the full budget. The second
+	// would contribute only the final satoshi while adding a full input's
+	// weight, so it is not selected.
+	require.Len(t, set.inputs, 2)
 
 	// The first input is the pending input.
 	require.Equal(t, pi, set.inputs[0])
 
-	// The second and third inputs are wallet inputs that have
-	// DeadlineHeight set.
+	// The wallet input has the set's deadline.
 	input2Deadline := set.inputs[1].params.DeadlineHeight
 	require.Equal(t, deadline, input2Deadline.UnsafeFromSome())
-	input3Deadline := set.inputs[2].params.DeadlineHeight
-	require.Equal(t, deadline, input3Deadline.UnsafeFromSome())
+	require.EqualValues(
+		t, budget-1, set.effectiveBudget(dummyChangePkScript),
+	)
 
 	// Finally, check the interface methods.
 	require.EqualValues(t, budget, set.Budget())
 	require.Equal(t, deadline, set.DeadlineHeight())
 	// Weak check, a strong check is to open the slice and check each item.
+	require.Len(t, set.inputs, 2)
+}
+
+// TestAddWalletInputsRejectsRateDilution reproduces the planted-dust attack.
+// A real wallet coin establishes a high reachable rate, and the lower-density
+// dust must not be added merely to fill the configured budget.
+func TestAddWalletInputsRejectsRateDilution(t *testing.T) {
+	t.Parallel()
+
+	const (
+		budget    = btcutil.Amount(200_000)
+		dustValue = btcutil.Amount(200)
+		numDust   = 1_000
+	)
+
+	set := BudgetInputSet{
+		inputs: []*SweeperInput{{
+			Input:  newRequiredOutputInput(t, budget),
+			params: Params{Budget: budget},
+		}},
+	}
+
+	utxos := newP2WKHUtxos(numDust, dustValue, 0)
+	utxos = append(utxos, &lnwallet.Utxo{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       50_000,
+		OutPoint:    wire.OutPoint{Index: numDust},
+	})
+
+	wallet := &MockWallet{}
+	t.Cleanup(func() { wallet.AssertExpectations(t) })
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return(utxos, nil).Once()
+
+	require.NoError(t, set.AddWalletInputs(
+		wallet, chainfee.FeePerKwFloor, fn.NewSet[wire.OutPoint](),
+	))
+
+	require.Len(t, set.inputs, 2)
+	require.EqualValues(
+		t, 50_000, set.inputs[1].SignDesc().Output.Value,
+	)
+	require.Equal(
+		t, btcutil.Amount(50_000),
+		set.effectiveBudget(dummyChangePkScript),
+	)
+	require.Equal(
+		t, set.effectiveBudget(dummyChangePkScript),
+		feeBudget(&set, dummyChangePkScript),
+	)
+	require.True(t, set.NeedWalletInput())
+}
+
+// TestEffectiveBudgetReservesChange checks that partial funding of a
+// normal-only sweep leaves a spendable output at the deadline fee rate.
+func TestEffectiveBudgetReservesChange(t *testing.T) {
+	t.Parallel()
+
+	const (
+		budget    = btcutil.Amount(200_000)
+		numInputs = 8
+	)
+	changeFloor := lnwallet.DustLimitForSize(
+		len(changePkScript.DeliveryAddress),
+	)
+
+	// Choose a funded budget one satoshi below a multiple of the sweep
+	// weight. The ordinary nearest-rounded rate would charge one satoshi
+	// more than this budget once the transaction is large enough.
+	weightInputs := make([]input.Input, numInputs)
+	for i := range weightInputs {
+		weightInputs[i] = createP2WKHInput(1)
+	}
+	weight, err := calcSweepTxWeight(
+		weightInputs, [][]byte{changePkScript.DeliveryAddress},
+	)
+	require.NoError(t, err)
+	effective := btcutil.Amount(weight)*20 - 1
+	totalInput := effective + changeFloor
+
+	set := BudgetInputSet{
+		inputs: make([]*SweeperInput, 0, numInputs),
+	}
+	inputValue := totalInput / numInputs
+	for i := 0; i < numInputs; i++ {
+		value := inputValue
+		if i == numInputs-1 {
+			value += totalInput % numInputs
+		}
+
+		set.inputs = append(set.inputs, &SweeperInput{
+			Input:  createP2WKHInput(value),
+			params: Params{Budget: budget},
+		})
+	}
+
+	wallet := &MockWallet{}
+	t.Cleanup(func() { wallet.AssertExpectations(t) })
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return([]*lnwallet.Utxo{{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       200,
+	}}, nil).Once()
+
+	require.NoError(t, set.AddWalletInputs(
+		wallet, chainfee.FeePerKwFloor, fn.NewSet[wire.OutPoint](),
+	))
+	require.Len(t, set.inputs, numInputs)
+
+	require.Equal(
+		t, effective, feeBudget(&set, changePkScript.DeliveryAddress),
+	)
+	roundedRate := chainfee.NewSatPerKWeight(effective, weight)
+	require.Greater(t, roundedRate.FeeForWeight(weight), effective)
+
+	req := &BumpRequest{
+		Inputs:          set.Inputs(),
+		Budget:          effective,
+		DeliveryAddress: changePkScript,
+		MaxFeeRate:      chainfee.SatPerKWeight(math.MaxInt64),
+	}
+	maxRate, err := req.MaxFeeRateAllowed()
+	require.NoError(t, err)
+	require.LessOrEqual(t, maxRate.FeeForWeight(weight), effective)
+	_, changeOutputs, _, err := prepareSweepTx(
+		req.Inputs, req.DeliveryAddress, maxRate, 1,
+		fn.None[AuxSweeper](),
+	)
+	require.NoError(t, err)
+	outputs := changeOutputs.UnsafeFromSome()
+	require.Len(t, outputs, 1)
+	require.GreaterOrEqual(
+		t, btcutil.Amount(outputs[0].Value), changeFloor,
+	)
+}
+
+// TestAddWalletInputsFundsReservedChange checks that the output reserve is
+// part of the wallet-funding stop condition.
+func TestAddWalletInputsFundsReservedChange(t *testing.T) {
+	t.Parallel()
+
+	const budget = btcutil.Amount(1_008)
+	changeFloor := lnwallet.DustLimitForSize(len(dummyChangePkScript))
+	set := BudgetInputSet{
+		inputs: []*SweeperInput{{
+			Input:  createP2WKHInput(changeFloor),
+			params: Params{Budget: budget},
+		}},
+	}
+
+	wallet := &MockWallet{}
+	t.Cleanup(func() { wallet.AssertExpectations(t) })
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return([]*lnwallet.Utxo{
+		{
+			AddressType: lnwallet.WitnessPubKey,
+			Value:       700,
+			OutPoint:    wire.OutPoint{Index: 1},
+		},
+		{
+			AddressType: lnwallet.WitnessPubKey,
+			Value:       680,
+			OutPoint:    wire.OutPoint{Index: 2},
+		},
+	}, nil).Once()
+
+	require.NoError(t, set.AddWalletInputs(
+		wallet, chainfee.FeePerKwFloor, fn.NewSet[wire.OutPoint](),
+	))
 	require.Len(t, set.inputs, 3)
+	require.Equal(t, budget, set.effectiveBudget(dummyChangePkScript))
+	require.False(t, set.NeedWalletInput())
+}
+
+// TestAddWalletInputsUsesPublishedChildRate checks that an absent optional
+// change output is reflected in the wallet-input rate comparison.
+func TestAddWalletInputsUsesPublishedChildRate(t *testing.T) {
+	t.Parallel()
+
+	const (
+		budget         = btcutil.Amount(5_000)
+		currentFunding = btcutil.Amount(1_000)
+		candidateValue = btcutil.Amount(320)
+	)
+	required := newRequiredOutputInput(t, 10_000)
+	set := BudgetInputSet{
+		inputs: []*SweeperInput{
+			{
+				Input:  required,
+				params: Params{Budget: budget},
+			},
+			{Input: createP2WKHInput(currentFunding)},
+		},
+	}
+
+	candidate, err := createWalletTxInput(&lnwallet.Utxo{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       candidateValue,
+		OutPoint:    wire.OutPoint{Index: 1},
+	})
+	require.NoError(t, err)
+	trialInputs := append(set.Inputs(), candidate)
+
+	actualChild := func(inputs []input.Input,
+		funding btcutil.Amount) (btcutil.Amount, lntypes.WeightUnit) {
+
+		req := &BumpRequest{
+			Inputs:          inputs,
+			Budget:          funding,
+			DeliveryAddress: changePkScript,
+			MaxFeeRate: chainfee.SatPerKWeight(
+				math.MaxInt64,
+			),
+		}
+		feeRate, err := req.MaxFeeRateAllowed()
+		require.NoError(t, err)
+		fee, change, _, err := prepareSweepTx(
+			inputs, changePkScript, feeRate, 1,
+			fn.None[AuxSweeper](),
+		)
+		require.NoError(t, err)
+		require.True(t, change.IsNone())
+		weight, err := calcSweepTxWeight(inputs, nil)
+		require.NoError(t, err)
+
+		return fee, weight
+	}
+
+	currentFee, currentWeight := actualChild(
+		set.Inputs(), currentFunding,
+	)
+	trialFee, trialWeight := actualChild(
+		trialInputs, currentFunding+candidateValue,
+	)
+	currentEstimatedWeight, err := calcSweepTxWeight(
+		set.Inputs(), [][]byte{changePkScript.DeliveryAddress},
+	)
+	require.NoError(t, err)
+	trialEstimatedWeight, err := calcSweepTxWeight(
+		trialInputs, [][]byte{changePkScript.DeliveryAddress},
+	)
+	require.NoError(t, err)
+	require.True(t, productGreaterOrEqual(
+		uint64(currentFunding+candidateValue),
+		uint64(currentEstimatedWeight), uint64(currentFunding),
+		uint64(trialEstimatedWeight),
+	))
+	require.False(t, productGreaterOrEqual(
+		uint64(trialFee), uint64(currentWeight),
+		uint64(currentFee), uint64(trialWeight),
+	))
+
+	wallet := &MockWallet{}
+	t.Cleanup(func() { wallet.AssertExpectations(t) })
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return([]*lnwallet.Utxo{
+		{
+			AddressType: lnwallet.WitnessPubKey,
+			Value:       candidateValue,
+			OutPoint:    wire.OutPoint{Index: 1},
+		},
+	}, nil).Once()
+
+	require.NoError(t, set.AddWalletInputs(
+		wallet, chainfee.FeePerKwFloor, fn.NewSet[wire.OutPoint](),
+	))
+	require.Len(t, set.inputs, 2)
+}
+
+// TestAddWalletInputsHonorsMaxFeeRate checks that the publisher's configured
+// ceiling participates in the optional-change fee-rate comparison.
+func TestAddWalletInputsHonorsMaxFeeRate(t *testing.T) {
+	t.Parallel()
+
+	const (
+		budget         = btcutil.Amount(5_000)
+		currentFunding = btcutil.Amount(1_000)
+		candidateValue = btcutil.Amount(1_000)
+		maxFeeRate     = chainfee.SatPerKWeight(1_000)
+	)
+	set := BudgetInputSet{
+		inputs: []*SweeperInput{
+			{
+				Input:  newRequiredOutputInput(t, 10_000),
+				params: Params{Budget: budget},
+			},
+			{Input: createP2WKHInput(currentFunding)},
+		},
+		maxFeeRate: maxFeeRate,
+	}
+
+	candidate, err := createWalletTxInput(&lnwallet.Utxo{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       candidateValue,
+		OutPoint:    wire.OutPoint{Index: 1},
+	})
+	require.NoError(t, err)
+	trialInputs := append(set.Inputs(), candidate)
+
+	actualChild := func(inputs []input.Input,
+		funding btcutil.Amount) (btcutil.Amount, lntypes.WeightUnit,
+		bool) {
+
+		req := &BumpRequest{
+			Inputs:          inputs,
+			Budget:          funding,
+			DeliveryAddress: changePkScript,
+			MaxFeeRate:      maxFeeRate,
+		}
+		feeRate, err := req.MaxFeeRateAllowed()
+		require.NoError(t, err)
+		fee, change, _, err := prepareSweepTx(
+			inputs, changePkScript, feeRate, 1,
+			fn.None[AuxSweeper](),
+		)
+		require.NoError(t, err)
+
+		var changeScripts [][]byte
+		if change.IsSome() {
+			changeScripts = [][]byte{changePkScript.DeliveryAddress}
+		}
+		weight, err := calcSweepTxWeight(inputs, changeScripts)
+		require.NoError(t, err)
+
+		return fee, weight, change.IsSome()
+	}
+
+	currentFee, currentWeight, currentChange := actualChild(
+		set.Inputs(), currentFunding,
+	)
+	trialFee, trialWeight, trialChange := actualChild(
+		trialInputs, currentFunding+candidateValue,
+	)
+	require.False(t, currentChange)
+	require.True(t, trialChange)
+	require.False(t, productGreaterOrEqual(
+		uint64(trialFee), uint64(currentWeight),
+		uint64(currentFee), uint64(trialWeight),
+	))
+
+	wallet := &MockWallet{}
+	t.Cleanup(func() { wallet.AssertExpectations(t) })
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return([]*lnwallet.Utxo{
+		{
+			AddressType: lnwallet.WitnessPubKey,
+			Value:       candidateValue,
+			OutPoint:    wire.OutPoint{Index: 1},
+		},
+	}, nil).Once()
+	require.NoError(t, set.AddWalletInputs(
+		wallet, chainfee.FeePerKwFloor, fn.NewSet[wire.OutPoint](),
+	))
+	require.Len(t, set.inputs, 2)
+}
+
+// TestEffectiveBudgetAvoidsOverBudgetTrim checks that a required-output sweep
+// lowers its fee budget when sub-dust change would otherwise be folded into a
+// fee above the configured limit.
+func TestEffectiveBudgetAvoidsOverBudgetTrim(t *testing.T) {
+	t.Parallel()
+
+	const (
+		budget         = btcutil.Amount(1_000)
+		currentFunding = btcutil.Amount(100)
+		candidateValue = btcutil.Amount(1_000)
+	)
+	set := BudgetInputSet{
+		inputs: []*SweeperInput{
+			{
+				Input:  newRequiredOutputInput(t, 10_000),
+				params: Params{Budget: budget},
+			},
+			{Input: createP2WKHInput(currentFunding)},
+		},
+	}
+
+	candidate, err := createWalletTxInput(&lnwallet.Utxo{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       candidateValue,
+		OutPoint:    wire.OutPoint{Index: 1},
+	})
+	require.NoError(t, err)
+	trialInputs := append(set.Inputs(), candidate)
+
+	unsafeReq := &BumpRequest{
+		Inputs:          trialInputs,
+		Budget:          budget,
+		DeliveryAddress: changePkScript,
+		MaxFeeRate:      chainfee.SatPerKWeight(math.MaxInt64),
+	}
+	unsafeRate, err := unsafeReq.MaxFeeRateAllowed()
+	require.NoError(t, err)
+	unsafeFee, unsafeChange, _, err := prepareSweepTx(
+		trialInputs, changePkScript, unsafeRate, 1,
+		fn.None[AuxSweeper](),
+	)
+	require.NoError(t, err)
+	require.True(t, unsafeChange.IsNone())
+	require.ErrorIs(
+		t, checkFeeBudget(unsafeReq.Budget, unsafeFee),
+		ErrNotEnoughBudget,
+	)
+
+	wallet := &MockWallet{}
+	t.Cleanup(func() { wallet.AssertExpectations(t) })
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return([]*lnwallet.Utxo{
+		{
+			AddressType: lnwallet.WitnessPubKey,
+			Value:       candidateValue,
+			OutPoint:    wire.OutPoint{Index: 1},
+		},
+	}, nil).Once()
+	require.NoError(t, set.AddWalletInputs(
+		wallet, chainfee.FeePerKwFloor, fn.NewSet[wire.OutPoint](),
+	))
+	require.Len(t, set.inputs, 3)
+
+	safeBudget := feeBudget(&set, changePkScript.DeliveryAddress)
+	changeFloor := lnwallet.DustLimitForSize(
+		len(changePkScript.DeliveryAddress),
+	)
+	require.Equal(
+		t, currentFunding+candidateValue-changeFloor, safeBudget,
+	)
+	safeReq := &BumpRequest{
+		Inputs:          set.Inputs(),
+		Budget:          safeBudget,
+		DeliveryAddress: changePkScript,
+		MaxFeeRate:      chainfee.SatPerKWeight(math.MaxInt64),
+	}
+	safeRate, err := safeReq.MaxFeeRateAllowed()
+	require.NoError(t, err)
+	safeFee, safeChange, _, err := prepareSweepTx(
+		safeReq.Inputs, safeReq.DeliveryAddress, safeRate, 1,
+		fn.None[AuxSweeper](),
+	)
+	require.NoError(t, err)
+	require.NoError(t, checkFeeBudget(safeReq.Budget, safeFee))
+	require.True(t, safeChange.IsSome())
+}
+
+// TestEffectiveBudgetIncludesRequiredOutputFee checks the positive difference
+// between a legacy anchor HTLC input and its required output remains available
+// to pay the child fee.
+func TestEffectiveBudgetIncludesRequiredOutputFee(t *testing.T) {
+	t.Parallel()
+
+	const (
+		fee    = btcutil.Amount(1_000)
+		budget = btcutil.Amount(2_000)
+	)
+	set := BudgetInputSet{
+		inputs: []*SweeperInput{{
+			Input:  newRequiredOutputInputValues(t, 10_000, 9_000),
+			params: Params{Budget: budget},
+		}},
+	}
+
+	require.Equal(t, fee, set.effectiveBudget(dummyChangePkScript))
+	require.True(t, set.NeedWalletInput())
+
+	wallet := &MockWallet{}
+	t.Cleanup(func() { wallet.AssertExpectations(t) })
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return(nil, nil).Once()
+	require.NoError(t, set.AddWalletInputs(
+		wallet, chainfee.FeePerKwFloor, fn.NewSet[wire.OutPoint](),
+	))
+
+	req := &BumpRequest{
+		Inputs:          set.Inputs(),
+		Budget:          feeBudget(&set, changePkScript.DeliveryAddress),
+		DeliveryAddress: changePkScript,
+		MaxFeeRate:      chainfee.SatPerKWeight(math.MaxInt64),
+	}
+	feeRate, err := req.MaxFeeRateAllowed()
+	require.NoError(t, err)
+	actualFee, change, _, err := prepareSweepTx(
+		req.Inputs, req.DeliveryAddress, feeRate, 1,
+		fn.None[AuxSweeper](),
+	)
+	require.NoError(t, err)
+	require.Equal(t, fee, actualFee)
+	require.True(t, change.IsNone())
+}
+
+// TestAuxSweeperPreservesLegacySelection checks that sets with an auxiliary
+// output retain their configured-budget selection model. The generic sweeper
+// cannot subtract the auxiliary output's principal before construction.
+func TestAuxSweeperPreservesLegacySelection(t *testing.T) {
+	t.Parallel()
+
+	const inputBudget = btcutil.Amount(1_000)
+	testCases := []struct {
+		name        string
+		extraBudget btcutil.Amount
+	}{
+		{
+			name: "zero extra budget with output",
+		},
+		{
+			name:        "positive extra budget with output",
+			extraBudget: 200,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			inputs := []SweeperInput{
+				{
+					Input: newRequiredOutputInput(
+						t, 10_000,
+					),
+					params: Params{Budget: inputBudget},
+				},
+				{Input: createP2WKHInput(500)},
+			}
+			aux := &MockAuxSweeper{}
+			aux.On("ExtraBudgetForInputs").Return(
+				fn.Ok(testCase.extraBudget),
+			).Once()
+			set, err := NewBudgetInputSet(
+				inputs, 0, fn.Some[AuxSweeper](aux),
+			)
+			require.NoError(t, err)
+			aux.AssertExpectations(t)
+
+			extraOutput, err := aux.DeriveSweepAddr(
+				set.Inputs(), changePkScript,
+			).Unpack()
+			require.NoError(t, err)
+			require.Positive(t, extraOutput.Value)
+
+			configuredBudget := inputBudget + testCase.extraBudget
+			require.True(t, set.hasAuxSweeper)
+			require.Equal(t, configuredBudget, set.Budget())
+			require.Equal(
+				t, configuredBudget,
+				feeBudget(set, changePkScript.DeliveryAddress),
+			)
+			require.True(t, set.NeedWalletInput())
+		})
+	}
+}
+
+// TestAddPreservedWalletInputsRateSafety checks the two recovery modes. A
+// disputed batch may drop a rate-diluting funder, while an exact accepted
+// transaction must retain the inputs that identify that transaction.
+func TestAddPreservedWalletInputsRateSafety(t *testing.T) {
+	t.Parallel()
+
+	const budget = btcutil.Amount(200_000)
+	newSet := func() *BudgetInputSet {
+		set := &BudgetInputSet{
+			inputs: []*SweeperInput{{
+				Input:  newRequiredOutputInput(t, budget),
+				params: Params{Budget: budget},
+			}},
+		}
+		realInput, err := createWalletTxInput(&lnwallet.Utxo{
+			AddressType: lnwallet.WitnessPubKey,
+			Value:       50_000,
+			OutPoint:    wire.OutPoint{Index: 1},
+		})
+		require.NoError(t, err)
+		set.addWalletTxInput(realInput, 50_000)
+
+		return set
+	}
+
+	dustInput, err := createWalletTxInput(&lnwallet.Utxo{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       200,
+		OutPoint:    wire.OutPoint{Index: 2},
+	})
+	require.NoError(t, err)
+
+	reaggregated := newSet()
+	added, err := reaggregated.addPreservedWalletInputs(
+		[]input.Input{dustInput}, chainfee.FeePerKwFloor,
+		fn.NewSet[wire.OutPoint](), false,
+	)
+	require.NoError(t, err)
+	require.Zero(t, added)
+	require.Len(t, reaggregated.inputs, 2)
+
+	exact := newSet()
+	added, err = exact.addPreservedWalletInputs(
+		[]input.Input{dustInput}, chainfee.FeePerKwFloor,
+		fn.NewSet[wire.OutPoint](), true,
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, added)
+	require.Len(t, exact.inputs, 3)
 }
 
 // newRequiredOutputInput returns a mock input with a required output, such as
@@ -988,14 +1673,28 @@ func TestAddWalletInputsSuccess(t *testing.T) {
 func newRequiredOutputInput(t *testing.T,
 	value btcutil.Amount) *input.MockInput {
 
+	return newRequiredOutputInputValues(t, value, value)
+}
+
+// newRequiredOutputInputValues returns a mock required-output input with
+// independently specified input and output values.
+func newRequiredOutputInputValues(t *testing.T, inputValue,
+	outputValue btcutil.Amount) *input.MockInput {
+
 	mockInput := &input.MockInput{}
 	t.Cleanup(func() { mockInput.AssertExpectations(t) })
 
-	mockInput.On("RequiredTxOut").Return(&wire.TxOut{})
+	mockInput.On("RequiredTxOut").Return(&wire.TxOut{
+		Value:    int64(outputValue),
+		PkScript: dummyChangePkScript,
+	})
 	mockInput.On("WitnessType").Return(input.WitnessKeyHash)
+	mockInput.On("OutPoint").Return(wire.OutPoint{}).Maybe()
 	mockInput.On("UnconfParent").Return(nil).Maybe()
+	mockInput.On("ResolutionBlob").Return(nil).Maybe()
+	mockInput.On("RequiredLockTime").Return(uint32(0), false).Maybe()
 	mockInput.On("SignDesc").Return(&input.SignDescriptor{
-		Output: &wire.TxOut{Value: int64(value)},
+		Output: &wire.TxOut{Value: int64(inputValue)},
 	}).Maybe()
 
 	return mockInput

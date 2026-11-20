@@ -4976,6 +4976,7 @@ func (h *persistentLinkHarness) restartLink(
 		NotifyChannelUpdate:        func(*cstate.OpenChannel) {},
 		HtlcNotifier:               h.hSwitch.cfg.HtlcNotifier,
 		SyncStates:                 syncStates,
+		DisallowRouteBlinding:      h.coreLink.cfg.DisallowRouteBlinding,
 		GetAliases:                 getAliases,
 		ShouldFwdExpAccountability: func() bool { return true },
 	}

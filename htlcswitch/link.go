@@ -528,6 +528,7 @@ type hodlHtlc struct {
 	add        lnwire.UpdateAddHTLC
 	sourceRef  channeldb.AddRef
 	obfuscator hop.ErrorEncrypter
+	blinded    bool
 }
 
 // NewChannelLink creates a new instance of a ChannelLink given a configuration
@@ -1616,9 +1617,9 @@ func (l *channelLink) processHtlcResolution(resolution invoices.HtlcResolution,
 		// result.
 		failure := getResolutionFailure(res, htlc.add.Amount)
 
-		l.sendHTLCError(
+		l.sendReplaySafeHTLCError(
 			htlc.add, htlc.sourceRef, failure, htlc.obfuscator,
-			true,
+			true, htlc.blinded,
 		)
 		return nil
 
@@ -3096,6 +3097,35 @@ func (l *channelLink) processRemoteSettleFails(fwdPkg *channeldb.FwdPkg) {
 	}
 }
 
+// hasRecordedExitHop returns true when the invoice registry has already made
+// a durable decision for this link and HTLC ID. It is used only while replaying
+// a processed blinded exit hop whose current policy would otherwise reject it.
+func (l *channelLink) hasRecordedExitHop(add lnwire.UpdateAddHTLC) (bool,
+	error) {
+
+	invoice, err := l.cfg.Registry.LookupInvoice(
+		context.Background(), lntypes.Hash(add.PaymentHash),
+	)
+	switch {
+	case errors.Is(err, invoices.ErrInvoiceNotFound),
+		errors.Is(err, invoices.ErrNoInvoicesCreated),
+		errors.Is(err, invoices.ErrInvRefEquivocation):
+
+		return false, nil
+
+	case err != nil:
+		return false, err
+	}
+
+	circuitKey := models.CircuitKey{
+		ChanID: l.ShortChanID(),
+		HtlcID: add.ID,
+	}
+	_, ok := invoice.Htlcs[circuitKey]
+
+	return ok, nil
+}
+
 // processRemoteAdds serially processes each of the Add payment descriptors
 // which have been "locked-in" by receiving a revocation from the remote party.
 // The forwarding package provided instructs how to process this batch,
@@ -3228,6 +3258,8 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 		heightNow := l.cfg.BestHeight()
 
 		pld, routeRole, pldErr := chanIterator.HopPayload()
+		blinded := add.BlindingPoint.IsSome() ||
+			routeRole != hop.RouteRoleCleartext
 		if pldErr != nil {
 			// If we're unable to process the onion payload, or we
 			// received invalid onion payload failure, then we
@@ -3277,9 +3309,9 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 			// later date
 			failure := lnwire.NewInvalidOnionPayload(failedType, 0)
 
-			l.sendHTLCError(
+			l.sendReplaySafeHTLCError(
 				add, sourceRef, NewLinkError(failure),
-				obfuscator, false,
+				obfuscator, false, blinded,
 			)
 
 			l.log.Errorf("unable to decode forwarding "+
@@ -3311,31 +3343,66 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 
 		fwdInfo := pld.ForwardingInfo()
 
-		// Check whether the payload we've just processed uses our
-		// node as the introduction point (gave us a blinding key in
-		// the payload itself) and fail it back if we don't support
-		// route blinding.
-		if fwdInfo.NextBlinding.IsSome() &&
-			l.cfg.DisallowRouteBlinding {
+		// A processed package carries a durable admission decision. A
+		// previously forwarded relay must be re-forwarded even if route
+		// blinding was disabled before restart. An admitted exit hop must
+		// likewise recover its invoice resolution. Older packages did not
+		// set the filter bit for exit hops, so retain compatibility with a
+		// resolution already recorded by the invoice registry.
+		recordedDecision := fwdPkg.State == channeldb.FwdStateProcessed &&
+			fwdPkg.FwdFilter.Contains(idx)
 
+		if !recordedDecision && blinded && l.cfg.DisallowRouteBlinding &&
+			fwdPkg.State == channeldb.FwdStateProcessed &&
+			fwdInfo.IsExit() {
+
+			var err error
+			recordedDecision, err = l.hasRecordedExitHop(add)
+			if err != nil {
+				l.failf(
+					LinkFailureError{code: ErrInternalError},
+					"unable to look up recorded exit hop: %v",
+					err,
+				)
+
+				return
+			}
+		}
+
+		// Route blinding is a sender-selected payment property, not a
+		// protocol violation by our channel peer. Reject only the fresh
+		// HTLC, after it is locked in, and leave the link and its other
+		// HTLCs running. The decoded role covers relaying, introduction,
+		// and final blinded hops.
+		if blinded && l.cfg.DisallowRouteBlinding && !recordedDecision {
 			failure := lnwire.NewInvalidBlinding(
 				fn.Some(add.OnionBlob),
 			)
 
-			l.sendHTLCError(
+			l.sendReplaySafeHTLCError(
 				add, sourceRef, NewLinkError(failure),
-				obfuscator, false,
+				obfuscator, fwdInfo.IsExit(), true,
 			)
 
-			l.log.Error("rejected htlc that uses us as an " +
-				"introduction point when we do not support " +
-				"route blinding")
+			l.log.Errorf("rejected blinded htlc(id=%v, role=%v) "+
+				"when route blinding is disabled", add.ID,
+				routeRole)
 
 			continue
 		}
 
+		// Before exit-hop admission bits were written, all processed exit
+		// packages had a clear bit. If policy currently permits the HTLC,
+		// retain the legacy behavior and retry exit-hop processing. This is
+		// indistinguishable from a newer rejection whose response was not
+		// committed before restart.
+
 		switch {
 		case fwdInfo.IsExit():
+			if fwdPkg.State == channeldb.FwdStateLockedIn {
+				fwdPkg.FwdFilter.Set(idx)
+			}
+
 			exitHopCallbacks = append(
 				exitHopCallbacks, func() error {
 					return l.processExitHop(
@@ -3466,10 +3533,36 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 					true, hop.Source, cb,
 				)
 
-				l.sendHTLCError(
+				l.sendReplaySafeHTLCError(
 					add, sourceRef, NewLinkError(failure),
-					obfuscator, false,
+					obfuscator, false, blinded,
 				)
+				continue
+			}
+
+			// A processed relay without an admission bit was rejected
+			// before restart. Validation above normally recreates the
+			// original error, but a configuration change can make it
+			// disappear. Preserve the non-forwarding decision instead of
+			// leaving the HTLC without either a forward or a failure.
+			if fwdPkg.State == channeldb.FwdStateProcessed {
+				cb := func(upd *lnwire.ChannelUpdate1) lnwire.FailureMessage { //nolint:ll
+					return lnwire.NewTemporaryChannelFailure(upd)
+				}
+
+				failure := l.createFailureWithUpdate(
+					true, hop.Source, cb,
+				)
+
+				l.sendReplaySafeHTLCError(
+					add, sourceRef, NewLinkError(failure),
+					obfuscator, false, blinded,
+				)
+
+				l.log.Warnf("replayed non-forwarded htlc(id=%v) "+
+					"no longer reproduces its original failure",
+					add.ID)
+
 				continue
 			}
 
@@ -3592,6 +3685,7 @@ func (l *channelLink) processExitHop(add lnwire.UpdateAddHTLC,
 	sourceRef channeldb.AddRef, obfuscator hop.ErrorEncrypter,
 	fwdInfo hop.ForwardingInfo, heightNow uint32,
 	payload invoices.Payload) error {
+	blinded := add.BlindingPoint.IsSome() || payload.PathID() != nil
 
 	// If hodl.ExitSettle is requested, we will not validate the final hop's
 	// ADD, nor will we settle the corresponding invoice or respond with the
@@ -3629,7 +3723,9 @@ func (l *channelLink) processExitHop(add lnwire.UpdateAddHTLC,
 		failure := NewLinkError(
 			lnwire.NewFinalIncorrectHtlcAmount(add.Amount),
 		)
-		l.sendHTLCError(add, sourceRef, failure, obfuscator, true)
+		l.sendReplaySafeHTLCError(
+			add, sourceRef, failure, obfuscator, true, blinded,
+		)
 
 		return nil
 
@@ -3644,7 +3740,9 @@ func (l *channelLink) processExitHop(add lnwire.UpdateAddHTLC,
 			lnwire.NewFinalIncorrectCltvExpiry(add.Expiry),
 		)
 
-		l.sendHTLCError(add, sourceRef, failure, obfuscator, true)
+		l.sendReplaySafeHTLCError(
+			add, sourceRef, failure, obfuscator, true, blinded,
+		)
 
 		return nil
 
@@ -3660,7 +3758,9 @@ func (l *channelLink) processExitHop(add lnwire.UpdateAddHTLC,
 		failure := NewLinkError(
 			lnwire.NewFailIncorrectDetails(add.Amount, heightNow),
 		)
-		l.sendHTLCError(add, sourceRef, failure, obfuscator, true)
+		l.sendReplaySafeHTLCError(
+			add, sourceRef, failure, obfuscator, true, blinded,
+		)
 
 		return nil
 	}
@@ -3688,6 +3788,7 @@ func (l *channelLink) processExitHop(add lnwire.UpdateAddHTLC,
 		add:        add,
 		sourceRef:  sourceRef,
 		obfuscator: obfuscator,
+		blinded:    blinded,
 	}
 
 	// If the event is nil, the invoice is being held, so we save payment
@@ -3773,11 +3874,33 @@ func (l *channelLink) forwardBatch(replay bool, packets ...*htlcPacket) {
 	}
 }
 
-// sendHTLCError cancels the HTLC and sends a cancel message back to the peer
-// from which the HTLC was received.
-func (l *channelLink) sendHTLCError(add lnwire.UpdateAddHTLC,
+// sendReplaySafeHTLCError persists the same failure form that is sent to the
+// incoming peer. The update_add_htlc blinding point identifies a peer-facing
+// relaying hop even when local dummy-hop peeling changes the decoded role.
+func (l *channelLink) sendReplaySafeHTLCError(add lnwire.UpdateAddHTLC,
 	sourceRef channeldb.AddRef, failure *LinkError,
-	e hop.ErrorEncrypter, isReceive bool) {
+	e hop.ErrorEncrypter, isReceive, blinded bool) {
+
+	if add.BlindingPoint.IsSome() {
+		stored := l.sendMalformedHTLCError(
+			add.ID, lnwire.CodeInvalidBlinding, add.OnionBlob,
+			&sourceRef,
+		)
+		if stored {
+			l.notifyHTLCError(add, failure, isReceive)
+		}
+
+		return
+	}
+
+	// A blinded HTLC without a wire blinding point entered at this node.
+	// Persist the invalid_blinding failure sent by an introduction node,
+	// rather than an inner dummy hop's relaying classification.
+	if blinded {
+		failure = NewLinkError(lnwire.NewInvalidBlinding(
+			fn.None[[lnwire.OnionPacketSize]byte](),
+		))
+	}
 
 	reason, err := e.EncryptFirstHop(failure.WireMessage())
 	if err != nil {
@@ -3791,14 +3914,21 @@ func (l *channelLink) sendHTLCError(add lnwire.UpdateAddHTLC,
 		return
 	}
 
-	// Send the appropriate failure message depending on whether we're
-	// in a blinded route or not.
-	if err := l.sendIncomingHTLCFailureMsg(
-		add.ID, e, reason,
-	); err != nil {
-		l.log.Errorf("unable to send HTLC failure: %v", err)
-		return
+	err = l.cfg.Peer.SendMessage(false, &lnwire.UpdateFailHTLC{
+		ChanID: l.ChanID(),
+		ID:     add.ID,
+		Reason: reason,
+	})
+	if err != nil {
+		l.log.Warnf("Send update fail failed: %v", err)
 	}
+
+	l.notifyHTLCError(add, failure, isReceive)
+}
+
+// notifyHTLCError reports a locally generated incoming HTLC failure.
+func (l *channelLink) notifyHTLCError(add lnwire.UpdateAddHTLC,
+	failure *LinkError, isReceive bool) {
 
 	// Notify a link failure on our incoming link. Outgoing htlc information
 	// is not available at this point, because we have not decrypted the
@@ -3919,13 +4049,13 @@ func (l *channelLink) sendIncomingHTLCFailureMsg(htlcIndex uint64,
 // to the payment sender.
 func (l *channelLink) sendMalformedHTLCError(htlcIndex uint64,
 	code lnwire.FailCode, onionBlob [lnwire.OnionPacketSize]byte,
-	sourceRef *channeldb.AddRef) {
+	sourceRef *channeldb.AddRef) bool {
 
 	shaOnionBlob := sha256.Sum256(onionBlob[:])
 	err := l.channel.MalformedFailHTLC(htlcIndex, code, shaOnionBlob, sourceRef)
 	if err != nil {
 		l.log.Errorf("unable cancel htlc: %v", err)
-		return
+		return false
 	}
 
 	err = l.cfg.Peer.SendMessage(false, &lnwire.UpdateFailMalformedHTLC{
@@ -3937,6 +4067,8 @@ func (l *channelLink) sendMalformedHTLCError(htlcIndex uint64,
 	if err != nil {
 		l.log.Errorf("failed to send UpdateFailMalformedHTLC: %v", err)
 	}
+
+	return true
 }
 
 // failf is a function which is used to encapsulate the action necessary for
@@ -4250,20 +4382,6 @@ func (l *channelLink) processRemoteUpdateAddHTLC(
 				Warning:          true,
 			}, "%v", err,
 		)
-
-		return err
-	}
-
-	// Disallow htlcs with blinding points set if we haven't enabled the
-	// feature. This saves us from having to process the onion at all, but
-	// will only catch blinded payments where we are a relaying node (as the
-	// blinding point will be in the payload when we're the introduction
-	// node).
-	if msg.BlindingPoint.IsSome() && l.cfg.DisallowRouteBlinding {
-		err := errors.New("blinding point included when route " +
-			"blinding is disabled")
-
-		l.failf(LinkFailureError{code: ErrInvalidUpdate}, "%v", err)
 
 		return err
 	}

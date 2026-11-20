@@ -16,6 +16,7 @@ import (
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/chainntnfs"
+	"github.com/lightningnetwork/lnd/chainntnfs/internal/rescan"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/queue"
 )
@@ -840,17 +841,19 @@ func (b *BitcoindNotifier) RegisterSpendNtfn(outpoint *wire.OutPoint,
 			return nil, err
 		}
 
-		spentHeight := uint32(blockHeight)
-		chainntnfs.Log.Debugf("Outpoint(%v) has spent at height %v",
-			outpoint, spentHeight)
+		creationHeight := uint32(blockHeight)
+		chainntnfs.Log.Debugf("Outpoint(%v) was created at height %v",
+			outpoint, creationHeight)
 
-		// Since the tx has already been spent at spentHeight, the
-		// heightHint specified by the caller is no longer relevant. We
-		// now update the starting height to be the spent height to make
-		// sure we won't miss it in the rescan.
-		if spentHeight != ntfn.HistoricalDispatch.StartHeight {
-			ntfn.HistoricalDispatch.StartHeight = spentHeight
-		}
+		// The index only says when the outpoint was created, so we may
+		// only adopt that height when the outpoint is the output we
+		// are watching. A caller watching a script that the outpoint
+		// does not pay to keeps its own height hint.
+		ntfn.HistoricalDispatch.StartHeight =
+			rescan.SpendStartHeight(
+				ntfn.HistoricalDispatch.StartHeight,
+				creationHeight, tx, outpoint, pkScript,
+			)
 	}
 
 	// Now that we've determined the starting point of our rescan, we can

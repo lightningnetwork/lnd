@@ -17,6 +17,7 @@ import (
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/chainntnfs"
+	"github.com/lightningnetwork/lnd/chainntnfs/internal/rescan"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/queue"
 )
@@ -933,25 +934,29 @@ func (b *BtcdNotifier) RegisterSpendNtfn(outpoint *wire.OutPoint,
 				"block %v: %v", blockHash, err)
 		}
 
-		spentHeight := uint32(blockHeader.Height)
-		chainntnfs.Log.Debugf("Outpoint(%v) has spent at height %v",
-			outpoint, spentHeight)
+		creationHeight := uint32(blockHeader.Height)
+		chainntnfs.Log.Debugf("Outpoint(%v) was created at height %v",
+			outpoint, creationHeight)
 
-		// Since the tx has already been spent at spentHeight, the
-		// heightHint specified by the caller is no longer relevant. We
-		// now update the starting height to be the spent height to make
-		// sure we won't miss it in the rescan.
-		if spentHeight != ntfn.HistoricalDispatch.StartHeight {
+		// The index only says when the outpoint was created, so we may
+		// only adopt that height when the outpoint is the output we
+		// are watching. A caller watching a script that the outpoint
+		// does not pay to keeps its own height hint.
+		startHeight := rescan.SpendStartHeight(
+			ntfn.HistoricalDispatch.StartHeight, creationHeight, tx,
+			outpoint, pkScript,
+		)
+		if startHeight != ntfn.HistoricalDispatch.StartHeight {
 			startHash, err = b.chainConn.GetBlockHash(
-				int64(spentHeight),
+				int64(startHeight),
 			)
 			if err != nil {
 				return nil, fmt.Errorf("unable to get block "+
 					"hash for height %d: %v",
-					blockHeader.Height, err)
+					startHeight, err)
 			}
 
-			ntfn.HistoricalDispatch.StartHeight = spentHeight
+			ntfn.HistoricalDispatch.StartHeight = startHeight
 		}
 	}
 

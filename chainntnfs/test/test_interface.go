@@ -11,10 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	_ "github.com/btcsuite/btcwallet/walletdb/bdb" // Required to auto-register the boltdb walletdb implementation.
@@ -898,6 +900,73 @@ func testSpendBeforeNtfnRegistration(miner *rpctest.Harness,
 
 	// The clients should still be notified immediately.
 	checkSpends()
+}
+
+// testIndexedTaprootSpend checks that the original Taproot script can authorize
+// starting a historical rescan before the provided height hint.
+func testIndexedTaprootSpend(t *testing.T, miner *rpctest.Harness,
+	notifier chainntnfs.TestChainNotifier) {
+
+	key, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	outputKey := txscript.ComputeTaprootKeyNoScript(key.PubKey())
+	pkScript, err := txscript.PayToTaprootScript(outputKey)
+	require.NoError(t, err)
+
+	output := wire.NewTxOut(2e8, pkScript)
+	txid, err := miner.SendOutputsWithoutChange([]*wire.TxOut{output}, 10)
+	require.NoError(t, err)
+	_, err = miner.Client.Generate(1)
+	require.NoError(t, err)
+
+	outpoint := wire.NewOutPoint(txid, 0)
+	spend := wire.NewMsgTx(2)
+	spend.AddTxIn(wire.NewTxIn(outpoint, nil, nil))
+	spend.AddTxOut(wire.NewTxOut(output.Value-10_000, pkScript))
+	prevOutput := txscript.NewCannedPrevOutputFetcher(pkScript, output.Value)
+	hashes := txscript.NewTxSigHashes(spend, prevOutput)
+	witness, err := txscript.TaprootWitnessSignature(
+		spend, hashes, 0, output.Value, pkScript,
+		txscript.SigHashDefault, key,
+	)
+	require.NoError(t, err)
+	spend.TxIn[0].Witness = witness
+	spender, err := miner.Client.SendRawTransaction(spend, false)
+	require.NoError(t, err)
+
+	epochs, err := notifier.RegisterBlockEpochNtfn(nil)
+	require.NoError(t, err)
+	defer epochs.Cancel()
+
+	_, err = miner.Client.Generate(2)
+	require.NoError(t, err)
+	_, hint, err := miner.Client.GetBestBlock()
+	require.NoError(t, err)
+
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case epoch, ok := <-epochs.Epochs:
+			require.True(t, ok, "block epoch subscription closed")
+			if epoch.Height < hint {
+				continue
+			}
+		case <-deadline:
+			t.Fatal("notifier did not reach the registration height")
+		}
+		break
+	}
+
+	event, err := notifier.RegisterSpendNtfn(outpoint, pkScript, uint32(hint))
+	require.NoError(t, err)
+	defer event.Cancel()
+	select {
+	case detail, ok := <-event.Spend:
+		require.True(t, ok, "spend subscription closed")
+		checkNotificationFields(detail, outpoint, spender, hint-1, t)
+	case <-time.After(30 * time.Second):
+		t.Fatal("historical Taproot spend notification did not arrive")
+	}
 }
 
 func testCancelSpendNtfn(node *rpctest.Harness,
@@ -1986,6 +2055,35 @@ func TestInterfaces(t *testing.T, targetBackEnd string) {
 		if err := notifier.Start(); err != nil {
 			t.Fatalf("unable to start notifier %v: %v",
 				notifierType, err)
+		}
+
+		if notifierType != "neutrino" {
+			t.Run("indexed Taproot spend", func(t *testing.T) {
+				if notifierType != "btcd" {
+					testIndexedTaprootSpend(t, miner, notifier)
+					return
+				}
+
+				// Keep the regular btcd suite on its unindexed
+				// backend so it still covers spend hint fallback.
+				indexedMiner := unittest.NewMiner(
+					t, unittest.NetParams, []string{"--txindex"},
+					true, 25,
+				)
+				rpcConfig := indexedMiner.RPCConfig()
+				indexedNotifier, err := btcdnotify.New(
+					&rpcConfig, unittest.NetParams,
+					hintCache, hintCache, blockCache,
+				)
+				require.NoError(t, err)
+				require.NoError(t, indexedNotifier.Start())
+				t.Cleanup(func() {
+					require.NoError(t, indexedNotifier.Stop())
+				})
+				testIndexedTaprootSpend(
+					t, indexedMiner, indexedNotifier,
+				)
+			})
 		}
 
 		for _, txNtfnTest := range txNtfnTests {

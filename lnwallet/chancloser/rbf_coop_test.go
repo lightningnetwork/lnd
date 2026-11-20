@@ -350,18 +350,18 @@ func (r *rbfCloserTestHarness) expectShutdownEvents(expect shutdownExpect) {
 		r.chanObserver.On("DisableIncomingAdds").Return(nil)
 	}
 
-	// If a close is in progress, this is an RBF iteration, the link has
-	// already been cleaned up, so we don't expect any assertions, other
-	// than to check the closing state.
+	r.chanObserver.On(
+		"MarkShutdownSent", mock.Anything, expect.isInitiator,
+	).Return(nil)
+
+	// If a close is in progress, this is an RBF iteration, so the link and
+	// graph have already been cleaned up. Persisting the selected script is
+	// still required before the shutdown can be sent.
 	if expect.finalBalances.IsSome() {
 		return
 	}
 
 	r.chanObserver.On("DisableOutgoingAdds").Return(nil)
-
-	r.chanObserver.On(
-		"MarkShutdownSent", mock.Anything, expect.isInitiator,
-	).Return(nil)
 
 	r.chanObserver.On("DisableChannel").Return(nil)
 }
@@ -1416,6 +1416,31 @@ func TestRbfChannelActiveTransitions(t *testing.T) {
 			ctx, &SendShutdown{}, errfailAddr,
 		)
 		closeHarness.assertNoStateTransitions()
+	})
+
+	// A clean channel without a link can report final balances before its
+	// first shutdown. A persistence failure must prevent the send event
+	// from being emitted even on that fast path.
+	t.Run("local_initiated_close_persist_fail", func(t *testing.T) {
+		closeHarness := newCloser(t, &harnessCfg{
+			localUpfrontAddr: fn.Some(localAddr),
+		})
+		defer closeHarness.stopAndAssert()
+
+		closeHarness.chanObserver.On("FinalBalances").Return(
+			fn.Some(ShutdownBalances{}),
+		)
+		closeHarness.chanObserver.On(
+			"MarkShutdownSent", mock.Anything, true,
+		).Return(errfailAddr)
+
+		closeHarness.sendEventAndExpectFailure(
+			ctx, &SendShutdown{}, errfailAddr,
+		)
+		closeHarness.assertNoStateTransitions()
+		closeHarness.daemonAdapters.AssertNotCalled(
+			t, "SendMessages", mock.Anything, mock.Anything,
+		)
 	})
 
 	// Initiating the shutdown should have us transition to the shutdown

@@ -94,33 +94,32 @@ func sendShutdownEvents(chanID lnwire.ChannelID, chanPoint wire.OutPoint,
 		PostSendEvent: postSendEvent,
 	}
 
-	// If a close is already in process (we're in the RBF loop), then we
-	// can skip everything below, and just send out the shutdown message.
-	if chanState.FinalBalances().IsSome() {
-		return protofsm.DaemonEventSet{msgsToSend},
-			localCloseeNonce, nil
-	}
-
-	// Before closing, we'll attempt to send a disable update for the
-	// channel.  We do so before closing the channel as otherwise the
-	// current edge policy won't be retrievable from the graph.
-	if err := chanState.DisableChannel(); err != nil {
-		return nil, none, fmt.Errorf("unable to disable "+
-			"channel: %w", err)
-	}
-
 	// If we have a post-send event, then this means that we're the
 	// responder. We'll use this fact below to update state in the DB.
 	isInitiator := postSendEvent.IsNone()
 
-	chancloserLog.Infof("ChannelPoint(%v): disabling outgoing adds",
-		chanPoint)
+	// A channel with final balances is already clean and flushed, so the
+	// link and graph side effects below have already happened or are no
+	// longer needed. A clean channel without a link can also report final
+	// balances on its first shutdown, so persistence remains mandatory.
+	if chanState.FinalBalances().IsNone() {
+		// Before closing, we'll attempt to send a disable update for the
+		// channel. We do so before closing the channel as otherwise the
+		// current edge policy won't be retrievable from the graph.
+		if err := chanState.DisableChannel(); err != nil {
+			return nil, none, fmt.Errorf("unable to disable "+
+				"channel: %w", err)
+		}
 
-	// As we're about to send a shutdown, we'll disable adds in the
-	// outgoing direction.
-	if err := chanState.DisableOutgoingAdds(); err != nil {
-		return nil, none, fmt.Errorf("unable to disable "+
-			"outgoing adds: %w", err)
+		chancloserLog.Infof("ChannelPoint(%v): disabling outgoing "+
+			"adds", chanPoint)
+
+		// As we're about to send a shutdown, we'll disable adds in the
+		// outgoing direction.
+		if err := chanState.DisableOutgoingAdds(); err != nil {
+			return nil, none, fmt.Errorf("unable to disable "+
+				"outgoing adds: %w", err)
+		}
 	}
 
 	// To be able to survive a restart, we'll also write to disk

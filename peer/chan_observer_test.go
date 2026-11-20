@@ -1,10 +1,12 @@
 package peer
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/htlcswitch"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet/chancloser"
@@ -16,6 +18,7 @@ type finalBalancesChannel struct {
 	clean         bool
 	snapshot      channeldb.ChannelSnapshot
 	snapshotCalls int
+	shutdownInfo  *channeldb.ShutdownInfo
 }
 
 func (c *finalBalancesChannel) OweCommitment() bool  { return false }
@@ -30,13 +33,59 @@ func (c *finalBalancesChannel) StateSnapshot() *channeldb.ChannelSnapshot {
 	return &c.snapshot
 }
 func (c *finalBalancesChannel) MarkShutdownSent(
-	*channeldb.ShutdownInfo) error {
+	info *channeldb.ShutdownInfo) error {
 
+	c.shutdownInfo = info
 	return nil
 }
 
 type finalBalancesLink struct {
 	incoming, outgoing bool
+}
+
+// TestMarkShutdownSentPreservesInitiator verifies that a synthetic local
+// restart event cannot change which party initiated the close, while the
+// latest script selected for simple close is still persisted.
+func TestMarkShutdownSentPreservesInitiator(t *testing.T) {
+	t.Parallel()
+
+	channel := &finalBalancesChannel{}
+	original := *channeldb.NewShutdownInfo([]byte{1}, false)
+	fetchShutdownInfo := func() (
+		fn.Option[channeldb.ShutdownInfo], error) {
+
+		return fn.Some(original), nil
+	}
+
+	observer := newChanObserver(
+		channel, nil, nil, fetchShutdownInfo,
+	)
+	require.NoError(t, observer.MarkShutdownSent([]byte{2}, true))
+	require.Equal(
+		t, lnwire.DeliveryAddress{2},
+		channel.shutdownInfo.DeliveryScript.Val,
+	)
+	require.False(t, channel.shutdownInfo.LocalInitiator.Val)
+}
+
+// TestMarkShutdownSentFetchFailure verifies that an unreadable prior record
+// prevents a replacement from being written with an invented initiator.
+func TestMarkShutdownSentFetchFailure(t *testing.T) {
+	t.Parallel()
+
+	channel := &finalBalancesChannel{}
+	fetchErr := errors.New("fetch failed")
+	fetchShutdownInfo := func() (
+		fn.Option[channeldb.ShutdownInfo], error) {
+
+		return fn.None[channeldb.ShutdownInfo](), fetchErr
+	}
+
+	observer := newChanObserver(
+		channel, nil, nil, fetchShutdownInfo,
+	)
+	require.ErrorIs(t, observer.MarkShutdownSent([]byte{2}, true), fetchErr)
+	require.Nil(t, channel.shutdownInfo)
 }
 
 func (l *finalBalancesLink) DisableAdds(bool) bool { return false }
@@ -95,7 +144,7 @@ func TestFinalBalances(t *testing.T) {
 			if test.link != nil {
 				link = test.link
 			}
-			observer := newChanObserver(channel, link, nil)
+			observer := newChanObserver(channel, link, nil, nil)
 			balances := observer.FinalBalances()
 			require.Equal(t, test.final, balances.IsSome())
 			if !test.final {

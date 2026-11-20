@@ -90,9 +90,10 @@ const (
 
 	msgBufferSize = 50
 
-	// pendingChansLimit is the maximum number of pending channels that we
-	// can have. After this point, pending channel opens will start to be
-	// rejected.
+	// pendingChansLimit is the number of persisted pending channels after
+	// which inbound opens from peers without a confirmed channel are
+	// rejected. Peers that already have a confirmed channel with us remain
+	// bounded per peer by MaxPendingChannels.
 	pendingChansLimit = 50
 
 	// commitFeeConfTarget is the conf target we use when we need a fee
@@ -1632,6 +1633,7 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		return
 	}
 
+	var hasConfirmedChan bool
 	for _, c := range channels {
 		// Pending channels that have a non-zero thaw height were also
 		// created through a canned funding shim. Those also don't
@@ -1641,6 +1643,16 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		// PSBT) on the channel so we don't need to use the thaw height.
 		if c.IsPending && c.ThawHeight == 0 {
 			numPending++
+		}
+
+		// A zero-conf channel becomes operational before its funding
+		// transaction confirms. It only establishes the on-chain cost
+		// required for this exemption after its real SCID is stored.
+		if !c.IsPending &&
+			!c.HasChanStatus(chanstate.ChanStatusRestored) &&
+			(!c.IsZeroConf() || c.ZeroConfConfirmed()) {
+
+			hasConfirmedChan = true
 		}
 	}
 
@@ -1652,24 +1664,26 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		return
 	}
 
-	// Ensure that the pendingChansLimit is respected. Reservations that
-	// aren't in the database yet count towards it too.
-	pendingChans, err := f.cfg.ChannelDB.FetchPendingChannels()
-	if err != nil {
-		f.failFundingFlow(peer, cid, err)
-		return
-	}
+	// Apply the global limit to peers without a confirmed channel. Count
+	// both persisted channels and reservations that are still in memory.
+	if !hasConfirmedChan {
+		pendingChans, err := f.cfg.ChannelDB.FetchPendingChannels()
+		if err != nil {
+			f.failFundingFlow(peer, cid, err)
+			return
+		}
 
-	totalPending := len(pendingChans)
-	f.resMtx.RLock()
-	for _, peerReservations := range f.activeReservations {
-		totalPending += len(peerReservations)
-	}
-	f.resMtx.RUnlock()
+		totalPending := len(pendingChans)
+		f.resMtx.RLock()
+		for _, peerReservations := range f.activeReservations {
+			totalPending += len(peerReservations)
+		}
+		f.resMtx.RUnlock()
 
-	if totalPending >= pendingChansLimit {
-		f.failFundingFlow(peer, cid, lnwire.ErrMaxPendingChannels)
-		return
+		if totalPending >= pendingChansLimit {
+			f.failFundingFlow(peer, cid, lnwire.ErrMaxPendingChannels)
+			return
+		}
 	}
 
 	// Enforce BOLT-02: the receiver MUST fail the channel if it considers

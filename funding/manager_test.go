@@ -53,6 +53,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet/chanvalidate"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/msgmux"
+	"github.com/lightningnetwork/lnd/shachain"
 	"github.com/stretchr/testify/require"
 )
 
@@ -4505,6 +4506,311 @@ func TestFundingManagerMaxPendingChannels(t *testing.T) {
 	_ = assertFundingMsgSent(
 		t, bob.msgChan, "AcceptChannel",
 	).(*lnwire.AcceptChannel)
+}
+
+// addTestChannelRecord writes a channel record for the given remote identity
+// into the node's channel database. Only the fields the funding manager's
+// inbound admission checks and the channel-fetch paths read are populated,
+// which is enough to make the record visible to FetchPendingChannels and
+// FetchOpenChannels. A non-pending zero-conf channel can additionally be
+// marked confirmed to persist its real SCID.
+func addTestChannelRecord(t *testing.T, cdb chanstate.Store,
+	identity *btcec.PublicKey, chanType chanstate.ChannelType,
+	pending, confirmed, restored bool) {
+
+	t.Helper()
+
+	var chanPoint wire.OutPoint
+	_, err := rand.Read(chanPoint.Hash[:])
+	require.NoError(t, err)
+	chanPoint.Index = 0
+
+	keyDesc := func() keychain.KeyDescriptor {
+		return keychain.KeyDescriptor{
+			PubKey: identity,
+		}
+	}
+
+	var revRoot chainhash.Hash
+	_, err = rand.Read(revRoot[:])
+	require.NoError(t, err)
+
+	// The commitment transaction is only round-tripped through the codec
+	// here, so it is a plain legacy transaction with one input and output
+	// and no witnesses. An empty transaction would not survive that
+	// round trip, since its zero input count reads back as the segwit
+	// marker.
+	commitTx := wire.NewMsgTx(1)
+	commitTx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
+	commitTx.AddTxOut(wire.NewTxOut(1, []byte{0x51}))
+	commit := chanstate.ChannelCommitment{
+		CommitTx: commitTx,
+	}
+
+	channel := &chanstate.OpenChannel{
+		ChanType:        chanType,
+		ChainHash:       *fundingNetParams.GenesisHash,
+		FundingOutpoint: chanPoint,
+		IsPending:       pending,
+		IsInitiator:     false,
+		IdentityPub:     identity,
+		Capacity:        100000,
+		LocalChanCfg: chanstate.ChannelConfig{
+			MultiSigKey:         keyDesc(),
+			RevocationBasePoint: keyDesc(),
+			PaymentBasePoint:    keyDesc(),
+			DelayBasePoint:      keyDesc(),
+			HtlcBasePoint:       keyDesc(),
+		},
+		RemoteChanCfg: chanstate.ChannelConfig{
+			MultiSigKey:         keyDesc(),
+			RevocationBasePoint: keyDesc(),
+			PaymentBasePoint:    keyDesc(),
+			DelayBasePoint:      keyDesc(),
+			HtlcBasePoint:       keyDesc(),
+		},
+		RemoteCurrentRevocation: identity,
+		RevocationProducer:      shachain.NewRevocationProducer(revRoot),
+		RevocationStore:         shachain.NewRevocationStore(),
+		LocalCommitment:         commit,
+		RemoteCommitment:        commit,
+		Db:                      cdb,
+	}
+
+	addr := &net.TCPAddr{
+		IP:   net.ParseIP("127.0.0.1"),
+		Port: 9735,
+	}
+	require.NoError(t, cdb.SyncPendingChannel(channel, addr, 1))
+
+	if !pending {
+		require.NoError(t, channel.MarkAsOpen(lnwire.ShortChannelID{
+			BlockHeight: 100,
+		}))
+	}
+
+	if channel.IsZeroConf() && confirmed {
+		require.NoError(t, channel.MarkRealScid(lnwire.ShortChannelID{
+			BlockHeight: 101,
+		}))
+	}
+
+	if restored {
+		require.NoError(t, channel.ApplyChanStatus(
+			chanstate.ChanStatusRestored,
+		))
+	}
+}
+
+// fillPendingChannels writes num pending channel records, each for a distinct
+// fresh peer identity, into the node's database. This is the state a node is
+// left in by an attacker that completes the funding flow with one fake channel
+// per identity and never broadcasts the funding transactions.
+func fillPendingChannels(t *testing.T, cdb chanstate.Store, num int) {
+	t.Helper()
+
+	for i := 0; i < num; i++ {
+		var privBytes [32]byte
+		_, err := rand.Read(privBytes[:])
+		require.NoError(t, err)
+
+		_, pub := btcec.PrivKeyFromBytes(privBytes[:])
+		addTestChannelRecord(
+			t, cdb, pub, chanstate.SingleFunderTweaklessBit,
+			true, false, false,
+		)
+	}
+}
+
+// newAdmissionTestPeer returns a peer that can drive bob's fundee admission
+// checks without a funding manager of its own. Whatever bob sends in response
+// is delivered on replyChan, which for these tests is alice's message channel,
+// the same one bob's real test wiring writes to.
+func newAdmissionTestPeer(t *testing.T, features []lnwire.FeatureBit,
+	replyChan chan lnwire.Message) *testNode {
+
+	t.Helper()
+
+	var privBytes [32]byte
+	_, err := rand.Read(privBytes[:])
+	require.NoError(t, err)
+
+	privKey, pubKey := btcec.PrivKeyFromBytes(privBytes[:])
+
+	tcpAddr, err := net.ResolveTCPAddr("tcp", "10.0.0.3:9001")
+	require.NoError(t, err)
+
+	return &testNode{
+		privKey: privKey,
+		addr: &lnwire.NetAddress{
+			IdentityKey: pubKey,
+			Address:     tcpAddr,
+		},
+		msgChan:         make(chan lnwire.Message),
+		shutdownChannel: make(chan struct{}),
+		localFeatures:   features,
+		remoteFeatures:  features,
+		sendMessage: func(msg lnwire.Message) error {
+			replyChan <- msg
+
+			return nil
+		},
+	}
+}
+
+// admissionChannelType returns the feature bits both sides must advertise, and
+// the channel type the initiator must propose, for a channel that clears every
+// admission check other than the pending-channel limits.
+func admissionChannelType() ([]lnwire.FeatureBit, *lnwire.ChannelType) {
+	featureBits := []lnwire.FeatureBit{
+		lnwire.AnchorsZeroFeeHtlcTxOptional,
+		lnwire.StaticRemoteKeyOptional,
+		lnwire.ExplicitChannelTypeOptional,
+	}
+	channelType := lnwire.ChannelType(
+		*lnwire.NewRawFeatureVector(
+			lnwire.StaticRemoteKeyRequired,
+			lnwire.AnchorsZeroFeeHtlcTxRequired,
+		),
+	)
+
+	return featureBits, &channelType
+}
+
+type pendingLimitPeerState struct {
+	chanType  chanstate.ChannelType
+	confirmed bool
+	restored  bool
+}
+
+// pendingLimitAdmission fills the durable pending-channel set and returns the
+// admission response for a peer with the requested existing channel state.
+func pendingLimitAdmission(t *testing.T, state *pendingLimitPeerState,
+	peerPending, globalPending int, responseType string) lnwire.Message {
+
+	t.Helper()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	featureBits, channelType := admissionChannelType()
+	alice.localFeatures = featureBits
+	alice.remoteFeatures = featureBits
+	bob.localFeatures = featureBits
+	bob.remoteFeatures = featureBits
+
+	cdb := bob.fundingMgr.cfg.ChannelDB
+	peer := newAdmissionTestPeer(t, featureBits, alice.msgChan)
+	if state != nil {
+		addTestChannelRecord(
+			t, cdb, peer.IdentityKey(), state.chanType, false,
+			state.confirmed, state.restored,
+		)
+	}
+	for range peerPending {
+		addTestChannelRecord(
+			t, cdb, peer.IdentityKey(),
+			chanstate.SingleFunderTweaklessBit, true, false, false,
+		)
+	}
+	fillPendingChannels(t, cdb, globalPending)
+
+	bob.fundingMgr.ProcessFundingMsg(
+		anchorOpenChannel(
+			62500, 10000000, 100000, channelType,
+		), peer,
+	)
+
+	return assertFundingMsgSent(t, alice.msgChan, responseType)
+}
+
+// TestFundingManagerPendingLimitAdmission checks that confirmed peers remain
+// available at the global threshold without bypassing the per-peer limit.
+func TestFundingManagerPendingLimitAdmission(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		state         *pendingLimitPeerState
+		peerPending   int
+		globalPending int
+		accept        bool
+	}{
+		{
+			name: "confirmed channel",
+			state: &pendingLimitPeerState{
+				chanType:  chanstate.SingleFunderTweaklessBit,
+				confirmed: true,
+			},
+			globalPending: pendingChansLimit + 1,
+			accept:        true,
+		},
+		{
+			name: "confirmed zero-conf channel",
+			state: &pendingLimitPeerState{
+				chanType: chanstate.SingleFunderTweaklessBit |
+					chanstate.ZeroConfBit,
+				confirmed: true,
+			},
+			globalPending: pendingChansLimit + 1,
+			accept:        true,
+		},
+		{
+			name: "unconfirmed zero-conf channel",
+			state: &pendingLimitPeerState{
+				chanType: chanstate.SingleFunderTweaklessBit |
+					chanstate.ZeroConfBit,
+			},
+			globalPending: pendingChansLimit,
+		},
+		{
+			name: "restored channel shell",
+			state: &pendingLimitPeerState{
+				chanType: chanstate.SingleFunderTweaklessBit,
+				restored: true,
+			},
+			globalPending: pendingChansLimit,
+		},
+		{
+			name:          "stranger at global limit",
+			globalPending: pendingChansLimit,
+		},
+		{
+			name: "established peer at per-peer limit",
+			state: &pendingLimitPeerState{
+				chanType:  chanstate.SingleFunderTweaklessBit,
+				confirmed: true,
+			},
+			peerPending:   lncfg.DefaultMaxPendingChannels,
+			globalPending: pendingChansLimit + 1,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			responseType := "Error"
+			if test.accept {
+				responseType = "AcceptChannel"
+			}
+			msg := pendingLimitAdmission(
+				t, test.state, test.peerPending,
+				test.globalPending, responseType,
+			)
+			if test.accept {
+				return
+			}
+
+			errMsg := msg.(*lnwire.Error)
+			require.Equal(
+				t, lnwire.ErrMaxPendingChannels.String(),
+				string(errMsg.Data),
+			)
+		})
+	}
 }
 
 // TestFundingManagerRejectPush checks behaviour of 'rejectpush'

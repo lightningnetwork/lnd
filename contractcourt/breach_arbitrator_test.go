@@ -2471,6 +2471,34 @@ func testTaprootBreachSignDesc(t *testing.T) *input.SignDescriptor {
 	}
 }
 
+// testBreachTxHash is the hash of the breach transaction whose outputs
+// newTestJusticeOutput creates.
+var testBreachTxHash = chainhash.Hash{1}
+
+// newTestJusticeOutput creates a taproot breached output. Its tap tweaks and
+// second-level witness script are derived from its index, so that every output
+// of a breach has its own.
+func newTestJusticeOutput(t *testing.T, index uint32,
+	witnessType input.StandardWitnessType,
+	value btcutil.Amount) breachedOutput {
+
+	signDesc := testTaprootBreachSignDesc(t)
+	signDesc.Output.Value = int64(value)
+	signDesc.TapTweak = []byte{byte(index)}
+
+	return breachedOutput{
+		amt: value,
+		outpoint: wire.OutPoint{
+			Hash:  testBreachTxHash,
+			Index: index,
+		},
+		witnessType:              witnessType,
+		signDesc:                 *signDesc,
+		secondLevelWitnessScript: []byte{byte(index)},
+		secondLevelTapTweak:      [32]byte{byte(index)},
+	}
+}
+
 // TestNewRetributionInfoTaprootFinalWitnessTypes verifies that final taproot
 // breaches use the final witness enums for the settled commitment outputs and
 // preserve their auxiliary resolution blobs.
@@ -2666,4 +2694,274 @@ func TestUpdateBreachInfoCountsFinalTaprootRevokedFunds(t *testing.T) {
 	require.Equal(t, revokedAmt, total)
 	require.Equal(t, revokedAmt, revoked)
 	require.Empty(t, breachInfo.breachedOutputs)
+}
+
+// TestUpdateBreachInfoSecondLevelConversionNoAlias verifies that converting an
+// HTLC to its second-level output neither modifies the HTLC's original output
+// nor leaves the new sign descriptor pointing into the outputs slice, which is
+// compacted when other outputs are resolved.
+func TestUpdateBreachInfoSecondLevelConversionNoAlias(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a taproot breach with a revoked to_local output and
+	// two HTLCs whose second-level outputs use distinct tap tweaks.
+	toLocal := newTestJusticeOutput(
+		t, 0, input.TaprootCommitmentRevoke, 1000,
+	)
+	htlc1 := newTestJusticeOutput(
+		t, 1, input.TaprootHtlcOfferedRevoke, 1000,
+	)
+	htlc2 := newTestJusticeOutput(
+		t, 2, input.TaprootHtlcAcceptedRevoke, 1000,
+	)
+	require.NotEqual(
+		t, htlc1.secondLevelTapTweak, htlc2.secondLevelTapTweak,
+	)
+
+	originalOutput := htlc1.signDesc.Output
+	breachInfo := &retributionInfo{
+		breachedOutputs: []breachedOutput{toLocal, htlc1, htlc2},
+	}
+
+	// Act: The cheater takes the first HTLC to the second level. Then our
+	// spend of the to_local output confirms, which compacts the outputs
+	// slice and moves the second HTLC into the slot of the first one.
+	secondLevelScript := bytes.Clone(originalOutput.PkScript)
+	secondLevelTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			Witness: wire.TxWitness{{1}, {2}, {3}},
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    900,
+			PkScript: secondLevelScript,
+		}},
+	}
+	updateBreachInfo(breachInfo, []spend{{
+		index: 1,
+		detail: &chainntnfs.SpendDetail{
+			SpendingTx:        secondLevelTx,
+			SpenderInputIndex: 0,
+		},
+	}})
+
+	updateBreachInfo(breachInfo, []spend{{
+		index: 0,
+		detail: &chainntnfs.SpendDetail{
+			SpendingTx:        &wire.MsgTx{TxIn: []*wire.TxIn{{}}},
+			SpenderInputIndex: 0,
+		},
+	}})
+
+	// Assert: The converted output keeps its own second-level tweak and
+	// output, while the original HTLC output remains untouched.
+	require.Len(t, breachInfo.breachedOutputs, 2)
+
+	converted := breachInfo.breachedOutputs[0]
+	require.Equal(
+		t, input.TaprootHtlcSecondLevelRevoke, converted.witnessType,
+	)
+	require.Equal(t, secondLevelTx.TxHash(), converted.outpoint.Hash)
+	require.Equal(
+		t, htlc1.secondLevelTapTweak[:], converted.signDesc.TapTweak,
+	)
+	require.EqualValues(t, 900, converted.amt)
+	require.EqualValues(t, 900, converted.signDesc.Output.Value)
+	require.NotSame(t, originalOutput, converted.signDesc.Output)
+
+	require.EqualValues(t, 1000, originalOutput.Value)
+
+	// The new output must not share its script with the spending
+	// transaction either.
+	secondLevelScript[0] ^= 0xff
+	require.NotEqual(
+		t, secondLevelScript, converted.signDesc.Output.PkScript,
+	)
+
+	require.Equal(t, htlc2.outpoint, breachInfo.breachedOutputs[1].outpoint)
+}
+
+// TestUpdateBreachInfoSecondLevelRevokeSig verifies that the revocation
+// signature for a converted HTLC's second-level output is valid after an
+// earlier output has been removed, whether the removal is processed in the
+// same update as the conversion or in a later one. Each HTLC's second-level
+// output commits to its own auxiliary leaf, as in custom channels, so signing
+// with the tap tweak of another HTLC would produce an invalid signature.
+func TestUpdateBreachInfoSecondLevelRevokeSig(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		witnessType input.StandardWitnessType
+		sameUpdate  bool
+	}{{
+		name:        "offered htlc, removal in the same update",
+		witnessType: input.TaprootHtlcOfferedRevoke,
+		sameUpdate:  true,
+	}, {
+		name:        "offered htlc, removal in a later update",
+		witnessType: input.TaprootHtlcOfferedRevoke,
+	}, {
+		name:        "accepted htlc, removal in the same update",
+		witnessType: input.TaprootHtlcAcceptedRevoke,
+		sameUpdate:  true,
+	}, {
+		name:        "accepted htlc, removal in a later update",
+		witnessType: input.TaprootHtlcAcceptedRevoke,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			testSecondLevelRevokeSig(
+				t, tc.witnessType, tc.sameUpdate,
+			)
+		})
+	}
+}
+
+// testSecondLevelRevokeSig builds a taproot breach with a revoked to_local
+// output followed by two HTLCs. The cheater takes the first HTLC to the second
+// level and the to_local output is resolved. The revocation witness for the
+// converted output is then checked with the script engine.
+func testSecondLevelRevokeSig(t *testing.T,
+	witnessType input.StandardWitnessType, sameUpdate bool) {
+
+	// Arrange: Derive the revocation key from a revocation base point and
+	// a commitment secret, as the breach retribution does.
+	revokeBasePriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	commitSecret, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	delayPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	revokeKey := input.DeriveRevocationPubkey(
+		revokeBasePriv.PubKey(), commitSecret.PubKey(),
+	)
+
+	// newHtlc creates a taproot HTLC whose second-level output commits to
+	// an auxiliary leaf derived from the HTLC's index. Any distinct leaf
+	// gives the second-level outputs different taproot roots. It also
+	// returns the pkScript of the second-level output.
+	newHtlc := func(index uint32,
+		htlcType input.StandardWitnessType) (breachedOutput, []byte) {
+
+		auxLeaf := txscript.NewBaseTapLeaf([]byte{
+			txscript.OP_RETURN, txscript.OP_DATA_1, byte(index),
+		})
+		tree, err := input.TaprootSecondLevelScriptTree(
+			revokeKey, delayPriv.PubKey(), 144, fn.Some(auxLeaf),
+		)
+		require.NoError(t, err)
+
+		witnessScript, err := tree.WitnessScriptForPath(
+			input.ScriptPathSuccess,
+		)
+		require.NoError(t, err)
+
+		pkScript, err := input.PayToTaprootScript(tree.TaprootKey)
+		require.NoError(t, err)
+
+		htlc := newTestJusticeOutput(t, index, htlcType, 1000)
+		htlc.signDesc.KeyDesc.PubKey = revokeBasePriv.PubKey()
+		htlc.signDesc.DoubleTweak = commitSecret
+		htlc.signDesc.SignMethod = input.TaprootKeySpendSignMethod
+		htlc.signDesc.HashType = txscript.SigHashDefault
+		htlc.secondLevelWitnessScript = witnessScript
+		copy(htlc.secondLevelTapTweak[:], tree.TapTweak())
+
+		return htlc, pkScript
+	}
+
+	toLocal := newTestJusticeOutput(
+		t, 0, input.TaprootCommitmentRevoke, 1000,
+	)
+	htlc1, secondLevelPkScript := newHtlc(1, witnessType)
+	htlc2, _ := newHtlc(2, input.TaprootHtlcAcceptedRevoke)
+	require.NotEqual(
+		t, htlc1.secondLevelTapTweak, htlc2.secondLevelTapTweak,
+	)
+
+	breachInfo := &retributionInfo{
+		breachedOutputs: []breachedOutput{toLocal, htlc1, htlc2},
+	}
+
+	// Act: The cheater takes the first HTLC to the second level, and our
+	// spend of the to_local output confirms. Both spends are processed in
+	// one update, or the to_local spend in a later one.
+	secondLevelTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: htlc1.outpoint,
+			Witness:          wire.TxWitness{{1}, {2}, {3}},
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    900,
+			PkScript: secondLevelPkScript,
+		}},
+	}
+	conversion := spend{
+		index: 1,
+		detail: &chainntnfs.SpendDetail{
+			SpendingTx:        secondLevelTx,
+			SpenderInputIndex: 0,
+		},
+	}
+	removal := spend{
+		index: 0,
+		detail: &chainntnfs.SpendDetail{
+			SpendingTx:        &wire.MsgTx{TxIn: []*wire.TxIn{{}}},
+			SpenderInputIndex: 0,
+		},
+	}
+
+	if sameUpdate {
+		updateBreachInfo(breachInfo, []spend{conversion, removal})
+	} else {
+		updateBreachInfo(breachInfo, []spend{conversion})
+		updateBreachInfo(breachInfo, []spend{removal})
+	}
+
+	// Assert: Sign a justice transaction that spends the converted output,
+	// and run the witness through the script engine against the actual
+	// second-level output.
+	require.Len(t, breachInfo.breachedOutputs, 2)
+
+	converted := &breachInfo.breachedOutputs[0]
+	require.Equal(
+		t, input.TaprootHtlcSecondLevelRevoke, converted.witnessType,
+	)
+
+	prevOut := secondLevelTx.TxOut[0]
+	justiceTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: converted.outpoint,
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    800,
+			PkScript: toLocal.signDesc.Output.PkScript,
+		}},
+	}
+	prevOutFetcher := txscript.NewCannedPrevOutputFetcher(
+		prevOut.PkScript, prevOut.Value,
+	)
+	hashCache := txscript.NewTxSigHashes(justiceTx, prevOutFetcher)
+
+	signer := &input.MockSigner{
+		Privkeys: []*btcec.PrivateKey{revokeBasePriv},
+	}
+	inputScript, err := converted.CraftInputScript(
+		signer, justiceTx, hashCache, prevOutFetcher, 0,
+	)
+	require.NoError(t, err)
+	justiceTx.TxIn[0].Witness = inputScript.Witness
+
+	vm, err := txscript.NewEngine(
+		prevOut.PkScript, justiceTx, 0, txscript.StandardVerifyFlags,
+		nil, hashCache, prevOut.Value, prevOutFetcher,
+	)
+	require.NoError(t, err)
+	require.NoError(t, vm.Execute())
 }

@@ -569,16 +569,22 @@ func convertToSecondLevelRevoke(bo *breachedOutput, breachInfo *retributionInfo,
 	// Next, we need to update the amount so we can do fee estimation
 	// properly, and also so we can generate a valid signature as we need
 	// to know the new input value (the second level transactions shaves
-	// off some funds to fees).
-	newAmt := spendingTx.TxOut[spendInputIndex].Value
-	bo.amt = btcutil.Amount(newAmt)
-	bo.signDesc.Output.Value = newAmt
-	bo.signDesc.Output.PkScript = spendingTx.TxOut[spendInputIndex].PkScript
+	// off some funds to fees). We allocate a new output instead of
+	// updating the existing one in place, as other copies of the sign
+	// descriptor may still point to it.
+	newOutput := spendingTx.TxOut[spendInputIndex]
+	bo.amt = btcutil.Amount(newOutput.Value)
+	bo.signDesc.Output = &wire.TxOut{
+		Value:    newOutput.Value,
+		PkScript: bytes.Clone(newOutput.PkScript),
+	}
 
 	// For taproot outputs, the taptweak also needs to be swapped out. We
 	// do this unconditionally as this field isn't used at all for segwit
-	// v0 outputs.
-	bo.signDesc.TapTweak = bo.secondLevelTapTweak[:]
+	// v0 outputs. The tweak is copied, since slicing the array would alias
+	// this element of the outputs slice, which is overwritten when the
+	// slice is compacted after an earlier output has been resolved.
+	bo.signDesc.TapTweak = bytes.Clone(bo.secondLevelTapTweak[:])
 
 	// Finally, we'll need to adjust the witness program in the
 	// SignDescriptor.

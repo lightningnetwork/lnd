@@ -239,6 +239,7 @@ func (t *TowerDB) InsertStateUpdate(update *SessionStateUpdate) (uint16, error) 
 		if err != nil {
 			return err
 		}
+		lastApplied = session.LastApplied
 
 		commitType, err := session.Policy.BlobType.CommitmentType(nil)
 		if err != nil {
@@ -257,6 +258,11 @@ func (t *TowerDB) InsertStateUpdate(update *SessionStateUpdate) (uint16, error) 
 			return ErrInvalidBlobSize
 		}
 
+		// Record whether this is a retransmission before sequence
+		// validation updates the in-memory session state.
+		isRetransmission := update.SeqNum == session.LastApplied
+		clientLastApplied := session.ClientLastApplied
+
 		// Validate the update against the current state of the session.
 		err = session.AcceptUpdateSequence(
 			update.SeqNum, update.LastApplied,
@@ -265,10 +271,47 @@ func (t *TowerDB) InsertStateUpdate(update *SessionStateUpdate) (uint16, error) 
 			return err
 		}
 
-		// Validation succeeded, therefore the update is committed and
-		// the session's last applied value is equal to the update's
-		// sequence number.
-		lastApplied = session.LastApplied
+		// A client may retransmit its latest update if the prior ACK was
+		// lost. Only acknowledge the retransmission when it names the same
+		// stored hint. The client may re-encrypt the justice kit between
+		// attempts, so preserve the first stored blob instead of comparing
+		// or replacing it. In particular, never let a retransmission add
+		// another hint for an already consumed sequence number.
+		if isRetransmission {
+			updatesForHint := updates.NestedReadBucket(update.Hint[:])
+			if updatesForHint == nil {
+				return ErrSeqNumAlreadyApplied
+			}
+
+			storedBytes := updatesForHint.Get(update.ID[:])
+			if storedBytes == nil {
+				return ErrSeqNumAlreadyApplied
+			}
+
+			storedUpdate := &SessionStateUpdate{}
+			err := storedUpdate.Decode(bytes.NewReader(storedBytes))
+			if err != nil {
+				return err
+			}
+
+			if storedUpdate.ID != update.ID ||
+				storedUpdate.SeqNum != update.SeqNum ||
+				storedUpdate.Hint != update.Hint {
+
+				return ErrSeqNumAlreadyApplied
+			}
+
+			// The client's acknowledgement watermark may advance on a
+			// valid retransmission. Persist that progress, but do not
+			// rewrite the state update or its hint index.
+			if session.ClientLastApplied != clientLastApplied {
+				if err := putSession(sessions, session); err != nil {
+					return err
+				}
+			}
+
+			return nil
+		}
 
 		// Store the updated session to persist the updated last applied
 		// values.
@@ -303,10 +346,10 @@ func (t *TowerDB) InsertStateUpdate(update *SessionStateUpdate) (uint16, error) 
 		lastApplied = 0
 	})
 	if err != nil {
-		return 0, err
+		return lastApplied, err
 	}
 
-	return lastApplied, nil
+	return update.SeqNum, nil
 }
 
 // DeleteSession removes all data associated with a particular session id from

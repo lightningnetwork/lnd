@@ -1,6 +1,7 @@
 package wtmock
 
 import (
+	"bytes"
 	"sync"
 
 	"github.com/lightningnetwork/lnd/chainntnfs"
@@ -49,20 +50,43 @@ func (db *TowerDB) InsertStateUpdate(update *wtdb.SessionStateUpdate) (uint16, e
 
 	// Assert that the blob is the correct size for the session's blob type.
 	if len(update.EncryptedBlob) != blob.Size(kit) {
-		return 0, wtdb.ErrInvalidBlobSize
+		return info.LastApplied, wtdb.ErrInvalidBlobSize
 	}
 
-	err = info.AcceptUpdateSequence(update.SeqNum, update.LastApplied)
+	isRetransmission := update.SeqNum == info.LastApplied
+	updatedInfo := *info
+	err = updatedInfo.AcceptUpdateSequence(
+		update.SeqNum, update.LastApplied,
+	)
 	if err != nil {
 		return info.LastApplied, err
 	}
+
+	if isRetransmission {
+		sessionUpdates := db.blobs[update.Hint]
+		storedUpdate := sessionUpdates[update.ID]
+		if storedUpdate == nil || storedUpdate.ID != update.ID ||
+			storedUpdate.SeqNum != update.SeqNum ||
+			storedUpdate.Hint != update.Hint {
+
+			return info.LastApplied, wtdb.ErrSeqNumAlreadyApplied
+		}
+
+		*info = updatedInfo
+
+		return info.LastApplied, nil
+	}
+
+	*info = updatedInfo
 
 	sessionsToUpdates, ok := db.blobs[update.Hint]
 	if !ok {
 		sessionsToUpdates = make(map[wtdb.SessionID]*wtdb.SessionStateUpdate)
 		db.blobs[update.Hint] = sessionsToUpdates
 	}
-	sessionsToUpdates[update.ID] = update
+	storedUpdate := *update
+	storedUpdate.EncryptedBlob = bytes.Clone(update.EncryptedBlob)
+	sessionsToUpdates[update.ID] = &storedUpdate
 
 	return info.LastApplied, nil
 }

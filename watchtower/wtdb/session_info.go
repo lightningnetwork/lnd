@@ -86,6 +86,9 @@ func (s *SessionInfo) Decode(r io.Reader) error {
 // AcceptUpdateSequence validates that a state update's sequence number and last
 // applied are valid given our past history with the client. These checks ensure
 // that clients are properly in sync and following the update protocol properly.
+// A sequence equal to LastApplied is only a candidate retransmission. Storage
+// callers must verify that it names the stored update and must not replace the
+// stored payload.
 // If validation is successful, the receiver's LastApplied and ClientLastApplied
 // are updated with the latest values presented by the client. Any errors
 // returned from this method are converted into an appropriate

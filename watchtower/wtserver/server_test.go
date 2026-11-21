@@ -2,6 +2,7 @@ package wtserver_test
 
 import (
 	"bytes"
+	"errors"
 	"reflect"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/watchtower/blob"
 	"github.com/lightningnetwork/lnd/watchtower/wtdb"
@@ -35,7 +37,29 @@ var (
 		[]byte, blob.NonceSize+blob.V0PlaintextSize+
 			blob.CiphertextExpansion,
 	)
+	conflictingBlob = bytes.Repeat([]byte{1}, len(testBlob))
+	conflictingHint = blob.BreachHint{1}
+	errUpdateWrite  = errors.New("state update write failed")
 )
+
+type failingStateUpdateDB struct {
+	wtserver.DB
+}
+
+func (f *failingStateUpdateDB) InsertStateUpdate(
+	update *wtdb.SessionStateUpdate) (uint16, error) {
+
+	if update.SeqNum != 2 {
+		return f.DB.InsertStateUpdate(update)
+	}
+
+	session, err := f.DB.GetSessionInfo(&update.ID)
+	if err != nil {
+		return 0, err
+	}
+
+	return session.LastApplied, errUpdateWrite
+}
 
 // randPubKey generates a new secp keypair, and returns the public key.
 func randPubKey(t *testing.T) *btcec.PublicKey {
@@ -77,6 +101,30 @@ func initServer(t *testing.T, db wtserver.DB,
 	})
 
 	return s
+}
+
+// newTowerDB creates a production Bolt-backed tower database for server tests.
+func newTowerDB(t *testing.T) wtserver.DB {
+	t.Helper()
+
+	bdb, err := wtdb.NewBoltBackendCreator(
+		true, t.TempDir(), "watchtower.db",
+	)(&kvdb.BoltConfig{DBTimeout: kvdb.DefaultDBTimeout})
+	require.NoError(t, err)
+
+	db, err := wtdb.OpenTowerDB(bdb)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+
+	return db
+}
+
+// newFailingTowerDB fails the second update after returning the last durable
+// sequence number.
+func newFailingTowerDB(t *testing.T) wtserver.DB {
+	return &failingStateUpdateDB{DB: newTowerDB(t)}
 }
 
 // TestServerOnlyAcceptOnePeer checks that the server will reject duplicate
@@ -359,6 +407,7 @@ func testServerCreateSession(t *testing.T, i int, test createSessionTestCase) {
 
 type stateUpdateTestCase struct {
 	name      string
+	db        func(*testing.T) wtserver.DB
 	initMsg   *wtwire.Init
 	createMsg *wtwire.CreateSession
 	updates   []*wtwire.StateUpdate
@@ -393,6 +442,94 @@ var stateUpdateTests = []stateUpdateTestCase{
 			{
 				Code:        wtwire.CodePermanentFailure,
 				LastApplied: 3,
+			},
+		},
+	},
+	// A retransmission may carry new ciphertext, but cannot replace the
+	// encrypted blob stored at the latest sequence number.
+	{
+		name: "accept re-encrypted retransmission",
+		db:   newTowerDB,
+		initMsg: wtwire.NewInitMessage(
+			lnwire.NewRawFeatureVector(),
+			testnetChainHash,
+		),
+		createMsg: &wtwire.CreateSession{
+			BlobType:     blob.TypeAltruistCommit,
+			MaxUpdates:   1,
+			RewardBase:   0,
+			RewardRate:   0,
+			SweepFeeRate: 10000,
+		},
+		updates: []*wtwire.StateUpdate{
+			{SeqNum: 1, LastApplied: 0, EncryptedBlob: testBlob},
+			{
+				SeqNum: 1, LastApplied: 0,
+				EncryptedBlob: conflictingBlob,
+			},
+		},
+		replies: []*wtwire.StateUpdateReply{
+			{Code: wtwire.CodeOK, LastApplied: 1},
+			{Code: wtwire.CodeOK, LastApplied: 1},
+		},
+	},
+	// A retransmission cannot allocate another hint at the latest sequence
+	// number.
+	{
+		name: "reject retransmission with changed hint",
+		db:   newTowerDB,
+		initMsg: wtwire.NewInitMessage(
+			lnwire.NewRawFeatureVector(),
+			testnetChainHash,
+		),
+		createMsg: &wtwire.CreateSession{
+			BlobType:     blob.TypeAltruistCommit,
+			MaxUpdates:   1,
+			RewardBase:   0,
+			RewardRate:   0,
+			SweepFeeRate: 10000,
+		},
+		updates: []*wtwire.StateUpdate{
+			{SeqNum: 1, LastApplied: 0, EncryptedBlob: testBlob},
+			{
+				SeqNum: 1, LastApplied: 0,
+				Hint:          conflictingHint,
+				EncryptedBlob: testBlob,
+			},
+		},
+		replies: []*wtwire.StateUpdateReply{
+			{Code: wtwire.CodeOK, LastApplied: 1},
+			{
+				Code:        wtwire.CodePermanentFailure,
+				LastApplied: 1,
+			},
+		},
+	},
+	// A storage failure reports the last durable sequence number, not the
+	// proposed update's sequence number.
+	{
+		name: "storage failure reports durable watermark",
+		db:   newFailingTowerDB,
+		initMsg: wtwire.NewInitMessage(
+			lnwire.NewRawFeatureVector(),
+			testnetChainHash,
+		),
+		createMsg: &wtwire.CreateSession{
+			BlobType:     blob.TypeAltruistCommit,
+			MaxUpdates:   2,
+			RewardBase:   0,
+			RewardRate:   0,
+			SweepFeeRate: 10000,
+		},
+		updates: []*wtwire.StateUpdate{
+			{SeqNum: 1, LastApplied: 0, EncryptedBlob: testBlob},
+			{SeqNum: 2, LastApplied: 1, EncryptedBlob: testBlob},
+		},
+		replies: []*wtwire.StateUpdateReply{
+			{Code: wtwire.CodeOK, LastApplied: 1},
+			{
+				Code:        wtwire.CodeTemporaryFailure,
+				LastApplied: 1,
 			},
 		},
 	},
@@ -643,7 +780,12 @@ func TestServerStateUpdates(t *testing.T) {
 func testServerStateUpdates(t *testing.T, test stateUpdateTestCase) {
 	const timeoutDuration = 100 * time.Millisecond
 
-	s := initServer(t, nil, timeoutDuration)
+	var db wtserver.DB
+	if test.db != nil {
+		db = test.db(t)
+	}
+
+	s := initServer(t, db, timeoutDuration)
 
 	localPub := randPubKey(t)
 

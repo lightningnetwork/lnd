@@ -13599,3 +13599,34 @@ func TestReceiveHTLCMaxInFlightOverflow(t *testing.T) {
 	_, err = bobChannel.ReceiveHTLC(htlc2)
 	require.ErrorIs(t, err, ErrMaxPendingAmount)
 }
+
+// TestHTLCMaxInFlightAboveCapacity ensures that a negotiated max-in-flight
+// ceiling above the channel capacity cannot admit an individually oversized
+// HTLC. Apart from being invalid for the channel, an amount above the signed
+// integer range would wrap the balance delta used during commitment
+// validation.
+func TestHTLCMaxInFlightAboveCapacity(t *testing.T) {
+	t.Parallel()
+
+	aliceChannel, bobChannel, err := CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit,
+	)
+	require.NoError(t, err, "unable to create test channels")
+
+	maxMsat := ^lnwire.MilliSatoshi(0)
+	aliceChannel.channelState.LocalChanCfg.MaxPendingAmount = maxMsat
+	bobChannel.channelState.RemoteChanCfg.MaxPendingAmount = maxMsat
+
+	htlc := &lnwire.UpdateAddHTLC{
+		ID:          0,
+		PaymentHash: sha256.Sum256([]byte("oversized-htlc")),
+		Amount:      maxMsat - 1000,
+		Expiry:      uint32(5),
+	}
+
+	_, err = aliceChannel.AddHTLC(htlc, nil)
+	require.ErrorIs(t, err, ErrMaxPendingAmount)
+
+	_, err = bobChannel.ReceiveHTLC(htlc)
+	require.ErrorIs(t, err, ErrMaxPendingAmount)
+}

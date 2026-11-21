@@ -4363,6 +4363,10 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 		// commitment, and the amount in flight.
 		var numInFlight uint16
 		var amtInFlight lnwire.MilliSatoshi
+		maxInFlight := min(
+			constraints.MaxPendingAmount,
+			lnwire.NewMSatFromSatoshis(lc.channelState.Capacity),
+		)
 
 		// Go through all updates, checking that they don't violate the
 		// channel constraints.
@@ -4371,10 +4375,9 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 				// An HTLC is being added, this will add to the
 				// number and amount in flight. Use an
 				// overflow-checked addition so a crafted set of
-				// HTLCs cannot wrap the accumulator and bypass
-				// the MaxPendingAmount guard below.
-				remaining := constraints.MaxPendingAmount -
-					amtInFlight
+				// HTLCs cannot wrap the accumulator or exceed the
+				// effective max-in-flight limit.
+				remaining := maxInFlight - amtInFlight
 				if entry.Amount > remaining {
 					return ErrMaxPendingAmount
 				}

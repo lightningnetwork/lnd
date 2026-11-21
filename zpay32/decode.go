@@ -28,6 +28,12 @@ const (
 )
 
 var (
+	// errAmbiguousSignatureBoundary is returned when the same signed byte
+	// stream admits more than one valid HRP and data interpretation.
+	errAmbiguousSignatureBoundary = errors.New(
+		"ambiguous invoice signature boundary",
+	)
+
 	// ErrInvalidUTF8Description is returned if the invoice description is
 	// not valid UTF-8.
 	ErrInvalidUTF8Description = errors.New("description is not valid UTF-8")
@@ -68,6 +74,15 @@ func WithErrorOnUnknownFeatureBit() DecodeOption {
 type decodeOptions struct {
 	knownFeatureBits      map[lnwire.FeatureBit]string
 	errorOnUnknownFeature bool
+	skipBoundaryCheck     bool
+}
+
+// withSkipBoundaryCheck prevents recursive ambiguity checks while validating
+// an alternate interpretation of the same signed bytes.
+func withSkipBoundaryCheck() DecodeOption {
+	return func(options *decodeOptions) {
+		options.skipBoundaryCheck = true
+	}
 }
 
 // newDecodeOptions constructs the default decodeOptions struct.
@@ -263,7 +278,146 @@ func decode(invoice string, net *chaincfg.Params,
 		}
 	}
 
+	if !options.skipBoundaryCheck {
+		err := validateSignatureBoundary(
+			hrp, netPrefixLength, taggedDataBytes, invoiceData,
+			sigBase32, net, options,
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &decodedInvoice, nil
+}
+
+const maxWriterAmountLength = 21
+
+// validateSignatureBoundary verifies that the signed byte stream has only one
+// valid interpretation that could have been produced by an lnd invoice writer.
+// BOLT 11 signs the HRP concatenated with the zero-padded data bytes, but does
+// not sign either boundary or the number of five-bit data groups.
+func validateSignatureBoundary(hrp string, netPrefixLength int,
+	signedData []byte, invoiceData, sigBase32 []byte, net *chaincfg.Params,
+	options *decodeOptions) error {
+
+	signedPayload := make([]byte, 0, len(hrp)+len(signedData))
+	signedPayload = append(signedPayload, hrp...)
+	signedPayload = append(signedPayload, signedData...)
+
+	maxHrpLength := min(
+		len(signedPayload), netPrefixLength+maxWriterAmountLength,
+	)
+
+	alternateOpts := []DecodeOption{
+		WithKnownFeatureBits(options.knownFeatureBits),
+		withSkipBoundaryCheck(),
+	}
+	if options.errorOnUnknownFeature {
+		alternateOpts = append(
+			alternateOpts, WithErrorOnUnknownFeatureBit(),
+		)
+	}
+
+	for hrpLength := netPrefixLength; hrpLength <= maxHrpLength; hrpLength++ {
+
+		candidateHrp := string(signedPayload[:hrpLength])
+		amount := candidateHrp[netPrefixLength:]
+		if !candidateValidAmount(amount) {
+			continue
+		}
+
+		dataParts, err := base32DataRepresentations(
+			signedPayload[hrpLength:],
+		)
+		if err != nil {
+			return err
+		}
+
+		for _, dataPart := range dataParts {
+			if hrpLength == len(hrp) &&
+				bytes.Equal(dataPart, invoiceData) {
+
+				continue
+			}
+
+			if len(dataPart) < timestampBase32Len {
+				continue
+			}
+
+			candidateData := make(
+				[]byte, 0, len(dataPart)+len(sigBase32),
+			)
+			candidateData = append(candidateData, dataPart...)
+			candidateData = append(candidateData, sigBase32...)
+
+			candidate, err := bech32.Encode(
+				candidateHrp, candidateData,
+			)
+			if err != nil {
+				continue
+			}
+
+			_, err = Decode(candidate, net, alternateOpts...)
+			if err == nil {
+				return errAmbiguousSignatureBoundary
+			}
+		}
+	}
+
+	return nil
+}
+
+// candidateValidAmount reports whether an HRP amount has bounded syntax that
+// an lnd reader accepts. The longest uint64 decimal amount has 20 digits, plus
+// an optional multiplier.
+func candidateValidAmount(amount string) bool {
+	if amount == "" {
+		return true
+	}
+	if len(amount) > maxWriterAmountLength {
+		return false
+	}
+	if len(amount) > 1 && amount[0] == '0' {
+		return false
+	}
+
+	_, err := decodeAmount(amount)
+	return err == nil
+}
+
+// base32DataRepresentations returns every five-bit group sequence whose
+// zero-padded byte conversion equals data. For a fixed byte length, there are
+// at most two possible group counts.
+func base32DataRepresentations(data []byte) ([][]byte, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+
+	groups, err := bech32.ConvertBits(data, 8, 5, true)
+	if err != nil {
+		return nil, err
+	}
+
+	minGroups := 8*(len(data)-1)/5 + 1
+	maxGroups := 8 * len(data) / 5
+
+	var representations [][]byte
+	for numGroups := minGroups; numGroups <= maxGroups; numGroups++ {
+		if numGroups > len(groups) {
+			continue
+		}
+
+		candidate := bytes.Clone(groups[:numGroups])
+		decoded, err := bech32.ConvertBits(candidate, 5, 8, true)
+		if err != nil || !bytes.Equal(decoded, data) {
+			continue
+		}
+
+		representations = append(representations, candidate)
+	}
+
+	return representations, nil
 }
 
 // parseData parses the data part of the invoice. It expects base32 data

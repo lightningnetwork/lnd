@@ -40,6 +40,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/ticker"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/mock"
@@ -7155,6 +7156,242 @@ func TestChannelLinkExitSettlePersistence(t *testing.T) {
 	require.Equal(t, invpkg.ContractOpen, stored.State)
 	require.Empty(t, stored.Htlcs)
 	require.Zero(t, stored.AmtPaid)
+}
+
+type replayInvoiceRegistry struct {
+	InvoiceDatabase
+	invoice invpkg.Invoice
+	ref     invpkg.InvoiceRef
+}
+
+func (r *replayInvoiceRegistry) LookupInvoiceByRef(_ context.Context,
+	ref invpkg.InvoiceRef) (invpkg.Invoice, error) {
+
+	r.ref = ref
+	return r.invoice, nil
+}
+
+// TestReleasedAMPExitHopPreimage checks that replay recovery locates a
+// reusable AMP invoice by payment address rather than its unrelated child hash.
+func TestReleasedAMPExitHopPreimage(t *testing.T) {
+	t.Parallel()
+
+	harness, err := newSingleLinkTestHarness(
+		t, btcutil.SatoshiPerBitcoin*5, 0,
+	)
+	require.NoError(t, err)
+	link, ok := harness.aliceLink.(*channelLink)
+	require.True(t, ok)
+
+	preimage := lntypes.Preimage{1}
+	hash := preimage.Hash()
+	payAddr := [32]byte{2}
+	setID := [32]byte{3}
+	ampRecord := record.NewAMP([32]byte{4}, setID, 0)
+	key := models.CircuitKey{
+		ChanID: link.ShortChanID(),
+		HtlcID: 7,
+	}
+	registry := &replayInvoiceRegistry{
+		invoice: invpkg.Invoice{
+			Htlcs: map[models.CircuitKey]*invpkg.InvoiceHTLC{
+				key: {
+					State: invpkg.HtlcStateSettled,
+					AMP: &invpkg.InvoiceHtlcAMPData{
+						Record:   *ampRecord,
+						Hash:     hash,
+						Preimage: &preimage,
+					},
+				},
+			},
+		},
+	}
+	link.cfg.Registry = registry
+	payload := &hop.Payload{
+		MPP: record.NewMPP(1000, payAddr),
+		AMP: ampRecord,
+	}
+
+	got, released, err := link.releasedExitHopPreimage(
+		lnwire.UpdateAddHTLC{
+			ID:          key.HtlcID,
+			PaymentHash: hash,
+		}, payload,
+	)
+	require.NoError(t, err)
+	require.True(t, released)
+	require.Equal(t, preimage, got)
+	require.Nil(t, registry.ref.PayHash())
+	require.Nil(t, registry.ref.PayAddr())
+	require.Equal(t, setID, *registry.ref.SetID())
+}
+
+type replayPayloadErrorIterator struct {
+	hop.Iterator
+}
+
+func (r *replayPayloadErrorIterator) HopPayload() (*hop.Payload,
+	hop.RouteRole, error) {
+
+	return nil, hop.RouteRoleCleartext, errors.New("invalid payload")
+}
+
+// TestChannelLinkMalformedReplayFailsHTLC checks that a replay with an invalid
+// hop payload fails only that HTLC instead of leaving its package locked in.
+func TestChannelLinkMalformedReplayFailsHTLC(t *testing.T) {
+	t.Parallel()
+
+	harness, err := newSingleLinkTestHarness(
+		t, btcutil.SatoshiPerBitcoin*5, 0,
+	)
+	require.NoError(t, err)
+	link, ok := harness.aliceLink.(*channelLink)
+	require.True(t, ok)
+	peer, ok := link.cfg.Peer.(*mockPeer)
+	require.True(t, ok)
+
+	failed := make(chan LinkFailureError, 1)
+	link.cfg.OnChannelFailure = func(_ lnwire.ChannelID,
+		_ lnwire.ShortChannelID, failure LinkFailureError) {
+
+		failed <- failure
+	}
+	link.cfg.DecodeHopIterators = func(_ []byte,
+		_ []hop.DecodeHopIteratorRequest, _ bool) (
+		[]hop.DecodeHopIteratorResponse, error) {
+
+		return []hop.DecodeHopIteratorResponse{{
+			HopIterator: &replayPayloadErrorIterator{},
+			FailCode:    lnwire.CodeInvalidOnionVersion,
+		}}, nil
+	}
+
+	require.NoError(t, harness.start())
+	t.Cleanup(harness.aliceLink.Stop)
+	ctx := linkTestContext{
+		t:           t,
+		aliceSwitch: harness.aliceSwitch,
+		aliceLink:   harness.aliceLink,
+		aliceMsgs:   peer.sentMsgs,
+		bobChannel:  harness.bobChannel,
+	}
+	htlc, _ := generateHtlcAndInvoice(t, 0)
+	ctx.sendHtlcBobToAlice(htlc)
+	ctx.sendCommitSigBobToAlice(1)
+	ctx.receiveRevAndAckAliceToBob()
+	ctx.receiveCommitSigAliceToBob(1)
+	ctx.sendRevAndAckBobToAlice()
+
+	select {
+	case msg := <-peer.sentMsgs:
+		_, ok := msg.(*lnwire.UpdateFailMalformedHTLC)
+		require.True(t, ok, "expected malformed failure, got %T", msg)
+
+	case <-time.After(wait.DefaultTimeout):
+		t.Fatal("missing malformed replay failure")
+	}
+	select {
+	case failure := <-failed:
+		t.Fatalf("unexpected link failure: %v", failure)
+
+	default:
+	}
+
+	var loadErr error
+	require.Eventually(t, func() bool {
+		pkgs, err := link.channel.LoadFwdPkgs()
+		loadErr = err
+		return err == nil && len(pkgs) == 1 &&
+			pkgs[0].State == channeldb.FwdStateProcessed
+	}, wait.DefaultTimeout, 10*time.Millisecond)
+	require.NoError(t, loadErr)
+}
+
+// TestChannelLinkLegacyReleasedExitReplay checks that an exact exit-hop
+// preimage released before the processed-marker barrier survives an upgrade.
+func TestChannelLinkLegacyReleasedExitReplay(t *testing.T) {
+	t.Parallel()
+
+	harness, err := newSingleLinkTestHarness(
+		t, btcutil.SatoshiPerBitcoin*5, 0,
+	)
+	require.NoError(t, err)
+	link, ok := harness.aliceLink.(*channelLink)
+	require.True(t, ok)
+	registry, ok := link.cfg.Registry.(*mockInvoiceRegistry)
+	require.True(t, ok)
+	peer, ok := link.cfg.Peer.(*mockPeer)
+	require.True(t, ok)
+
+	htlc, invoice := generateHtlcAndInvoice(t, 0)
+	require.NoError(t, registry.AddInvoice(
+		t.Context(), *invoice, htlc.PaymentHash,
+	))
+
+	// Release the invoice preimage without writing the forwarding package
+	// marker. This reproduces the persisted state that an older binary
+	// could leave behind after a crash.
+	payload := hop.NewLegacyPayload(&sphinx.HopData{
+		Realm:         [1]byte{},
+		NextAddress:   [8]byte{},
+		ForwardAmount: uint64(htlc.Amount),
+		OutgoingCltv:  htlc.Expiry,
+	})
+
+	circuitKey := models.CircuitKey{
+		ChanID: link.ShortChanID(),
+		HtlcID: htlc.ID,
+	}
+	resolution, err := registry.NotifyExitHopHtlc(
+		lntypes.Hash(htlc.PaymentHash), htlc.Amount, htlc.Expiry,
+		testStartingHeight, circuitKey, nil, htlc.CustomRecords,
+		payload,
+	)
+	require.NoError(t, err)
+	settle, ok := resolution.(*invpkg.HtlcSettleResolution)
+	require.True(t, ok)
+	require.Equal(t, *invoice.Terms.PaymentPreimage, settle.Preimage)
+
+	// The old attempt recorded the onion in the replay log. Arrange the
+	// production decoder's replay result without caching a consumed test
+	// iterator.
+	link.cfg.DecodeHopIterators = func(_ []byte,
+		_ []hop.DecodeHopIteratorRequest, _ bool) (
+		[]hop.DecodeHopIteratorResponse, error) {
+
+		return []hop.DecodeHopIteratorResponse{{
+			HopIterator: newMockHopIterator(payload),
+			FailCode:    lnwire.CodeInvalidOnionVersion,
+		}}, nil
+	}
+
+	require.NoError(t, harness.start())
+	t.Cleanup(harness.aliceLink.Stop)
+	ctx := linkTestContext{
+		t:           t,
+		aliceSwitch: harness.aliceSwitch,
+		aliceLink:   harness.aliceLink,
+		aliceMsgs:   peer.sentMsgs,
+		bobChannel:  harness.bobChannel,
+	}
+
+	// Reprocessing sees a sphinx replay. Exact invoice evidence must turn
+	// it back into the original settle only after the package marker is
+	// durable.
+	ctx.sendHtlcBobToAlice(htlc)
+	ctx.sendCommitSigBobToAlice(1)
+	ctx.receiveRevAndAckAliceToBob()
+	ctx.receiveCommitSigAliceToBob(1)
+	ctx.sendRevAndAckBobToAlice()
+	ctx.receiveSettleAliceToBob()
+
+	pkgs, err := link.channel.LoadFwdPkgs()
+	require.NoError(t, err)
+	require.Len(t, pkgs, 1)
+	require.Equal(t, channeldb.FwdStateProcessed, pkgs[0].State)
+	require.True(t, pkgs[0].FwdFilter.Contains(0))
+
+	ctx.receiveCommitSigAliceToBob(0)
 }
 
 // TestChannelLinkRevocationWindowRegular asserts that htlcs paying to a regular

@@ -3145,6 +3145,83 @@ func (l *channelLink) hasRecordedExitHop(add lnwire.UpdateAddHTLC) (bool,
 	return ok, nil
 }
 
+// releasedExitHopPreimage returns a preimage only when the invoice registry
+// has already released it for this exact incoming circuit. This recovers a
+// forwarding package inherited from a version that could settle an exit hop
+// before persisting the package's processed marker.
+func (l *channelLink) releasedExitHopPreimage(add lnwire.UpdateAddHTLC,
+	payload invoices.Payload) (lntypes.Preimage, bool, error) {
+
+	var zero lntypes.Preimage
+	hash := lntypes.Hash(add.PaymentHash)
+	lookup, ok := l.cfg.Registry.(interface {
+		LookupInvoiceByRef(context.Context, invoices.InvoiceRef) (
+			invoices.Invoice, error)
+	})
+	if !ok {
+		return zero, false, errors.New(
+			"invoice registry cannot look up a replay reference",
+		)
+	}
+
+	mpp := payload.MultiPath()
+	amp := payload.AMPRecord()
+	var ref invoices.InvoiceRef
+	switch {
+	case payload.PathID() != nil:
+		ref = invoices.InvoiceRefByHashAndAddr(hash, *payload.PathID())
+
+	case amp != nil:
+		ref = invoices.InvoiceRefBySetIDFiltered(amp.SetID())
+
+	case mpp != nil:
+		ref = invoices.InvoiceRefByHashAndAddr(hash, mpp.PaymentAddr())
+
+	default:
+		ref = invoices.InvoiceRefByHash(hash)
+	}
+
+	invoice, err := lookup.LookupInvoiceByRef(context.Background(), ref)
+	switch {
+	case errors.Is(err, invoices.ErrInvoiceNotFound),
+		errors.Is(err, invoices.ErrNoInvoicesCreated),
+		errors.Is(err, invoices.ErrInvRefEquivocation):
+
+		return zero, false, nil
+
+	case err != nil:
+		return zero, false, err
+	}
+
+	circuitKey := models.CircuitKey{
+		ChanID: l.ShortChanID(),
+		HtlcID: add.ID,
+	}
+	htlc, ok := invoice.Htlcs[circuitKey]
+	if !ok || !htlc.State.PreimageReleased() {
+		return zero, false, nil
+	}
+
+	var preimage *lntypes.Preimage
+	if htlc.AMP != nil {
+		preimage = htlc.AMP.Preimage
+	} else {
+		preimage = invoice.Terms.PaymentPreimage
+	}
+	if preimage == nil {
+		return zero, false, fmt.Errorf(
+			"released exit hop %v has no preimage", circuitKey,
+		)
+	}
+	if preimage.Hash() != hash {
+		return zero, false, fmt.Errorf(
+			"released exit hop %v has mismatched preimage", circuitKey,
+		)
+	}
+
+	return *preimage, true, nil
+}
+
 // processRemoteAdds serially processes each of the Add payment descriptors
 // which have been "locked-in" by receiving a revocation from the remote party.
 // The forwarding package provided instructs how to process this batch,
@@ -3260,6 +3337,48 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 		// DecodeHopIterator function which process the Sphinx packet.
 		chanIterator, failureCode := decodeResps[i].Result()
 		if failureCode != lnwire.CodeNone {
+			// A package inherited from an older version may have
+			// released an exit-hop preimage before persisting its
+			// processed marker. Recover only an exact recorded circuit,
+			// then pass through the same marker barrier used for new
+			// exit-hop decisions before settling it again.
+			isReplay := failureCode == lnwire.CodeInvalidOnionVersion &&
+				chanIterator != nil
+			if fwdPkg.State == channeldb.FwdStateLockedIn && isReplay {
+				payload, _, err := chanIterator.HopPayload()
+				if err == nil && payload.ForwardingInfo().IsExit() {
+					preimage, released, err :=
+						l.releasedExitHopPreimage(add, payload)
+					if err != nil {
+						l.failf(
+							LinkFailureError{
+								code: ErrInternalError,
+							},
+							"unable to recover released exit "+
+								"hop: %v", err,
+						)
+
+						return
+					}
+					if released {
+						fwdPkg.FwdFilter.Set(idx)
+						settlePreimage := preimage
+						settleID := add.ID
+						settleRef := sourceRef
+						exitHopCallbacks = append(
+							exitHopCallbacks, func() error {
+								return l.settleHTLC(
+									settlePreimage,
+									settleID, settleRef,
+								)
+							},
+						)
+
+						continue
+					}
+				}
+			}
+
 			// If we're unable to process the onion blob then we
 			// should send the malformed htlc error to payment
 			// sender.

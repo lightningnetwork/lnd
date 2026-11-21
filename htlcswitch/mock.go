@@ -1171,6 +1171,12 @@ func (i *mockInvoiceRegistry) LookupInvoice(ctx context.Context,
 	return i.registry.LookupInvoice(ctx, rHash)
 }
 
+func (i *mockInvoiceRegistry) LookupInvoiceByRef(ctx context.Context,
+	ref invoices.InvoiceRef) (invoices.Invoice, error) {
+
+	return i.registry.LookupInvoiceByRef(ctx, ref)
+}
+
 func (i *mockInvoiceRegistry) SettleHodlInvoice(
 	ctx context.Context, preimage lntypes.Preimage) error {
 

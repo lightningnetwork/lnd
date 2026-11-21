@@ -43,6 +43,10 @@ const (
 	// commitment with low-fee HTLC transactions.
 	blocksPassedSplitPublish = 4
 
+	// justiceDeadlineMargin makes the fee curve reach its ceiling one block
+	// before the revoked party's CSV path becomes valid.
+	justiceDeadlineMargin = 1
+
 	// leaseMaturityBlockCount is the number of consecutive block timestamps
 	// above a timestamp locktime that proves the 11-block median time past is
 	// also above it.
@@ -185,6 +189,14 @@ type BreachConfig struct {
 	// AuxSweeper is an optional interface that can be used to modify the
 	// way sweep transaction are generated.
 	AuxSweeper fn.Option[sweep.AuxSweeper]
+
+	// MaxFeeRate is the operator-configured maximum fee rate used for
+	// time-sensitive justice replacements.
+	MaxFeeRate chainfee.SatPerKWeight
+
+	// Budget holds the existing sweeper fee budgets. Justice replacements
+	// reuse the deadline HTLC budget rather than defining another policy.
+	Budget BudgetConfig
 }
 
 // BreachArbitrator is a special subsystem which is responsible for watching and
@@ -571,6 +583,9 @@ func convertToSecondLevelRevoke(bo *breachedOutput, breachInfo *retributionInfo,
 		Hash:  spendingTx.TxHash(),
 		Index: spendInputIndex,
 	}
+	if spendDetails.SpendingHeight > 0 {
+		bo.confHeight = uint32(spendDetails.SpendingHeight)
+	}
 
 	// Next, we need to update the amount so we can do fee estimation
 	// properly, and also so we can generate a valid signature as we need
@@ -751,7 +766,16 @@ func (b *BreachArbitrator) exactRetribution(
 	var (
 		totalFunds, revokedFunds btcutil.Amount
 		sweepAddr                = fn.None[lnwallet.AddrWithKey]()
+		feeRecords               = make(map[wire.OutPoint]justiceFeeRecord)
 	)
+	legacyDelay := uint32(blocksPassedSplitPublish + justiceDeadlineMargin)
+	remoteDelay := breachInfo.remoteDelay
+	if remoteDelay == 0 {
+		remoteDelay = legacyDelay
+		brarLog.Warnf("Retribution for ChannelPoint(%v) predates the "+
+			"persisted remote delay; retaining the four-block split "+
+			"deadline", breachInfo.chanPoint)
+	}
 
 justiceTxBroadcast:
 	// With the breach transaction confirmed, we now create the
@@ -766,6 +790,7 @@ justiceTxBroadcast:
 	}
 	finalTx := justiceTxs.spendAll
 	lockedTx := justiceTxs.spendLocked
+	seedJusticeFeeRecords(finalTx, feeRecords)
 	label := labels.MakeLabel(labels.LabelTypeJusticeTransaction, nil)
 
 	if finalTx == nil && lockedTx == nil {
@@ -892,6 +917,7 @@ Loop:
 						"justice inputs: %v", retryErr)
 				} else if needImmediate && retryTxs.spendAll != nil {
 					finalTx = retryTxs.spendAll
+					seedJusticeFeeRecords(finalTx, feeRecords)
 					justiceTxs.spendAll = retryTxs.spendAll
 					justiceTxs.spendCommitOuts =
 						retryTxs.spendCommitOuts
@@ -950,9 +976,17 @@ Loop:
 			// breach confirmed, we'll continue waiting. It was
 			// published with a 2-block fee estimate, so it's not
 			// unexpected that four blocks without confirmation can
-			// pass.
+			// pass. A shorter remote CSV delay takes precedence so the
+			// revoked commitment output reaches its fee ceiling before
+			// the peer can spend it.
 			splitHeight := breachInfo.breachHeight +
 				blocksPassedSplitPublish
+			deadlineHeight := justiceClaimDeadline(
+				breachInfo.breachHeight, remoteDelay,
+			)
+			if deadlineHeight < splitHeight {
+				splitHeight = deadlineHeight
+			}
 			if uint32(epoch.Height) < splitHeight {
 				continue Loop
 			}
@@ -961,6 +995,27 @@ Loop:
 				"justice tx confirming (breached at "+
 				"height %v), splitting justice tx.",
 				epoch.Height, breachInfo.breachHeight)
+
+			deadlineTxs := b.createDeadlineJusticeTxs(
+				breachInfo, &sweepAddr, currentHeight, remoteDelay,
+				feeRecords,
+			)
+			if deadlineTxs.spendCommitOuts != nil {
+				if justiceTxs.spendCommitOuts == nil ||
+					deadlineTxs.spendCommitOuts.fee >
+						justiceTxs.spendCommitOuts.fee {
+
+					justiceTxs.spendCommitOuts =
+						deadlineTxs.spendCommitOuts
+				}
+			}
+			if len(deadlineTxs.spendSecondLevelHTLCs) > 0 {
+				justiceTxs.spendSecondLevelHTLCs =
+					mergeSecondLevelJusticeTxs(
+						justiceTxs.spendSecondLevelHTLCs,
+						deadlineTxs.spendSecondLevelHTLCs,
+					)
+			}
 
 			// Otherwise we'll attempt to publish the two separate
 			// justice transactions that sweeps the commitment
@@ -1471,6 +1526,7 @@ type retributionInfo struct {
 	chanPoint    wire.OutPoint
 	chainHash    chainhash.Hash
 	breachHeight uint32
+	remoteDelay  uint32
 
 	breachedOutputs []breachedOutput
 }
@@ -1639,6 +1695,7 @@ func newRetributionInfo(chanPoint *wire.OutPoint,
 		chanPoint:       *chanPoint,
 		breachedOutputs: breachedOutputs,
 		breachHeight:    breachInfo.BreachHeight,
+		remoteDelay:     breachInfo.RemoteDelay,
 	}
 }
 
@@ -1697,42 +1754,7 @@ func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
 		return nil, err
 	}
 
-	var (
-		allInputs         []input.Input
-		commitInputs      []input.Input
-		htlcInputs        []input.Input
-		secondLevelInputs []input.Input
-		lockedInputs      []input.Input
-	)
-
-	for i := range breachedOutputs {
-		// Grab locally scoped reference to breached output.
-		inp := &breachedOutputs[i]
-		if _, ok := inp.RequiredLockTime(); ok {
-			lockedInputs = append(lockedInputs, inp)
-			continue
-		}
-
-		allInputs = append(allInputs, inp)
-
-		// Check if the input is from a commitment output, a commitment
-		// level HTLC output or a second level HTLC output.
-		switch inp.WitnessType() {
-		case input.HtlcAcceptedRevoke, input.HtlcOfferedRevoke,
-			input.TaprootHtlcAcceptedRevoke,
-			input.TaprootHtlcOfferedRevoke:
-
-			htlcInputs = append(htlcInputs, inp)
-
-		case input.HtlcSecondLevelRevoke,
-			input.TaprootHtlcSecondLevelRevoke:
-
-			secondLevelInputs = append(secondLevelInputs, inp)
-
-		default:
-			commitInputs = append(commitInputs, inp)
-		}
-	}
+	groups := groupJusticeInputs(breachedOutputs)
 
 	txs := &justiceTxVariants{}
 
@@ -1740,7 +1762,7 @@ func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
 	// sweep cannot prevent recovery of the lease output.
 	var lockedErr error
 	txs.spendLocked, lockedErr = b.createSweepTxWithSweepAddr(
-		feePerKw, sweepAddr, lockedInputs...,
+		feePerKw, sweepAddr, groups.locked...,
 	)
 	if lockedErr != nil {
 		brarLog.Errorf("could not create locked sweep: %v", lockedErr)
@@ -1748,7 +1770,7 @@ func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
 
 	// For each group of inputs, create a tx that spends them.
 	txs.spendAll, err = b.createSweepTxWithSweepAddr(
-		feePerKw, sweepAddr, allInputs...,
+		feePerKw, sweepAddr, groups.all...,
 	)
 	if err != nil {
 		if txs.spendLocked == nil {
@@ -1762,7 +1784,7 @@ func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
 	}
 
 	txs.spendCommitOuts, err = b.createSweepTxWithSweepAddr(
-		feePerKw, sweepAddr, commitInputs...,
+		feePerKw, sweepAddr, groups.commit...,
 	)
 	if err != nil {
 		brarLog.Errorf("could not create sweep tx for commitment "+
@@ -1770,7 +1792,7 @@ func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
 	}
 
 	txs.spendHTLCs, err = b.createSweepTxWithSweepAddr(
-		feePerKw, sweepAddr, htlcInputs...,
+		feePerKw, sweepAddr, groups.htlcs...,
 	)
 	if err != nil {
 		brarLog.Errorf("could not create sweep tx for HTLC outputs: %v",
@@ -1779,8 +1801,8 @@ func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
 
 	// TODO(roasbeef): only register one of them?
 
-	secondLevelSweeps := make([]*justiceTxCtx, 0, len(secondLevelInputs))
-	for _, input := range secondLevelInputs {
+	secondLevelSweeps := make([]*justiceTxCtx, 0, len(groups.secondLevel))
+	for _, input := range groups.secondLevel {
 		sweepTx, err := b.createSweepTxWithSweepAddr(
 			feePerKw, sweepAddr, input,
 		)
@@ -1798,6 +1820,386 @@ func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
 	txs.spendSecondLevelHTLCs = secondLevelSweeps
 
 	return txs, nil
+}
+
+type justiceInputGroups struct {
+	all         []input.Input
+	commit      []input.Input
+	htlcs       []input.Input
+	secondLevel []input.Input
+	locked      []input.Input
+}
+
+func groupJusticeInputs(breachedOutputs []breachedOutput) justiceInputGroups {
+	var groups justiceInputGroups
+
+	for i := range breachedOutputs {
+		inp := &breachedOutputs[i]
+		if _, ok := inp.RequiredLockTime(); ok {
+			groups.locked = append(groups.locked, inp)
+			continue
+		}
+
+		groups.all = append(groups.all, inp)
+
+		switch inp.WitnessType() {
+		case input.HtlcAcceptedRevoke, input.HtlcOfferedRevoke,
+			input.TaprootHtlcAcceptedRevoke,
+			input.TaprootHtlcOfferedRevoke:
+
+			groups.htlcs = append(groups.htlcs, inp)
+
+		case input.HtlcSecondLevelRevoke,
+			input.TaprootHtlcSecondLevelRevoke:
+
+			groups.secondLevel = append(groups.secondLevel, inp)
+
+		default:
+			groups.commit = append(groups.commit, inp)
+		}
+	}
+
+	return groups
+}
+
+func isRevokedCommitOutput(inp input.Input) bool {
+	switch inp.WitnessType() {
+	case input.CommitmentRevoke, input.TaprootCommitmentRevoke,
+		input.TaprootCommitmentRevokeFinal:
+
+		return true
+
+	default:
+		return false
+	}
+}
+
+func justiceClaimDeadline(confHeight, remoteDelay uint32) uint32 {
+	if remoteDelay <= justiceDeadlineMargin {
+		return confHeight
+	}
+
+	delta := remoteDelay - justiceDeadlineMargin
+	if delta > ^uint32(0)-confHeight {
+		return ^uint32(0)
+	}
+
+	return confHeight + delta
+}
+
+func justiceBudget(cfg BudgetConfig, inp input.Input) btcutil.Amount {
+	value := btcutil.Amount(inp.SignDesc().Output.Value)
+
+	return calculateBudget(
+		value, cfg.DeadlineHTLCRatio, cfg.DeadlineHTLC,
+	)
+}
+
+func maxJusticeFeeRate(budget btcutil.Amount, weight lntypes.WeightUnit,
+	configuredMax chainfee.SatPerKWeight) chainfee.SatPerKWeight {
+
+	if budget <= 0 || weight <= 0 {
+		return 0
+	}
+
+	maxRate := chainfee.SatPerKWeight(
+		int64(budget) * 1000 / int64(weight),
+	)
+	if configuredMax == 0 {
+		configuredMax = sweep.DefaultMaxFeeRate.FeePerKWeight()
+	}
+	if maxRate > configuredMax {
+		return configuredMax
+	}
+
+	return maxRate
+}
+
+func feeRateForFee(fee btcutil.Amount,
+	weight lntypes.WeightUnit) chainfee.SatPerKWeight {
+
+	if fee <= 0 || weight <= 0 {
+		return 0
+	}
+
+	return chainfee.SatPerKWeight(
+		(int64(fee)*1000 + int64(weight) - 1) / int64(weight),
+	)
+}
+
+func (b *BreachArbitrator) replacementFeeFloor(conflictFee btcutil.Amount,
+	weight lntypes.WeightUnit) btcutil.Amount {
+
+	if conflictFee == 0 {
+		return 0
+	}
+
+	relayRate := b.cfg.Estimator.RelayFeePerKW()
+	if relayRate < chainfee.FeePerKwFloor {
+		relayRate = chainfee.FeePerKwFloor
+	}
+
+	return conflictFee + relayRate.FeeForWeightRoundUp(weight)
+}
+
+func (b *BreachArbitrator) justiceFeeRate(confHeight, currentHeight,
+	remoteDelay uint32, budget btcutil.Amount, weight lntypes.WeightUnit,
+	conflictFee btcutil.Amount) (chainfee.SatPerKWeight, error) {
+
+	maxRate := maxJusticeFeeRate(budget, weight, b.cfg.MaxFeeRate)
+	if maxRate == 0 {
+		return 0, nil
+	}
+
+	startRate, err := b.cfg.Estimator.EstimateFeePerKW(
+		justiceTxConfTarget,
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	if startRate >= maxRate {
+		return maxRate, nil
+	}
+
+	deadline := justiceClaimDeadline(confHeight, remoteDelay)
+	fullTarget := deadline - confHeight
+	if deadline <= confHeight {
+		fullTarget = 1
+	}
+	remaining := deadline - currentHeight
+	if deadline <= currentHeight {
+		remaining = 1
+	}
+
+	feeFunction, err := sweep.NewLinearFeeFunction(
+		maxRate, fullTarget, b.cfg.Estimator, fn.Some(startRate),
+	)
+	if errors.Is(err, sweep.ErrZeroFeeRateDelta) {
+		return maxRate, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	_, err = feeFunction.IncreaseFeeRate(remaining)
+	if err != nil {
+		return 0, err
+	}
+
+	feeRate := feeFunction.FeeRate()
+	replacementRate := feeRateForFee(
+		b.replacementFeeFloor(conflictFee, weight), weight,
+	)
+	if replacementRate > feeRate {
+		feeRate = replacementRate
+	}
+	if feeRate > maxRate {
+		feeRate = maxRate
+	}
+
+	return feeRate, nil
+}
+
+func (b *BreachArbitrator) createBudgetedJusticeTx(
+	feeRate chainfee.SatPerKWeight, budget, conflictFee btcutil.Amount,
+	sweepAddr *fn.Option[lnwallet.AddrWithKey],
+	inputs ...input.Input) (*justiceTxCtx, bool, error) {
+
+	if feeRate == 0 {
+		return nil, false, nil
+	}
+	bounds := func(tx *justiceTxCtx) (btcutil.Amount, btcutil.Amount) {
+		actualWeight := lntypes.WeightUnit(
+			blockchain.GetTransactionWeight(btcutil.NewTx(tx.justiceTx)),
+		)
+		maxRate := b.cfg.MaxFeeRate
+		if maxRate == 0 {
+			maxRate = sweep.DefaultMaxFeeRate.FeePerKWeight()
+		}
+		feeCap := maxRate.FeeForWeight(actualWeight)
+		if budget < feeCap {
+			feeCap = budget
+		}
+		feeFloor := b.replacementFeeFloor(conflictFee, actualWeight)
+
+		return feeFloor, feeCap
+	}
+
+	var bounded *justiceTxCtx
+	lowRate := chainfee.FeePerKwFloor
+	highRate := feeRate
+	for lowRate <= highRate {
+		tx, err := b.createSweepTxWithSweepAddr(
+			feeRate, sweepAddr, inputs...,
+		)
+		if err != nil {
+			return bounded, false, err
+		}
+		if tx == nil {
+			highRate = feeRate - 1
+		} else {
+			feeFloor, feeCap := bounds(tx)
+			if tx.fee > feeCap {
+				highRate = feeRate - 1
+			} else {
+				if bounded == nil || tx.fee > bounded.fee {
+					bounded = tx
+				}
+				if tx.fee >= feeFloor {
+					return tx, true, nil
+				}
+				lowRate = feeRate + 1
+			}
+		}
+
+		if lowRate > highRate {
+			break
+		}
+		feeRate = lowRate + (highRate-lowRate)/2
+	}
+
+	return bounded, false, nil
+}
+
+type justiceFeeRecord struct {
+	baseline btcutil.Amount
+	conflict btcutil.Amount
+}
+
+func seedJusticeFeeRecords(tx *justiceTxCtx,
+	feeRecords map[wire.OutPoint]justiceFeeRecord) {
+
+	if tx == nil {
+		return
+	}
+
+	for _, inp := range tx.inputs {
+		switch inp.WitnessType() {
+		case input.CommitmentRevoke, input.TaprootCommitmentRevoke,
+			input.TaprootCommitmentRevokeFinal,
+			input.HtlcSecondLevelRevoke,
+			input.TaprootHtlcSecondLevelRevoke:
+
+			record := feeRecords[inp.OutPoint()]
+			if record.baseline == 0 {
+				record.baseline = tx.fee
+			}
+			if tx.fee > record.conflict {
+				record.conflict = tx.fee
+			}
+			feeRecords[inp.OutPoint()] = record
+		}
+	}
+}
+
+func mergeSecondLevelJusticeTxs(cached,
+	replacements []*justiceTxCtx) []*justiceTxCtx {
+
+	merged := append([]*justiceTxCtx(nil), cached...)
+	indices := make(map[wire.OutPoint]int, len(cached))
+	for i, tx := range cached {
+		indices[tx.inputs[0].OutPoint()] = i
+	}
+
+	for _, tx := range replacements {
+		index, ok := indices[tx.inputs[0].OutPoint()]
+		if !ok {
+			indices[tx.inputs[0].OutPoint()] = len(merged)
+			merged = append(merged, tx)
+			continue
+		}
+
+		if tx.fee > merged[index].fee {
+			merged[index] = tx
+		}
+	}
+
+	return merged
+}
+
+func (b *BreachArbitrator) createDeadlineJusticeTxs(
+	breachInfo *retributionInfo,
+	sweepAddr *fn.Option[lnwallet.AddrWithKey], currentHeight,
+	remoteDelay uint32,
+	feeRecords map[wire.OutPoint]justiceFeeRecord) *justiceTxVariants {
+
+	groups := groupJusticeInputs(breachInfo.breachedOutputs)
+	txs := &justiceTxVariants{}
+
+	var revokedInput input.Input
+	for _, inp := range groups.commit {
+		if isRevokedCommitOutput(inp) {
+			revokedInput = inp
+			break
+		}
+	}
+
+	if revokedInput != nil {
+		key := revokedInput.OutPoint()
+		record := feeRecords[key]
+		_, weight := selectJusticeInputs(0, groups.commit...)
+		budget := justiceBudget(b.cfg.Budget, revokedInput) +
+			record.baseline
+		feeRate, err := b.justiceFeeRate(
+			breachInfo.breachHeight, currentHeight,
+			remoteDelay, budget, weight, record.conflict,
+		)
+		if err != nil {
+			brarLog.Warnf("Unable to price commitment justice "+
+				"replacement: %v", err)
+		} else {
+			tx, replaces, err := b.createBudgetedJusticeTx(
+				feeRate, budget, record.conflict, sweepAddr,
+				groups.commit...,
+			)
+			txs.spendCommitOuts = tx
+			if err != nil {
+				brarLog.Warnf("Unable to create commitment justice "+
+					"replacement: %v", err)
+			} else if replaces {
+				record.conflict = txs.spendCommitOuts.fee
+				feeRecords[key] = record
+			}
+		}
+	}
+
+	for _, inp := range groups.secondLevel {
+		key := inp.OutPoint()
+		record := feeRecords[key]
+		_, weight := selectJusticeInputs(0, inp)
+		budget := justiceBudget(b.cfg.Budget, inp) + record.baseline
+		feeRate, err := b.justiceFeeRate(
+			inp.HeightHint(), currentHeight, remoteDelay, budget,
+			weight, record.conflict,
+		)
+		if err != nil {
+			brarLog.Warnf("Unable to price second-level justice "+
+				"replacement for %v: %v", key, err)
+			continue
+		}
+
+		tx, replaces, err := b.createBudgetedJusticeTx(
+			feeRate, budget, record.conflict, sweepAddr, inp,
+		)
+		if err != nil {
+			brarLog.Warnf("Unable to create second-level justice "+
+				"replacement for %v: %v", key, err)
+		}
+		if tx == nil {
+			continue
+		}
+
+		if err == nil && replaces {
+			record.conflict = tx.fee
+			feeRecords[key] = record
+		}
+		txs.spendSecondLevelHTLCs = append(
+			txs.spendSecondLevelHTLCs, tx,
+		)
+	}
+
+	return txs
 }
 
 // justiceTxCtx contains the justice transaction along with other related meta
@@ -2565,7 +2967,14 @@ func (ret *retributionInfo) Encode(w io.Writer) error {
 		}
 	}
 
-	return nil
+	// The delay is a suffix so records written by older versions remain
+	// readable. Older versions also ignore this suffix when reading a record
+	// written by this version. Zero identifies a legacy record because a
+	// negotiated CSV delay cannot be zero.
+	binary.BigEndian.PutUint32(scratch[:], ret.remoteDelay)
+	_, err := w.Write(scratch[:])
+
+	return err
 }
 
 // Decode deserializes a retribution from the passed byte stream.
@@ -2611,6 +3020,16 @@ func (ret *retributionInfo) Decode(r io.Reader) error {
 			return err
 		}
 	}
+
+	_, err = io.ReadFull(r, scratch[:4])
+	if errors.Is(err, io.EOF) {
+		ret.remoteDelay = 0
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ret.remoteDelay = binary.BigEndian.Uint32(scratch[:4])
 
 	return nil
 }

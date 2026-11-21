@@ -501,6 +501,27 @@ func TestRetributionSerialization(t *testing.T) {
 	}
 }
 
+// TestRetributionSerializationLegacyDelay verifies that a retribution written
+// before the remote-delay suffix remains readable.
+func TestRetributionSerializationLegacyDelay(t *testing.T) {
+	t.Parallel()
+
+	ret := copyRetInfo(&retributions[0])
+	ret.remoteDelay = 144
+
+	var buf bytes.Buffer
+	require.NoError(t, ret.Encode(&buf))
+	encoded := buf.Bytes()
+	require.GreaterOrEqual(t, len(encoded), 4)
+
+	var restored retributionInfo
+	require.NoError(t, restored.Decode(bytes.NewReader(encoded[:len(encoded)-4])))
+	require.Zero(t, restored.remoteDelay)
+
+	require.NoError(t, restored.Decode(bytes.NewReader(encoded)))
+	require.Equal(t, uint32(144), restored.remoteDelay)
+}
+
 // copyRetInfo creates a complete copy of the given retributionInfo.
 func copyRetInfo(retInfo *retributionInfo) *retributionInfo {
 	nOutputs := len(retInfo.breachedOutputs)
@@ -510,6 +531,7 @@ func copyRetInfo(retInfo *retributionInfo) *retributionInfo {
 		chainHash:       retInfo.chainHash,
 		chanPoint:       retInfo.chanPoint,
 		breachHeight:    retInfo.breachHeight,
+		remoteDelay:     retInfo.remoteDelay,
 		breachedOutputs: make([]breachedOutput, nOutputs),
 	}
 
@@ -1249,13 +1271,19 @@ type justiceTestAuxSweeper struct {
 	output       sweep.SweepOutput
 	notification *justiceAuxNotification
 	noOutput     bool
+	failOutpoint *wire.OutPoint
 	deriveCalls  int
 }
 
-func (j *justiceTestAuxSweeper) DeriveSweepAddr(_ []input.Input,
+func (j *justiceTestAuxSweeper) DeriveSweepAddr(inputs []input.Input,
 	_ lnwallet.AddrWithKey) fn.Result[sweep.SweepOutput] {
 
 	j.deriveCalls++
+	for _, inp := range inputs {
+		if j.failOutpoint != nil && inp.OutPoint() == *j.failOutpoint {
+			return fn.Err[sweep.SweepOutput](errors.New("derive failed"))
+		}
+	}
 	if j.noOutput {
 		return fn.Err[sweep.SweepOutput](nil)
 	}
@@ -3041,11 +3069,17 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 	}
 
 	// Now we'll pretend some blocks pass without the justice tx
-	// confirming.
+	// confirming. A short CSV delay advances the split so the commitment
+	// claim reaches its fee ceiling before the revoked path becomes valid.
+	splitOffset := uint32(blocksPassedSplitPublish)
+	deadlineOffset := retribution.RemoteDelay - justiceDeadlineMargin
+	if deadlineOffset < splitOffset {
+		splitOffset = deadlineOffset
+	}
 	const pollInterval = 500 * time.Millisecond
-	for i := int32(0); i <= 3; i++ {
+	for i := uint32(0); i < splitOffset; i++ {
 		notifier.EpochChan <- &chainntnfs.BlockEpoch{
-			Height: blockHeight + i,
+			Height: blockHeight + int32(i),
 		}
 
 		// On every epoch, check that no new tx is published.
@@ -3060,7 +3094,7 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 	// should lead to the BreachArbitrator publishing the split justice tx
 	// variants.
 	notifier.EpochChan <- &chainntnfs.BlockEpoch{
-		Height: blockHeight + 4,
+		Height: blockHeight + int32(splitOffset),
 	}
 
 	var (
@@ -3100,6 +3134,40 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 	require.Len(t, spending, len(justiceTx.TxIn))
 	require.Len(t, splits, 2)
 
+	txFee := func(tx *wire.MsgTx) btcutil.Amount {
+		var inputValue, outputValue btcutil.Amount
+		for _, txIn := range tx.TxIn {
+			inputValue += btcutil.Amount(
+				forceCloseTx.TxOut[txIn.PreviousOutPoint.Index].Value,
+			)
+		}
+		for _, txOut := range tx.TxOut {
+			outputValue += btcutil.Amount(txOut.Value)
+		}
+
+		return inputValue - outputValue
+	}
+
+	// The commitment-family split must replace the accepted aggregate, not
+	// merely pay a higher rate on a smaller transaction.
+	replacementWeight := lntypes.WeightUnit(
+		blockchain.GetTransactionWeight(btcutil.NewTx(splits[0])),
+	)
+	minReplacementFee := txFee(justiceTx) +
+		chainfee.FeePerKwFloor.FeeForWeightRoundUp(replacementWeight)
+	require.GreaterOrEqual(t, txFee(splits[0]), minReplacementFee)
+	for _, txIn := range splits[0].TxIn {
+		require.Less(t, txIn.Sequence, uint32(wire.MaxTxInSequenceNum-1))
+	}
+	commitBudget := calculateBudget(
+		btcutil.Amount(retribution.RemoteOutputSignDesc.Output.Value),
+		brar.cfg.Budget.DeadlineHTLCRatio,
+		brar.cfg.Budget.DeadlineHTLC,
+	)
+	require.LessOrEqual(
+		t, txFee(splits[0])-txFee(justiceTx), commitBudget,
+	)
+
 	// Notify that the first split confirm, making the breach arbiter
 	// publish another TX with the remaining inputs.
 	for _, in := range splits[0].TxIn {
@@ -3133,6 +3201,269 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 	assertBrarCleanup(
 		t, brar, &chanPoint, testChannelStateDB(t, alice.State()),
 	)
+}
+
+// TestJusticeFeeRate verifies that deadline progression does not depend on a
+// changing estimator and remains bounded by both the fee budget and operator
+// maximum.
+func TestJusticeFeeRate(t *testing.T) {
+	t.Parallel()
+
+	const (
+		startRate = chainfee.SatPerKWeight(1_000)
+		maxRate   = chainfee.SatPerKWeight(5_000)
+		weight    = lntypes.WeightUnit(1_000)
+	)
+
+	arbiter := &BreachArbitrator{cfg: &BreachConfig{
+		Estimator:  chainfee.NewStaticEstimator(startRate, 0),
+		MaxFeeRate: maxRate,
+	}}
+	budget := btcutil.Amount(maxRate.FeeForWeight(weight))
+
+	atStart, err := arbiter.justiceFeeRate(
+		100, 100, 10, budget, weight, 0,
+	)
+	require.NoError(t, err)
+	atMiddle, err := arbiter.justiceFeeRate(
+		100, 104, 10, budget, weight, 0,
+	)
+	require.NoError(t, err)
+	atDeadline, err := arbiter.justiceFeeRate(
+		100, 109, 10, budget, weight, 0,
+	)
+	require.NoError(t, err)
+
+	require.Equal(t, startRate, atStart)
+	require.Greater(t, atMiddle, atStart)
+	require.Less(t, atMiddle, atDeadline)
+	require.Equal(t, maxRate, atDeadline)
+
+	// A replacement must also clear the prior absolute fee plus relay fee.
+	replacement, err := arbiter.justiceFeeRate(
+		100, 100, 10, budget, weight, 2_000,
+	)
+	require.NoError(t, err)
+	require.Greater(t, replacement.FeeForWeight(weight), btcutil.Amount(2_000))
+
+	nextScheduled, err := arbiter.justiceFeeRate(
+		100, 105, 10, budget, weight, 0,
+	)
+	require.NoError(t, err)
+	nextReplacement, err := arbiter.justiceFeeRate(
+		100, 105, 10, budget, weight,
+		atMiddle.FeeForWeight(weight),
+	)
+	require.NoError(t, err)
+	require.Equal(t, nextScheduled, nextReplacement)
+}
+
+// TestDeadlineJusticeUsesPersistedBreachHeight verifies that a restored
+// commitment claim follows the original confirmation height even though the
+// legacy breached-output encoding does not carry its runtime height hint.
+func TestDeadlineJusticeUsesPersistedBreachHeight(t *testing.T) {
+	t.Parallel()
+
+	brar, _, _, _, _ := initBreachedState(t)
+	const (
+		startRate = chainfee.SatPerKWeight(1_000)
+		maxRate   = chainfee.SatPerKWeight(5_000)
+	)
+	brar.cfg.Estimator = chainfee.NewStaticEstimator(startRate, 0)
+	brar.cfg.MaxFeeRate = maxRate
+
+	remote := breachedOutputs[2]
+	alicePriv, alicePub := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	remote.signDesc.KeyDesc.PubKey = alicePub
+	remote.signDesc.DoubleTweak = alicePriv
+	remote.outpoint.Index = 8000
+	remote.confHeight = 0
+	info := &retributionInfo{
+		breachHeight:    100,
+		remoteDelay:     10,
+		breachedOutputs: []breachedOutput{remote},
+	}
+	sweepAddr := fn.None[lnwallet.AddrWithKey]()
+	txs := brar.createDeadlineJusticeTxs(
+		info, &sweepAddr, 104, info.remoteDelay,
+		make(map[wire.OutPoint]justiceFeeRecord),
+	)
+	require.NotNil(t, txs.spendCommitOuts)
+
+	tx := txs.spendCommitOuts
+	actualWeight := lntypes.WeightUnit(
+		blockchain.GetTransactionWeight(btcutil.NewTx(tx.justiceTx)),
+	)
+	require.Less(t, tx.fee, maxRate.FeeForWeight(actualWeight))
+}
+
+// TestBudgetedJusticeTxEnforcesFinalBounds verifies that auxiliary output
+// weight and the final signed witness cannot exceed the configured rate, and
+// that an impossible replacement floor retains the older candidate.
+func TestBudgetedJusticeTxEnforcesFinalBounds(t *testing.T) {
+	t.Parallel()
+
+	brar, _, _, _, _ := initBreachedState(t)
+	const maxRate = chainfee.SatPerKWeight(5_000)
+	brar.cfg.MaxFeeRate = maxRate
+
+	auxSweeper := &justiceTestAuxSweeper{output: sweep.SweepOutput{
+		TxOut: wire.TxOut{
+			Value:    1_000,
+			PkScript: bytes.Repeat([]byte{0x51}, input.P2TRSize),
+		},
+		IsExtra: true,
+	}}
+	brar.cfg.AuxSweeper = fn.Some[sweep.AuxSweeper](auxSweeper)
+
+	remote := breachedOutputs[2]
+	alicePriv, alicePub := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	remote.signDesc.KeyDesc.PubKey = alicePub
+	remote.signDesc.DoubleTweak = alicePriv
+	remote.outpoint.Index = 8001
+	remote.signDesc.Output = &wire.TxOut{
+		Value:    1_000_000,
+		PkScript: bytes.Clone(remote.signDesc.Output.PkScript),
+	}
+	remote.amt = 1_000_000
+	sweepAddr := fn.None[lnwallet.AddrWithKey]()
+	tx, replaces, err := brar.createBudgetedJusticeTx(
+		12_500, 1_000_000, 0, &sweepAddr, &remote,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+	require.True(t, replaces)
+
+	actualWeight := lntypes.WeightUnit(
+		blockchain.GetTransactionWeight(btcutil.NewTx(tx.justiceTx)),
+	)
+	feeCap := maxRate.FeeForWeight(actualWeight)
+	require.LessOrEqual(t, tx.fee, feeCap)
+
+	sweepAddr = fn.None[lnwallet.AddrWithKey]()
+	tx, replaces, err = brar.createBudgetedJusticeTx(
+		maxRate, 1_000_000, feeCap, &sweepAddr, &remote,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+	require.False(t, replaces)
+	actualWeight = lntypes.WeightUnit(
+		blockchain.GetTransactionWeight(btcutil.NewTx(tx.justiceTx)),
+	)
+	require.LessOrEqual(t, tx.fee, maxRate.FeeForWeight(actualWeight))
+
+	// If an assumed aggregate conflict cannot be replaced, retain the
+	// highest standalone candidate the smaller input can actually fund.
+	brar.cfg.AuxSweeper = fn.None[sweep.AuxSweeper]()
+	brar.cfg.MaxFeeRate = 250_000
+	remote.signDesc.Output.Value = 20_000
+	remote.amt = 20_000
+	sweepAddr = fn.None[lnwallet.AddrWithKey]()
+	staticTx, err := brar.createSweepTxWithSweepAddr(
+		12_500, &sweepAddr, &remote,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, staticTx)
+
+	sweepAddr = fn.None[lnwallet.AddrWithKey]()
+	tx, replaces, err = brar.createBudgetedJusticeTx(
+		250_000, 1_000_000, 100_000, &sweepAddr, &remote,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+	require.False(t, replaces)
+	require.Greater(t, tx.fee, staticTx.fee)
+
+	brar.cfg.AuxSweeper = fn.Some[sweep.AuxSweeper](auxSweeper)
+	sweepAddr = fn.None[lnwallet.AddrWithKey]()
+	staticTx, err = brar.createSweepTxWithSweepAddr(
+		12_500, &sweepAddr, &remote,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, staticTx)
+
+	sweepAddr = fn.None[lnwallet.AddrWithKey]()
+	tx, replaces, err = brar.createBudgetedJusticeTx(
+		250_000, 1_000_000, 100_000, &sweepAddr, &remote,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+	require.False(t, replaces)
+	require.Greater(t, tx.fee, staticTx.fee)
+}
+
+// TestDeadlineJusticeKeepsIndependentSuccess verifies that an auxiliary error
+// for one second-level claim cannot discard a valid commitment candidate or
+// advance its record without returning the candidate to the worker.
+func TestDeadlineJusticeKeepsIndependentSuccess(t *testing.T) {
+	t.Parallel()
+
+	brar, _, _, _, _ := initBreachedState(t)
+	brar.cfg.MaxFeeRate = 5_000
+	brar.cfg.Estimator = chainfee.NewStaticEstimator(1_000, 0)
+
+	alicePriv, alicePub := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	remote := breachedOutputs[2]
+	remote.outpoint.Index = 8004
+	remote.signDesc.KeyDesc.PubKey = alicePub
+	remote.signDesc.DoubleTweak = alicePriv
+	remote.confHeight = 100
+
+	secondLevel := remote
+	secondLevel.outpoint.Index = 8005
+	secondLevel.witnessType = input.HtlcSecondLevelRevoke
+	secondLevel.confHeight = 101
+
+	auxSweeper := &justiceTestAuxSweeper{
+		output: sweep.SweepOutput{TxOut: wire.TxOut{
+			Value:    1_000,
+			PkScript: bytes.Repeat([]byte{0x51}, input.P2TRSize),
+		}},
+		failOutpoint: &secondLevel.outpoint,
+	}
+	brar.cfg.AuxSweeper = fn.Some[sweep.AuxSweeper](auxSweeper)
+
+	info := &retributionInfo{
+		breachHeight:    100,
+		remoteDelay:     10,
+		breachedOutputs: []breachedOutput{remote, secondLevel},
+	}
+	feeRecords := make(map[wire.OutPoint]justiceFeeRecord)
+	sweepAddr := fn.None[lnwallet.AddrWithKey]()
+	txs := brar.createDeadlineJusticeTxs(
+		info, &sweepAddr, 104, info.remoteDelay, feeRecords,
+	)
+
+	require.NotNil(t, txs.spendCommitOuts)
+	require.Empty(t, txs.spendSecondLevelHTLCs)
+	require.Equal(
+		t, txs.spendCommitOuts.fee,
+		feeRecords[remote.outpoint].conflict,
+	)
+	require.Zero(t, feeRecords[secondLevel.outpoint].conflict)
+}
+
+// TestMergeSecondLevelJusticeTxs verifies that rebuilding one second-level
+// claim cannot discard another claim's viable cached transaction.
+func TestMergeSecondLevelJusticeTxs(t *testing.T) {
+	t.Parallel()
+
+	first := breachedOutputs[2]
+	first.outpoint.Index = 8002
+	first.witnessType = input.HtlcSecondLevelRevoke
+	second := breachedOutputs[2]
+	second.outpoint.Index = 8003
+	second.witnessType = input.HtlcSecondLevelRevoke
+
+	oldFirst := &justiceTxCtx{inputs: []input.Input{&first}, fee: 1}
+	oldSecond := &justiceTxCtx{inputs: []input.Input{&second}, fee: 2}
+	newFirst := &justiceTxCtx{inputs: []input.Input{&first}, fee: 3}
+
+	merged := mergeSecondLevelJusticeTxs(
+		[]*justiceTxCtx{oldFirst, oldSecond},
+		[]*justiceTxCtx{newFirst},
+	)
+	require.Equal(t, []*justiceTxCtx{newFirst, oldSecond}, merged)
 }
 
 // TestBreachDeferredJusticeOutputReconsideredAfterRestart verifies that a
@@ -3490,7 +3821,9 @@ func createTestArbiter(t *testing.T, contractBreaches chan *ContractBreachEvent,
 		PublishTransaction: func(_ *wire.MsgTx, _ string) error {
 			return nil
 		},
-		Store: store,
+		Store:      store,
+		MaxFeeRate: sweep.DefaultMaxFeeRate.FeePerKWeight(),
+		Budget:     *DefaultBudgetConfig(),
 	})
 
 	if err := ba.Start(); err != nil {
@@ -4082,6 +4415,7 @@ func TestUpdateBreachInfoSecondLevelConversionNoAlias(t *testing.T) {
 		detail: &chainntnfs.SpendDetail{
 			SpendingTx:        secondLevelTx,
 			SpenderInputIndex: 0,
+			SpendingHeight:    42,
 		},
 	}})
 
@@ -4107,6 +4441,7 @@ func TestUpdateBreachInfoSecondLevelConversionNoAlias(t *testing.T) {
 	)
 	require.EqualValues(t, 900, converted.amt)
 	require.EqualValues(t, 900, converted.signDesc.Output.Value)
+	require.Equal(t, uint32(42), converted.confHeight)
 	require.NotSame(t, originalOutput, converted.signDesc.Output)
 
 	require.EqualValues(t, 1000, originalOutput.Value)

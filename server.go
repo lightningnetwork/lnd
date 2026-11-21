@@ -1580,6 +1580,8 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 				dbs.ChanStateDB,
 			),
 			AuxSweeper: s.implCfg.AuxSweeper,
+			MaxFeeRate: cfg.Sweeper.MaxFeeRate.FeePerKWeight(),
+			Budget:     *s.cfg.Sweeper.Budget,
 		},
 	)
 

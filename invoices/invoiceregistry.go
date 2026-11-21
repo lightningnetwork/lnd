@@ -891,28 +891,29 @@ func (i *InvoiceRegistry) cancelSingleHtlc(invoiceRef InvoiceRef,
 	return nil
 }
 
-// processKeySend just-in-time inserts an invoice if this htlc is a keysend
-// htlc.
-func (i *InvoiceRegistry) processKeySend(ctx invoiceUpdateCtx) error {
+// processKeySend creates a just-in-time invoice candidate if this HTLC is a
+// keysend HTLC. The candidate is persisted only after settlement validation.
+func (i *InvoiceRegistry) processKeySend(ctx invoiceUpdateCtx) (*Invoice,
+	error) {
 	// Retrieve keysend record if present.
 	preimageSlice, ok := ctx.customRecords[record.KeySendType]
 	if !ok {
-		return nil
+		return nil, nil
 	}
 
 	// Cancel htlc is preimage is invalid.
 	preimage, err := lntypes.MakePreimage(preimageSlice)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if preimage.Hash() != ctx.hash {
-		return fmt.Errorf("invalid keysend preimage %v for hash %v",
+		return nil, fmt.Errorf("invalid keysend preimage %v for hash %v",
 			preimage, ctx.hash)
 	}
 
 	// Only allow keysend for non-mpp payments.
 	if ctx.mpp != nil {
-		return errors.New("no mpp keysend supported")
+		return nil, errors.New("no mpp keysend supported")
 	}
 
 	// Create an invoice for the htlc amount.
@@ -931,7 +932,7 @@ func (i *InvoiceRegistry) processKeySend(ctx invoiceUpdateCtx) error {
 	// Pre-check expiry here to prevent inserting an invoice that will not
 	// be settled.
 	if ctx.expiry < uint32(ctx.currentHeight+finalCltvDelta) {
-		return errors.New("final expiry too soon")
+		return nil, errors.New("final expiry too soon")
 	}
 
 	// The invoice database indexes all invoices by payment address, however
@@ -960,22 +961,19 @@ func (i *InvoiceRegistry) processKeySend(ctx invoiceUpdateCtx) error {
 		invoice.Terms.Expiry = i.cfg.KeysendHoldTime
 	}
 
-	// Insert invoice into database. Ignore duplicates, because this
-	// may be a replay.
-	_, err = i.AddInvoice(context.Background(), invoice, ctx.hash)
-	if err != nil && !errors.Is(err, ErrDuplicateInvoice) {
-		return err
+	if err := ValidateInvoice(invoice, ctx.hash); err != nil {
+		return nil, err
 	}
 
-	return nil
+	return invoice, nil
 }
 
-// processAMP just-in-time inserts an invoice if this htlc is a keysend
-// htlc.
-func (i *InvoiceRegistry) processAMP(ctx invoiceUpdateCtx) error {
+// processAMP creates a just-in-time invoice candidate for a spontaneous AMP
+// HTLC. The candidate is persisted only after settlement validation.
+func (i *InvoiceRegistry) processAMP(ctx invoiceUpdateCtx) (*Invoice, error) {
 	// AMP payments MUST also include an MPP record.
 	if ctx.mpp == nil {
-		return errors.New("no MPP record for AMP")
+		return nil, errors.New("no MPP record for AMP")
 	}
 
 	// Create an invoice for the total amount expected, provided in the MPP
@@ -998,12 +996,15 @@ func (i *InvoiceRegistry) processAMP(ctx invoiceUpdateCtx) error {
 	// Pre-check expiry here to prevent inserting an invoice that will not
 	// be settled.
 	if ctx.expiry < uint32(ctx.currentHeight+finalCltvDelta) {
-		return errors.New("final expiry too soon")
+		return nil, errors.New("final expiry too soon")
 	}
 
 	// We'll use the sender-generated payment address provided in the HTLC
 	// to create our AMP invoice.
 	payAddr := ctx.mpp.PaymentAddr()
+	if payAddr == BlankPayAddr {
+		return nil, errors.New("AMP payment address is blank")
+	}
 
 	// Create placeholder invoice.
 	invoice := &Invoice{
@@ -1017,18 +1018,11 @@ func (i *InvoiceRegistry) processAMP(ctx invoiceUpdateCtx) error {
 		},
 	}
 
-	// Insert invoice into database. Ignore duplicates payment hashes and
-	// payment addrs, this may be a replay or a different HTLC for the AMP
-	// invoice.
-	_, err := i.AddInvoice(context.Background(), invoice, ctx.hash)
-	isDuplicatedInvoice := errors.Is(err, ErrDuplicateInvoice)
-	isDuplicatedPayAddr := errors.Is(err, ErrDuplicatePayAddr)
-	switch {
-	case isDuplicatedInvoice || isDuplicatedPayAddr:
-		return nil
-	default:
-		return err
+	if err := ValidateInvoice(invoice, ctx.hash); err != nil {
+		return nil, err
 	}
+
+	return invoice, nil
 }
 
 // isReplayedHtlc returns true if the HTLC is already recorded on the invoice
@@ -1117,6 +1111,7 @@ func (i *InvoiceRegistry) NotifyExitHopHtlc(rHash lntypes.Hash,
 		}
 	}
 
+	var newInvoice *Invoice
 	switch {
 	// Replays are handled by the locked notify logic below.
 	case replayed:
@@ -1125,7 +1120,8 @@ func (i *InvoiceRegistry) NotifyExitHopHtlc(rHash lntypes.Hash,
 	// contains an AMP record, create an AMP invoice that will be settled
 	// below.
 	case i.cfg.AcceptAMP && ctx.amp != nil:
-		err := i.processAMP(ctx)
+		var err error
+		newInvoice, err = i.processAMP(ctx)
 		if err != nil {
 			ctx.log(fmt.Sprintf("amp error: %v", err))
 
@@ -1139,7 +1135,8 @@ func (i *InvoiceRegistry) NotifyExitHopHtlc(rHash lntypes.Hash,
 	// done when no AMP payload is present since it will only be settle-able
 	// by regular HTLCs.
 	case i.cfg.AcceptKeySend && ctx.amp == nil:
-		err := i.processKeySend(ctx)
+		var err error
+		newInvoice, err = i.processKeySend(ctx)
 		if err != nil {
 			ctx.log(fmt.Sprintf("keysend error: %v", err))
 
@@ -1151,16 +1148,16 @@ func (i *InvoiceRegistry) NotifyExitHopHtlc(rHash lntypes.Hash,
 
 	// Execute locked notify exit hop logic.
 	i.Lock()
-	resolution, invoiceToExpire, err := i.notifyExitHopHtlcLocked(
-		&ctx, hodlChan,
+	resolution, invoicesToExpire, err := i.notifyExitHopHtlcLocked(
+		&ctx, hodlChan, newInvoice,
 	)
 	i.Unlock()
 	if err != nil {
 		return nil, err
 	}
 
-	if invoiceToExpire != nil {
-		i.expiryWatcher.AddInvoices(invoiceToExpire)
+	if len(invoicesToExpire) != 0 {
+		i.expiryWatcher.AddInvoices(invoicesToExpire...)
 	}
 
 	switch r := resolution.(type) {
@@ -1200,11 +1197,11 @@ func (i *InvoiceRegistry) NotifyExitHopHtlc(rHash lntypes.Hash,
 }
 
 // notifyExitHopHtlcLocked is the internal implementation of NotifyExitHopHtlc
-// that should be executed inside the registry lock. The returned invoiceExpiry
-// (if not nil) needs to be added to the expiry watcher outside of the lock.
+// that should be executed inside the registry lock. The returned invoice
+// expiries need to be added to the expiry watcher outside of the lock.
 func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
-	ctx *invoiceUpdateCtx, hodlChan chan<- interface{}) (
-	HtlcResolution, invoiceExpiry, error) {
+	ctx *invoiceUpdateCtx, hodlChan chan<- interface{},
+	newInvoice *Invoice) (HtlcResolution, []invoiceExpiry, error) {
 
 	invoiceRef := ctx.invoiceRef()
 
@@ -1220,6 +1217,7 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	// rebuilt is the invoice of an HTLC with an invoice envelope and no
 	// invoice row. The update adds it as a memory set if none exists.
 	var rebuilt *Invoice
+	isNewInvoice := false
 	_, held := existingInvoice.Htlcs[ctx.circuitKey]
 	switch {
 	// A replay of an HTLC that the memory set holds takes the replay path.
@@ -1249,6 +1247,10 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 		return ctx.failRes(ResultInvoiceNotFound), nil, nil
 
+	case isInvoiceNotFound(err) && newInvoice != nil:
+		existingInvoice = *newInvoice
+		isNewInvoice = true
+
 	// The HTLC has no row, no memory set and no envelope that rebuilds.
 	case isInvoiceNotFound(err):
 		log.Debugf("Invoice not found with error: %v, failing htlc",
@@ -1256,6 +1258,12 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 		// If the invoice was not found, return a failure resolution
 		// with an invoice not found result.
+		return NewFailResolution(
+			ctx.circuitKey, ctx.currentHeight,
+			ResultInvoiceNotFound,
+		), nil, nil
+
+	case errors.Is(err, ErrInvRefEquivocation):
 		return NewFailResolution(
 			ctx.circuitKey, ctx.currentHeight,
 			ResultInvoiceNotFound,
@@ -1278,9 +1286,43 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	resolution := replayResolution
 	invoice := &existingInvoice
 	var updateSubscribers bool
+	var addedInvoice *Invoice
 	if !isReplayed {
 		setID := (*SetID)(ctx.setID())
 		var cancelSet bool
+
+		// An AMP invoice is looked up by payment address, while its child
+		// hash and set ID are independently unique. Check both indexes
+		// before inserting a new address so a collision remains an HTLC
+		// failure and never creates a placeholder row.
+		if isNewInvoice && ctx.amp != nil {
+			refs := []InvoiceRef{InvoiceRefByHash(ctx.hash)}
+			if setID != nil {
+				refs = append(
+					refs, InvoiceRefBySetIDFiltered(*setID),
+				)
+			}
+
+			for _, ref := range refs {
+				_, lookupErr := i.idb.LookupInvoice(
+					context.Background(), ref,
+				)
+				switch {
+				case lookupErr == nil,
+					errors.Is(lookupErr, ErrInvRefEquivocation):
+
+					return ctx.failRes(
+						ResultInvoiceNotFound,
+					), nil, nil
+
+				case errors.Is(lookupErr, ErrInvoiceNotFound),
+					errors.Is(lookupErr, ErrNoInvoicesCreated):
+
+				default:
+					return nil, nil, lookupErr
+				}
+			}
+		}
 
 		// Let the settlement interceptor's client manipulate the
 		// settlement process.
@@ -1389,10 +1431,79 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 			return updateDesc, nil
 		}
 
-		invoice, err = i.updateInvoice(
-			context.Background(), invoiceRef, setID, rebuilt,
-			callback,
-		)
+		updateNewInvoice := true
+		if isNewInvoice {
+			updateDesc, updateErr := callback(&existingInvoice)
+			if updateErr != nil {
+				return nil, nil, updateErr
+			}
+
+			_, failed := resolution.(*HtlcFailResolution)
+			if failed {
+				updateNewInvoice = false
+			} else if updateDesc == nil {
+				return nil, nil, errors.New("accepted spontaneous " +
+					"invoice has no update")
+			}
+		}
+
+		if updateNewInvoice {
+			if isNewInvoice {
+				_, err = i.idb.AddInvoice(
+					context.Background(), &existingInvoice,
+					ctx.hash,
+				)
+				if err != nil {
+					if errors.Is(err, ErrDuplicateInvoice) ||
+						errors.Is(err, ErrDuplicatePayAddr) {
+
+						return ctx.failRes(
+							ResultInvoiceNotFound,
+						), nil, nil
+					}
+
+					return nil, nil, err
+				}
+
+				addedInvoice = &existingInvoice
+				resolution = nil
+				updateSubscribers = false
+			}
+
+			invoice, err = i.updateInvoice(
+				context.Background(), invoiceRef, setID, rebuilt,
+				callback,
+			)
+		}
+
+		cleanupAddedInvoice := func() error {
+			if addedInvoice == nil {
+				return nil
+			}
+
+			deleteRef := InvoiceDeleteRef{
+				PayHash:  ctx.hash,
+				AddIndex: addedInvoice.AddIndex,
+			}
+			if addedInvoice.Terms.PaymentAddr != BlankPayAddr {
+				deleteRef.PayAddr = &addedInvoice.Terms.PaymentAddr
+			}
+
+			return i.idb.DeleteInvoice(
+				context.Background(), []InvoiceDeleteRef{deleteRef},
+			)
+		}
+
+		if err != nil && addedInvoice != nil {
+			cleanupErr := cleanupAddedInvoice()
+			if cleanupErr != nil {
+				return nil, nil, errors.Join(err, fmt.Errorf(
+					"unable to remove rejected spontaneous "+
+						"invoice: %w", cleanupErr,
+				))
+			}
+			addedInvoice = nil
+		}
 
 		var duplicateSetIDErr ErrDuplicateSetID
 		if errors.As(err, &duplicateSetIDErr) {
@@ -1412,9 +1523,21 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 			ctx.log(err.Error())
 			return nil, nil, err
 		}
+
+		if addedInvoice != nil {
+			if _, failed := resolution.(*HtlcFailResolution); failed {
+				if err := cleanupAddedInvoice(); err != nil {
+					return nil, nil, fmt.Errorf("unable to remove "+
+						"rejected spontaneous invoice: %w", err)
+				}
+
+				addedInvoice = nil
+				invoice = &existingInvoice
+			}
+		}
 	}
 
-	var invoiceToExpire invoiceExpiry
+	var invoicesToExpire []invoiceExpiry
 
 	log.Tracef("Settlement resolution: %T %v", resolution, resolution)
 
@@ -1549,7 +1672,12 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 		// possible that we MppTimeout the htlcs, and then our relevant
 		// expiry height could change.
 		if res.outcome == resultAccepted {
-			invoiceToExpire = makeInvoiceExpiry(ctx.hash, invoice)
+			invoiceExpiry := makeInvoiceExpiry(ctx.hash, invoice)
+			if invoiceExpiry != nil {
+				invoicesToExpire = append(
+					invoicesToExpire, invoiceExpiry,
+				)
+			}
 		}
 
 		// Subscribe to the resolution if the caller specified a
@@ -1565,6 +1693,15 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	// Now that the links have been notified of any state changes to their
 	// HTLCs, we'll go ahead and notify any clients waiting on the invoice
 	// state changes.
+	if addedInvoice != nil {
+		i.notifyClients(ctx.hash, addedInvoice, nil)
+
+		invoiceExpiry := makeInvoiceExpiry(ctx.hash, addedInvoice)
+		if invoiceExpiry != nil {
+			invoicesToExpire = append(invoicesToExpire, invoiceExpiry)
+		}
+	}
+
 	if updateSubscribers {
 		// We'll add a setID onto the notification, but only if this is
 		// an AMP invoice being settled.
@@ -1576,7 +1713,7 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 		i.notifyClients(ctx.hash, invoice, setID)
 	}
 
-	return resolution, invoiceToExpire, nil
+	return resolution, invoicesToExpire, nil
 }
 
 // SettleHodlInvoice sets the preimage of a hodl invoice.

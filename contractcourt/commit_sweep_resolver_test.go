@@ -8,6 +8,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/kvdb"
@@ -383,5 +384,56 @@ func TestCommitSweepResolverDelay(t *testing.T) {
 		if !ok {
 			break
 		}
+	}
+}
+
+// TestCommitSweepResolverLease verifies that the normal close path supplies
+// the lease locktime and selects the corresponding witness for both commitment
+// directions.
+func TestCommitSweepResolverLease(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		script    []byte
+		initiator bool
+		witness   input.StandardWitnessType
+	}{
+		{
+			"local initiator", []byte{0x63}, true,
+			input.LeaseCommitmentTimeLock,
+		},
+		{
+			"remote initiator", []byte{0x21}, true,
+			input.LeaseCommitmentToRemoteConfirmed,
+		},
+		{
+			"remote responder", []byte{0x21}, false,
+			input.CommitmentToRemoteConfirmed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := lnwallet.CommitOutputResolution{
+				SelfOutputSignDesc: input.SignDescriptor{
+					Output: &wire.TxOut{
+						Value: 100_000,
+					},
+					WitnessScript: tc.script,
+				},
+				MaturityDelay: 1,
+			}
+			ctx := newCommitSweepResolverTestContext(t, &res, 99)
+			ctx.resolver.SupplementState(&chanstate.OpenChannel{
+				ChanType:    chanstate.LeaseExpirationBit,
+				ThawHeight:  150,
+				IsInitiator: tc.initiator,
+			})
+			require.NoError(t, ctx.resolver.Launch())
+			inp := <-ctx.sweeper.sweptInputs
+			require.Equal(t, tc.witness, inp.WitnessType())
+			lock, ok := inp.RequiredLockTime()
+			require.Equal(t, tc.initiator, ok)
+			if tc.initiator {
+				require.EqualValues(t, 150, lock)
+			}
+		})
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -41,6 +42,11 @@ const (
 	// the channel peer can do by pinning the HTLC outputs of the
 	// commitment with low-fee HTLC transactions.
 	blocksPassedSplitPublish = 4
+
+	// leaseMaturityBlockCount is the number of consecutive block timestamps
+	// above a timestamp locktime that proves the 11-block median time past is
+	// also above it.
+	leaseMaturityBlockCount = 6
 )
 
 var (
@@ -708,13 +714,22 @@ func (b *BreachArbitrator) exactRetribution(
 
 	defer b.wg.Done()
 
+	currentHeight := breachInfo.breachHeight
+	leaseMaturity := &leaseMaturityTracker{
+		lastHeight: int32(currentHeight),
+	}
+
 	// TODO(roasbeef): state needs to be checkpointed here
 	select {
-	case _, ok := <-confChan.Confirmed:
+	case conf, ok := <-confChan.Confirmed:
 		// If the second value is !ok, then the channel has been closed
 		// signifying a daemon shutdown, so we exit.
 		if !ok {
 			return
+		}
+
+		if conf != nil && conf.BlockHeight > currentHeight {
+			currentHeight = conf.BlockHeight
 		}
 
 		// Otherwise, if this is a real confirmation notification, then
@@ -750,17 +765,30 @@ justiceTxBroadcast:
 		return
 	}
 	finalTx := justiceTxs.spendAll
+	lockedTx := justiceTxs.spendLocked
 	label := labels.MakeLabel(labels.LabelTypeJusticeTransaction, nil)
 
-	if finalTx == nil {
+	if finalTx == nil && lockedTx == nil {
 		brarLog.Infof("No economical justice inputs for ChannelPoint(%v); "+
 			"keeping spend and block watches active", breachInfo.chanPoint)
-	} else {
+	}
+	if finalTx != nil {
 		brarLog.Debugf("Broadcasting justice tx: %v",
 			lnutils.SpewLogClosure(finalTx))
 
 		if err := b.publishJusticeTx(finalTx, label); err != nil {
 			brarLog.Errorf("Unable to broadcast justice tx: %v", err)
+		}
+	}
+	if lockedTx != nil && leaseMaturity.ready(
+		lockedTx.justiceTx.LockTime, currentHeight,
+	) {
+		brarLog.Debugf("Broadcasting mature lease justice tx: %v",
+			lnutils.SpewLogClosure(lockedTx))
+
+		if err := b.publishJusticeTx(lockedTx, label); err != nil {
+			brarLog.Errorf("Unable to broadcast mature lease justice tx: "+
+				"%v", err)
 		}
 	}
 
@@ -846,24 +874,31 @@ Loop:
 			if !ok {
 				return
 			}
+			currentHeight = uint32(epoch.Height)
 
-			// A set containing only uneconomical HTLCs stays owned by
-			// the breach worker. Reconsider it on every block so a lower
-			// fee estimate can make the deferred claims economical.
-			if finalTx == nil {
+			// Deferred immediate and lease-locked groups stay owned by the
+			// breach worker. Reconsider either group on every block so a
+			// lower fee estimate can make it economical.
+			needImmediate := finalTx == nil &&
+				hasImmediateBreachOutput(breachInfo.breachedOutputs)
+			needLocked := lockedTx == nil &&
+				hasLockedBreachOutput(breachInfo.breachedOutputs)
+			if needImmediate || needLocked {
 				retryTxs, retryErr := b.createJusticeTxWithSweepAddr(
 					breachInfo.breachedOutputs, &sweepAddr,
 				)
 				if retryErr != nil {
 					brarLog.Errorf("Unable to reconsider deferred "+
 						"justice inputs: %v", retryErr)
+				} else if needImmediate && retryTxs.spendAll != nil {
+					finalTx = retryTxs.spendAll
+					justiceTxs.spendAll = retryTxs.spendAll
+					justiceTxs.spendCommitOuts =
+						retryTxs.spendCommitOuts
+					justiceTxs.spendHTLCs = retryTxs.spendHTLCs
+					justiceTxs.spendSecondLevelHTLCs =
+						retryTxs.spendSecondLevelHTLCs
 
-					continue Loop
-				}
-
-				justiceTxs = retryTxs
-				finalTx = justiceTxs.spendAll
-				if finalTx != nil {
 					brarLog.Infof("Deferred justice inputs for "+
 						"ChannelPoint(%v) became economical at "+
 						"height %v", breachInfo.chanPoint,
@@ -876,6 +911,38 @@ Loop:
 						brarLog.Errorf("Unable to broadcast "+
 							"reconsidered justice tx: %v", err)
 					}
+				}
+				if retryErr == nil && needLocked &&
+					retryTxs.spendLocked != nil {
+
+					lockedTx = retryTxs.spendLocked
+					justiceTxs.spendLocked = retryTxs.spendLocked
+				}
+			}
+
+			lockTime, hasLocked := breachLockTime(
+				breachInfo.breachedOutputs,
+			)
+			if hasLocked {
+				leaseMaturity.observe(
+					lockTime, epoch.Height, epoch.Hash,
+					epoch.BlockHeader,
+				)
+			}
+
+			// A lease justice transaction is non-final before its absolute
+			// locktime. Submit it only once the chain reaches maturity.
+			if lockedTx != nil &&
+				leaseMaturity.ready(
+					lockedTx.justiceTx.LockTime, currentHeight,
+				) {
+
+				brarLog.Debugf("Broadcasting mature lease justice tx: %v",
+					lnutils.SpewLogClosure(lockedTx))
+
+				if err := b.publishJusticeTx(lockedTx, label); err != nil {
+					brarLog.Warnf("Unable to broadcast mature lease "+
+						"justice tx: %v", err)
 				}
 			}
 
@@ -1131,7 +1198,7 @@ func makeBreachedOutput(outpoint *wire.OutPoint,
 
 	amount := signDescriptor.Output.Value
 
-	return breachedOutput{
+	bo := breachedOutput{
 		amt:                      btcutil.Amount(amount),
 		outpoint:                 *outpoint,
 		secondLevelWitnessScript: secondLevelScript,
@@ -1140,6 +1207,9 @@ func makeBreachedOutput(outpoint *wire.OutPoint,
 		confHeight:               confHeight,
 		resolutionBlob:           resolutionBlob,
 	}
+	bo.recognizeLeaseOutput()
+
+	return bo
 }
 
 // Amount returns the number of satoshis contained in the breached output.
@@ -1163,7 +1233,152 @@ func (bo *breachedOutput) RequiredTxOut() *wire.TxOut {
 // RequiredLockTime returns whether this input commits to a tx locktime that
 // must be used in the transaction including it.
 func (bo *breachedOutput) RequiredLockTime() (uint32, bool) {
+	if bo.witnessType == input.LeaseCommitmentToRemoteConfirmed {
+		return leaseOutputExpiry(bo.signDesc.WitnessScript)
+	}
+
 	return 0, false
+}
+
+// leaseOutputExpiry recognizes the canonical lease to_remote script.
+func leaseOutputExpiry(script []byte) (uint32, bool) {
+	tok := txscript.MakeScriptTokenizer(0, script)
+	if !tok.Next() {
+		return 0, false
+	}
+
+	key, err := btcec.ParsePubKey(tok.Data())
+	if err != nil || !tok.Next() ||
+		tok.Opcode() != txscript.OP_CHECKSIGVERIFY || !tok.Next() {
+
+		return 0, false
+	}
+
+	var expiry int64
+	if txscript.IsSmallInt(tok.Opcode()) {
+		expiry = int64(txscript.AsSmallInt(tok.Opcode()))
+	} else {
+		n, err := txscript.MakeScriptNum(tok.Data(), true, 5)
+		if err != nil {
+			return 0, false
+		}
+
+		expiry = int64(n)
+	}
+	if expiry <= 0 || expiry > int64(^uint32(0)) {
+		return 0, false
+	}
+
+	canonical, err := input.LeaseCommitScriptToRemoteConfirmed(
+		key, uint32(expiry),
+	)
+
+	return uint32(expiry), err == nil && bytes.Equal(script, canonical)
+}
+
+// recognizeLeaseOutput upgrades retributions written by older versions.
+func (bo *breachedOutput) recognizeLeaseOutput() {
+	if bo.witnessType != input.CommitmentToRemoteConfirmed {
+		return
+	}
+
+	if _, ok := leaseOutputExpiry(bo.signDesc.WitnessScript); ok {
+		bo.witnessType = input.LeaseCommitmentToRemoteConfirmed
+	}
+}
+
+// leaseMaturityTracker conservatively proves timestamp locktime maturity from
+// the block epoch stream. Six consecutive timestamps above the locktime imply
+// that the median of the latest 11 timestamps is also above it.
+type leaseMaturityTracker struct {
+	lockTime        uint32
+	lastHeight      int32
+	lastHash        chainhash.Hash
+	hasLastHash     bool
+	timestampBlocks uint8
+}
+
+// observe adds a connected block to the timestamp maturity proof.
+func (m *leaseMaturityTracker) observe(lockTime uint32, height int32,
+	hash *chainhash.Hash, header *wire.BlockHeader) {
+
+	if lockTime < txscript.LockTimeThreshold {
+		return
+	}
+
+	validHeader := hash != nil && header != nil &&
+		header.BlockHash() == *hash
+	continuous := m.lockTime == lockTime &&
+		m.hasLastHash && validHeader &&
+		height == m.lastHeight+1 && header.PrevBlock == m.lastHash
+	if !continuous {
+		m.timestampBlocks = 0
+	}
+	m.lockTime = lockTime
+	m.lastHeight = height
+
+	if !validHeader {
+		m.hasLastHash = false
+		return
+	}
+	m.lastHash = *hash
+	m.hasLastHash = true
+
+	if header.Timestamp.Unix() <= int64(lockTime) {
+		m.timestampBlocks = 0
+		return
+	}
+
+	if m.timestampBlocks < leaseMaturityBlockCount {
+		m.timestampBlocks++
+	}
+}
+
+// ready reports whether a height or timestamp locktime is mature.
+func (m *leaseMaturityTracker) ready(lockTime, height uint32) bool {
+	if lockTime < txscript.LockTimeThreshold {
+		return height >= lockTime
+	}
+
+	return m.lockTime == lockTime &&
+		m.timestampBlocks >= leaseMaturityBlockCount
+}
+
+// breachLockTime returns the greatest absolute locktime in a breach output
+// set.
+func breachLockTime(outputs []breachedOutput) (uint32, bool) {
+	var (
+		lockTime uint32
+		found    bool
+	)
+	for i := range outputs {
+		candidate, ok := outputs[i].RequiredLockTime()
+		if ok && (!found || candidate > lockTime) {
+			lockTime = candidate
+			found = true
+		}
+	}
+
+	return lockTime, found
+}
+
+// hasLockedBreachOutput reports whether any breach output commits to an
+// absolute transaction locktime.
+func hasLockedBreachOutput(outputs []breachedOutput) bool {
+	_, ok := breachLockTime(outputs)
+	return ok
+}
+
+// hasImmediateBreachOutput reports whether any breach output can be swept
+// without an absolute transaction locktime.
+func hasImmediateBreachOutput(outputs []breachedOutput) bool {
+	for i := range outputs {
+		if _, ok := outputs[i].RequiredLockTime(); !ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 // WitnessType returns the type of witness that must be generated to spend the
@@ -1214,6 +1429,7 @@ func (bo *breachedOutput) BlocksToMaturity() uint32 {
 	// we must wait one block before claiming it.
 	switch bo.witnessType {
 	case input.CommitmentToRemoteConfirmed,
+		input.LeaseCommitmentToRemoteConfirmed,
 		input.TaprootRemoteCommitSpend,
 		input.TaprootRemoteCommitSpendFinal:
 
@@ -1429,23 +1645,22 @@ func newRetributionInfo(chanPoint *wire.OutPoint,
 // justiceTxVariants is a struct that holds transactions which exacts "justice"
 // by sweeping ALL the funds within the channel which we are now entitled to
 // due to a breach of the channel's contract by the counterparty. There are
-// four variants of justice transactions:
+// five variants of justice transactions:
 //
-// 1. The "normal" justice tx that spends all breached outputs.
-// 2. A tx that spends only the breached to_local output and to_remote output
+// 1. A tx that spends the absolute-time-locked lease output.
+// 2. The "normal" justice tx that spends all immediately spendable outputs.
+// 3. A tx that spends only the breached to_local output and to_remote output
 // (can be nil if none of these exist).
-// 3. A tx that spends all the breached commitment level HTLC outputs (can be
+// 4. A tx that spends all the breached commitment level HTLC outputs (can be
 // nil if none of these exist or if all have been taken to the second level).
-// 4. A set of txs that spend all the second-level HTLC outputs (can be empty if
+// 5. A set of txs that spend all the second-level HTLC outputs (can be empty if
 // no HTLC second-level txs have been confirmed).
 //
-// The reason we create these three variants, is that in certain cases (like
-// with the anchor output HTLC malleability), the channel counter party can pin
-// the HTLC outputs with low fee children, hindering our normal justice tx that
-// attempts to spend these outputs from propagating. In this case we want to
-// spend the to_local output and commitment level HTLC outputs separately,
-// before the CSV locks expire.
+// The immediate variants let us split pinned HTLC outputs from the commitment
+// outputs before their CSV locks expire. The locked variant prevents an
+// absolute lease locktime from delaying those otherwise immediate claims.
 type justiceTxVariants struct {
+	spendLocked           *justiceTxCtx
 	spendAll              *justiceTxCtx
 	spendCommitOuts       *justiceTxCtx
 	spendHTLCs            *justiceTxCtx
@@ -1487,11 +1702,17 @@ func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
 		commitInputs      []input.Input
 		htlcInputs        []input.Input
 		secondLevelInputs []input.Input
+		lockedInputs      []input.Input
 	)
 
 	for i := range breachedOutputs {
 		// Grab locally scoped reference to breached output.
 		inp := &breachedOutputs[i]
+		if _, ok := inp.RequiredLockTime(); ok {
+			lockedInputs = append(lockedInputs, inp)
+			continue
+		}
+
 		allInputs = append(allInputs, inp)
 
 		// Check if the input is from a commitment output, a commitment
@@ -1515,12 +1736,29 @@ func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
 
 	txs := &justiceTxVariants{}
 
+	// Construct the locked sweep independently so an uneconomical immediate
+	// sweep cannot prevent recovery of the lease output.
+	var lockedErr error
+	txs.spendLocked, lockedErr = b.createSweepTxWithSweepAddr(
+		feePerKw, sweepAddr, lockedInputs...,
+	)
+	if lockedErr != nil {
+		brarLog.Errorf("could not create locked sweep: %v", lockedErr)
+	}
+
 	// For each group of inputs, create a tx that spends them.
 	txs.spendAll, err = b.createSweepTxWithSweepAddr(
 		feePerKw, sweepAddr, allInputs...,
 	)
 	if err != nil {
-		return nil, err
+		if txs.spendLocked == nil {
+			return nil, err
+		}
+
+		brarLog.Errorf("could not create immediate sweep: %v", err)
+	}
+	if txs.spendAll == nil && txs.spendLocked == nil && lockedErr != nil {
+		return nil, lockedErr
 	}
 
 	txs.spendCommitOuts, err = b.createSweepTxWithSweepAddr(
@@ -1915,6 +2153,11 @@ func (b *BreachArbitrator) sweepSpendableOutputsTxn(
 			PreviousOutPoint: inp.OutPoint(),
 			Sequence:         inp.BlocksToMaturity(),
 		})
+		if lockTime, ok := inp.RequiredLockTime(); ok &&
+			lockTime > txn.LockTime {
+
+			txn.LockTime = lockTime
+		}
 	}
 
 	// Before signing the transaction, check to ensure that it meets some
@@ -2432,6 +2675,7 @@ func (bo *breachedOutput) Decode(r io.Reader) error {
 	bo.witnessType = input.StandardWitnessType(
 		binary.BigEndian.Uint16(scratch[:2]),
 	)
+	bo.recognizeLeaseOutput()
 
 	return nil
 }

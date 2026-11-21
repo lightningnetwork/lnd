@@ -1497,6 +1497,582 @@ func TestJusticeInputWeightAnchorHTLC(t *testing.T) {
 	require.NoError(t, vm.Execute())
 }
 
+// testLeaseBreachOutput constructs a canonical lease-locked to_remote output.
+func testLeaseBreachOutput(t *testing.T, expiry uint32,
+	outpoint wire.OutPoint) breachedOutput {
+
+	t.Helper()
+
+	priv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	key := priv.PubKey()
+	script, err := input.LeaseCommitScriptToRemoteConfirmed(key, expiry)
+	require.NoError(t, err)
+
+	scriptHash := sha256.Sum256(script)
+	pkScript, err := txscript.NewScriptBuilder().AddOp(txscript.OP_0).
+		AddData(scriptHash[:]).Script()
+	require.NoError(t, err)
+
+	desc := breachedOutputs[0].signDesc
+	desc.KeyDesc.PubKey = key
+	desc.DoubleTweak = nil
+	desc.SingleTweak = nil
+	desc.WitnessScript = script
+	desc.Output = &wire.TxOut{
+		Value:    1_000_000,
+		PkScript: pkScript,
+	}
+
+	return makeBreachedOutput(
+		&outpoint, input.CommitmentToRemoteConfirmed, nil, &desc, 1,
+		fn.None[tlv.Blob](),
+	)
+}
+
+// testConfirmedBreachOutput constructs an immediately final to_remote output.
+func testConfirmedBreachOutput(t *testing.T,
+	outpoint wire.OutPoint) breachedOutput {
+
+	t.Helper()
+
+	priv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	key := priv.PubKey()
+	script, err := input.CommitScriptToRemoteConfirmed(key)
+	require.NoError(t, err)
+
+	scriptHash := sha256.Sum256(script)
+	pkScript, err := txscript.NewScriptBuilder().AddOp(txscript.OP_0).
+		AddData(scriptHash[:]).Script()
+	require.NoError(t, err)
+
+	desc := breachedOutputs[0].signDesc
+	desc.KeyDesc.PubKey = key
+	desc.DoubleTweak = nil
+	desc.SingleTweak = nil
+	desc.WitnessScript = script
+	desc.Output = &wire.TxOut{
+		Value:    1_000_000,
+		PkScript: pkScript,
+	}
+
+	return makeBreachedOutput(
+		&outpoint, input.CommitmentToRemoteConfirmed, nil, &desc, 1,
+		fn.None[tlv.Blob](),
+	)
+}
+
+// TestLeaseBreachOutputs verifies canonical lease recognition, persisted
+// record recovery, justice grouping, and the signed locked transaction.
+func TestLeaseBreachOutputs(t *testing.T) {
+	brar, _, _, _, _ := initBreachedState(t)
+	priv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	key := priv.PubKey()
+
+	for _, expiry := range []uint32{1, 16, 17, 500_000, ^uint32(0)} {
+		script, err := input.LeaseCommitScriptToRemoteConfirmed(
+			key, expiry,
+		)
+		require.NoError(t, err)
+
+		got, ok := leaseOutputExpiry(script)
+		require.True(t, ok)
+		require.Equal(t, expiry, got)
+	}
+
+	ordinary, err := input.CommitScriptToRemoteConfirmed(key)
+	require.NoError(t, err)
+	_, ok := leaseOutputExpiry(ordinary)
+	require.False(t, ok)
+
+	leaseScript, err := input.LeaseCommitScriptToRemoteConfirmed(
+		key, 500_000,
+	)
+	require.NoError(t, err)
+	_, ok = leaseOutputExpiry(append(leaseScript, txscript.OP_TRUE))
+	require.False(t, ok)
+
+	const expiry = 500_000
+	lease := testLeaseBreachOutput(t, expiry, breachOutPoints[0])
+	require.Equal(
+		t, input.LeaseCommitmentToRemoteConfirmed, lease.witnessType,
+	)
+	lockTime, ok := lease.RequiredLockTime()
+	require.True(t, ok)
+	require.EqualValues(t, expiry, lockTime)
+	require.EqualValues(t, 1, lease.BlocksToMaturity())
+
+	// Simulate the witness type written by an older node. Decoding the
+	// record must recover the lease invariant without changing its format.
+	lease.witnessType = input.CommitmentToRemoteConfirmed
+	var encoded bytes.Buffer
+	require.NoError(t, lease.Encode(&encoded))
+	var restored breachedOutput
+	require.NoError(t, restored.Decode(&encoded))
+	require.Equal(
+		t, input.LeaseCommitmentToRemoteConfirmed, restored.witnessType,
+	)
+	lockTime, ok = restored.RequiredLockTime()
+	require.True(t, ok)
+	require.EqualValues(t, expiry, lockTime)
+
+	immediate := testConfirmedBreachOutput(t, breachOutPoints[1])
+	txs, err := brar.createJusticeTx(
+		[]breachedOutput{restored, immediate},
+	)
+	require.NoError(t, err)
+	require.Len(t, txs.spendAll.justiceTx.TxIn, 1)
+	require.Equal(
+		t, immediate.outpoint,
+		txs.spendAll.justiceTx.TxIn[0].PreviousOutPoint,
+	)
+	require.Zero(t, txs.spendAll.justiceTx.LockTime)
+	require.Len(t, txs.spendLocked.justiceTx.TxIn, 1)
+	require.Equal(
+		t, restored.outpoint,
+		txs.spendLocked.justiceTx.TxIn[0].PreviousOutPoint,
+	)
+	require.EqualValues(t, expiry, txs.spendLocked.justiceTx.LockTime)
+	require.EqualValues(t, 1, txs.spendLocked.justiceTx.TxIn[0].Sequence)
+
+	tx := txs.spendLocked.justiceTx
+	fetcher := txscript.NewCannedPrevOutputFetcher(
+		restored.signDesc.Output.PkScript, restored.signDesc.Output.Value,
+	)
+	hashes := txscript.NewTxSigHashes(tx, fetcher)
+	engine, err := txscript.NewEngine(
+		restored.signDesc.Output.PkScript, tx, 0,
+		txscript.StandardVerifyFlags, nil, hashes,
+		restored.signDesc.Output.Value, fetcher,
+	)
+	require.NoError(t, err)
+	require.NoError(t, engine.Execute())
+
+	// An uneconomical immediate group must not block the valuable lease
+	// output, and the lease remains recoverable when it is the only output.
+	tiny := immediate
+	tiny.signDesc.Output = &wire.TxOut{
+		Value:    1,
+		PkScript: immediate.signDesc.Output.PkScript,
+	}
+	txs, err = brar.createJusticeTx([]breachedOutput{tiny})
+	require.NoError(t, err)
+	require.Nil(t, txs.spendAll)
+	txs, err = brar.createJusticeTx([]breachedOutput{restored, tiny})
+	require.NoError(t, err)
+	require.Nil(t, txs.spendAll)
+	require.NotNil(t, txs.spendLocked)
+	txs, err = brar.createJusticeTx([]breachedOutput{restored})
+	require.NoError(t, err)
+	require.Nil(t, txs.spendAll)
+	require.NotNil(t, txs.spendLocked)
+}
+
+// TestLeaseBreachPublication verifies that immediate justice remains batched
+// separately and that the lease transaction is never submitted before its
+// absolute maturity height.
+func TestLeaseBreachPublication(t *testing.T) {
+	const expiry = 500_000
+
+	brar, _, _, _, _ := initBreachedState(t)
+	published := make(chan *wire.MsgTx, 4)
+	brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
+		published <- tx
+
+		return nil
+	}
+
+	lease := testLeaseBreachOutput(t, expiry, breachOutPoints[0])
+	immediate := testConfirmedBreachOutput(t, breachOutPoints[1])
+	conf := &chainntnfs.ConfirmationEvent{
+		Confirmed: make(chan *chainntnfs.TxConfirmation, 1),
+	}
+	conf.Confirmed <- &chainntnfs.TxConfirmation{
+		BlockHeight: expiry - 2,
+	}
+	info := &retributionInfo{
+		breachHeight:    expiry - 2,
+		breachedOutputs: []breachedOutput{lease, immediate},
+	}
+	brar.wg.Add(1)
+	go brar.exactRetribution(conf, info)
+
+	select {
+	case initial := <-published:
+		require.Zero(t, initial.LockTime)
+		require.Len(t, initial.TxIn, 1)
+		require.Equal(
+			t, immediate.outpoint,
+			initial.TxIn[0].PreviousOutPoint,
+		)
+	case <-time.After(defaultTimeout):
+		t.Fatal("immediate justice transaction was not published")
+	}
+
+	notifier, ok := brar.cfg.Notifier.(*mock.SpendNotifier)
+	require.True(t, ok)
+	select {
+	case notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: expiry - 1}:
+	case <-time.After(defaultTimeout):
+		t.Fatal("pre-maturity block notification was not accepted")
+	}
+	select {
+	case tx := <-published:
+		t.Fatalf("transaction published before lease maturity: %v", tx)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	select {
+	case notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: expiry}:
+	case <-time.After(defaultTimeout):
+		t.Fatal("maturity block notification was not accepted")
+	}
+	select {
+	case mature := <-published:
+		require.EqualValues(t, expiry, mature.LockTime)
+		require.Len(t, mature.TxIn, 1)
+		require.Equal(
+			t, lease.outpoint, mature.TxIn[0].PreviousOutPoint,
+		)
+	case <-time.After(defaultTimeout):
+		t.Fatal("lease justice transaction was not published at maturity")
+	}
+}
+
+// TestMatureLeaseBreachPublication verifies that a restored worker publishes a
+// lease output immediately when its confirmation arrives at or after expiry.
+func TestMatureLeaseBreachPublication(t *testing.T) {
+	const expiry = 500_000
+
+	brar, _, _, _, _ := initBreachedState(t)
+	published := make(chan *wire.MsgTx, 1)
+	brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
+		published <- tx
+
+		return nil
+	}
+
+	lease := testLeaseBreachOutput(t, expiry, breachOutPoints[0])
+	conf := &chainntnfs.ConfirmationEvent{
+		Confirmed: make(chan *chainntnfs.TxConfirmation, 1),
+	}
+	conf.Confirmed <- &chainntnfs.TxConfirmation{BlockHeight: expiry}
+	info := &retributionInfo{
+		breachHeight:    expiry - 2,
+		breachedOutputs: []breachedOutput{lease},
+	}
+	brar.wg.Add(1)
+	go brar.exactRetribution(conf, info)
+
+	select {
+	case mature := <-published:
+		require.EqualValues(t, expiry, mature.LockTime)
+		require.Equal(
+			t, lease.outpoint, mature.TxIn[0].PreviousOutPoint,
+		)
+	case <-time.After(defaultTimeout):
+		t.Fatal("already-mature lease transaction was not published")
+	}
+}
+
+// TestDeferredLeaseBreachPublication verifies that an uneconomical locked
+// group remains owned by the breach worker and is reconsidered before expiry.
+func TestDeferredLeaseBreachPublication(t *testing.T) {
+	const expiry = 500_000
+
+	brar, _, _, _, _ := initBreachedState(t)
+	estimator := &chainfee.MockEstimator{}
+	estimator.On(
+		"EstimateFeePerKW", uint32(justiceTxConfTarget),
+	).Return(chainfee.SatPerKWeight(12_500), nil).Once()
+	estimator.On(
+		"EstimateFeePerKW", uint32(justiceTxConfTarget),
+	).Return(chainfee.SatPerKWeight(253), nil).Once()
+	brar.cfg.Estimator = estimator
+
+	published := make(chan *wire.MsgTx, 1)
+	brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
+		published <- tx
+
+		return nil
+	}
+
+	lease := testLeaseBreachOutput(t, expiry, breachOutPoints[0])
+	lease.amt = 1_000
+	lease.signDesc.Output.Value = 1_000
+	conf := &chainntnfs.ConfirmationEvent{
+		Confirmed: make(chan *chainntnfs.TxConfirmation, 1),
+	}
+	conf.Confirmed <- &chainntnfs.TxConfirmation{
+		BlockHeight: expiry - 2,
+	}
+	info := &retributionInfo{
+		breachHeight:    expiry - 2,
+		breachedOutputs: []breachedOutput{lease},
+	}
+	brar.wg.Add(1)
+	go brar.exactRetribution(conf, info)
+
+	notifier, ok := brar.cfg.Notifier.(*mock.SpendNotifier)
+	require.True(t, ok)
+	select {
+	case notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: expiry - 1}:
+	case <-time.After(defaultTimeout):
+		t.Fatal("economic retry block notification was not accepted")
+	}
+	select {
+	case tx := <-published:
+		t.Fatalf("deferred lease published before maturity: %v", tx)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	select {
+	case notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: expiry}:
+	case <-time.After(defaultTimeout):
+		t.Fatal("maturity block notification was not accepted")
+	}
+	select {
+	case mature := <-published:
+		require.EqualValues(t, expiry, mature.LockTime)
+		require.Equal(
+			t, lease.outpoint, mature.TxIn[0].PreviousOutPoint,
+		)
+	case <-time.After(defaultTimeout):
+		t.Fatal("reconsidered lease was not published at maturity")
+	}
+
+	estimator.AssertExpectations(t)
+}
+
+// TestTimestampLeaseBreachPublication verifies that timestamp locktimes use a
+// conservative median-time-past proof instead of being compared to height.
+func TestTimestampLeaseBreachPublication(t *testing.T) {
+	expiry := uint32(txscript.LockTimeThreshold)
+	brar, _, _, _, _ := initBreachedState(t)
+	published := make(chan *wire.MsgTx, 1)
+	brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
+		published <- tx
+
+		return nil
+	}
+
+	lease := testLeaseBreachOutput(t, expiry, breachOutPoints[0])
+	conf := &chainntnfs.ConfirmationEvent{
+		Confirmed: make(chan *chainntnfs.TxConfirmation, 1),
+	}
+	conf.Confirmed <- &chainntnfs.TxConfirmation{BlockHeight: 100}
+	info := &retributionInfo{
+		breachHeight:    100,
+		breachedOutputs: []breachedOutput{lease},
+	}
+	brar.wg.Add(1)
+	go brar.exactRetribution(conf, info)
+
+	notifier, ok := brar.cfg.Notifier.(*mock.SpendNotifier)
+	require.True(t, ok)
+	var prevHash chainhash.Hash
+	makeEpoch := func(height int32) *chainntnfs.BlockEpoch {
+		header := &wire.BlockHeader{
+			PrevBlock: prevHash,
+			Timestamp: time.Unix(int64(expiry)+1, 0),
+			Nonce:     uint32(height),
+		}
+		hash := header.BlockHash()
+		prevHash = hash
+
+		return &chainntnfs.BlockEpoch{
+			Height:      height,
+			Hash:        &hash,
+			BlockHeader: header,
+		}
+	}
+	for height := int32(101); height < 106; height++ {
+		select {
+		case notifier.EpochChan <- makeEpoch(height):
+		case <-time.After(defaultTimeout):
+			t.Fatal("timestamp maturity block was not accepted")
+		}
+	}
+	select {
+	case tx := <-published:
+		t.Fatalf("timestamp lease published before MTP proof: %v", tx)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// A replacement branch at the next expected height cannot complete the
+	// old branch's timestamp proof.
+	forkHeader := &wire.BlockHeader{
+		PrevBlock: chainhash.Hash{1},
+		Timestamp: time.Unix(int64(expiry)+1, 0),
+		Nonce:     106,
+	}
+	forkHash := forkHeader.BlockHash()
+	prevHash = forkHash
+	select {
+	case notifier.EpochChan <- &chainntnfs.BlockEpoch{
+		Height:      106,
+		Hash:        &forkHash,
+		BlockHeader: forkHeader,
+	}:
+	case <-time.After(defaultTimeout):
+		t.Fatal("replacement branch block was not accepted")
+	}
+	for height := int32(107); height < 111; height++ {
+		select {
+		case notifier.EpochChan <- makeEpoch(height):
+		case <-time.After(defaultTimeout):
+			t.Fatal("replacement timestamp block was not accepted")
+		}
+	}
+	select {
+	case tx := <-published:
+		t.Fatalf("replacement branch reused stale MTP proof: %v", tx)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	select {
+	case notifier.EpochChan <- makeEpoch(111):
+	case <-time.After(defaultTimeout):
+		t.Fatal("final timestamp maturity block was not accepted")
+	}
+	select {
+	case mature := <-published:
+		require.Equal(t, expiry, mature.LockTime)
+		require.Equal(
+			t, lease.outpoint, mature.TxIn[0].PreviousOutPoint,
+		)
+	case <-time.After(defaultTimeout):
+		t.Fatal("timestamp lease was not published after MTP proof")
+	}
+}
+
+// TestLeaseRetryErrorPreservesCachedPublication verifies that a failed rebuild
+// of one group does not suppress an already-signed transaction from another.
+func TestLeaseRetryErrorPreservesCachedPublication(t *testing.T) {
+	t.Run("immediate split", func(t *testing.T) {
+		brar, _, _, _, _ := initBreachedState(t)
+		estimator := &chainfee.MockEstimator{}
+		estimator.On(
+			"EstimateFeePerKW", uint32(justiceTxConfTarget),
+		).Return(chainfee.SatPerKWeight(253), nil).Once()
+		estimator.On(
+			"EstimateFeePerKW", uint32(justiceTxConfTarget),
+		).Return(
+			chainfee.SatPerKWeight(0), errors.New("estimator down"),
+		).Once()
+		brar.cfg.Estimator = estimator
+
+		published := make(chan *wire.MsgTx, 2)
+		brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
+			published <- tx
+
+			return nil
+		}
+
+		lease := testLeaseBreachOutput(t, 1_000, breachOutPoints[0])
+		lease.amt = 1
+		lease.signDesc.Output.Value = 1
+		immediate := testConfirmedBreachOutput(t, breachOutPoints[1])
+		conf := &chainntnfs.ConfirmationEvent{
+			Confirmed: make(chan *chainntnfs.TxConfirmation, 1),
+		}
+		conf.Confirmed <- &chainntnfs.TxConfirmation{BlockHeight: 100}
+		info := &retributionInfo{
+			breachHeight: 100,
+			breachedOutputs: []breachedOutput{
+				lease, immediate,
+			},
+		}
+		brar.wg.Add(1)
+		go brar.exactRetribution(conf, info)
+
+		select {
+		case <-published:
+		case <-time.After(defaultTimeout):
+			t.Fatal("initial immediate transaction was not published")
+		}
+
+		notifier := brar.cfg.Notifier.(*mock.SpendNotifier)
+		select {
+		case notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: 104}:
+		case <-time.After(defaultTimeout):
+			t.Fatal("split block notification was not accepted")
+		}
+		select {
+		case split := <-published:
+			require.Equal(
+				t, immediate.outpoint,
+				split.TxIn[0].PreviousOutPoint,
+			)
+		case <-time.After(defaultTimeout):
+			t.Fatal("cached immediate split was suppressed")
+		}
+
+		estimator.AssertExpectations(t)
+	})
+
+	t.Run("mature lease", func(t *testing.T) {
+		brar, _, _, _, _ := initBreachedState(t)
+		estimator := &chainfee.MockEstimator{}
+		estimator.On(
+			"EstimateFeePerKW", uint32(justiceTxConfTarget),
+		).Return(chainfee.SatPerKWeight(253), nil).Once()
+		estimator.On(
+			"EstimateFeePerKW", uint32(justiceTxConfTarget),
+		).Return(
+			chainfee.SatPerKWeight(0), errors.New("estimator down"),
+		).Once()
+		brar.cfg.Estimator = estimator
+
+		published := make(chan *wire.MsgTx, 2)
+		brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
+			published <- tx
+
+			return nil
+		}
+
+		lease := testLeaseBreachOutput(t, 100, breachOutPoints[0])
+		immediate := testConfirmedBreachOutput(t, breachOutPoints[1])
+		immediate.amt = 1
+		immediate.signDesc.Output.Value = 1
+		conf := &chainntnfs.ConfirmationEvent{
+			Confirmed: make(chan *chainntnfs.TxConfirmation, 1),
+		}
+		conf.Confirmed <- &chainntnfs.TxConfirmation{BlockHeight: 100}
+		info := &retributionInfo{
+			breachHeight: 100,
+			breachedOutputs: []breachedOutput{
+				lease, immediate,
+			},
+		}
+		brar.wg.Add(1)
+		go brar.exactRetribution(conf, info)
+
+		select {
+		case <-published:
+		case <-time.After(defaultTimeout):
+			t.Fatal("initial mature lease was not published")
+		}
+
+		notifier := brar.cfg.Notifier.(*mock.SpendNotifier)
+		select {
+		case notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: 101}:
+		case <-time.After(defaultTimeout):
+			t.Fatal("lease retry block notification was not accepted")
+		}
+		select {
+		case retry := <-published:
+			require.Equal(
+				t, lease.outpoint,
+				retry.TxIn[0].PreviousOutPoint,
+			)
+		case <-time.After(defaultTimeout):
+			t.Fatal("cached mature lease was suppressed")
+		}
+
+		estimator.AssertExpectations(t)
+	})
+}
+
 // TestSelectJusticeInputsCompactSizeBoundary verifies that the marginal fee
 // includes the input-count encoding growth when the 253rd input is added.
 func TestSelectJusticeInputsCompactSizeBoundary(t *testing.T) {

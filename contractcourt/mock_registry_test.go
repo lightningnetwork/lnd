@@ -26,6 +26,7 @@ type mockRegistry struct {
 	notifyErr        error
 	notifyResolution invoices.HtlcResolution
 	notifyCalls      atomic.Int32
+	unsubscribeCalls atomic.Int32
 
 	// invoices holds the invoices returned by LookupInvoice. Hashes that
 	// are not present report ErrInvoiceNotFound.
@@ -63,7 +64,9 @@ func (r *mockRegistry) NotifyExitHopHtlc(payHash lntypes.Hash,
 	return r.notifyResolution, r.notifyErr
 }
 
-func (r *mockRegistry) HodlUnsubscribeAll(subscriber chan<- interface{}) {}
+func (r *mockRegistry) HodlUnsubscribeAll(subscriber chan<- interface{}) {
+	r.unsubscribeCalls.Add(1)
+}
 
 func (r *mockRegistry) LookupInvoice(_ context.Context,
 	payHash lntypes.Hash) (invoices.Invoice, error) {

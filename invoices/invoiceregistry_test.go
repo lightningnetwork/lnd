@@ -1550,7 +1550,13 @@ func testSettleInvoice(t *testing.T,
 	// Arrange: Prepare both notification forms and an open invoice so
 	// release and final settlement can be observed independently.
 
-	ctx := newTestContext(t, nil, makeDB)
+	interceptor := &invoiceInterceptorFaultInjector{
+		err:        errors.New("interceptor called for expired htlc"),
+		failOnCall: 1,
+	}
+	cfg := defaultRegistryConfig()
+	cfg.HtlcInterceptor = interceptor
+	ctx := newTestContext(t, &cfg, makeDB)
 
 	ctxb := t.Context()
 	allSubscriptions, err := ctx.registry.SubscribeNotifications(ctxb, 0, 0)
@@ -1606,10 +1612,24 @@ func testSettleInvoice(t *testing.T,
 
 	hodlChan := make(chan interface{}, 1)
 
+	// An already expired, unseen HTLC must fail before the external
+	// interceptor can block resolver shutdown.
+	resolution, err := ctx.registry.NotifyExitHopHtlc(
+		testInvoicePaymentHash, testInvoice.Terms.Value,
+		uint32(testCurrentHeight), testCurrentHeight,
+		getCircuitKey(11), hodlChan, nil, testPayload,
+	)
+	require.NoError(t, err)
+	checkFailResolution(t, resolution, invpkg.ResultExpiryTooSoon)
+	require.Zero(t, interceptor.calls)
+
+	// Let later, unexpired HTLCs exercise the interceptor normally.
+	interceptor.failOnCall = 0
+
 	// Try to settle invoice with an htlc that expires too soon. Act: Try an
 	// unseen expired child before releasing a valid payment; final outcomes
 	// are delivered separately below.
-	resolution, err := ctx.registry.NotifyExitHopHtlc(
+	resolution, err = ctx.registry.NotifyExitHopHtlc(
 		testInvoicePaymentHash, testInvoice.Terms.Value,
 		uint32(testCurrentHeight)+testInvoiceCltvDelta-1,
 		testCurrentHeight, getCircuitKey(10), hodlChan,

@@ -296,6 +296,11 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		// Create a buffered hodl chan to prevent deadlock.
 		hodlQueue := queue.NewConcurrentQueue(10)
 		hodlQueue.Start()
+		defer func() {
+			h.Registry.HodlUnsubscribeAll(hodlQueue.ChanIn())
+
+			hodlQueue.Stop()
+		}()
 
 		hodlChan = hodlQueue.ChanOut()
 
@@ -319,12 +324,6 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 
 		h.log.Debugf("received resolution from registry: %v",
 			resolution)
-
-		defer func() {
-			h.Registry.HodlUnsubscribeAll(hodlQueue.ChanIn())
-
-			hodlQueue.Stop()
-		}()
 
 		// Take action based on the resolution we received. If the htlc
 		// was settled, or a htlc for a known invoice failed we can

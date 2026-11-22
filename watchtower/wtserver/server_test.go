@@ -105,6 +105,13 @@ func initServer(t *testing.T, db wtserver.DB,
 
 // newTowerDB creates a production Bolt-backed tower database for server tests.
 func newTowerDB(t *testing.T) wtserver.DB {
+	return newTowerDBWithOpts(t)
+}
+
+// newTowerDBWithOpts creates a production Bolt-backed tower database with the
+// requested database options for server tests.
+func newTowerDBWithOpts(t *testing.T,
+	opts ...wtdb.TowerDBOption) wtserver.DB {
 	t.Helper()
 
 	bdb, err := wtdb.NewBoltBackendCreator(
@@ -112,7 +119,7 @@ func newTowerDB(t *testing.T) wtserver.DB {
 	)(&kvdb.BoltConfig{DBTimeout: kvdb.DefaultDBTimeout})
 	require.NoError(t, err)
 
-	db, err := wtdb.OpenTowerDB(bdb)
+	db, err := wtdb.OpenTowerDB(bdb, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, db.Close())
@@ -332,6 +339,46 @@ func TestServerCreateSession(t *testing.T) {
 			testServerCreateSession(t, i, test)
 		})
 	}
+}
+
+// TestServerCreateSessionReservationExhausted verifies that a session rejected
+// by the database reservation budget receives the existing temporary failure
+// wire reply.
+func TestServerCreateSessionReservationExhausted(t *testing.T) {
+	t.Parallel()
+
+	const timeoutDuration = 500 * time.Millisecond
+
+	db := newTowerDBWithOpts(
+		t, wtdb.WithMaxReservedUpdates(wtdb.MinSessionReservedUpdates),
+	)
+	s := initServer(t, db, timeoutDuration)
+	localPub := randPubKey(t)
+	initMsg := wtwire.NewInitMessage(
+		lnwire.NewRawFeatureVector(), testnetChainHash,
+	)
+	createMsg := &wtwire.CreateSession{
+		BlobType:     blob.TypeAltruistAnchorCommit,
+		MaxUpdates:   1,
+		SweepFeeRate: 10000,
+	}
+
+	createSession := func(expected wtwire.ErrorCode) {
+		peer := wtmock.NewMockPeer(
+			localPub, randPubKey(t), nil, 0,
+		)
+		connect(t, s, peer, initMsg, timeoutDuration)
+		sendMsg(t, createMsg, peer, timeoutDuration)
+
+		reply := recvReply(
+			t, "MsgCreateSessionReply", peer, timeoutDuration,
+		).(*wtwire.CreateSessionReply)
+		require.Equal(t, expected, reply.Code)
+		assertConnClosed(t, peer, 2*timeoutDuration)
+	}
+
+	createSession(wtwire.CodeOK)
+	createSession(wtwire.CodeTemporaryFailure)
 }
 
 func testServerCreateSession(t *testing.T, i int, test createSessionTestCase) {

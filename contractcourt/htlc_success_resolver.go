@@ -539,6 +539,17 @@ func newSuccessResolverFromReader(r io.Reader, resCfg ResolverConfig) (
 // NOTE: Part of the htlcContractResolver interface.
 func (h *htlcSuccessResolver) Supplement(htlc channeldb.HTLC) {
 	h.htlc = htlc
+
+	// Direct remote-commit resolvers are decoded before the full HTLC is
+	// supplemented, so refresh the amount that was unavailable on disk.
+	if h.htlcResolution.SignedSuccessTx == nil {
+		amount := htlc.Amt.ToSatoshis()
+
+		h.reportLock.Lock()
+		h.currentReport.Amount = amount
+		h.currentReport.LimboBalance = amount
+		h.reportLock.Unlock()
+	}
 }
 
 // HtlcPoint returns the htlc's outpoint on the commitment tx.

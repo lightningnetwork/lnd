@@ -4939,9 +4939,22 @@ func (l *channelLink) processRemoteRevokeAndAck(ctx context.Context,
 		HtlcKey: contractcourt.RemoteHtlcSet,
 		Htlcs:   remoteHTLCs,
 	}
-	err = l.cfg.NotifyContractUpdate(newUpdate)
-	if err != nil {
-		return fmt.Errorf("unable to notify contract update: %w", err)
+	courtErr := l.cfg.NotifyContractUpdate(newUpdate)
+
+	// The revocation is durable, so attempt both notifications before
+	// handling an error or shutdown. The package height is the new remote
+	// commitment height, one greater than the height just revoked.
+	var backupErr error
+	if l.cfg.TowerClient != nil {
+		chanID := l.ChanID()
+		backupErr = l.cfg.TowerClient.BackupState(
+			&chanID, fwdPkg.Height-1,
+		)
+	}
+
+	if courtErr != nil {
+		return fmt.Errorf("unable to notify contract update: %w",
+			courtErr)
 	}
 
 	select {
@@ -4950,22 +4963,11 @@ func (l *channelLink) processRemoteRevokeAndAck(ctx context.Context,
 	default:
 	}
 
-	// If we have a tower client for this channel type, we'll create a
-	// backup for the current state.
-	if l.cfg.TowerClient != nil {
-		state := l.channel.State()
-		chanID := l.ChanID()
+	if backupErr != nil {
+		l.failf(LinkFailureError{code: ErrInternalError},
+			"unable to queue breach backup: %v", backupErr)
 
-		err = l.cfg.TowerClient.BackupState(
-			&chanID, state.RemoteCommitment.CommitHeight-1,
-		)
-		if err != nil {
-			l.failf(LinkFailureError{
-				code: ErrInternalError,
-			}, "unable to queue breach backup: %v", err)
-
-			return err
-		}
+		return backupErr
 	}
 
 	// If we can send updates then we can process adds in case we are the

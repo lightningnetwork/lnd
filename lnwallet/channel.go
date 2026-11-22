@@ -6627,6 +6627,20 @@ func (lc *LightningChannel) InitNextRevocation(revKey btcec.PublicKey) error {
 	return lc.channelState.InsertNextRevocation(revKey)
 }
 
+// maxHtlcCustomRecords is the authoritative channel-state retention limit.
+// The htlcswitch mirrors it only to preserve its early temporary failure.
+const maxHtlcCustomRecords = 256
+
+// validateHtlcCustomRecords bounds the map entries retained for an HTLC.
+func validateHtlcCustomRecords(htlc *lnwire.UpdateAddHTLC) error {
+	if len(htlc.CustomRecords) <= maxHtlcCustomRecords {
+		return nil
+	}
+
+	return fmt.Errorf("HTLC has too many custom records: %d exceeds %d",
+		len(htlc.CustomRecords), maxHtlcCustomRecords)
+}
+
 // AddHTLC is a wrapper of the `addHTLC` function which always enforces the
 // FeeBuffer on the local balance if being the initiator of the channel. This
 // method should be called when preparing to send an outgoing HTLC.
@@ -6655,6 +6669,10 @@ func (lc *LightningChannel) addHTLC(htlc *lnwire.UpdateAddHTLC,
 
 	lc.Lock()
 	defer lc.Unlock()
+
+	if err := validateHtlcCustomRecords(htlc); err != nil {
+		return 0, err
+	}
 
 	pd := lc.htlcAddDescriptor(htlc, openKey)
 	if err := lc.validateAddHtlc(pd, buffer); err != nil {
@@ -6906,6 +6924,9 @@ func (lc *LightningChannel) ReceiveHTLC(htlc *lnwire.UpdateAddHTLC) (uint64,
 			"expected next ID %d", htlc.ID,
 			lc.updateLogs.Remote.htlcCounter)
 	}
+	if err := validateHtlcCustomRecords(htlc); err != nil {
+		return 0, err
+	}
 
 	customRecords := htlc.CustomRecords.Copy()
 	entryType := lc.entryTypeForHtlc(
@@ -6931,8 +6952,9 @@ func (lc *LightningChannel) ReceiveHTLC(htlc *lnwire.UpdateAddHTLC) (uint64,
 	// commitment sanity.
 	// We do not enforce the FeeBuffer here because one of the reasons it
 	// was introduced is to protect against asynchronous sending of htlcs so
-	// we use it here. The current lightning protocol does not allow to
-	// reject ADDs already sent by the peer.
+	// we use it here. Apart from the admission bounds checked above, the
+	// current Lightning protocol does not allow us to reject ADDs already
+	// sent by the peer.
 	err := lc.validateCommitmentSanity(
 		lc.updateLogs.Remote.logIndex, localACKedIndex, lntypes.Local,
 		NoBuffer, nil, pd, lc.nextSigHashDefault(lntypes.Local),

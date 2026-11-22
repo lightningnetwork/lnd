@@ -3337,10 +3337,49 @@ func restartChannel(channelOld *LightningChannel) (*LightningChannel, error) {
 	return channelNew, nil
 }
 
-// TestHistoricalCustomRecordsCommitRetransmission asserts that an add above
-// the new local admission limit can still complete if it was signed by an old
-// peer before the receiver restarted without the proposed commitment.
-func TestHistoricalCustomRecordsCommitRetransmission(t *testing.T) {
+// admitHistoricalCustomRecordAdd simulates an add accepted before the custom
+// record limit existed, then restores its original records in the update log.
+func admitHistoricalCustomRecordAdd(t *testing.T, channel *LightningChannel,
+	add *lnwire.UpdateAddHTLC, local bool) uint64 {
+
+	t.Helper()
+
+	records := add.CustomRecords
+	add.CustomRecords = nil
+
+	var (
+		id  uint64
+		err error
+	)
+	if local {
+		id, err = channel.AddHTLC(add, nil)
+	} else {
+		id, err = channel.ReceiveHTLC(add)
+	}
+	add.CustomRecords = records
+	require.NoError(t, err)
+
+	channel.Lock()
+	log := channel.updateLogs.Remote
+	if local {
+		log = channel.updateLogs.Local
+	}
+	pd := log.lookupHtlc(id)
+	if pd != nil {
+		pd.CustomRecords = records.Copy()
+	}
+	channel.Unlock()
+
+	require.NotNil(t, pd)
+
+	return id
+}
+
+// TestHistoricalCustomRecordsCommitRetransmissionRejected asserts that an add
+// signed before the limit existed is rejected on replay before the receiver's
+// update log mutates. This is the deliberate compatibility tradeoff for the
+// bounded release fix.
+func TestHistoricalCustomRecordsCommitRetransmissionRejected(t *testing.T) {
 	t.Parallel()
 
 	const numRecords = 257
@@ -3359,13 +3398,24 @@ func TestHistoricalCustomRecordsCommitRetransmission(t *testing.T) {
 		Amount:        lnwire.NewMSatFromSatoshis(20_000),
 		CustomRecords: customRecords,
 	}
-	htlcID, err := aliceChannel.AddHTLC(add, nil)
-	require.NoError(t, err)
+	htlcID := admitHistoricalCustomRecordAdd(
+		t, aliceChannel, add, true,
+	)
 	add.ID = htlcID
-	_, err = bobChannel.ReceiveHTLC(add)
+	admitHistoricalCustomRecordAdd(t, bobChannel, add, false)
+
+	var originalAdd bytes.Buffer
+	_, err = lnwire.WriteMessage(&originalAdd, add, 0)
 	require.NoError(t, err)
 
-	originalCommit, err := aliceChannel.SignNextCommitment(ctxb)
+	_, err = aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err)
+	originalCommit, err := aliceChannel.channelState.RemoteCommitChainTip()
+	require.NoError(t, err)
+	var originalCommitWire bytes.Buffer
+	_, err = lnwire.WriteMessage(
+		&originalCommitWire, originalCommit.CommitSig, 0,
+	)
 	require.NoError(t, err)
 
 	// Neither the add nor the commitment signature reached durable state
@@ -3391,23 +3441,25 @@ func TestHistoricalCustomRecordsCommitRetransmission(t *testing.T) {
 
 	replayedAdd, ok := aliceMsgs[0].(*lnwire.UpdateAddHTLC)
 	require.True(t, ok)
-	require.Equal(t, customRecords, replayedAdd.CustomRecords)
-	_, err = bobChannel.ReceiveHTLC(replayedAdd)
+	var replayedAddWire bytes.Buffer
+	_, err = lnwire.WriteMessage(&replayedAddWire, replayedAdd, 0)
 	require.NoError(t, err)
+	require.Equal(t, originalAdd.Bytes(), replayedAddWire.Bytes())
+	remoteBefore := customRecordState(bobChannel.updateLogs.Remote)
+	_, err = bobChannel.ReceiveHTLC(replayedAdd)
+	require.ErrorContains(t, err, "too many custom records")
+	require.Equal(
+		t, remoteBefore, customRecordState(bobChannel.updateLogs.Remote),
+	)
 
 	replayedCommit, ok := aliceMsgs[1].(*lnwire.CommitSig)
 	require.True(t, ok)
-	require.Equal(t, originalCommit.CommitSig, replayedCommit.CommitSig)
-	auxBlob, err := replayedCommit.CustomRecords.Serialize()
+	var replayedCommitWire bytes.Buffer
+	_, err = lnwire.WriteMessage(&replayedCommitWire, replayedCommit, 0)
 	require.NoError(t, err)
-
-	err = bobChannel.ReceiveNewCommitment(&CommitSigs{
-		CommitSig:  replayedCommit.CommitSig,
-		HtlcSigs:   replayedCommit.HtlcSigs,
-		PartialSig: replayedCommit.PartialSig,
-		AuxSigBlob: auxBlob,
-	})
-	require.NoError(t, err)
+	require.Equal(
+		t, originalCommitWire.Bytes(), replayedCommitWire.Bytes(),
+	)
 }
 
 // testChanSyncOweCommitment tests that if Bob restarts (and then Alice) before

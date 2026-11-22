@@ -38,11 +38,9 @@ import (
 )
 
 const (
-	// maxHtlcCustomRecords limits the number of custom records retained by
-	// a newly offered HTLC. The wire message size already bounds the record
-	// values, but a large number of tiny records amplifies the map and slice
-	// bookkeeping retained in channel state. This is an admission policy for
-	// fresh adds only; historical records remain decodable.
+	// maxHtlcCustomRecords rejects oversized downstream offers with the
+	// existing temporary failure before they reach the channel state machine.
+	// The authoritative local and remote log-mutation checks live in lnwallet.
 	maxHtlcCustomRecords = 256
 
 	// DefaultMaxOutgoingCltvExpiry is the maximum outgoing time lock that
@@ -4552,8 +4550,8 @@ func (l *channelLink) processRemoteUpdateAddHTLC(
 	return nil
 }
 
-// validateHtlcCustomRecords enforces the per-HTLC custom-record admission
-// policy before a fresh add enters either party's update log.
+// validateHtlcCustomRecords applies the link's early downstream admission
+// check before the authoritative lnwallet boundary.
 func validateHtlcCustomRecords(msg *lnwire.UpdateAddHTLC) error {
 	if len(msg.CustomRecords) <= maxHtlcCustomRecords {
 		return nil

@@ -215,6 +215,28 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		}
 	}
 
+	circuitKey := models.CircuitKey{
+		ChanID: h.ShortChanID,
+		HtlcID: h.htlc.HtlcIndex,
+	}
+	expired := uint32(currentHeight) >= h.htlcExpiry
+
+	// At expiry, the released-preimage check and terminal invoice decision
+	// must be atomic. Otherwise an invoice can settle after a read reports
+	// no preimage but before this resolver abandons the on-chain HTLC. This
+	// runs before final-hop validation because an accepted HTLC must be made
+	// terminal on every path that abandons its resolver. It does not apply
+	// new-payment validation or otherwise admit a new HTLC.
+	if payload.FwdInfo.IsExit() && expired {
+		applied, err := h.applyExpiryResolution(payload, circuitKey)
+		if err != nil {
+			return nil, err
+		}
+		if applied {
+			return h.htlcSuccessResolver, nil
+		}
+	}
+
 	// If this final-hop HTLC does not match the expected final-hop details,
 	// keep the on-chain path aligned with link-level handling by recording
 	// a failed final outcome and leaving timeout resolution to the remote
@@ -293,7 +315,7 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		hodlChan       <-chan interface{}
 		witnessUpdates <-chan lntypes.Preimage
 	)
-	if payload.FwdInfo.IsExit() {
+	if payload.FwdInfo.IsExit() && !expired {
 		// Resolve a recorded AMP HTLC from its settled invoice state
 		// before applying validation for new HTLCs.
 		applied, err := h.applyAMPPreimage(payload)
@@ -319,11 +341,6 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		// hop on-chain. If this HTLC indeed pays to an existing
 		// invoice, the invoice registry will tell us what to do with
 		// the HTLC. This is identical to HTLC resolution in the link.
-		circuitKey := models.CircuitKey{
-			ChanID: h.ShortChanID,
-			HtlcID: h.htlc.HtlcIndex,
-		}
-
 		resolution, err := h.Registry.NotifyExitHopHtlc(
 			h.htlc.RHash, h.htlc.Amt, h.htlcExpiry, currentHeight,
 			circuitKey, hodlQueue.ChanIn(), h.htlc.CustomRecords,
@@ -373,11 +390,11 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		}
 	}
 
-	// Now that an exit-hop HTLC has been replayed through the invoice
-	// registry with the actual current height, check whether it has timed
-	// out. A recorded settlement must take precedence over expiry, while an
-	// unseen expired HTLC is rejected by the registry's expiry checks.
-	if uint32(currentHeight) >= h.htlcExpiry {
+	// An exit-hop HTLC that started expired was atomically resolved above;
+	// an unexpired one was replayed through the invoice registry with the
+	// actual current height. A recorded settlement takes precedence over
+	// expiry in either case.
+	if expired {
 		// TODO(roasbeef): should also somehow check if outgoing is
 		// resolved or not
 		//  * may need to hook into the circuit map
@@ -475,10 +492,27 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 			// resolved and exit.
 			newHeight := uint32(newBlock.Height)
 			if newHeight >= h.htlcExpiry {
+				// The registry may have released the preimage while
+				// this resolver was waiting. Atomically claim with that
+				// preimage or exclude the HTLC from later settlement
+				// before abandoning it.
+				var applied bool
+				if payload.FwdInfo.IsExit() {
+					applied, err = h.applyExpiryResolution(
+						payload, circuitKey,
+					)
+					if err != nil {
+						return nil, err
+					}
+				}
+				if applied {
+					return h.htlcSuccessResolver, nil
+				}
+
 				log.Infof("%T(%v): HTLC has timed out "+
 					"(expiry=%v, height=%v), abandoning", h,
 					h.htlcResolution.ClaimOutpoint,
-					h.htlcExpiry, currentHeight)
+					h.htlcExpiry, newHeight)
 
 				h.markResolved()
 
@@ -677,6 +711,32 @@ func (h *htlcIncomingContestResolver) applyAMPPreimage(
 	return true, nil
 }
 
+// applyExpiryResolution atomically obtains a preimage already released for an
+// expired exit-hop HTLC, or makes an accepted HTLC terminal before this
+// resolver abandons it.
+func (h *htlcIncomingContestResolver) applyExpiryResolution(
+	payload *hop.Payload, key models.CircuitKey) (bool, error) {
+
+	preimage, ok, err := resolveExitHopHtlcAtExpiry(
+		h.Registry, payload, h.htlc.RHash, key,
+	)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+
+	h.log.Debugf("found released preimage at expiry for htlc=%x",
+		h.htlc.RHash)
+
+	if err := h.applyPreimage(preimage); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
 // decodePayload (re)decodes the hop payload of a received htlc.
 func (h *htlcIncomingContestResolver) decodePayload() (*hop.Payload,
 	[]byte, error) {
@@ -772,6 +832,27 @@ func lookupInvoicePreimage(registry Registry, hash lntypes.Hash,
 	}
 
 	return *preimage, true, nil
+}
+
+// resolveExitHopHtlcAtExpiry atomically returns a released preimage or makes
+// an accepted exit-hop HTLC terminal in the invoice registry.
+func resolveExitHopHtlcAtExpiry(registry Registry, payload *hop.Payload,
+	hash lntypes.Hash, key models.CircuitKey) (lntypes.Preimage, bool,
+	error) {
+
+	if !payload.FwdInfo.IsExit() {
+		return lntypes.Preimage{}, false, nil
+	}
+
+	var setID *[32]byte
+	if payload.AMP != nil {
+		id := payload.AMP.SetID()
+		setID = &id
+	}
+
+	return registry.ResolveExitHopHtlcAtExpiry(
+		context.Background(), hash, setID, key,
+	)
 }
 
 // A compile time assertion to ensure htlcIncomingContestResolver meets the

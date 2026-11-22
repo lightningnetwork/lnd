@@ -27,6 +27,8 @@ type mockRegistry struct {
 	notifyResolution invoices.HtlcResolution
 	notifyCalls      atomic.Int32
 	unsubscribeCalls atomic.Int32
+	expiryCalls      atomic.Int32
+	expiryResolveErr error
 
 	// invoices holds the invoices returned by LookupInvoice. Hashes that
 	// are not present report ErrInvoiceNotFound.
@@ -93,4 +95,25 @@ func (r *mockRegistry) LookupAMPHtlcPreimage(_ context.Context,
 	}
 
 	return lntypes.Preimage{}, false, r.ampLookupErr
+}
+
+// ResolveExitHopHtlcAtExpiry mirrors the atomic registry operation for
+// resolver tests. The real registry additionally persists cancellation when no
+// preimage was released.
+func (r *mockRegistry) ResolveExitHopHtlcAtExpiry(_ context.Context,
+	hash lntypes.Hash, setID *[32]byte, key models.CircuitKey) (
+	lntypes.Preimage, bool, error) {
+
+	r.expiryCalls.Add(1)
+	if r.expiryResolveErr != nil {
+		return lntypes.Preimage{}, false, r.expiryResolveErr
+	}
+
+	if setID != nil {
+		return r.LookupAMPHtlcPreimage(
+			context.Background(), *setID, hash,
+		)
+	}
+
+	return lookupInvoicePreimage(r, hash, key)
 }

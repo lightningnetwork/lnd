@@ -1909,7 +1909,21 @@ func archiveClosedChannel(tx kvdb.RwTx, chanKey []byte,
 		return err
 	}
 
-	return putChannelCloseSummary(tx, chanKey, summary, chanState)
+	// The channel may have confirmed after the watcher took its snapshot.
+	// A canceled funding attempt never acquired a routing SCID.
+	archived := *summary
+	if archived.ShortChanID.IsDefault() && archived.CloseType != FundingCanceled {
+		archived.ShortChanID = chanState.ShortChannelID
+	}
+	err = putChannelCloseSummary(tx, chanKey, &archived, chanState)
+	if err != nil {
+		return err
+	}
+
+	// Return the enriched summary only after a successful commit. A retry
+	// must derive its fallback from the channel state it reads.
+	tx.OnCommit(func() { *summary = archived })
+	return nil
 }
 
 // closeChannelSync performs the historical synchronous close path: in a

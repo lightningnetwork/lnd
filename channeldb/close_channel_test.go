@@ -470,3 +470,23 @@ func TestCloseChannelSync(t *testing.T) {
 		t, cdb, ch.FundingOutpoint,
 	))
 }
+
+// TestCanceledFundingSummarySCID keeps an unconfirmed funding cancellation
+// from reporting a routing SCID from its channel record.
+func TestCanceledFundingSummarySCID(t *testing.T) {
+	t.Parallel()
+
+	db, err := MakeTestDB(t)
+	require.NoError(t, err)
+	ch := createTestChannel(t, db.ChannelStateDB())
+	require.False(t, ch.ShortChanID().IsDefault())
+	summary := &ChannelCloseSummary{
+		ChanPoint: ch.FundingOutpoint,
+		RemotePub: ch.IdentityPub,
+		CloseType: FundingCanceled,
+	}
+	require.NoError(t, ch.CloseChannel(summary))
+	closed, err := db.ChannelStateDB().FetchClosedChannel(&ch.FundingOutpoint)
+	require.NoError(t, err)
+	require.True(t, closed.ShortChanID.IsDefault())
+}

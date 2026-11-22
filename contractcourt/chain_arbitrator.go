@@ -463,6 +463,10 @@ func newActiveChannelArbitrator(channel *chanstate.OpenChannel,
 
 	log.Tracef("Creating ChannelArbitrator for ChannelPoint(%v)", chanPoint)
 
+	// These callbacks run on the attendant after construction. Use its
+	// current SCID so link updates are visible to deadline and close paths.
+	var channelArb *ChannelArbitrator
+
 	// Next we'll create the matching configuration struct that contains
 	// all interfaces and methods the arbitrator needs to do its job.
 	arbCfg := ChannelArbitratorConfig{
@@ -474,10 +478,16 @@ func newActiveChannelArbitrator(channel *chanstate.OpenChannel,
 		MarkChannelClosed: func(summary *channeldb.ChannelCloseSummary,
 			statuses ...channeldb.ChannelStatus) error {
 
-			err := channel.CloseChannel(summary, statuses...)
+			// Other subscribers may still be reading the watcher event.
+			closed := *summary
+			if scid := channelArb.cfg.ShortChanID; !scid.IsDefault() {
+				closed.ShortChanID = scid
+			}
+			err := channel.CloseChannel(&closed, statuses...)
 			if err != nil {
 				return err
 			}
+			channelArb.updateShortChanID(closed.ShortChanID)
 
 			// In the async multi-conf path the chain watcher
 			// already fires a preliminary CLOSED_CHANNEL event
@@ -537,9 +547,11 @@ func newActiveChannelArbitrator(channel *chanstate.OpenChannel,
 		FindOutgoingHTLCDeadline: func(
 			htlc channeldb.HTLC) fn.Option[int32] {
 
-			return c.FindOutgoingHTLCDeadline(
-				channel.ShortChanID(), htlc,
-			)
+			scid := channelArb.cfg.ShortChanID
+			if scid.IsDefault() {
+				scid = channel.ShortChanID()
+			}
+			return c.FindOutgoingHTLCDeadline(scid, htlc)
 		},
 		NotifyChannelResolved: func() {
 			c.notifyChannelResolved(chanPoint)
@@ -575,9 +587,8 @@ func newActiveChannelArbitrator(channel *chanstate.OpenChannel,
 		)
 	}
 
-	return NewChannelArbitrator(
-		arbCfg, htlcSets, chanLog,
-	), nil
+	channelArb = NewChannelArbitrator(arbCfg, htlcSets, chanLog)
+	return channelArb, nil
 }
 
 // getArbChannel returns an open channel wrapper for use by channel arbitrators.
@@ -1316,31 +1327,12 @@ func (c *ChainArbitrator) FindOutgoingHTLCDeadline(scid lnwire.ShortChannelID,
 	// Iterate over all active channels to find the incoming HTLC specified
 	// by its circuit key.
 	for cp, channelArb := range c.activeChannels {
-		// Skip if the SCID doesn't match.
-		if channelArb.cfg.ShortChanID != incomingCircuit.ChanID {
-			continue
-		}
+		deadline := channelArb.incomingHTLCDeadline(*incomingCircuit)
+		if deadline.IsSome() {
+			log.Debugf("ChannelArbitrator(%v): found incoming HTLC "+
+				"in channel=%v for rHash=%x", scid, cp, rHash)
 
-		// Make sure the channel arbitrator has the latest view of its
-		// active HTLCs.
-		channelArb.updateActiveHTLCs()
-
-		// Iterate all the known HTLCs to find the targeted incoming
-		// HTLC.
-		for _, htlcs := range channelArb.activeHTLCs {
-			for _, htlc := range htlcs.incomingHTLCs {
-				// Skip if the index doesn't match.
-				if htlc.HtlcIndex != incomingCircuit.HtlcID {
-					continue
-				}
-
-				log.Debugf("ChannelArbitrator(%v): found "+
-					"incoming HTLC in channel=%v using "+
-					"rHash=%x, refundTimeout=%v", scid,
-					cp, rHash, htlc.RefundTimeout)
-
-				return fn.Some(int32(htlc.RefundTimeout))
-			}
+			return deadline
 		}
 	}
 
@@ -1455,9 +1447,28 @@ func (c *ChainArbitrator) loadPendingCloseChannels() error {
 		// We can leave off the CloseContract and ForceCloseChan
 		// methods as the channel is already closed at this point.
 		chanPoint := closeChanInfo.ChanPoint
+
+		// Older summaries can lack the SCID even when the archived
+		// channel has one. Recover it before configuring the resolvers.
+		scid := closeChanInfo.ShortChanID
+		if scid.IsDefault() {
+			channel, err := chanStateDB.FetchHistoricalChannel(&chanPoint)
+			switch err {
+			case nil:
+				scid = channel.ShortChanID()
+
+			case channeldb.ErrNoHistoricalBucket,
+				channeldb.ErrChannelNotFound:
+				// Older databases may lack historical state.
+
+			default:
+				return err
+			}
+		}
+
 		arbCfg := ChannelArbitratorConfig{
 			ChanPoint:             chanPoint,
-			ShortChanID:           closeChanInfo.ShortChanID,
+			ShortChanID:           scid,
 			ChainArbitratorConfig: c.cfg,
 			ChainEvents:           &ChainEventSubscription{},
 			IsPendingClose:        true,
@@ -1484,9 +1495,7 @@ func (c *ChainArbitrator) loadPendingCloseChannels() error {
 			FindOutgoingHTLCDeadline: func(
 				htlc channeldb.HTLC) fn.Option[int32] {
 
-				return c.FindOutgoingHTLCDeadline(
-					closeChanInfo.ShortChanID, htlc,
-				)
+				return c.FindOutgoingHTLCDeadline(scid, htlc)
 			},
 			NotifyChannelResolved: func() {
 				c.notifyChannelResolved(chanPoint)

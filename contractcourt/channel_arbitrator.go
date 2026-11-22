@@ -358,6 +358,9 @@ type ChannelArbitrator struct {
 	// updates from the link. It is not deleted from, its entries may be
 	// replaced on subsequent calls to notifyContractUpdate.
 	unmergedSet map[HtlcSetKey]htlcSet
+
+	// unmergedMtx guards unmergedSet and cross-arbitrator reads of the
+	// SCID used to identify its HTLCs.
 	unmergedMtx sync.RWMutex
 
 	// cfg contains all the functionality that the ChannelArbitrator requires
@@ -704,10 +707,11 @@ func (c *ChannelArbitrator) hasDurableResolverOutcome(resolver ContractResolver,
 		return false, nil
 	}
 
-	if incoming && c.cfg.lookupFinalHtlc != nil {
-		info, err := c.cfg.lookupFinalHtlc(
-			c.cfg.ShortChanID, htlcIndex,
-		)
+	// HTLC indexes are unique only within a channel. An unknown SCID
+	// leaves the outpoint-keyed report as the only unambiguous evidence.
+	scid := c.cfg.ShortChanID
+	if incoming && !scid.IsDefault() && c.cfg.lookupFinalHtlc != nil {
+		info, err := c.cfg.lookupFinalHtlc(scid, htlcIndex)
 		switch {
 		case err == nil && info != nil && !info.Offchain:
 			return true, nil
@@ -3128,6 +3132,37 @@ func (c *ChannelArbitrator) UpdateContractSignals(newSignals *ContractSignals) {
 	}
 }
 
+// updateShortChanID keeps the attendant and its resolver log in sync.
+func (c *ChannelArbitrator) updateShortChanID(scid lnwire.ShortChannelID) {
+	c.unmergedMtx.Lock()
+	defer c.unmergedMtx.Unlock()
+
+	c.cfg.ShortChanID = scid
+	if updater, ok := c.log.(shortChanIDUpdater); ok {
+		updater.updateShortChanID(scid)
+	}
+}
+
+// incomingHTLCDeadline reads the link's latest incoming HTLC sets while the
+// owning attendant continues processing its own commitment snapshots.
+func (c *ChannelArbitrator) incomingHTLCDeadline(
+	circuit models.CircuitKey) fn.Option[int32] {
+
+	c.unmergedMtx.RLock()
+	defer c.unmergedMtx.RUnlock()
+
+	if c.cfg.ShortChanID != circuit.ChanID {
+		return fn.None[int32]()
+	}
+	for _, set := range c.unmergedSet {
+		if htlc, ok := set.incomingHTLCs[circuit.HtlcID]; ok {
+			return fn.Some(int32(htlc.RefundTimeout))
+		}
+	}
+
+	return fn.None[int32]()
+}
+
 // notifyContractUpdate updates the ChannelArbitrator's unmerged mappings such
 // that it can later be merged with activeHTLCs when calling
 // checkLocalChainActions or sweepAnchors. These are the only two places that
@@ -3226,12 +3261,7 @@ func (c *ChannelArbitrator) channelAttendant(bestHeight int32,
 				"update!", c.cfg.ChanPoint)
 
 			// We'll update the ShortChannelID.
-			c.cfg.ShortChanID = signalUpdate.newSignals.ShortChanID
-			if updater, ok := c.log.(shortChanIDUpdater); ok {
-				updater.updateShortChanID(
-					signalUpdate.newSignals.ShortChanID,
-				)
-			}
+			c.updateShortChanID(signalUpdate.newSignals.ShortChanID)
 
 			// Now that the signal has been updated, we'll now
 			// close the done channel to signal to the caller we've

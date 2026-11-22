@@ -2176,11 +2176,14 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 				commitSet.HtlcSets[RemoteHtlcSet],
 				missingIncomingHTLC,
 			)
+			// The stored final outcome belongs to this channel.
+			scid := lnwire.NewShortChanIDFromInt(99)
+			ctx.chanArb.updateShortChanID(scid)
 			ctx.chanArb.cfg.lookupFinalHtlc = func(
-				_ lnwire.ShortChannelID,
+				chanID lnwire.ShortChannelID,
 				htlcID uint64) (*chanstate.FinalHtlcInfo, error) {
 
-				if htlcID != missingIncomingHTLC.HtlcIndex {
+				if chanID != scid || htlcID != missingIncomingHTLC.HtlcIndex {
 					return nil, chanstate.ErrHtlcUnknown
 				}
 

@@ -640,24 +640,37 @@ func maybeAugmentTaprootResolvers(chanType channeldb.ChannelType,
 	case *htlcIncomingContestResolver:
 		//nolint:ll
 		htlcResolutions := contractResolutions.HtlcResolutions.IncomingHTLCs
-		for _, htlcRes := range htlcResolutions {
+		augmentIncomingHtlcRes(&r.htlcResolution, htlcResolutions)
 
-			if r.htlcResolution.ClaimOutpoint ==
-				htlcRes.ClaimOutpoint {
-
-				r.htlcResolution = htlcRes
-			}
-		}
 	case *htlcSuccessResolver:
 		//nolint:ll
 		htlcResolutions := contractResolutions.HtlcResolutions.IncomingHTLCs
-		for _, htlcRes := range htlcResolutions {
+		augmentIncomingHtlcRes(&r.htlcResolution, htlcResolutions)
+	}
+}
 
-			if r.htlcResolution.ClaimOutpoint ==
-				htlcRes.ClaimOutpoint {
+// augmentIncomingHtlcRes updates an incoming HTLC resolution with the matching
+// resolution from the contract-resolution log. It preserves fields that the
+// resolver can update after the contract resolutions were written.
+func augmentIncomingHtlcRes(res *lnwallet.IncomingHtlcResolution,
+	htlcResolutions []lnwallet.IncomingHtlcResolution) {
 
-				r.htlcResolution = htlcRes
-			}
+	for _, htlcRes := range htlcResolutions {
+		if res.ClaimOutpoint != htlcRes.ClaimOutpoint {
+			continue
+		}
+
+		// The contest resolver learns the preimage after the channel
+		// closes. For second-level claims, it also writes the preimage
+		// into the success transaction witness.
+		preimage := res.Preimage
+		successTx := res.SignedSuccessTx
+
+		*res = htlcRes
+
+		res.Preimage = preimage
+		if successTx != nil {
+			res.SignedSuccessTx = successTx
 		}
 	}
 }

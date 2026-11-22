@@ -4032,3 +4032,285 @@ func TestChannelArbitratorAMPPreimageAvailable(t *testing.T) {
 	require.False(t, available)
 	require.Nil(t, onionProcessor.offeredOnionBlob)
 }
+
+// TestMaybeAugmentTaprootResolvers tests that grafting the on disk contract
+// resolutions onto a relaunched resolver retains any preimage the resolver has
+// already learned. The on disk resolutions are written once at force close
+// time and never carry a preimage, so a blind overwrite of the incoming
+// resolution would discard the only copy the signing path reads, leaving us
+// unable to sweep an incoming HTLC we're owed.
+func TestMaybeAugmentTaprootResolvers(t *testing.T) {
+	t.Parallel()
+
+	claimOp := wire.OutPoint{Hash: chainhash.Hash{1}, Index: 7}
+
+	var learnedPreimage [32]byte
+	for i := range learnedPreimage {
+		learnedPreimage[i] = 0xaa
+	}
+
+	// The control block is stored separately from resolver checkpoints and
+	// must be grafted in from the contract-resolution log.
+	controlBlock := make([]byte, 33)
+	for i := range controlBlock {
+		controlBlock[i] = 0xbb
+	}
+
+	diskSuccessTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			Witness: wire.TxWitness{nil, nil, nil},
+		}},
+	}
+
+	// diskIncoming is what newIncomingHtlcResolution writes. It has no
+	// preimage, and its success witness has not learned the preimage yet.
+	diskIncoming := lnwallet.IncomingHtlcResolution{
+		ClaimOutpoint:   claimOp,
+		CsvDelay:        144,
+		SignedSuccessTx: diskSuccessTx,
+		SweepSignDesc: input.SignDescriptor{
+			ControlBlock: controlBlock,
+		},
+	}
+	diskOutgoing := lnwallet.OutgoingHtlcResolution{
+		ClaimOutpoint: claimOp,
+		CsvDelay:      144,
+		SweepSignDesc: input.SignDescriptor{ControlBlock: controlBlock},
+	}
+
+	resolutions := &ContractResolutions{
+		HtlcResolutions: lnwallet.HtlcResolutions{
+			IncomingHTLCs: []lnwallet.IncomingHtlcResolution{
+				diskIncoming,
+			},
+			OutgoingHTLCs: []lnwallet.OutgoingHtlcResolution{
+				diskOutgoing,
+			},
+		},
+	}
+
+	taprootChan := channeldb.SimpleTaprootFeatureBit
+	require.True(t, taprootChan.IsTaproot())
+
+	// liveIncoming is the checkpointed state a relaunched resolver restores.
+	// It has learned the preimage and written it into the success witness.
+	liveIncoming := func() lnwallet.IncomingHtlcResolution {
+		successTx := diskSuccessTx.Copy()
+		successTx.TxIn[0].Witness[2] = learnedPreimage[:]
+
+		return lnwallet.IncomingHtlcResolution{
+			ClaimOutpoint:   claimOp,
+			Preimage:        learnedPreimage,
+			SignedSuccessTx: successTx,
+		}
+	}
+
+	t.Run("remote success resolver retains preimage", func(t *testing.T) {
+		live := liveIncoming()
+		live.SignedSuccessTx = nil
+		r := &htlcSuccessResolver{htlcResolution: live}
+
+		remoteResolutions := *resolutions
+		remoteIncoming := diskIncoming
+		remoteIncoming.SignedSuccessTx = nil
+		remoteResolutions.HtlcResolutions.IncomingHTLCs =
+			[]lnwallet.IncomingHtlcResolution{remoteIncoming}
+
+		maybeAugmentTaprootResolvers(taprootChan, r, &remoteResolutions)
+
+		// The taproot data must have been grafted in.
+		require.Equal(
+			t, controlBlock,
+			r.htlcResolution.SweepSignDesc.ControlBlock,
+		)
+		require.EqualValues(t, 144, r.htlcResolution.CsvDelay)
+
+		// And the preimage we already learned must have survived it.
+		require.Equal(t, learnedPreimage, r.htlcResolution.Preimage)
+		require.Nil(t, r.htlcResolution.SignedSuccessTx)
+	})
+
+	t.Run("incoming contest resolver retains preimage", func(t *testing.T) {
+		r := &htlcIncomingContestResolver{
+			htlcSuccessResolver: &htlcSuccessResolver{
+				htlcResolution: liveIncoming(),
+			},
+		}
+
+		maybeAugmentTaprootResolvers(taprootChan, r, resolutions)
+
+		require.Equal(
+			t, controlBlock,
+			r.htlcResolution.SweepSignDesc.ControlBlock,
+		)
+		require.Equal(t, learnedPreimage, r.htlcResolution.Preimage)
+		require.Equal(
+			t, learnedPreimage[:],
+			r.htlcResolution.SignedSuccessTx.TxIn[0].Witness[2],
+		)
+	})
+
+	t.Run("non taproot channel is untouched", func(t *testing.T) {
+		r := &htlcSuccessResolver{htlcResolution: liveIncoming()}
+
+		maybeAugmentTaprootResolvers(
+			channeldb.SingleFunderBit, r, resolutions,
+		)
+
+		require.Nil(t, r.htlcResolution.SweepSignDesc.ControlBlock)
+		require.Equal(t, learnedPreimage, r.htlcResolution.Preimage)
+	})
+
+	// The outgoing resolutions have no learn-later field, so those cases
+	// stay a straight overwrite. Pin that so the two paths don't silently
+	// converge later.
+	t.Run("timeout resolver is fully overwritten", func(t *testing.T) {
+		r := &htlcTimeoutResolver{
+			htlcResolution: lnwallet.OutgoingHtlcResolution{
+				ClaimOutpoint: claimOp,
+			},
+		}
+
+		maybeAugmentTaprootResolvers(taprootChan, r, resolutions)
+
+		require.Equal(t, diskOutgoing, r.htlcResolution)
+	})
+
+	// A resolution for a different outpoint must not be grafted in at all.
+	t.Run("non matching outpoint is skipped", func(t *testing.T) {
+		other := liveIncoming()
+		other.ClaimOutpoint = wire.OutPoint{
+			Hash:  chainhash.Hash{2},
+			Index: 3,
+		}
+		r := &htlcSuccessResolver{htlcResolution: other}
+
+		maybeAugmentTaprootResolvers(taprootChan, r, resolutions)
+
+		require.Nil(t, r.htlcResolution.SweepSignDesc.ControlBlock)
+		require.Equal(t, learnedPreimage, r.htlcResolution.Preimage)
+	})
+}
+
+// TestTaprootResolverAugmentAfterDBRestart verifies that taproot augmentation
+// adds the separately stored control block without replacing resolver progress
+// restored from its checkpoint.
+func TestTaprootResolverAugmentAfterDBRestart(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "taproot-restart.db")
+	openDB := func() kvdb.Backend {
+		db, err := kvdb.Create(
+			kvdb.BoltBackendName, dbPath, true,
+			kvdb.DefaultDBTimeout, false,
+		)
+		require.NoError(t, err)
+
+		return db
+	}
+
+	db := openDB()
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+
+	logCfg := ChannelArbitratorConfig{
+		PutResolverReport: func(_ kvdb.RwTx,
+			_ *channeldb.ResolverReport) error {
+
+			return nil
+		},
+	}
+	newLog := func() ArbitratorLog {
+		log, err := newBoltArbitratorLog(
+			db, logCfg, testChainHash, testChanPoint1,
+		)
+		require.NoError(t, err)
+
+		return log
+	}
+
+	htlcOp := wire.OutPoint{Hash: chainhash.Hash{1}, Index: 7}
+	claimOp := wire.OutPoint{Hash: chainhash.Hash{2}, Index: 8}
+	preimage := [32]byte{1, 2, 3}
+	controlBlock := []byte{4, 5, 6}
+	taprootPkScript := append([]byte{0x51, 0x20}, make([]byte, 32)...)
+
+	diskSuccessTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: htlcOp,
+			Witness:          wire.TxWitness{nil, nil, nil},
+		}},
+		TxOut: []*wire.TxOut{{Value: 100_000}},
+	}
+	diskResolution := lnwallet.IncomingHtlcResolution{
+		ClaimOutpoint:   claimOp,
+		SignedSuccessTx: diskSuccessTx,
+		SweepSignDesc: input.SignDescriptor{
+			Output:       &wire.TxOut{PkScript: taprootPkScript},
+			ControlBlock: controlBlock,
+		},
+	}
+	contractResolutions := &ContractResolutions{
+		CommitHash: htlcOp.Hash,
+		HtlcResolutions: lnwallet.HtlcResolutions{
+			IncomingHTLCs: []lnwallet.IncomingHtlcResolution{
+				diskResolution,
+			},
+		},
+		AnchorResolution: &lnwallet.AnchorResolution{
+			AnchorSignDescriptor: input.SignDescriptor{
+				Output: &wire.TxOut{PkScript: taprootPkScript},
+			},
+		},
+	}
+
+	checkpointedResolution := diskResolution
+	checkpointedResolution.Preimage = preimage
+	checkpointedResolution.SignedSuccessTx = diskSuccessTx.Copy()
+	checkpointedResolution.SignedSuccessTx.TxIn[0].Witness[2] = preimage[:]
+	checkpointedResolution.SweepSignDesc.ControlBlock = nil
+
+	resolver := newSuccessResolver(
+		checkpointedResolution, 100, channeldb.HTLC{},
+		channeldb.SimpleTaprootFeatureBit, ResolverConfig{},
+	)
+
+	log := newLog()
+	require.NoError(t, log.LogContractResolutions(contractResolutions))
+	require.NoError(t, log.InsertUnresolvedContracts(nil, resolver))
+
+	require.NoError(t, db.Close())
+	db = openDB()
+	log = newLog()
+
+	restoredResolvers, err := log.FetchUnresolvedContracts()
+	require.NoError(t, err)
+	require.Len(t, restoredResolvers, 1)
+
+	restored, ok := restoredResolvers[0].(*htlcSuccessResolver)
+	require.Truef(t, ok, "expected success resolver, got %T",
+		restoredResolvers[0])
+	require.Equal(t, preimage, restored.htlcResolution.Preimage)
+	require.Equal(
+		t, preimage[:],
+		restored.htlcResolution.SignedSuccessTx.TxIn[0].Witness[2],
+	)
+
+	restoredContractResolutions, err := log.FetchContractResolutions()
+	require.NoError(t, err)
+	maybeAugmentTaprootResolvers(
+		channeldb.SimpleTaprootFeatureBit, restored,
+		restoredContractResolutions,
+	)
+
+	require.Equal(
+		t, controlBlock,
+		restored.htlcResolution.SweepSignDesc.ControlBlock,
+	)
+	require.Equal(t, preimage, restored.htlcResolution.Preimage)
+	require.Equal(
+		t, preimage[:],
+		restored.htlcResolution.SignedSuccessTx.TxIn[0].Witness[2],
+	)
+}

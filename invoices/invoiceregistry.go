@@ -748,6 +748,160 @@ func (i *InvoiceRegistry) LookupAMPHtlcPreimage(ctx context.Context,
 	return lntypes.Preimage{}, false, nil
 }
 
+// ResolveExitHopHtlcAtExpiry atomically resolves the race between invoice
+// settlement and an on-chain resolver abandoning an expired exit-hop HTLC. If
+// the registry already released the HTLC's preimage, it is returned. Otherwise
+// an accepted HTLC is canceled before the method returns, so a later invoice
+// settlement cannot count it as paid. For AMP, this also prevents release of
+// the canceled HTLC's child preimage.
+func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
+	hash lntypes.Hash, setID *[32]byte, key CircuitKey) (
+	lntypes.Preimage, bool, error) {
+
+	i.Lock()
+	defer i.Unlock()
+
+	invoiceRef := InvoiceRefByHash(hash)
+	setIDHint := (*SetID)(nil)
+	if setID != nil {
+		invoiceRef = InvoiceRefBySetIDFiltered(*setID)
+		setIDHint = (*SetID)(setID)
+	}
+
+	var (
+		preimage        lntypes.Preimage
+		preimageFound   bool
+		canceledKeys    map[CircuitKey]struct{}
+		invoiceCanceled bool
+	)
+
+	updateInvoice := func(invoice *Invoice) (*InvoiceUpdateDesc, error) {
+		// AMP child preimages are scoped to the set and hash. A regular
+		// invoice releases its invoice-level preimage for the exact HTLC
+		// once that HTLC enters a preimage-released state.
+		if setID != nil {
+			settled := invoice.HTLCSet(setID, HtlcStateSettled)
+			for _, htlc := range settled {
+				if htlc.AMP == nil || htlc.AMP.Hash != hash {
+					continue
+				}
+
+				if htlc.AMP.Preimage == nil {
+					return nil, ErrHTLCPreimageMissing
+				}
+
+				preimage = *htlc.AMP.Preimage
+				if !preimage.Matches(hash) {
+					return nil, ErrHTLCPreimageMismatch
+				}
+
+				preimageFound = true
+
+				return nil, nil
+			}
+		} else {
+			htlc, ok := invoice.Htlcs[key]
+			if ok && htlc.State.PreimageReleased() {
+				if invoice.Terms.PaymentPreimage == nil {
+					return nil, fmt.Errorf("released invoice htlc "+
+						"%v missing payment preimage", key)
+				}
+
+				preimage = *invoice.Terms.PaymentPreimage
+				if !preimage.Matches(hash) {
+					return nil, ErrInvoicePreimageMismatch
+				}
+
+				preimageFound = true
+
+				return nil, nil
+			}
+		}
+
+		// An HTLC absent from the invoice, or one already terminally
+		// failed or canceled, cannot be included by a later settlement.
+		htlc, ok := invoice.Htlcs[key]
+		if !ok || htlc.State == HtlcStateCanceled ||
+			htlc.State == HtlcStateFailed {
+
+			return nil, nil
+		}
+		if htlc.State != HtlcStateAccepted {
+			return nil, fmt.Errorf("cannot expire htlc %v in state %v",
+				key, htlc.State)
+		}
+
+		canceledKeys = make(map[CircuitKey]struct{})
+		if invoice.State == ContractAccepted {
+			// A fully accepted hold invoice cannot remain accepted
+			// after one of its HTLCs expires. Cancel it atomically so
+			// a concurrent SettleHodlInvoice cannot release the
+			// preimage afterward.
+			for htlcKey, invoiceHtlc := range invoice.Htlcs {
+				if invoiceHtlc.State == HtlcStateAccepted {
+					canceledKeys[htlcKey] = struct{}{}
+				}
+			}
+			invoiceCanceled = true
+
+			return &InvoiceUpdateDesc{
+				UpdateType: CancelInvoiceUpdate,
+				State: &InvoiceStateUpdateDesc{
+					NewState: ContractCanceled,
+				},
+			}, nil
+		}
+
+		if invoice.State != ContractOpen {
+			return nil, fmt.Errorf("cannot expire htlc %v on "+
+				"invoice in state %v", key, invoice.State)
+		}
+
+		canceledKeys[key] = struct{}{}
+
+		return &InvoiceUpdateDesc{
+			UpdateType:  CancelHTLCsUpdate,
+			CancelHtlcs: canceledKeys,
+			SetID:       setIDHint,
+		}, nil
+	}
+
+	invoice, err := i.idb.UpdateInvoice(
+		ctx, invoiceRef, setIDHint, updateInvoice,
+	)
+	switch {
+	case errors.Is(err, ErrInvoiceNotFound) ||
+		errors.Is(err, ErrNoInvoicesCreated):
+
+		return lntypes.Preimage{}, false, nil
+
+	case err != nil:
+		return lntypes.Preimage{}, false, err
+	}
+
+	if preimageFound {
+		return preimage, true, nil
+	}
+
+	for canceledKey := range canceledKeys {
+		htlc, ok := invoice.Htlcs[canceledKey]
+		if !ok || htlc.State != HtlcStateCanceled {
+			continue
+		}
+
+		i.notifyHodlSubscribers(NewFailResolution(
+			canceledKey, int32(htlc.AcceptHeight),
+			ResultExpiryTooSoon,
+		))
+	}
+
+	if invoiceCanceled {
+		i.notifyClients(hash, invoice, nil)
+	}
+
+	return lntypes.Preimage{}, false, nil
+}
+
 // startHtlcTimer starts a new timer via the invoice registry main loop that
 // cancels a single htlc on an invoice when the htlc hold duration has passed.
 func (i *InvoiceRegistry) startHtlcTimer(invoiceRef InvoiceRef,

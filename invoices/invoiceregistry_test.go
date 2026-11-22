@@ -967,6 +967,10 @@ func TestInvoiceRegistry(t *testing.T) {
 			test: testLookupAMPHtlcPreimageSetIsolation,
 		},
 		{
+			name: "ResolveExitHopHtlcAtExpiry",
+			test: testResolveExitHopHtlcAtExpiry,
+		},
+		{
 			name: "ReplayedAMPHtlcNearExpiry",
 			test: testReplayedAMPHtlcNearExpiry,
 		},
@@ -1250,6 +1254,284 @@ func testLookupAMPHtlcPreimage(t *testing.T,
 	)
 	require.NoError(t, err)
 	require.False(t, ok)
+}
+
+// testResolveExitHopHtlcAtExpiry asserts that expiry resolution and invoice
+// settlement have one atomic winner. Settlement returns the released
+// preimage, while expiry persistently excludes accepted HTLCs before
+// returning.
+func testResolveExitHopHtlcAtExpiry(t *testing.T,
+	makeDB func(t *testing.T) (invpkg.InvoiceDB, *clock.TestClock)) {
+
+	t.Parallel()
+
+	newAcceptedHoldInvoice := func(t *testing.T) (*testContext,
+		invpkg.CircuitKey, chan interface{}) {
+
+		ctx := newTestContext(t, nil, makeDB)
+		_, err := ctx.registry.AddInvoice(
+			t.Context(), newInvoice(t, true, false),
+			testInvoicePaymentHash,
+		)
+		require.NoError(t, err)
+
+		key := getCircuitKey(0)
+		hodlChan := make(chan interface{}, 1)
+		resolution, err := ctx.registry.NotifyExitHopHtlc(
+			testInvoicePaymentHash, testInvoiceAmount,
+			testHtlcExpiry, testCurrentHeight, key, hodlChan, nil,
+			testPayload,
+		)
+		require.NoError(t, err)
+		require.Nil(t, resolution)
+
+		return ctx, key, hodlChan
+	}
+
+	t.Run("settlement wins", func(t *testing.T) {
+		ctx, key, _ := newAcceptedHoldInvoice(t)
+		require.NoError(t, ctx.registry.SettleHodlInvoice(
+			t.Context(), testInvoicePreimage,
+		))
+
+		preimage, ok, err := ctx.registry.ResolveExitHopHtlcAtExpiry(
+			t.Context(), testInvoicePaymentHash, nil, key,
+		)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, testInvoicePreimage, preimage)
+	})
+
+	t.Run("expiry wins persistently", func(t *testing.T) {
+		ctx, key, hodlChan := newAcceptedHoldInvoice(t)
+
+		_, ok, err := ctx.registry.ResolveExitHopHtlcAtExpiry(
+			t.Context(), testInvoicePaymentHash, nil, key,
+		)
+		require.NoError(t, err)
+		require.False(t, ok)
+
+		invoice, err := ctx.registry.LookupInvoice(
+			t.Context(), testInvoicePaymentHash,
+		)
+		require.NoError(t, err)
+		require.Equal(t, invpkg.ContractCanceled, invoice.State)
+		require.Equal(
+			t, invpkg.HtlcStateCanceled, invoice.Htlcs[key].State,
+		)
+
+		resolution, ok := (<-hodlChan).(invpkg.HtlcResolution)
+		require.True(t, ok)
+		checkFailResolution(t, resolution, invpkg.ResultExpiryTooSoon)
+		require.ErrorIs(
+			t, ctx.registry.SettleHodlInvoice(
+				t.Context(), testInvoicePreimage,
+			),
+			invpkg.ErrInvoiceAlreadyCanceled,
+		)
+
+		// A duplicate or replaced resolver observes the terminal state
+		// without changing it or manufacturing a preimage.
+		_, ok, err = ctx.registry.ResolveExitHopHtlcAtExpiry(
+			t.Context(), testInvoicePaymentHash, nil, key,
+		)
+		require.NoError(t, err)
+		require.False(t, ok)
+	})
+
+	t.Run("database error is retryable", func(t *testing.T) {
+		ctx, faultDB := newFaultTestContext(t, nil, makeDB)
+		_, err := ctx.registry.AddInvoice(
+			t.Context(), newInvoice(t, true, false),
+			testInvoicePaymentHash,
+		)
+		require.NoError(t, err)
+
+		key := getCircuitKey(11)
+		resolution, err := ctx.registry.NotifyExitHopHtlc(
+			testInvoicePaymentHash, testInvoiceAmount,
+			testHtlcExpiry, testCurrentHeight, key,
+			make(chan interface{}, 1), nil, testPayload,
+		)
+		require.NoError(t, err)
+		require.Nil(t, resolution)
+
+		updateErr := errors.New("temporary expiry update failure")
+		faultDB.updateErr = updateErr
+		_, ok, err := ctx.registry.ResolveExitHopHtlcAtExpiry(
+			t.Context(), testInvoicePaymentHash, nil, key,
+		)
+		require.ErrorIs(t, err, updateErr)
+		require.False(t, ok)
+
+		faultDB.updateErr = nil
+		require.NoError(t, ctx.registry.SettleHodlInvoice(
+			t.Context(), testInvoicePreimage,
+		))
+	})
+
+	t.Run("unknown invoice", func(t *testing.T) {
+		ctx := newTestContext(t, nil, makeDB)
+		_, ok, err := ctx.registry.ResolveExitHopHtlcAtExpiry(
+			t.Context(), lntypes.Hash{9}, nil, getCircuitKey(12),
+		)
+		require.NoError(t, err)
+		require.False(t, ok)
+	})
+
+	t.Run("amp set isolation", func(t *testing.T) {
+		ctx := newTestContext(t, nil, makeDB)
+
+		var payAddr, setIDA, setIDB [32]byte
+		_, err := rand.Read(payAddr[:])
+		require.NoError(t, err)
+		_, err = rand.Read(setIDA[:])
+		require.NoError(t, err)
+		_, err = rand.Read(setIDB[:])
+		require.NoError(t, err)
+
+		invoice := newInvoice(t, false, true)
+		invoice.Terms.PaymentAddr = payAddr
+		_, err = ctx.registry.AddInvoice(
+			t.Context(), invoice, testInvoicePaymentHash,
+		)
+		require.NoError(t, err)
+
+		keyA := getCircuitKey(13)
+		keyB := getCircuitKey(14)
+		hashA := lntypes.Hash{1}
+		hashB := lntypes.Hash{2}
+		payloadA := &mockPayload{
+			mpp: record.NewMPP(testInvoiceAmount, payAddr),
+			amp: record.NewAMP([32]byte{1}, setIDA, 0),
+		}
+		payloadB := &mockPayload{
+			mpp: record.NewMPP(testInvoiceAmount, payAddr),
+			amp: record.NewAMP([32]byte{2}, setIDB, 0),
+		}
+
+		for _, htlc := range []struct {
+			hash    lntypes.Hash
+			key     invpkg.CircuitKey
+			payload *mockPayload
+		}{
+			{hash: hashA, key: keyA, payload: payloadA},
+			{hash: hashB, key: keyB, payload: payloadB},
+		} {
+			resolution, err := ctx.registry.NotifyExitHopHtlc(
+				htlc.hash, testInvoiceAmount/4,
+				testHtlcExpiry, testCurrentHeight, htlc.key,
+				make(chan interface{}, 1), nil, htlc.payload,
+			)
+			require.NoError(t, err)
+			require.Nil(t, resolution)
+		}
+
+		_, ok, err := ctx.registry.ResolveExitHopHtlcAtExpiry(
+			t.Context(), hashA, &setIDA, keyA,
+		)
+		require.NoError(t, err)
+		require.False(t, ok)
+
+		stored, err := ctx.registry.LookupInvoice(
+			t.Context(), testInvoicePaymentHash,
+		)
+		require.NoError(t, err)
+		require.Equal(
+			t, invpkg.HtlcStateCanceled, stored.Htlcs[keyA].State,
+		)
+		require.Equal(
+			t, invpkg.HtlcStateAccepted, stored.Htlcs[keyB].State,
+		)
+		require.Equal(t, invpkg.ContractOpen, stored.State)
+	})
+
+	t.Run("amp settled set", func(t *testing.T) {
+		cfg := defaultRegistryConfig()
+		cfg.AcceptAMP = true
+		ctx := newTestContext(t, &cfg, makeDB)
+
+		var payAddr, setID [32]byte
+		_, err := rand.Read(payAddr[:])
+		require.NoError(t, err)
+		_, err = rand.Read(setID[:])
+		require.NoError(t, err)
+
+		sharer, err := amp.NewSeedSharer()
+		require.NoError(t, err)
+		child := sharer.Child(0)
+		payload := &mockPayload{
+			mpp: record.NewMPP(100, payAddr),
+			amp: record.NewAMP(child.Share, setID, child.Index),
+		}
+
+		settledKey := getCircuitKey(15)
+		resolution, err := ctx.registry.NotifyExitHopHtlc(
+			child.Hash, 100, testHtlcExpiry, testCurrentHeight,
+			settledKey, make(chan interface{}, 1), nil, payload,
+		)
+		require.NoError(t, err)
+		checkSettleResolution(t, resolution, child.Preimage)
+
+		preimage, ok, err := ctx.registry.ResolveExitHopHtlcAtExpiry(
+			t.Context(), child.Hash, &setID, getCircuitKey(16),
+		)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, child.Preimage, preimage)
+	})
+
+	t.Run("concurrent settle and expiry", func(t *testing.T) {
+		ctx, key, _ := newAcceptedHoldInvoice(t)
+		start := make(chan struct{})
+
+		type expiryResult struct {
+			preimage lntypes.Preimage
+			found    bool
+			err      error
+		}
+		expiryResultChan := make(chan expiryResult, 1)
+		go func() {
+			<-start
+			preimage, found, err :=
+				ctx.registry.ResolveExitHopHtlcAtExpiry(
+					t.Context(), testInvoicePaymentHash,
+					nil, key,
+				)
+			expiryResultChan <- expiryResult{
+				preimage: preimage,
+				found:    found,
+				err:      err,
+			}
+		}()
+
+		settleResultChan := make(chan error, 1)
+		go func() {
+			<-start
+			settleResultChan <- ctx.registry.SettleHodlInvoice(
+				t.Context(), testInvoicePreimage,
+			)
+		}()
+
+		close(start)
+		expiryRes := <-expiryResultChan
+		settleErr := <-settleResultChan
+		require.NoError(t, expiryRes.err)
+
+		switch {
+		case settleErr == nil:
+			require.True(t, expiryRes.found)
+			require.Equal(
+				t, testInvoicePreimage, expiryRes.preimage,
+			)
+
+		case errors.Is(settleErr, invpkg.ErrInvoiceAlreadyCanceled):
+			require.False(t, expiryRes.found)
+
+		default:
+			require.NoError(t, settleErr)
+		}
+	})
 }
 
 // testLookupAMPHtlcPreimageSetIsolation asserts that settled AMP preimages and

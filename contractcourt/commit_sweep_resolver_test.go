@@ -139,6 +139,7 @@ func newMockSweeper() *mockSweeper {
 		createSweepTxChan: make(chan *wire.MsgTx),
 		preSignedReqs:     make(chan sweep.PreSignedTxRequest, 3),
 		deadlines:         []int{},
+		budgets:           []btcutil.Amount{},
 	}
 }
 
@@ -169,6 +170,7 @@ func (s *mockSweeper) SweepInput(input input.Input, params sweep.Params) (
 	params.DeadlineHeight.WhenSome(func(d int32) {
 		s.deadlines = append(s.deadlines, int(d))
 	})
+	s.budgets = append(s.budgets, params.Budget)
 
 	s.budgets = append(s.budgets, params.Budget)
 

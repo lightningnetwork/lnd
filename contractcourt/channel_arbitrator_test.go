@@ -3948,7 +3948,8 @@ func TestSweepAnchors(t *testing.T) {
 	htlcIndexBase := uint64(99)
 	deadlineDelta := uint32(10)
 
-	htlcAmt := lnwire.MilliSatoshi(1_000_000)
+	localHtlcAmt := lnwire.MilliSatoshi(1_000)
+	pendingHtlcAmt := lnwire.MilliSatoshi(1_000_000)
 
 	// Create three testing HTLCs.
 	htlcDust := channeldb.HTLC{
@@ -3962,14 +3963,14 @@ func TestSweepAnchors(t *testing.T) {
 		HtlcIndex:     htlcIndexBase + 2,
 		RefundTimeout: heightHint + deadlinePreimageDelta,
 		RHash:         rHash,
-		Amt:           htlcAmt,
+		Amt:           localHtlcAmt,
 	}
 
 	deadlineSmallDelta := deadlineDelta + 4
 	htlcSmallExipry := channeldb.HTLC{
 		HtlcIndex:     htlcIndexBase + 3,
 		RefundTimeout: heightHint + deadlineSmallDelta,
-		Amt:           htlcAmt,
+		Amt:           pendingHtlcAmt,
 	}
 
 	// Setup our local HTLC set such that we will use the HTLC's CLTV from
@@ -4011,8 +4012,9 @@ func TestSweepAnchors(t *testing.T) {
 		},
 	}
 
-	// Setup out pending remote HTLC set such that we will use the HTLC's
-	// CLTV from the outgoing HTLC set.
+	// Setup our pending remote HTLC set with a later deadline and a larger
+	// value than the local set. The local anchor must combine the pending
+	// set's larger budget with its own earlier deadline.
 	expectedPendingDeadline := heightHint + deadlineSmallDelta/2
 	chanArb.activeHTLCs[RemotePendingHtlcSet] = htlcSet{
 		incomingHTLCs: map[uint64]channeldb.HTLC{
@@ -4084,6 +4086,15 @@ func TestSweepAnchors(t *testing.T) {
 		t, expectedPendingDeadline, deadlines[1],
 		"pending remote deadline not matched, want %v, got %v",
 		expectedPendingDeadline, deadlines[1],
+	)
+
+	// Both anchors must retain the larger remote-pending budget. Without
+	// the independent budget merge, the local anchor keeps its smaller
+	// budget even though its earlier deadline is preserved.
+	require.Len(t, chanArbCtx.sweeper.budgets, 3)
+	require.Equal(
+		t, chanArbCtx.sweeper.budgets[0],
+		chanArbCtx.sweeper.budgets[1],
 	)
 }
 

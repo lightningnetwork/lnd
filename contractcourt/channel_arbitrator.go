@@ -3635,9 +3635,8 @@ func (c *ChannelArbitrator) prepareAnchorSweeps(heightHint uint32,
 
 	// remotePendingReq holds the request for sweeping the anchor output on
 	// the remote pending commitment. It's only set when there's an actual
-	// pending remote commitment and it's used to decide whether we need to
-	// update the fee budget when sweeping the anchor output on the local
-	// commitment.
+	// pending remote commitment and is used to merge its budget and deadline
+	// into the local anchor request.
 	remotePendingReq := fn.None[sweepRequest]()
 
 	// First we check on the remote pending commitment and optionally
@@ -3671,26 +3670,39 @@ func (c *ChannelArbitrator) prepareAnchorSweeps(heightHint uint32,
 			return nil, err
 		}
 
-		// If there's an anchor sweeping request from the pending
-		// remote commitment, we will compare its budget against the
-		// budget used here and choose the params that has a larger
-		// budget. The deadline when choosing the remote pending budget
-		// instead of the local one will always be earlier or equal to
-		// the local deadline because outgoing HTLCs are resolved on
-		// the local commitment first before they are removed from the
-		// remote one.
+		// The local anchor protects both commitment versions. Their
+		// budgets and deadlines are independent, so retain the larger
+		// budget and the earlier deadline from either request.
 		remotePendingReq.WhenSome(func(s sweepRequest) {
-			if s.params.Budget <= req.params.Budget {
+			oldParams := req.params
+			changed := false
+
+			if s.params.Budget > req.params.Budget {
+				req.params.Budget = s.params.Budget
+				changed = true
+			}
+
+			s.params.DeadlineHeight.WhenSome(func(pending int32) {
+				local := req.params.DeadlineHeight
+				if local.IsSome() &&
+					local.UnwrapOr(pending) <= pending {
+
+					return
+				}
+
+				req.params.DeadlineHeight = fn.Some(pending)
+				changed = true
+			})
+
+			if !changed {
 				return
 			}
 
-			log.Infof("ChannelArbitrator(%v): replaced local "+
+			log.Infof("ChannelArbitrator(%v): merged local "+
 				"anchor(%v) sweep params with pending remote "+
 				"anchor sweep params, \nold:[%v], \nnew:[%v]",
 				c.cfg.ChanPoint, anchors.Local.CommitAnchor,
-				req.params, s.params)
-
-			req.params = s.params
+				oldParams, req.params)
 		})
 
 		// Save the request.

@@ -3,6 +3,7 @@ package wtdb
 import (
 	"bytes"
 	"errors"
+	"fmt"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
@@ -11,6 +12,10 @@ import (
 )
 
 var (
+	// reservedUpdatesKey stores the number of update slots reserved by all
+	// sessions in the tower database.
+	reservedUpdatesKey = []byte("reserved-updates")
+
 	// sessionsBkt is a bucket containing all negotiated client sessions.
 	//  session id -> session
 	sessionsBkt = []byte("sessions-bucket")
@@ -45,12 +50,59 @@ var (
 	// ErrInvalidBlobSize indicates that the encrypted blob provided by the
 	// client is not valid according to the blob type of the session.
 	ErrInvalidBlobSize = errors.New("invalid blob size")
+
+	// ErrSessionReservationExhausted signals that accepting a session would
+	// exceed the tower's configured reservation budget.
+	ErrSessionReservationExhausted = errors.New("session reservation budget " +
+		"exhausted")
+
+	// ErrNoSessionReservation signals that the persisted reservation
+	// aggregate is missing.
+	ErrNoSessionReservation = errors.New("session reservation accounting " +
+		"missing")
+
+	// ErrInvalidSessionReservation signals that the persisted reservation
+	// aggregate is malformed or inconsistent with the stored sessions.
+	ErrInvalidSessionReservation = errors.New("invalid session reservation " +
+		"accounting")
+
+	// ErrInvalidMaxReservedUpdates signals that the configured reservation
+	// budget is not positive.
+	ErrInvalidMaxReservedUpdates = errors.New("max reserved updates must be " +
+		"positive")
 )
+
+const (
+	// DefaultMaxReservedUpdates is the default global number of update slots
+	// that the tower permits sessions to reserve.
+	DefaultMaxReservedUpdates uint64 = 1 << 22
+
+	// MinSessionReservedUpdates is the minimum number of update slots charged
+	// to every admitted session.
+	MinSessionReservedUpdates uint64 = 1024
+)
+
+// TowerDBOption configures a TowerDB before it is opened.
+type TowerDBOption func(*TowerDB) error
+
+// WithMaxReservedUpdates sets the maximum number of update slots that all
+// sessions may reserve across the tower database.
+func WithMaxReservedUpdates(maxReservedUpdates uint64) TowerDBOption {
+	return func(db *TowerDB) error {
+		if maxReservedUpdates == 0 {
+			return ErrInvalidMaxReservedUpdates
+		}
+
+		db.maxReservedUpdates = maxReservedUpdates
+		return nil
+	}
+}
 
 // TowerDB is single database providing a persistent storage engine for the
 // wtserver and lookout subsystems.
 type TowerDB struct {
-	db kvdb.Backend
+	db                 kvdb.Backend
+	maxReservedUpdates uint64
 }
 
 // OpenTowerDB opens the tower database given the path to the database's
@@ -60,39 +112,78 @@ type TowerDB struct {
 // migrations will be applied before returning. Any attempt to open a database
 // with a version number higher that the latest version will fail to prevent
 // accidental reversion.
-func OpenTowerDB(db kvdb.Backend) (*TowerDB, error) {
+func OpenTowerDB(db kvdb.Backend, opts ...TowerDBOption) (*TowerDB, error) {
 	firstInit, err := isFirstInit(db)
 	if err != nil {
 		return nil, err
 	}
 
 	towerDB := &TowerDB{
-		db: db,
+		db:                 db,
+		maxReservedUpdates: DefaultMaxReservedUpdates,
+	}
+	for _, opt := range opts {
+		if err := opt(towerDB); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 
-	err = initOrSyncVersions(towerDB, firstInit, towerDBVersions)
+	if firstInit {
+		// Initialize the version, buckets, and reservation aggregate in one
+		// transaction. A crash or write failure cannot expose a current
+		// version without its required accounting state.
+		err = kvdb.Update(towerDB.db, initTowerDB, func() {})
+	} else {
+		err = initOrSyncVersions(towerDB, false, towerDBVersions)
+	}
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
 
-	// Now that the database version fully consistent with our latest known
-	// version, ensure that all top-level buckets known to this version are
-	// initialized. This allows us to assume their presence throughout all
-	// operations. If an known top-level bucket is expected to exist but is
-	// missing, this will trigger a ErrUninitializedDB error.
-	err = kvdb.Update(towerDB.db, initTowerDBBuckets, func() {})
+	// Validate the persisted aggregate before exposing the database. A
+	// current-version database with missing or malformed accounting must not
+	// silently reset its reservation usage.
+	err = kvdb.View(towerDB.db, func(tx kvdb.RTx) error {
+		_, err := getReservedUpdates(tx)
+		return err
+	}, func() {})
 	if err != nil {
 		db.Close()
 		return nil, err
+	}
+
+	// Fresh databases initialized all buckets in initTowerDB. Existing
+	// databases may need a newly introduced top-level bucket after their
+	// migrations have completed and their accounting has been validated.
+	if !firstInit {
+		err = kvdb.Update(towerDB.db, func(tx kvdb.RwTx) error {
+			return initTowerDBBuckets(tx, false)
+		}, func() {})
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 
 	return towerDB, nil
 }
 
+// initTowerDB atomically creates all state required by the latest tower
+// database schema.
+func initTowerDB(tx kvdb.RwTx) error {
+	err := initDBVersion(tx, getLatestDBVersion(towerDBVersions))
+	if err != nil {
+		return err
+	}
+
+	return initTowerDBBuckets(tx, true)
+}
+
 // initTowerDBBuckets creates all top-level buckets required to handle database
 // operations required by the latest version.
-func initTowerDBBuckets(tx kvdb.RwTx) error {
+func initTowerDBBuckets(tx kvdb.RwTx, firstInit bool) error {
 	buckets := [][]byte{
 		sessionsBkt,
 		updateIndexBkt,
@@ -107,7 +198,54 @@ func initTowerDBBuckets(tx kvdb.RwTx) error {
 		}
 	}
 
+	if firstInit {
+		return putReservedUpdates(tx, 0)
+	}
+
 	return nil
+}
+
+// sessionReservedUpdates returns the number of update slots reserved by a
+// session with the given policy maximum.
+func sessionReservedUpdates(maxUpdates uint16) uint64 {
+	reserved := uint64(maxUpdates)
+	if reserved < MinSessionReservedUpdates {
+		return MinSessionReservedUpdates
+	}
+
+	return reserved
+}
+
+// getReservedUpdates reads the persisted global reservation aggregate.
+func getReservedUpdates(tx kvdb.RTx) (uint64, error) {
+	metadata := tx.ReadBucket(metadataBkt)
+	if metadata == nil {
+		return 0, ErrUninitializedDB
+	}
+
+	reservedBytes := metadata.Get(reservedUpdatesKey)
+	if reservedBytes == nil {
+		return 0, ErrNoSessionReservation
+	}
+	if len(reservedBytes) != 8 {
+		return 0, fmt.Errorf("%w: aggregate has length %d",
+			ErrInvalidSessionReservation, len(reservedBytes))
+	}
+
+	return byteOrder.Uint64(reservedBytes), nil
+}
+
+// putReservedUpdates persists the global reservation aggregate.
+func putReservedUpdates(tx kvdb.RwTx, reserved uint64) error {
+	metadata := tx.ReadWriteBucket(metadataBkt)
+	if metadata == nil {
+		return ErrUninitializedDB
+	}
+
+	reservedBytes := make([]byte, 8)
+	byteOrder.PutUint64(reservedBytes, reserved)
+
+	return metadata.Put(reservedUpdatesKey, reservedBytes)
 }
 
 // bdb returns the backing bbolt.DB instance.
@@ -178,6 +316,18 @@ func (t *TowerDB) InsertSessionInfo(session *SessionInfo) error {
 			return ErrUninitializedDB
 		}
 
+		// Perform a quick sanity check on the session policy before
+		// accepting.
+		if err := session.Policy.Validate(); err != nil {
+			return err
+		}
+
+		reserved, err := getReservedUpdates(tx)
+		if err != nil {
+			return err
+		}
+
+		var oldReservation uint64
 		dbSession, err := getSession(sessions, session.ID[:])
 		switch {
 		case err == ErrSessionNotFound:
@@ -188,12 +338,42 @@ func (t *TowerDB) InsertSessionInfo(session *SessionInfo) error {
 
 		case dbSession.LastApplied > 0:
 			return ErrSessionAlreadyExists
+
+		default:
+			oldReservation = sessionReservedUpdates(
+				dbSession.Policy.MaxUpdates,
+			)
+			if oldReservation > reserved {
+				return fmt.Errorf("%w: session reserves %d of total %d",
+					ErrInvalidSessionReservation,
+					oldReservation, reserved)
+			}
 		}
 
-		// Perform a quick sanity check on the session policy before
-		// accepting.
-		if err := session.Policy.Validate(); err != nil {
-			return err
+		newReservation := sessionReservedUpdates(
+			session.Policy.MaxUpdates,
+		)
+		nextReserved := reserved
+		switch {
+		case newReservation > oldReservation:
+			delta := newReservation - oldReservation
+			if reserved > t.maxReservedUpdates ||
+				delta > t.maxReservedUpdates-reserved {
+
+				return ErrSessionReservationExhausted
+			}
+
+			nextReserved += delta
+
+		case newReservation < oldReservation:
+			delta := oldReservation - newReservation
+			if delta > reserved {
+				return fmt.Errorf("%w: release %d exceeds total %d",
+					ErrInvalidSessionReservation, delta,
+					reserved)
+			}
+
+			nextReserved -= delta
 		}
 
 		err = putSession(sessions, session)
@@ -206,7 +386,12 @@ func (t *TowerDB) InsertSessionInfo(session *SessionInfo) error {
 		// consult the index to determine exactly which updates should
 		// be deleted without needing to iterate over the entire
 		// database.
-		return touchSessionHintBkt(updateIndex, &session.ID)
+		err = touchSessionHintBkt(updateIndex, &session.ID)
+		if err != nil {
+			return err
+		}
+
+		return putReservedUpdates(tx, nextReserved)
 	}, func() {})
 }
 
@@ -371,10 +556,24 @@ func (t *TowerDB) DeleteSession(target SessionID) error {
 			return ErrUninitializedDB
 		}
 
-		// Fail if the session doesn't exit.
-		_, err := getSession(sessions, target[:])
+		// Fail if the session doesn't exist.
+		session, err := getSession(sessions, target[:])
 		if err != nil {
 			return err
+		}
+
+		reserved, err := getReservedUpdates(tx)
+		if err != nil {
+			return err
+		}
+
+		sessionReservation := sessionReservedUpdates(
+			session.Policy.MaxUpdates,
+		)
+		if sessionReservation > reserved {
+			return fmt.Errorf("%w: release %d exceeds total %d",
+				ErrInvalidSessionReservation, sessionReservation,
+				reserved)
 		}
 
 		// Remove the target session.
@@ -432,7 +631,12 @@ func (t *TowerDB) DeleteSession(target SessionID) error {
 
 		// Finally, remove this session from the update index, which
 		// also removes any of the indexed hints beneath it.
-		return removeSessionHintBkt(updateIndex, &target)
+		err = removeSessionHintBkt(updateIndex, &target)
+		if err != nil {
+			return err
+		}
+
+		return putReservedUpdates(tx, reserved-sessionReservation)
 	}, func() {})
 }
 

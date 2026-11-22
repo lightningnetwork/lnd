@@ -3781,6 +3781,73 @@ func TestFundingManagerAuxChanStatePsbt(t *testing.T) {
 	}
 }
 
+// TestFundingManagerPsbtRepeatedAcceptChannel asserts that a peer cannot
+// re-enter a PSBT reservation by repeating accept_channel.
+func TestFundingManagerPsbtRepeatedAcceptChannel(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	const fundingAmt = btcutil.Amount(5_000_000)
+	// One legitimate response plus five duplicates fit without blocking.
+	updateChan := make(chan *lnrpc.OpenStatusUpdate, 6)
+	errChan := make(chan error, 1)
+	assembler := chanfunding.NewPsbtAssembler(
+		fundingAmt, nil, fundingNetParams.Params, false,
+	)
+	alice.fundingMgr.InitFundingWorkflow(&InitFundingMsg{
+		Peer:            bob,
+		TargetPubkey:    bob.privKey.PubKey(),
+		ChainHash:       *fundingNetParams.GenesisHash,
+		LocalFundingAmt: fundingAmt,
+		ChanFunder:      assembler,
+		Updates:         updateChan,
+		Err:             errChan,
+	})
+
+	openChannel, ok := assertFundingMsgSent(
+		t, alice.msgChan, "OpenChannel",
+	).(*lnwire.OpenChannel)
+	require.True(t, ok)
+	bob.fundingMgr.ProcessFundingMsg(openChannel, alice)
+	acceptChannel, ok := assertFundingMsgSent(
+		t, bob.msgChan, "AcceptChannel",
+	).(*lnwire.AcceptChannel)
+	require.True(t, ok)
+
+	// Process the legitimate response without consuming its PSBT update.
+	alice.fundingMgr.ProcessFundingMsg(acceptChannel, bob)
+
+	// Repeated responses exercise one-shot admission. The buffer holds every
+	// possible update so duplication is observed without blocking a send.
+	for range 5 {
+		alice.fundingMgr.ProcessFundingMsg(acceptChannel, bob)
+	}
+
+	// An error behind the duplicates on the same queue is a barrier: the
+	// coordinator cannot deliver it until every repeated response returns.
+	alice.fundingMgr.ProcessFundingMsg(&lnwire.Error{
+		ChanID: openChannel.PendingChannelID,
+		Data:   lnwire.ErrorData("test barrier"),
+	}, bob)
+	select {
+	case err := <-errChan:
+		require.ErrorContains(t, err, "test barrier")
+
+	case <-time.After(5 * time.Second):
+		t.Fatal("repeated accept_channel wedged the funding manager")
+	}
+
+	// Exactly one PSBT request belongs to the legitimate accept_channel.
+	require.Len(t, updateChan, 1)
+	update := <-updateChan
+	_, ok = update.Update.(*lnrpc.OpenStatusUpdate_PsbtFund)
+	require.True(t, ok)
+}
+
 // TestFundingManagerCustomChannelParameters checks that custom requirements we
 // specify during the channel funding flow is preserved correctly on both sides.
 func TestFundingManagerCustomChannelParameters(t *testing.T) {

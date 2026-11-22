@@ -157,6 +157,10 @@ type reservationWithCtx struct {
 	reservation *lnwallet.ChannelReservation
 	peer        lnpeer.Peer
 
+	// psbtIntent is set after the peer's contribution has admitted this
+	// reservation to the PSBT wait path.
+	psbtIntent *chanfunding.PsbtIntent
+
 	chanAmt btcutil.Amount
 
 	// forwardingPolicy is the policy provided by the initFundingMsg.
@@ -2227,7 +2231,9 @@ func (f *Manager) funderProcessAcceptChannel(peer lnpeer.Peer,
 	// Update the timestamp once the fundingAcceptMsg has been handled.
 	defer resCtx.updateTimestamp()
 
-	if resCtx.reservation.State() != lnwallet.SentOpenChannel {
+	if resCtx.reservation.State() != lnwallet.SentOpenChannel ||
+		resCtx.psbtIntent != nil {
+
 		return
 	}
 
@@ -2412,7 +2418,8 @@ func (f *Manager) funderProcessAcceptChannel(peer lnpeer.Peer,
 			f.failFundingFlow(peer, cid, err)
 			return
 		}
-		resCtx.updates <- &lnrpc.OpenStatusUpdate{
+		resCtx.psbtIntent = psbtErr.Intent
+		psbtUpdate := &lnrpc.OpenStatusUpdate{
 			PendingChanId: pendingChanID[:],
 			Update: &lnrpc.OpenStatusUpdate_PsbtFund{
 				PsbtFund: &lnrpc.ReadyForPsbtFunding{
@@ -2422,7 +2429,17 @@ func (f *Manager) funderProcessAcceptChannel(peer lnpeer.Peer,
 				},
 			},
 		}
-		psbtIntent = psbtErr.Intent
+
+		select {
+		case resCtx.updates <- psbtUpdate:
+		case <-f.quit:
+			log.Errorf("Unable to send PSBT funding params for "+
+				"pending_chan_id=%x: funding manager "+
+				"shutting down", pendingChanID[:])
+			return
+		}
+
+		psbtIntent = resCtx.psbtIntent
 	} else if err != nil {
 		log.Errorf("Unable to process contribution from %x: %v",
 			peerKeyBytes, err)

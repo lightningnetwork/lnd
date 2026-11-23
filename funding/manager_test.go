@@ -230,17 +230,31 @@ type mockNotifier struct {
 	epochChan        chan *chainntnfs.BlockEpoch
 	oneUpdateChannel chan chainntnfs.TxUpdateInfo
 	reOrgChan        chan int32
+
+	// holdHistoricalConf delays the historical-scan completion signal for
+	// deterministic restart-ordering tests.
+	holdHistoricalConf atomic.Bool
+
+	// historicalConfRegistrations publishes delayed completion channels.
+	historicalConfRegistrations chan chan struct{}
 }
 
 func (m *mockNotifier) RegisterConfirmationsNtfn(txid *chainhash.Hash,
 	_ []byte, numConfs, heightHint uint32,
 	opts ...chainntnfs.NotifierOption) (*chainntnfs.ConfirmationEvent,
 	error) {
+	historicalDone := make(chan struct{}, 1)
+	if m.holdHistoricalConf.Load() {
+		m.historicalConfRegistrations <- historicalDone
+	} else {
+		historicalDone <- struct{}{}
+	}
 
 	if numConfs == 6 {
 		return &chainntnfs.ConfirmationEvent{
-			Confirmed:    m.sixConfChannel,
-			NegativeConf: m.reOrgChan,
+			HistoricalScanDone: historicalDone,
+			Confirmed:          m.sixConfChannel,
+			NegativeConf:       m.reOrgChan,
 		}, nil
 	}
 
@@ -254,9 +268,10 @@ func (m *mockNotifier) RegisterConfirmationsNtfn(txid *chainhash.Hash,
 	}
 
 	return &chainntnfs.ConfirmationEvent{
-		Confirmed:    oneConf,
-		Updates:      m.oneUpdateChannel,
-		NegativeConf: m.reOrgChan,
+		HistoricalScanDone: historicalDone,
+		Confirmed:          oneConf,
+		Updates:            m.oneUpdateChannel,
+		NegativeConf:       m.reOrgChan,
 	}, nil
 }
 
@@ -556,11 +571,12 @@ func createTestFundingManager(t *testing.T, privKey *btcec.PrivateKey,
 	).FeePerKWeight()
 
 	chainNotifier := &mockNotifier{
-		oneConfChannel:   make(chan *chainntnfs.TxConfirmation, 1),
-		sixConfChannel:   make(chan *chainntnfs.TxConfirmation, 1),
-		epochChan:        make(chan *chainntnfs.BlockEpoch, 2),
-		oneUpdateChannel: make(chan chainntnfs.TxUpdateInfo, 1),
-		reOrgChan:        make(chan int32, 1),
+		oneConfChannel:              make(chan *chainntnfs.TxConfirmation, 1),
+		sixConfChannel:              make(chan *chainntnfs.TxConfirmation, 1),
+		epochChan:                   make(chan *chainntnfs.BlockEpoch, 2),
+		oneUpdateChannel:            make(chan chainntnfs.TxUpdateInfo, 1),
+		reOrgChan:                   make(chan int32, 1),
+		historicalConfRegistrations: make(chan chan struct{}, 1),
 	}
 
 	aliasMgr := &mockAliasMgr{}
@@ -856,13 +872,15 @@ func recreateAliceFundingManager(t *testing.T, alice *testNode) {
 		UpdateLabel: func(chainhash.Hash, string) error {
 			return nil
 		},
-		ZombieSweeperInterval: oldCfg.ZombieSweeperInterval,
-		ReservationTimeout:    oldCfg.ReservationTimeout,
-		OpenChannelPredicate:  chainedAcceptor,
-		DeleteAliasEdge:       oldCfg.DeleteAliasEdge,
-		AliasManager:          oldCfg.AliasManager,
-		AuxLeafStore:          oldCfg.AuxLeafStore,
-		AuxSigner:             oldCfg.AuxSigner,
+		ZombieSweeperInterval:  oldCfg.ZombieSweeperInterval,
+		ReservationTimeout:     oldCfg.ReservationTimeout,
+		OpenChannelPredicate:   chainedAcceptor,
+		DeleteAliasEdge:        oldCfg.DeleteAliasEdge,
+		AliasManager:           oldCfg.AliasManager,
+		NotifyFundingTimeout:   oldCfg.NotifyFundingTimeout,
+		NotifyOpenChannelEvent: oldCfg.NotifyOpenChannelEvent,
+		AuxLeafStore:           oldCfg.AuxLeafStore,
+		AuxSigner:              oldCfg.AuxSigner,
 	})
 	require.NoError(t, err, "failed recreating aliceFundingManager")
 
@@ -2709,19 +2727,20 @@ func TestFundingManagerFundingTimeout(t *testing.T) {
 			len(pendingChannels))
 	}
 
-	// We expect Bob to forget the channel after 2016 blocks (2 weeks), so
-	// mine 2016-1, and check that it is still pending.
+	// We expect Bob to accept a confirmation in the deadline block, so mine
+	// through that block and check that the channel is still pending.
 	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
 		Height: fundingBroadcastHeight +
-			lncfg.DefaultMaxWaitNumBlocksFundingConf - 1,
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
 	}
 
 	// Bob should still be waiting for the channel to open.
 	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
 
 	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
 		Height: fundingBroadcastHeight +
-			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+			lncfg.DefaultMaxWaitNumBlocksFundingConf + 1,
 	}
 
 	// Bob should have sent an Error message to Alice.
@@ -3086,8 +3105,7 @@ func TestFundingManagerFundingNotTimeoutInitiator(t *testing.T) {
 
 	assertNumPendingChannelsRemains(t, bob, 1)
 
-	// Increase both Alice and Bob to DefaultMaxWaitNumBlocksFundingConf
-	// height.
+	// Increase both Alice and Bob through the valid deadline block.
 	alice.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
 		Height: fundingBroadcastHeight +
 			lncfg.DefaultMaxWaitNumBlocksFundingConf,
@@ -3101,10 +3119,119 @@ func TestFundingManagerFundingNotTimeoutInitiator(t *testing.T) {
 	// Since Alice was the initiator, the channel should not have timed out.
 	assertNumPendingChannelsRemains(t, alice, 1)
 
-	// Bob should have sent an Error message to Alice.
+	// Bob should still wait through the complete deadline block.
+	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
+
+	// The following block expires Bob's funding wait.
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf + 1,
+	}
 	assertErrorSent(t, bob.msgChan)
 
 	// Since Bob was not the initiator, the channel should timeout.
+	assertNumPendingChannelsBecomes(t, bob, 0)
+}
+
+// TestFundingManagerFundingConfirmationAtDeadline verifies that a responder
+// accepts a funding transaction confirmed in the final allowed block even if
+// its block epoch is delivered before the confirmation notification.
+func TestFundingManagerFundingConfirmationAtDeadline(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updateChan := make(chan *lnrpc.OpenStatusUpdate)
+	fundingOutpoint, fundingTx := openChannel(
+		t, alice, bob, 500000, 0, 1, updateChan, true, nil,
+	)
+
+	deadlineHeight := uint32(
+		fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+	)
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(deadlineHeight),
+	}
+
+	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
+
+	bob.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          fundingTx,
+		BlockHeight: deadlineHeight,
+	}
+
+	msg := assertFundingMsgSent(t, bob.msgChan, "ChannelReady")
+	channelReady, ok := msg.(*lnwire.ChannelReady)
+	require.True(t, ok)
+	require.Equal(
+		t, lnwire.NewChanIDFromOutPoint(*fundingOutpoint),
+		channelReady.ChanID,
+	)
+	assertNumPendingChannelsBecomes(t, bob, 0)
+}
+
+// TestFundingManagerRestartConfirmationAtDeadline verifies that the catch-up
+// block epoch on restart cannot expire a channel before its historical
+// confirmation scan completes.
+func TestFundingManagerRestartConfirmationAtDeadline(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updateChan := make(chan *lnrpc.OpenStatusUpdate)
+	fundingOutpoint, fundingTx := openChannel(
+		t, alice, bob, 500000, 0, 1, updateChan, true, nil,
+	)
+
+	// Delay only the restarted manager's historical completion signal.
+	bob.mockNotifier.holdHistoricalConf.Store(true)
+	recreateAliceFundingManager(t, bob)
+
+	var historicalDone chan struct{}
+	select {
+	case historicalDone = <-bob.mockNotifier.
+		historicalConfRegistrations:
+	case <-time.After(5 * time.Second):
+		t.Fatal("historical confirmation registration not received")
+	}
+
+	deadlineHeight := uint32(
+		fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+	)
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(deadlineHeight + 1),
+	}
+
+	// The catch-up epoch is above the deadline, but it cannot arm the
+	// timeout while the historical scan is still pending.
+	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
+
+	// TxNotifier queues a historical confirmation before signaling that
+	// its scan has completed. Preserve that production ordering here.
+	bob.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          fundingTx,
+		BlockHeight: deadlineHeight,
+	}
+	historicalDone <- struct{}{}
+
+	msg := assertFundingMsgSent(t, bob.msgChan, "ChannelReady")
+	channelReady, ok := msg.(*lnwire.ChannelReady)
+	require.True(t, ok)
+	require.Equal(
+		t, lnwire.NewChanIDFromOutPoint(*fundingOutpoint),
+		channelReady.ChanID,
+	)
 	assertNumPendingChannelsBecomes(t, bob, 0)
 }
 

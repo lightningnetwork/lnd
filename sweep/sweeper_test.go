@@ -15,6 +15,7 @@ import (
 	"github.com/btcsuite/btcwallet/chain"
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wtxmgr"
+	"github.com/lightningnetwork/lnd/chainio"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
@@ -43,6 +44,25 @@ var (
 type lockTrackingWallet struct {
 	*MockWallet
 	locked bool
+}
+
+type failSpendNotifier struct {
+	*MockNotifier
+
+	failOutpoint wire.OutPoint
+	failErr      error
+}
+
+func (f *failSpendNotifier) RegisterSpendNtfn(outpoint *wire.OutPoint,
+	pkScript []byte, heightHint uint32) (*chainntnfs.SpendEvent, error) {
+
+	if *outpoint == f.failOutpoint {
+		return nil, f.failErr
+	}
+
+	return f.MockNotifier.RegisterSpendNtfn(
+		outpoint, pkScript, heightHint,
+	)
 }
 
 func (w *lockTrackingWallet) WithCoinSelectLock(f func() error) error {
@@ -626,6 +646,87 @@ func TestMarkInputFailed(t *testing.T) {
 
 	// Assert the state is updated.
 	require.Equal(t, Fatal, pi.state)
+}
+
+// TestCollectorContinuesAfterSpendRegistrationError verifies that one input's
+// spend registration error doesn't stop the singleton sweeper collector.
+func TestCollectorContinuesAfterSpendRegistrationError(t *testing.T) {
+	t.Parallel()
+
+	unrelated := createTestInput(10_000, input.WitnessKeyHash)
+	failed := createTestInput(20_000, input.WitnessKeyHash)
+	third := createTestInput(30_000, input.WitnessKeyHash)
+
+	registerErr := errors.New("spend registration failed")
+	notifier := &failSpendNotifier{
+		MockNotifier: NewMockNotifier(t),
+		failOutpoint: failed.OutPoint(),
+		failErr:      registerErr,
+	}
+
+	estimator := &chainfee.MockEstimator{}
+	estimator.On("RelayFeePerKW").Return(chainfee.FeePerKwFloor).Once()
+
+	aggregator := &mockUtxoAggregator{}
+	aggregator.On(
+		"ClusterInputs", mock.MatchedBy(func(inputs InputsMap) bool {
+			_, unrelatedPending := inputs[unrelated.OutPoint()]
+			_, failedPending := inputs[failed.OutPoint()]
+
+			return unrelatedPending && !failedPending
+		}),
+	).Return([]InputSet{}).Once()
+
+	s := New(&UtxoSweeperConfig{
+		Notifier:             notifier,
+		FeeEstimator:         estimator,
+		Aggregator:           aggregator,
+		NoDeadlineConfTarget: uint32(DefaultDeadlineDelta),
+	})
+	require.NoError(t, s.Start(chainio.NewBeat(chainntnfs.BlockEpoch{
+		Height: mockChainHeight,
+	})))
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+		estimator.AssertExpectations(t)
+		aggregator.AssertExpectations(t)
+	})
+
+	_, err := s.SweepInput(&unrelated, Params{})
+	require.NoError(t, err)
+
+	failedResult, err := s.SweepInput(&failed, Params{})
+	require.NoError(t, err)
+
+	result, err := fn.RecvOrTimeout(failedResult, time.Second)
+	require.NoError(t, err)
+	require.ErrorIs(t, result.Err, registerErr)
+	require.ErrorContains(t, result.Err, "wait for spend")
+
+	blockResult := make(chan error, 1)
+	go func() {
+		blockResult <- s.ProcessBlock(chainio.NewBeat(
+			chainntnfs.BlockEpoch{Height: mockChainHeight + 1},
+		))
+	}()
+
+	err, recvErr := fn.RecvOrTimeout(blockResult, time.Second)
+	require.NoError(t, recvErr)
+	require.NoError(t, err)
+
+	pending, err := s.PendingInputs()
+	require.NoError(t, err)
+	require.Contains(t, pending, unrelated.OutPoint())
+	require.NotContains(t, pending, failed.OutPoint())
+
+	_, err = s.SweepInput(&third, Params{})
+	require.NoError(t, err)
+
+	pending, err = s.PendingInputs()
+	require.NoError(t, err)
+	require.Contains(t, pending, unrelated.OutPoint())
+	require.Contains(t, pending, third.OutPoint())
+	require.NotContains(t, pending, failed.OutPoint())
 }
 
 // TestSweepPendingInputs checks that `sweepPendingInputs` correctly executes

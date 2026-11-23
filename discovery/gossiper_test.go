@@ -927,7 +927,7 @@ func (ctx *testCtx) createChannelAnnouncement(blockHeight uint32, key1,
 func mockFindChannel(node *btcec.PublicKey, chanID lnwire.ChannelID) (
 	*chanstate.OpenChannel, error) {
 
-	return nil, nil
+	return &chanstate.OpenChannel{}, nil
 }
 
 type testCtx struct {
@@ -1545,6 +1545,129 @@ func TestOrphanSignatureAnnouncement(t *testing.T) {
 	if number != 0 {
 		t.Fatalf("wrong number of objects in storage: %v", number)
 	}
+}
+
+// TestOrphanSignatureAnnouncementZeroConf ensures that orphan proofs for a
+// zero-conf channel are only admitted after confirmation and under the real
+// on-chain SCID.
+func TestOrphanSignatureAnnouncementZeroConf(t *testing.T) {
+	t.Parallel()
+
+	tCtx, err := createTestCtx(t, proofMatureDelta, false)
+	require.NoError(t, err, "can't create context")
+
+	channel := &chanstate.OpenChannel{
+		ChanType:       chanstate.ZeroConfBit,
+		ShortChannelID: lnwire.ShortChannelID{TxIndex: 2},
+	}
+	channelID := lnwire.ChannelID{1}
+	tCtx.gossiper.cfg.FindChannel = func(node *btcec.PublicKey,
+		chanID lnwire.ChannelID) (*chanstate.OpenChannel, error) {
+
+		require.True(t, node.IsEqual(remoteKeyPriv1.PubKey()))
+		require.Equal(t, channelID, chanID)
+		return channel, nil
+	}
+	remotePeer := &mockPeer{
+		remoteKeyPriv1.PubKey(), make(chan lnwire.Message, 1),
+		tCtx.gossiper.quit, atomic.Bool{},
+	}
+	proofAnn := &lnwire.AnnounceSignatures1{ChannelID: channelID}
+
+	err = mustProcess(t, tCtx.gossiper.ProcessRemoteAnnouncement(
+		t.Context(), proofAnn, remotePeer,
+	))
+	require.ErrorContains(t, err, "zero-conf channel is not confirmed")
+
+	proof := channeldb.NewWaitingProof(true, proofAnn)
+	_, err = tCtx.gossiper.cfg.WaitingProofStore.Get(proof.Key())
+	require.ErrorIs(t, err, channeldb.ErrWaitingProofNotFound)
+
+	realScid := lnwire.ShortChannelID{TxIndex: 1}
+	channel.SetConfirmedScidForStore(realScid)
+	proofAnn.ShortChannelID = realScid
+
+	err = mustProcess(t, tCtx.gossiper.ProcessRemoteAnnouncement(
+		t.Context(), proofAnn, remotePeer,
+	))
+	require.NoError(t, err)
+
+	proof = channeldb.NewWaitingProof(true, proofAnn)
+	stored, err := tCtx.gossiper.cfg.WaitingProofStore.Get(proof.Key())
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+}
+
+// TestOrphanSignatureAnnouncementProofPoisoning ensures that a peer cannot
+// seed another channel's proof key and that the legitimate peer can still use
+// that key afterward.
+func TestOrphanSignatureAnnouncementProofPoisoning(t *testing.T) {
+	t.Parallel()
+
+	tCtx, err := createTestCtx(t, proofMatureDelta, false)
+	require.NoError(t, err, "can't create context")
+
+	targetScid := lnwire.ShortChannelID{TxIndex: 1}
+	channelID := lnwire.ChannelID{1}
+	attackerChannel := &chanstate.OpenChannel{
+		ShortChannelID: lnwire.ShortChannelID{TxIndex: 2},
+	}
+	tCtx.gossiper.cfg.FindChannel = func(node *btcec.PublicKey,
+		chanID lnwire.ChannelID) (*chanstate.OpenChannel, error) {
+
+		require.True(t, node.IsEqual(remoteKeyPriv1.PubKey()))
+		require.Equal(t, channelID, chanID)
+		return attackerChannel, nil
+	}
+
+	const announceSignaturesFixedSize = 32 + 8 + 64 + 64
+	proofAnn := &lnwire.AnnounceSignatures1{
+		ShortChannelID: targetScid,
+		ChannelID:      channelID,
+		ExtraOpaqueData: bytes.Repeat(
+			[]byte{1}, lnwire.MaxMsgBody-announceSignaturesFixedSize,
+		),
+	}
+	serializedSize, err := proofAnn.SerializedSize()
+	require.NoError(t, err)
+	require.EqualValues(
+		t, lnwire.MaxMsgBody+lnwire.MessageTypeSize, serializedSize,
+	)
+	remotePeer := &mockPeer{
+		remoteKeyPriv1.PubKey(), make(chan lnwire.Message, 1),
+		tCtx.gossiper.quit, atomic.Bool{},
+	}
+
+	err = mustProcess(t, tCtx.gossiper.ProcessRemoteAnnouncement(
+		t.Context(), proofAnn, remotePeer,
+	))
+	require.ErrorContains(t, err, "short channel ID does not match channel")
+
+	proof := channeldb.NewWaitingProof(true, proofAnn)
+	_, err = tCtx.gossiper.cfg.WaitingProofStore.Get(proof.Key())
+	require.ErrorIs(t, err, channeldb.ErrWaitingProofNotFound)
+
+	legitimateChannel := &chanstate.OpenChannel{
+		ShortChannelID: targetScid,
+	}
+	tCtx.gossiper.cfg.FindChannel = func(node *btcec.PublicKey,
+		chanID lnwire.ChannelID) (*chanstate.OpenChannel, error) {
+
+		require.True(t, node.IsEqual(remoteKeyPriv1.PubKey()))
+		require.Equal(t, channelID, chanID)
+		return legitimateChannel, nil
+	}
+	proofAnn.ExtraOpaqueData = nil
+
+	err = mustProcess(t, tCtx.gossiper.ProcessRemoteAnnouncement(
+		t.Context(), proofAnn, remotePeer,
+	))
+	require.NoError(t, err)
+
+	proof = channeldb.NewWaitingProof(true, proofAnn)
+	stored, err := tCtx.gossiper.cfg.WaitingProofStore.Get(proof.Key())
+	require.NoError(t, err)
+	require.NotNil(t, stored)
 }
 
 // TestSignatureAnnouncementRetryAtStartup tests that if we restart the

@@ -3225,27 +3225,11 @@ func (f *Manager) waitForFundingWithTimeout(
 	confChan := make(chan *confirmedChannel)
 	timeoutChan := make(chan error, 1)
 	cancelChan := make(chan struct{})
-	var fundingSeen atomic.Bool
-	var timeoutReady chan struct{}
-	if !ch.IsInitiator && !ch.IsZeroConf() {
-		timeoutReady = make(chan struct{}, 1)
-	}
 
 	f.wg.Add(1)
 	go f.waitForFundingConfirmation(
-		ch, cancelChan, confChan, timeoutReady, &fundingSeen,
+		ch, cancelChan, confChan, timeoutChan,
 	)
-
-	// If we are not the initiator, we have no money at stake and will
-	// timeout waiting for the funding transaction to confirm after a
-	// while.
-	if !ch.IsInitiator && !ch.IsZeroConf() {
-		f.wg.Add(1)
-		go f.waitForTimeout(
-			ch, cancelChan, timeoutReady, timeoutChan,
-			&fundingSeen,
-		)
-	}
 	defer close(cancelChan)
 
 	select {
@@ -3262,6 +3246,17 @@ func (f *Manager) waitForFundingWithTimeout(
 
 	case confirmedChannel, ok := <-confChan:
 		if !ok {
+			select {
+			case err := <-timeoutChan:
+				if err != nil {
+					return nil, err
+				}
+
+				return nil, ErrConfirmationTimeout
+
+			default:
+			}
+
 			return nil, fmt.Errorf("waiting for funding " +
 				"confirmation failed")
 		}
@@ -3310,8 +3305,7 @@ func MakeFundingScript(channel *chanstate.OpenChannel) ([]byte, error) {
 // NOTE: This MUST be run as a goroutine.
 func (f *Manager) waitForFundingConfirmation(
 	completeChan *chanstate.OpenChannel, cancelChan <-chan struct{},
-	confChan chan<- *confirmedChannel, timeoutReady chan<- struct{},
-	fundingSeen *atomic.Bool) {
+	confChan chan<- *confirmedChannel, timeoutChan chan<- error) {
 
 	defer f.wg.Done()
 	defer close(confChan)
@@ -3347,11 +3341,26 @@ func (f *Manager) waitForFundingConfirmation(
 
 	log.Infof("Waiting for funding tx (%v) to reach %v confirmations",
 		txid, numConfs)
+	fundingSeen := completeChan.ConfirmationHeight != 0
+
+	var epochClient *chainntnfs.BlockEpochEvent
+	var epochChan <-chan *chainntnfs.BlockEpoch
+	defer func() {
+		if epochClient != nil {
+			epochClient.Cancel()
+		}
+	}()
+
+	waitBlocks := uint32(lncfg.DefaultMaxWaitNumBlocksFundingConf)
+	if lncfg.IsDevBuild() {
+		waitBlocks = f.cfg.Dev.MaxWaitNumBlocksFundingConf
+	}
+	maxWaitHeight := completeChan.BroadcastHeight() + waitBlocks
 
 	// handleConfirmed persists the first confirmation height and forwards a
 	// fully confirmed channel to the funding flow.
 	handleConfirmed := func(confDetails *chainntnfs.TxConfirmation) {
-		fundingSeen.Store(true)
+		fundingSeen = true
 
 		log.Debugf("funding tx %s for ChannelPoint(%v) "+
 			"confirmed in block %d", txid,
@@ -3389,7 +3398,7 @@ func (f *Manager) waitForFundingConfirmation(
 	// transaction has appeared in a block, the unconfirmed-funding timeout no
 	// longer applies while that confirmation remains on chain.
 	handleUpdate := func(updDetails chainntnfs.TxUpdateInfo) error {
-		fundingSeen.Store(true)
+		fundingSeen = true
 
 		log.Debugf("funding tx %s received confirmation in "+
 			"block %d, %d confirmations left", txid,
@@ -3456,15 +3465,21 @@ func (f *Manager) waitForFundingConfirmation(
 			default:
 			}
 
-			// Only the responder timeout path supplies this channel.
-			if timeoutReady != nil {
-				select {
-				case timeoutReady <- struct{}{}:
-				case <-cancelChan:
-					return
-				case <-f.quit:
+			// Register for deadline epochs only after the historical scan
+			// has completed. This loop remains the sole owner of both the
+			// confirmation events and the terminal timeout decision.
+			if epochClient == nil && !completeChan.IsInitiator &&
+				!completeChan.IsZeroConf() {
+
+				epochClient, err =
+					f.cfg.Notifier.RegisterBlockEpochNtfn(nil)
+				if err != nil {
+					timeoutChan <- fmt.Errorf("unable to register "+
+						"for epoch notification: %v", err)
 					return
 				}
+
+				epochChan = epochClient.Epochs
 			}
 
 			// A historical scan completes only once per registration.
@@ -3503,7 +3518,7 @@ func (f *Manager) waitForFundingConfirmation(
 
 			// Reset the confirmation height to 0 because the
 			// funding transaction was reorged out.
-			fundingSeen.Store(false)
+			fundingSeen = false
 			err := completeChan.MarkConfirmationHeight(uint32(0))
 			if err != nil {
 				log.Errorf("failed to update state for "+
@@ -3524,6 +3539,67 @@ func (f *Manager) waitForFundingConfirmation(
 			}
 
 			handleConfirmed(confDetails)
+			return
+
+		case epoch, ok := <-epochChan:
+			if !ok {
+				timeoutChan <- fmt.Errorf("epoch client shutting down")
+				return
+			}
+			if uint32(epoch.Height) <= maxWaitHeight {
+				continue
+			}
+
+			// The notifier enqueues confirmations and updates before it
+			// publishes the corresponding block epoch. Drain those events
+			// before making the terminal timeout decision.
+			select {
+			case confDetails, ok := <-confNtfn.Confirmed:
+				if !ok {
+					log.Warnf("ChainNotifier shutting down, "+
+						"cannot complete funding flow for "+
+						"ChannelPoint(%v)",
+						completeChan.FundingOutpoint)
+
+					return
+				}
+
+				handleConfirmed(confDetails)
+				return
+
+			default:
+			}
+
+			select {
+			case updDetails, ok := <-confNtfn.Updates:
+				if !ok {
+					log.Warnf("ChainNotifier shutting down, "+
+						"cannot process updates for "+
+						"ChannelPoint(%v)",
+						completeChan.FundingOutpoint)
+
+					return
+				}
+
+				if err := handleUpdate(updDetails); err != nil {
+					log.Errorf("failed to update confirmed state "+
+						"for ChannelPoint(%v): %v",
+						completeChan.FundingOutpoint, err)
+
+					return
+				}
+
+			default:
+			}
+
+			if fundingSeen {
+				continue
+			}
+
+			log.Warnf("Waited for funding deadline without seeing "+
+				"transaction confirmed, cancelling ChannelPoint(%v)",
+				completeChan.FundingOutpoint)
+			timeoutChan <- ErrConfirmationTimeout
 			return
 
 		case <-cancelChan:
@@ -3573,94 +3649,6 @@ func (f *Manager) handleConfirmation(confDetails *chainntnfs.TxConfirmation,
 	}
 
 	return nil
-}
-
-// waitForTimeout will close the timeout channel if MaxWaitNumBlocksFundingConf
-// has passed from the broadcast height of the given channel. In case of error,
-// the error is sent on timeoutChan. The wait can be canceled by closing the
-// cancelChan.
-//
-// NOTE: timeoutChan MUST be buffered.
-// NOTE: This MUST be run as a goroutine.
-func (f *Manager) waitForTimeout(completeChan *chanstate.OpenChannel,
-	cancelChan <-chan struct{}, timeoutReady <-chan struct{},
-	timeoutChan chan<- error, fundingSeen *atomic.Bool) {
-
-	defer f.wg.Done()
-
-	// A restart can deliver its current block epoch before the historical
-	// confirmation scan completes. Do not arm the timeout until the scan has
-	// either found the funding transaction or proved that it was absent.
-	select {
-	case <-timeoutReady:
-	case <-cancelChan:
-		return
-	case <-f.quit:
-		return
-	}
-
-	epochClient, err := f.cfg.Notifier.RegisterBlockEpochNtfn(nil)
-	if err != nil {
-		timeoutChan <- fmt.Errorf("unable to register for epoch "+
-			"notification: %v", err)
-		return
-	}
-
-	defer epochClient.Cancel()
-
-	// The value of waitBlocksForFundingConf is adjusted in a development
-	// environment to enhance test capabilities. Otherwise, it is set to
-	// DefaultMaxWaitNumBlocksFundingConf.
-	waitBlocksForFundingConf := uint32(
-		lncfg.DefaultMaxWaitNumBlocksFundingConf,
-	)
-
-	if lncfg.IsDevBuild() {
-		waitBlocksForFundingConf =
-			f.cfg.Dev.MaxWaitNumBlocksFundingConf
-	}
-
-	// The funding transaction may still confirm in block maxHeight. Cancel
-	// the wait only after the complete deadline block has passed.
-	broadcastHeight := completeChan.BroadcastHeight()
-	maxHeight := broadcastHeight + waitBlocksForFundingConf
-	for {
-		select {
-		case epoch, ok := <-epochClient.Epochs:
-			if !ok {
-				timeoutChan <- fmt.Errorf("epoch client " +
-					"shutting down")
-				return
-			}
-
-			// Close the timeout channel and exit if the block is
-			// above the max height.
-			if uint32(epoch.Height) > maxHeight &&
-				!fundingSeen.Load() {
-
-				log.Warnf("Waited for %v blocks without "+
-					"seeing funding transaction confirmed,"+
-					" cancelling.",
-					waitBlocksForFundingConf)
-
-				// Notify the caller of the timeout.
-				close(timeoutChan)
-				return
-			}
-
-			// TODO: If we are the channel initiator implement
-			// a method for recovering the funds from the funding
-			// transaction
-
-		case <-cancelChan:
-			return
-
-		case <-f.quit:
-			// The fundingManager is shutting down, will resume
-			// waiting for the funding transaction on startup.
-			return
-		}
-	}
 }
 
 // makeLabelForTx updates the label for the confirmed funding transaction. If

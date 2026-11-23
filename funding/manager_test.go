@@ -237,6 +237,12 @@ type mockNotifier struct {
 
 	// historicalConfRegistrations publishes delayed completion channels.
 	historicalConfRegistrations chan chan struct{}
+
+	// holdEpochRegistration delays returning the block-epoch subscription.
+	holdEpochRegistration atomic.Bool
+
+	// epochRegistrations publishes delayed registration release channels.
+	epochRegistrations chan chan struct{}
 }
 
 func (m *mockNotifier) RegisterConfirmationsNtfn(txid *chainhash.Hash,
@@ -312,6 +318,12 @@ func (m *mockNotifier) oneConfChannelFor(
 
 func (m *mockNotifier) RegisterBlockEpochNtfn(
 	bestBlock *chainntnfs.BlockEpoch) (*chainntnfs.BlockEpochEvent, error) {
+	if m.holdEpochRegistration.Load() {
+		release := make(chan struct{})
+		m.epochRegistrations <- release
+		<-release
+	}
+
 	return &chainntnfs.BlockEpochEvent{
 		Epochs: m.epochChan,
 		Cancel: func() {},
@@ -578,6 +590,7 @@ func createTestFundingManager(t *testing.T, privKey *btcec.PrivateKey,
 		oneUpdateChannel:            make(chan chainntnfs.TxUpdateInfo, 1),
 		reOrgChan:                   make(chan int32, 1),
 		historicalConfRegistrations: make(chan chan struct{}, 1),
+		epochRegistrations:          make(chan chan struct{}, 1),
 	}
 
 	aliasMgr := &mockAliasMgr{}
@@ -3175,6 +3188,55 @@ func TestFundingManagerFundingConfirmationAtDeadline(t *testing.T) {
 		channelReady.ChanID,
 	)
 	assertNumPendingChannelsBecomes(t, bob, 0)
+}
+
+// TestFundingManagerQueuedConfirmationBeatsTimeout verifies that a confirmation
+// already queued for the deadline block wins over the following catch-up epoch.
+func TestFundingManagerQueuedConfirmationBeatsTimeout(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	// Hold the responder in block-epoch registration so both the producer's
+	// confirmation and its later epoch are queued before the event loop runs.
+	bob.mockNotifier.holdEpochRegistration.Store(true)
+	updateChan := make(chan *lnrpc.OpenStatusUpdate)
+	fundingOutpoint, fundingTx := openChannel(
+		t, alice, bob, 500000, 0, 1, updateChan, true, nil,
+	)
+
+	var releaseEpochRegistration chan struct{}
+	select {
+	case releaseEpochRegistration = <-bob.mockNotifier.epochRegistrations:
+	case <-time.After(5 * time.Second):
+		t.Fatal("block epoch registration not received")
+	}
+
+	deadlineHeight := uint32(
+		fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+	)
+	bob.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          fundingTx,
+		BlockHeight: deadlineHeight,
+	}
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(deadlineHeight + 1),
+	}
+	close(releaseEpochRegistration)
+
+	msg := assertFundingMsgSent(t, bob.msgChan, "ChannelReady")
+	channelReady, ok := msg.(*lnwire.ChannelReady)
+	require.True(t, ok)
+	require.Equal(
+		t, lnwire.NewChanIDFromOutPoint(*fundingOutpoint),
+		channelReady.ChanID,
+	)
+	assertNumPendingChannelsBecomes(t, bob, 0)
+	assertErrorNotSent(t, bob.msgChan)
 }
 
 // TestFundingManagerRestartConfirmationAtDeadline verifies that the catch-up

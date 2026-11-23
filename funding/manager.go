@@ -3417,6 +3417,7 @@ func (f *Manager) waitForFundingConfirmation(
 	}
 
 	historicalDone := confNtfn.HistoricalScanDone
+	historicalFound := false
 
 	// Wait until the specified number of confirmations has been reached,
 	// we get a cancel signal, or the wallet signals a shutdown.
@@ -3461,8 +3462,24 @@ func (f *Manager) waitForFundingConfirmation(
 
 					return
 				}
+				historicalFound = true
 
 			default:
+			}
+
+			// A clean historical miss supersedes a persisted first-
+			// confirmation height. This covers a reorg followed by shutdown
+			// before the prior registration consumed NegativeConf.
+			if !historicalFound && completeChan.ConfirmationHeight != 0 {
+				fundingSeen = false
+				err := completeChan.MarkConfirmationHeight(0)
+				if err != nil {
+					log.Errorf("failed to clear stale confirmed state "+
+						"for ChannelPoint(%v): %v",
+						completeChan.FundingOutpoint, err)
+
+					return
+				}
 			}
 
 			// Register for deadline epochs only after the historical scan
@@ -3493,6 +3510,10 @@ func (f *Manager) waitForFundingConfirmation(
 					completeChan.FundingOutpoint)
 
 				return
+			}
+
+			if historicalDone != nil {
+				historicalFound = true
 			}
 
 			if err := handleUpdate(updDetails); err != nil {

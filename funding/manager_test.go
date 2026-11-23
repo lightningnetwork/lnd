@@ -3375,6 +3375,63 @@ func TestFundingManagerRestartPartialConfirmationAtDeadline(t *testing.T) {
 	assertNumPendingChannelsBecomes(t, bob, 0)
 }
 
+// TestFundingManagerRestartHistoricalMissClearsStaleConfirmation verifies that
+// restart clears a persisted first-confirmation height when the replacement
+// historical scan proves that the funding transaction is no longer in the
+// chain.
+func TestFundingManagerRestartHistoricalMissClearsStaleConfirmation(
+	t *testing.T) {
+
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updateChan := make(chan *lnrpc.OpenStatusUpdate)
+	fundingOutpoint, _ := openChannel(
+		t, alice, bob, 500000, 0, 6, updateChan, true, nil,
+	)
+	chanID := lnwire.NewChanIDFromOutPoint(*fundingOutpoint)
+	pendingChannel, err := bob.fundingMgr.cfg.Wallet.Cfg.Database.
+		FetchChannelByID(chanID)
+	require.NoError(t, err)
+	require.Greater(t, pendingChannel.NumConfsRequired, uint16(1))
+
+	deadlineHeight := uint32(
+		fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+	)
+	bob.mockNotifier.oneUpdateChannel <- chainntnfs.TxUpdateInfo{
+		NumConfsLeft: uint32(pendingChannel.NumConfsRequired - 1),
+		BlockHeight:  deadlineHeight,
+	}
+	assertConfirmationHeight(t, bob, chanID, deadlineHeight)
+
+	// Simulate shutdown winning before the old registration consumes the
+	// reorg notification. The replacement historical scan returns no event.
+	bob.mockNotifier.holdHistoricalConf.Store(true)
+	recreateAliceFundingManager(t, bob)
+
+	var historicalDone chan struct{}
+	select {
+	case historicalDone = <-bob.mockNotifier.
+		historicalConfRegistrations:
+	case <-time.After(5 * time.Second):
+		t.Fatal("historical confirmation registration not received")
+	}
+	historicalDone <- struct{}{}
+
+	assertConfirmationHeight(t, bob, chanID, 0)
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(deadlineHeight + 1),
+	}
+
+	assertErrorSent(t, bob.msgChan)
+	assertNumPendingChannelsBecomes(t, bob, 0)
+}
+
 // TestFundingManagerReceiveChannelReadyTwice checks that the fundingManager
 // continues to operate as expected in case we receive a duplicate channelReady
 // message.

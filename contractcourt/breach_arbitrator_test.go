@@ -1470,25 +1470,40 @@ func TestJusticeInputWeightAnchorHTLC(t *testing.T) {
 
 	var baseEstimate input.TxWeightEstimator
 	baseEstimate.AddP2TROutput()
-	genericEstimate := baseEstimate
-	require.NoError(
-		t, htlc.WitnessType().AddWeightEstimation(&genericEstimate),
-	)
 	exactEstimate := baseEstimate
 	require.NoError(t, addJusticeInputWeight(&exactEstimate, &htlc))
+
+	expectedUpperBound := wire.VarIntSerializeSize(3) +
+		wire.VarIntSerializeSize(73) + 73 +
+		wire.VarIntSerializeSize(33) + 33 +
+		wire.VarIntSerializeSize(uint64(len(witnessScript))) +
+		len(witnessScript)
+	expectedEstimate := baseEstimate
+	expectedEstimate.AddWitnessInput(
+		lntypes.WeightUnit(expectedUpperBound),
+	)
+	require.Equal(t, expectedEstimate.Weight(), exactEstimate.Weight())
+
+	// Build the old non-anchor bound explicitly. HtlcOfferedRevoke now uses
+	// the confirmed accepted-script upper bound, which is deliberately larger
+	// than the exact script in this fixture.
+	nonAnchorEstimate := baseEstimate
+	nonAnchorEstimate.AddWitnessInput(
+		input.OfferedHtlcPenaltyWitnessSize,
+	)
 	require.Equal(
 		t, lntypes.WeightUnit(
 			len(witnessScript)-input.OfferedHtlcScriptSize,
 		),
-		exactEstimate.Weight()-genericEstimate.Weight(),
+		exactEstimate.Weight()-nonAnchorEstimate.Weight(),
 	)
 
 	// A value just above the non-anchor marginal fee is still below the
 	// actual confirmed-script marginal fee and must be deferred.
 	const feeRate = chainfee.SatPerKWeight(12_500)
-	genericMarginal := genericEstimate.Weight() - baseEstimate.Weight() -
+	nonAnchorMarginal := nonAnchorEstimate.Weight() - baseEstimate.Weight() -
 		input.WitnessHeaderSize
-	txOut.Value = int64(feeRate.FeeForWeight(genericMarginal) + 1)
+	txOut.Value = int64(feeRate.FeeForWeight(nonAnchorMarginal) + 1)
 	htlc.amt = btcutil.Amount(txOut.Value)
 	selected, _ := selectJusticeInputs(feeRate, &htlc)
 	require.Empty(t, selected)
@@ -1503,11 +1518,6 @@ func TestJusticeInputWeightAnchorHTLC(t *testing.T) {
 	require.Len(t, sweepTx.justiceTx.TxIn, 1)
 
 	witnessSize := sweepTx.justiceTx.TxIn[0].Witness.SerializeSize()
-	expectedUpperBound := wire.VarIntSerializeSize(3) +
-		wire.VarIntSerializeSize(73) + 73 +
-		wire.VarIntSerializeSize(33) + 33 +
-		wire.VarIntSerializeSize(uint64(len(witnessScript))) +
-		len(witnessScript)
 	require.LessOrEqual(t, witnessSize, expectedUpperBound)
 
 	prevOutFetcher := txscript.NewCannedPrevOutputFetcher(

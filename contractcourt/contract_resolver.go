@@ -264,6 +264,12 @@ func (r *contractResolverKit) publishPreSignedHtlcTx(
 	return nil
 }
 
+// tryMarkLaunched atomically marks the resolver as launched and reports
+// whether this call performed the transition.
+func (r *contractResolverKit) tryMarkLaunched() bool {
+	return r.launched.CompareAndSwap(false, true)
+}
+
 var (
 	// errResolverShuttingDown is returned when the resolver stops
 	// progressing because it received the quit signal.

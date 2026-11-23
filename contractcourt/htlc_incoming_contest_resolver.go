@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -35,6 +36,15 @@ type htlcIncomingContestResolver struct {
 	// successfully.
 	htlcExpiry uint32
 
+	// transitionMu serializes the terminal ownership transitions of the
+	// contest resolver. Once successOwned is set, the shared resolver kit
+	// must not be marked resolved by an abandonment path.
+	transitionMu sync.Mutex
+
+	// successOwned records that applying a preimage transferred ownership of
+	// the HTLC to the embedded success resolver.
+	successOwned bool
+
 	// htlcSuccessResolver is the inner resolver that may be utilized if we
 	// learn of the preimage.
 	*htlcSuccessResolver
@@ -52,8 +62,41 @@ func newIncomingContestResolver(
 
 	return &htlcIncomingContestResolver{
 		htlcExpiry:          htlc.RefundTimeout,
+		successOwned:        res.Preimage != lntypes.ZeroHash,
 		htlcSuccessResolver: success,
 	}
+}
+
+// resolutionHasPreimage returns whether the resolution contains a preimage
+// that satisfies the HTLC hash. This also recognizes an all-zero preimage.
+func resolutionHasPreimage(res lnwallet.IncomingHtlcResolution,
+	hash lntypes.Hash) bool {
+
+	preimage := lntypes.Preimage(res.Preimage)
+	return preimage.Matches(hash)
+}
+
+// successHasOwnership returns whether the embedded success resolver owns the
+// HTLC.
+func (h *htlcIncomingContestResolver) successHasOwnership() bool {
+	h.transitionMu.Lock()
+	defer h.transitionMu.Unlock()
+
+	return h.successOwned
+}
+
+// abandon atomically makes the contest resolver terminal unless a preimage has
+// already transferred ownership to the embedded success resolver.
+func (h *htlcIncomingContestResolver) abandon() ContractResolver {
+	h.transitionMu.Lock()
+	defer h.transitionMu.Unlock()
+
+	if h.successOwned {
+		return h.htlcSuccessResolver
+	}
+
+	h.markResolved()
+	return nil
 }
 
 func (h *htlcIncomingContestResolver) processFinalHtlcFail() error {
@@ -156,6 +199,14 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		return nil, nil
 	}
 
+	// Launch may already have transferred the HTLC to the inner success
+	// resolver. Once that transition happens, the HTLC must stay on the
+	// success path even if it has expired or final-hop validation would
+	// otherwise abandon the contest resolver.
+	if h.successHasOwnership() {
+		return h.htlcSuccessResolver, nil
+	}
+
 	// First try to parse the payload. If that fails, we can stop resolution
 	// now.
 	payload, nextHopOnionBlob, err := h.decodePayload()
@@ -167,7 +218,9 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		// will time it out and get their funds back. This situation
 		// can present itself when we crash before processRemoteAdds in
 		// the link has ran.
-		h.markResolved()
+		if nextResolver := h.abandon(); nextResolver != nil {
+			return nextResolver, nil
+		}
 
 		if err := h.processFinalHtlcFail(); err != nil {
 			return nil, err
@@ -249,7 +302,9 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 			h.htlc.Amt, payload.FwdInfo.AmountToForward,
 			h.htlcExpiry, payload.FwdInfo.OutgoingCLTV,
 			currentHeight, invoices.MaxFinalCltvDelta)
-		h.markResolved()
+		if nextResolver := h.abandon(); nextResolver != nil {
+			return nextResolver, nil
+		}
 
 		if err := h.processFinalHtlcFail(); err != nil {
 			return nil, err
@@ -274,9 +329,12 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		// If the htlc resolution was a settle, apply the
 		// preimage and return a success resolver.
 		case *invoices.HtlcSettleResolution:
-			err := h.applyPreimage(resolution.Preimage)
+			applied, err := h.applyPreimage(resolution.Preimage)
 			if err != nil {
 				return nil, err
+			}
+			if !applied {
+				return nil, nil
 			}
 
 			return h.htlcSuccessResolver, nil
@@ -289,7 +347,9 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 				h.htlcResolution.ClaimOutpoint,
 				h.htlcExpiry, currentHeight)
 
-			h.markResolved()
+			if nextResolver := h.abandon(); nextResolver != nil {
+				return nextResolver, nil
+			}
 
 			if err := h.processFinalHtlcFail(); err != nil {
 				return nil, err
@@ -403,7 +463,9 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		log.Infof("%T(%v): HTLC has timed out (expiry=%v, height=%v), "+
 			"abandoning", h, h.htlcResolution.ClaimOutpoint,
 			h.htlcExpiry, currentHeight)
-		h.markResolved()
+		if nextResolver := h.abandon(); nextResolver != nil {
+			return nextResolver, nil
+		}
 
 		if err := h.processFinalHtlcFail(); err != nil {
 			return nil, err
@@ -447,8 +509,12 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 			// do so.
 			h.log.Debugf("Found preimage for htlc=%x", h.htlc.RHash)
 
-			if err := h.applyPreimage(preimage); err != nil {
+			applied, err := h.applyPreimage(preimage)
+			if err != nil {
 				return nil, err
+			}
+			if !applied {
+				return nil, nil
 			}
 
 			return h.htlcSuccessResolver, nil
@@ -469,8 +535,12 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 			h.log.Debugf("Received preimage for htlc=%x",
 				h.htlc.RHash)
 
-			if err := h.applyPreimage(preimage); err != nil {
+			applied, err := h.applyPreimage(preimage)
+			if err != nil {
 				return nil, err
+			}
+			if !applied {
+				return nil, nil
 			}
 
 			// We've learned of the preimage and this information
@@ -514,7 +584,9 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 					h.htlcResolution.ClaimOutpoint,
 					h.htlcExpiry, newHeight)
 
-				h.markResolved()
+				if nextResolver := h.abandon(); nextResolver != nil {
+					return nextResolver, nil
+				}
 
 				if err := h.processFinalHtlcFail(); err != nil {
 					return nil, err
@@ -536,15 +608,28 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 
 // applyPreimage is a helper function that will populate our internal resolver
 // with the preimage we learn of. This should be called once the preimage is
-// revealed so the inner resolver can properly complete its duties. The error
-// return value indicates whether the preimage was properly applied.
+// revealed so the inner resolver can properly complete its duties. The boolean
+// return value reports whether the success resolver owns the HTLC.
 func (h *htlcIncomingContestResolver) applyPreimage(
-	preimage lntypes.Preimage) error {
+	preimage lntypes.Preimage) (bool, error) {
 
 	// Sanity check to see if this preimage matches our htlc. At this point
 	// it should never happen that it does not match.
 	if !preimage.Matches(h.htlc.RHash) {
-		return errors.New("preimage does not match hash")
+		return false, errors.New("preimage does not match hash")
+	}
+
+	h.transitionMu.Lock()
+	defer h.transitionMu.Unlock()
+
+	// An abandonment that wins the transition prevents a later blockbeat
+	// from resurrecting the resolver on the success path.
+	if h.IsResolved() {
+		return false, nil
+	}
+
+	if h.successOwned {
+		return true, nil
 	}
 
 	// We may already have the preimage since both the `Launch` and
@@ -553,7 +638,8 @@ func (h *htlcIncomingContestResolver) applyPreimage(
 		h.log.Debugf("already applied preimage for htlc=%x",
 			h.htlc.RHash)
 
-		return nil
+		h.successOwned = true
+		return true, nil
 	}
 
 	// Update htlcResolution with the matching preimage.
@@ -568,7 +654,8 @@ func (h *htlcIncomingContestResolver) applyPreimage(
 	// is the remote commitment transaction), then we don't need to
 	// modify our canned witness.
 	if !isSecondLevel {
-		return nil
+		h.successOwned = true
+		return true, nil
 	}
 
 	isTaproot := txscript.IsPayToTaproot(
@@ -601,7 +688,8 @@ func (h *htlcIncomingContestResolver) applyPreimage(
 		h.htlcResolution.SignedSuccessTx.TxIn[0].Witness[3] = preimage[:]
 	}
 
-	return nil
+	h.successOwned = true
+	return true, nil
 }
 
 // report returns a report on the resolution state of the contract.
@@ -668,6 +756,8 @@ func newIncomingContestResolverFromReader(r io.Reader, resCfg ResolverConfig) (
 		return nil, err
 	}
 	h.htlcSuccessResolver = successResolver
+	h.successOwned = !h.IsResolved() &&
+		resolutionHasPreimage(h.htlcResolution, h.htlc.RHash)
 
 	return h, nil
 }
@@ -704,11 +794,7 @@ func (h *htlcIncomingContestResolver) applyAMPPreimage(
 
 	h.log.Debugf("found settled AMP preimage for htlc=%x", h.htlc.RHash)
 
-	if err := h.applyPreimage(preimage); err != nil {
-		return false, err
-	}
-
-	return true, nil
+	return h.applyPreimage(preimage)
 }
 
 // applyExpiryResolution atomically obtains a preimage already released for an
@@ -730,11 +816,7 @@ func (h *htlcIncomingContestResolver) applyExpiryResolution(
 	h.log.Debugf("found released preimage at expiry for htlc=%x",
 		h.htlc.RHash)
 
-	if err := h.applyPreimage(preimage); err != nil {
-		return false, err
-	}
-
-	return true, nil
+	return h.applyPreimage(preimage)
 }
 
 // decodePayload (re)decodes the hop payload of a received htlc.
@@ -872,27 +954,14 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 	payload, _, err := h.decodePayload()
 
 	// Query to see if we already know the preimage.
-	preimage, ok := h.PreimageDB.LookupPreimage(h.htlc.RHash)
+	cachedPreimage, cached := h.PreimageDB.LookupPreimage(h.htlc.RHash)
 
-	// If the preimage is known, we'll apply it.
-	if ok {
-		if err == nil &&
-			h.invalidFinalHtlc(payload, h.broadcastHeight) &&
-			!isTimestampExpiry(h.htlcExpiry) {
-
-			return false, nil
-		}
-
-		if err := h.applyPreimage(preimage); err != nil {
-			return false, err
-		}
-
-		// Successfully applied the preimage, we can now return.
-		return true, nil
-	}
-
-	// Without a preimage we need a valid payload to look up the invoice.
+	// Without a valid payload, only the preimage cache can recover the HTLC.
 	if err != nil {
+		if cached {
+			return h.applyPreimage(cachedPreimage)
+		}
+
 		h.log.Errorf("Cannot decode payload of htlc %v", h.HtlcPoint())
 
 		// If we cannot decode the payload, we will return a nil error
@@ -903,31 +972,27 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 	// Exit early if this is not the exit hop, which means we are not the
 	// payment receiver and don't have the preimage.
 	if !payload.FwdInfo.IsExit() {
+		if cached {
+			return h.applyPreimage(cachedPreimage)
+		}
+
 		return false, nil
 	}
 
-	if isTimestampExpiry(h.htlcExpiry) {
-		preimage, ok, err := lookupInvoicePreimage(
-			h.Registry, h.htlc.RHash, models.CircuitKey{
-				ChanID: h.ShortChanID,
-				HtlcID: h.htlc.HtlcIndex,
-			},
-		)
-		if err != nil {
-			return false, err
-		}
-		if ok {
-			return true, h.applyPreimage(preimage)
-		}
+	// A recorded settlement for this exact circuit takes precedence over
+	// current admission policy. This also recovers a preimage after a crash
+	// between invoice settlement and swapping in the success resolver.
+	preimage, ok, err := lookupInvoicePreimage(
+		h.Registry, h.htlc.RHash, models.CircuitKey{
+			ChanID: h.ShortChanID,
+			HtlcID: h.htlc.HtlcIndex,
+		},
+	)
+	if err != nil {
+		return false, err
 	}
-
-	// Current policy still rejects ordinary invalid final-hop HTLCs. The
-	// timestamp exception exists only to recover a settlement made by an
-	// older version before this admission rule existed.
-	if h.invalidFinalHtlc(payload, h.broadcastHeight) &&
-		!isTimestampExpiry(h.htlcExpiry) {
-
-		return false, nil
+	if ok {
+		return h.applyPreimage(preimage)
 	}
 
 	// AMP child preimages aren't stored in the preimage beacon, so use the
@@ -938,60 +1003,21 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 		return applied, err
 	}
 
-	// Non-AMP invoices store their preimage on the invoice itself, so check
-	// whether this specific HTLC already has a released settlement
-	// recorded. This pure read lets Launch offer already-settled HTLC
-	// claims to the sweeper before its block pass, while leaving all
-	// mutating invoice processing to Resolve.
-	return h.applyRecordedInvoicePreimage()
-}
-
-// applyRecordedInvoicePreimage checks whether the invoice registry has already
-// released the preimage for this specific incoming HTLC (settled or pending
-// settlement). Unlike NotifyExitHopHtlc, this is a pure read without any side
-// effects on invoice state.
-func (h *htlcIncomingContestResolver) applyRecordedInvoicePreimage() (bool,
-	error) {
-
-	invoice, err := h.Registry.LookupInvoice(
-		context.Background(), h.htlc.RHash,
-	)
-	switch {
-	case errors.Is(err, invoices.ErrInvoiceNotFound) ||
-		errors.Is(err, invoices.ErrNoInvoicesCreated):
+	// Current policy still rejects new invalid final-hop HTLCs. The
+	// timestamp exception recovers settlements made by an older version before
+	// this admission rule existed.
+	if h.invalidFinalHtlc(payload, h.broadcastHeight) &&
+		!isTimestampExpiry(h.htlcExpiry) {
 
 		return false, nil
-
-	case err != nil:
-		return false, err
 	}
 
-	// AMP child preimages are handled separately by applyAMPPreimage.
-	if invoice.IsAMP() {
-		return false, nil
+	if cached {
+		return h.applyPreimage(cachedPreimage)
 	}
 
-	// Only apply the preimage when this exact HTLC already has a released
-	// settlement recorded on the invoice. This mirrors resolveReplayedHtlc
-	// without settling open invoices or claiming canceled or fresh
-	// duplicate HTLCs that Resolve would reject.
-	circuitKey := models.CircuitKey{
-		ChanID: h.ShortChanID,
-		HtlcID: h.htlc.HtlcIndex,
-	}
-	invHTLC, ok := invoice.Htlcs[circuitKey]
-	if !ok || !invHTLC.State.PreimageReleased() {
-		return false, nil
-	}
-
-	preimage := invoice.Terms.PaymentPreimage
-	if preimage == nil {
-		return false, nil
-	}
-
-	if err := h.applyPreimage(*preimage); err != nil {
-		return false, err
-	}
-
-	return true, nil
+	// Launch is called repeatedly and doesn't know the current chain
+	// height. Leave all mutating invoice processing to Resolve, which
+	// registers for block epochs before notifying the registry.
+	return false, nil
 }

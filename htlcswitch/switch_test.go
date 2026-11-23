@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,8 +16,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/davecgh/go-spew/spew"
+	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/actor"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
@@ -3288,6 +3291,94 @@ func TestSwitchGetAttemptResult(t *testing.T) {
 
 	case <-time.After(1 * time.Second):
 		t.Fatalf("result not received")
+	}
+}
+
+// TestSwitchGetPersistedPaddingFailure verifies that a failure which only
+// authenticates under the fixed-work padding key remains unreadable after the
+// network result is stored and the switch restarts.
+func TestSwitchGetPersistedPaddingFailure(t *testing.T) {
+	t.Parallel()
+
+	const (
+		attemptID  = uint64(123)
+		failureHex = "bb14913391f8ae53b5766d8a812600c19810ab62" +
+			"fc4f7655cd36e1da226bdf15c0d1df1529de09b425c92ea550a9940f" +
+			"3e48474e3b1abea126161f002eb02921d1101b36144758b33c83698c0" +
+			"12159f20502cf9316b99c7a18604ad1a310fe3f02d31136dcb6e81d" +
+			"c4430fcc48de0a4ee5e919ad5e7df592ada9d0e37d3d1451d116092" +
+			"29238fa9c9abe078fd7a53587c7b0331da3edac3ac4e57843896f2f" +
+			"35119c4750d66b897ab3e01541c52438022db8cd54e7ca34415a400" +
+			"cad7281e6b84aa48fa56631be48428f5d405e649c7cb98c72ff28834" +
+			"b8c74cf9fdb6dff345ec78382ba1ec358a079253bc422ba512dd299d" +
+			"62b2175032e6f40515b58247eb0c09cb9abd16254427a1494c7518b" +
+			"00bba691fec40555dd2dcad57f7039a799d72714cc85"
+	)
+
+	reason, err := hex.DecodeString(failureHex)
+	require.NoError(t, err)
+
+	dbPath := t.TempDir()
+	t.Run("persist result", func(t *testing.T) {
+		db := channeldb.OpenForTesting(t, dbPath)
+		s, err := initSwitchWithDB(testStartingHeight, db)
+		require.NoError(t, err)
+		require.NoError(t, s.Start())
+		t.Cleanup(func() {
+			require.NoError(t, s.Stop())
+		})
+
+		err = s.attemptStore.StoreResult(attemptID, &networkResult{
+			msg: &lnwire.UpdateFailHTLC{
+				Reason: reason,
+			},
+		})
+		require.NoError(t, err)
+	})
+
+	// Reopen the same database so the result must be deserialized from the
+	// durable store rather than delivered from an in-memory subscriber.
+	db := channeldb.OpenForTesting(t, dbPath)
+
+	s, err := initSwitchWithDB(testStartingHeight, db)
+	require.NoError(t, err)
+	require.NoError(t, s.Start())
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+	})
+
+	storedResult, err := s.attemptStore.GetResult(attemptID)
+	require.NoError(t, err)
+	storedFailure, ok := storedResult.msg.(*lnwire.UpdateFailHTLC)
+	require.True(t, ok)
+	require.Equal(t, lnwire.OpaqueReason(reason), storedFailure.Reason)
+
+	routeKeyBytes := make([]byte, 32)
+	routeKeyBytes[31] = 1
+	_, routeKey := btcec.PrivKeyFromBytes(routeKeyBytes)
+	sessionKey, _ := btcec.PrivKeyFromBytes(
+		bytes.Repeat([]byte{'A'}, 32),
+	)
+
+	decrypter := &SphinxErrorDecrypter{
+		OnionErrorDecrypter: sphinx.NewOnionErrorDecrypter(
+			&sphinx.Circuit{
+				SessionKey:  sessionKey,
+				PaymentPath: []*btcec.PublicKey{routeKey},
+			},
+		),
+	}
+	resultChan, err := s.GetAttemptResult(
+		attemptID, lntypes.Hash{}, decrypter,
+	)
+	require.NoError(t, err)
+
+	select {
+	case result := <-resultChan:
+		require.ErrorIs(t, result.Error, ErrUnreadableFailureMessage)
+
+	case <-time.After(time.Second):
+		t.Fatal("result not received")
 	}
 }
 

@@ -38,7 +38,7 @@ require (
 	github.com/klauspost/compress v1.18.5
 	github.com/lightninglabs/neutrino v0.18.1-0.20261211050207-6967ecff3b12
 	github.com/lightninglabs/neutrino/cache v1.1.4
-	github.com/lightningnetwork/lightning-onion v1.4.0
+	github.com/lightningnetwork/lightning-onion v1.4.1
 	github.com/lightningnetwork/lnd/actor v0.0.9
 	github.com/lightningnetwork/lnd/cert v1.3.0
 	github.com/lightningnetwork/lnd/clock v1.2.0

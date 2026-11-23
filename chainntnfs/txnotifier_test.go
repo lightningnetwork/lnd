@@ -316,6 +316,16 @@ func TestTxNotifierFutureConfDispatch(t *testing.T) {
 	ntfn2, err := n.RegisterConf(&tx2Hash, testRawScript, tx2NumConfs, 1)
 	require.NoError(t, err, "unable to register ntfn")
 
+	// Neither registration is ready to watch at tip until its historical
+	// scan has completed.
+	for i, ntfn := range []*chainntnfs.ConfRegistration{ntfn1, ntfn2} {
+		select {
+		case <-ntfn.Event.HistoricalScanDone:
+			t.Fatalf("request #%d completed its historical scan early", i)
+		default:
+		}
+	}
+
 	// We should not receive any notifications from both transactions
 	// since they have not been included in a block yet.
 	select {
@@ -486,6 +496,11 @@ func TestTxNotifierHistoricalConfDispatch(t *testing.T) {
 	err = n.UpdateConfDetails(ntfn1.HistoricalDispatch.ConfRequest, &txConf1)
 	require.NoError(t, err, "unable to update conf details")
 	select {
+	case <-ntfn1.Event.HistoricalScanDone:
+	default:
+		t.Fatal("expected historical scan completion for tx1")
+	}
+	select {
 	case updDetails := <-ntfn1.Event.Updates:
 		expected := chainntnfs.TxUpdateInfo{
 			NumConfsLeft: 0,
@@ -516,6 +531,11 @@ func TestTxNotifierHistoricalConfDispatch(t *testing.T) {
 	}
 	err = n.UpdateConfDetails(ntfn2.HistoricalDispatch.ConfRequest, &txConf2)
 	require.NoError(t, err, "unable to update conf details")
+	select {
+	case <-ntfn2.Event.HistoricalScanDone:
+	default:
+		t.Fatal("expected historical scan completion for tx2")
+	}
 	select {
 	case updDetails := <-ntfn2.Event.Updates:
 		expected := chainntnfs.TxUpdateInfo{
@@ -1040,6 +1060,12 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 				"notification", i)
 		default:
 		}
+
+		select {
+		case <-ntfn.Event.HistoricalScanDone:
+			t.Fatalf("request #%d completed its historical scan early", i)
+		default:
+		}
 	}
 
 	// We'll assume a historical rescan was dispatched and found the
@@ -1058,6 +1084,13 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 	// been notified of the confirmation.
 	for i, ntfn := range confNtfns {
 		select {
+		case <-ntfn.Event.HistoricalScanDone:
+		default:
+			t.Fatalf("request #%d expected historical scan "+
+				"completion", i)
+		}
+
+		select {
 		case confDetails := <-ntfn.Event.Confirmed:
 			assertConfDetails(t, confDetails, expectedConfDetails)
 		default:
@@ -1074,6 +1107,11 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 	require.NoError(t, err, "unable to register conf ntfn")
 	if extraConfNtfn.HistoricalDispatch != nil {
 		t.Fatal("received unexpected historical rescan request")
+	}
+	select {
+	case <-extraConfNtfn.Event.HistoricalScanDone:
+	default:
+		t.Fatal("expected immediate historical completion notification")
 	}
 
 	select {
@@ -1153,6 +1191,52 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 		assertSpendDetails(t, spendDetails, expectedSpendDetails)
 	default:
 		t.Fatal("expected to receive spend notification")
+	}
+}
+
+// TestTxNotifierHistoricalConfMiss signals scan completion when a historical
+// scan finds no confirmation and when the height hint is already above tip.
+func TestTxNotifierHistoricalConfMiss(t *testing.T) {
+	t.Parallel()
+
+	const startingHeight = 10
+
+	hintCache := newMockHintCache()
+	n := chainntnfs.NewTxNotifier(
+		startingHeight, chainntnfs.ReorgSafetyLimit, hintCache,
+		hintCache,
+	)
+
+	var txid chainhash.Hash
+	txid[0] = 1
+	ntfn, err := n.RegisterConf(&txid, testRawScript, 1, 1)
+	require.NoError(t, err)
+	require.NotNil(t, ntfn.HistoricalDispatch)
+
+	select {
+	case <-ntfn.Event.HistoricalScanDone:
+		t.Fatal("historical scan completed before its result")
+	default:
+	}
+
+	err = n.UpdateConfDetails(ntfn.HistoricalDispatch.ConfRequest, nil)
+	require.NoError(t, err)
+	select {
+	case <-ntfn.Event.HistoricalScanDone:
+	default:
+		t.Fatal("expected historical miss completion notification")
+	}
+
+	txid[0] = 2
+	ntfn, err = n.RegisterConf(
+		&txid, testRawScript, 1, startingHeight+1,
+	)
+	require.NoError(t, err)
+	require.Nil(t, ntfn.HistoricalDispatch)
+	select {
+	case <-ntfn.Event.HistoricalScanDone:
+	default:
+		t.Fatal("expected no-scan completion notification")
 	}
 }
 

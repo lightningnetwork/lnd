@@ -70,6 +70,11 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 	// Create clusters to group inputs based on their deadline height.
 	clusters := make(clusterGroup, len(filteredInputs))
 
+	// successInputs holds second-level HTLC success inputs. Their signed
+	// transactions all require locktime zero, so they can share a sweep
+	// across policy deadlines. The resulting set uses its earliest deadline.
+	successInputs := make([]SweeperInput, 0)
+
 	// separateInputs is a set of inputs that are not to be included in any
 	// cluster. An input is swept separately either because it belongs to an
 	// exclusive group, or because its own policy disables input batching.
@@ -95,6 +100,11 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 				height: []SweeperInput{*input},
 			}
 
+			continue
+		}
+
+		if canBatchAcrossDeadlines(input.Input) {
+			successInputs = append(successInputs, *input)
 			continue
 		}
 
@@ -126,6 +136,10 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 		}
 	}
 
+	inputSets = append(
+		inputSets, b.createCrossDeadlineInputSets(successInputs)...,
+	)
+
 	// Create input sets from inputs that must be swept separately.
 	for _, cluster := range separateInputs {
 		for height, input := range cluster {
@@ -134,7 +148,93 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 		}
 	}
 
+	// The nearest deadline must get first access to scarce wallet inputs. At
+	// an equal deadline, immediate sets retain precedence over budget.
+	sort.SliceStable(inputSets, func(i, j int) bool {
+		leftDeadline := inputSets[i].DeadlineHeight()
+		rightDeadline := inputSets[j].DeadlineHeight()
+		if leftDeadline != rightDeadline {
+			return leftDeadline < rightDeadline
+		}
+
+		leftImmediate := inputSets[i].Immediate()
+		rightImmediate := inputSets[j].Immediate()
+		if leftImmediate != rightImmediate {
+			return leftImmediate
+		}
+
+		return inputSets[i].Budget() > inputSets[j].Budget()
+	})
+
 	return inputSets
+}
+
+// canBatchAcrossDeadlines returns true for inputs whose consensus transaction
+// requirements are compatible even when their policy deadlines differ. Only
+// second-level HTLC inputs have required outputs, and locktime zero identifies
+// their success path. Timeout paths retain their distinct consensus locktimes.
+func canBatchAcrossDeadlines(inp input.Input) bool {
+	if inp.RequiredTxOut() == nil {
+		return false
+	}
+
+	locktime, required := inp.RequiredLockTime()
+	return required && locktime == 0
+}
+
+// createCrossDeadlineInputSets batches compatible inputs in deadline order.
+// Each max-sized batch takes its earliest deadline, which preserves the most
+// urgent fee curve without imposing that deadline on later batches.
+func (b *BudgetAggregator) createCrossDeadlineInputSets(
+	inputs []SweeperInput) []InputSet {
+
+	if len(inputs) == 0 {
+		return nil
+	}
+
+	sort.SliceStable(inputs, func(i, j int) bool {
+		if inputs[i].DeadlineHeight == inputs[j].DeadlineHeight {
+			if inputs[i].params.Immediate != inputs[j].params.Immediate {
+				return inputs[i].params.Immediate
+			}
+
+			return inputs[i].params.Budget > inputs[j].params.Budget
+		}
+
+		return inputs[i].DeadlineHeight < inputs[j].DeadlineHeight
+	})
+
+	sets := make([]InputSet, 0)
+	for len(inputs) > 0 {
+		count := len(inputs)
+		if b.maxInputs > 0 && uint32(count) > b.maxInputs {
+			count = int(b.maxInputs)
+		}
+
+		batch := append([]SweeperInput(nil), inputs[:count]...)
+		inputs = inputs[count:]
+		deadline := batch[0].DeadlineHeight
+
+		// NewBudgetInputSet ordinarily rejects mixed deadlines. Normalize
+		// these ephemeral copies to the earliest compatible deadline; the
+		// original pending-input policy remains unchanged.
+		for i := range batch {
+			batch[i].DeadlineHeight = deadline
+			if batch[i].params.DeadlineHeight.IsSome() {
+				batch[i].params.DeadlineHeight = fn.Some(deadline)
+			}
+		}
+
+		set, err := NewBudgetInputSet(batch, deadline, b.auxSweeper)
+		if err != nil {
+			log.Errorf("unable to create cross-deadline input set: %v", err)
+			continue
+		}
+
+		sets = append(sets, set)
+	}
+
+	return sets
 }
 
 // createInputSet takes a set of inputs which share the same deadline height

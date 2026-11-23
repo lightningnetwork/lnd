@@ -653,9 +653,10 @@ func isMempoolFeeError(err error) bool {
 		errors.Is(err, chain.ErrMempoolMinFeeNotMet)
 }
 
-// timeoutMempoolConflict identifies a competing spend of an outgoing HTLC
-// timeout before initial publication. Ordinary fee policy applies when the
-// lookup is unavailable or the observed spend is compatible with our sweep.
+// timeoutMempoolConflict identifies a competing spend of an outgoing timeout
+// or incoming success path before initial publication. Ordinary fee policy
+// applies when the lookup is unavailable or the observed spend is compatible
+// with our sweep.
 func (t *TxPublisher) timeoutMempoolConflict(r *monitorRecord) *BumpResult {
 	watcher, ok := t.cfg.Notifier.(chainntnfs.MempoolWatcher)
 	if !ok || len(r.req.Inputs) < 2 {
@@ -663,7 +664,7 @@ func (t *TxPublisher) timeoutMempoolConflict(r *monitorRecord) *BumpResult {
 	}
 
 	for _, inp := range r.req.Inputs {
-		if !isOutgoingTimeout(inp) {
+		if !isMempoolConflictCandidate(inp) {
 			continue
 		}
 
@@ -688,7 +689,7 @@ func (t *TxPublisher) timeoutMempoolConflict(r *monitorRecord) *BumpResult {
 	return nil
 }
 
-// incompatibleTimeoutSpend checks the constraints a local timeout transaction
+// incompatibleTimeoutSpend checks the constraints a local HTLC transaction
 // must satisfy. A matching output and locktime do not establish ownership.
 func incompatibleTimeoutSpend(inp input.Input, spender *wire.MsgTx) bool {
 	outpoint := inp.OutPoint()
@@ -719,9 +720,9 @@ func incompatibleTimeoutSpend(inp input.Input, spender *wire.MsgTx) bool {
 	return false
 }
 
-// publishedTimeoutMempoolConflict identifies a competing timeout spend
-// against the last accepted transaction. Funder reuse is authorized later by
-// the sweeper under its coin-selection lock.
+// publishedTimeoutMempoolConflict identifies a competing outgoing timeout or
+// incoming success spend against the last accepted transaction. Funder reuse
+// is authorized later by the sweeper under its coin-selection lock.
 func (t *TxPublisher) publishedTimeoutMempoolConflict(
 	r *monitorRecord) *BumpResult {
 
@@ -731,13 +732,13 @@ func (t *TxPublisher) publishedTimeoutMempoolConflict(
 		return nil
 	}
 
-	timeouts := make([]input.Input, 0, len(r.req.Inputs))
+	htlcInputs := make([]input.Input, 0, len(r.req.Inputs))
 	outpoints := make([]wire.OutPoint, 0, len(r.req.Inputs))
 	for _, inp := range r.req.Inputs {
-		if !isOutgoingTimeout(inp) {
+		if !isMempoolConflictCandidate(inp) {
 			continue
 		}
-		timeouts = append(timeouts, inp)
+		htlcInputs = append(htlcInputs, inp)
 		outpoints = append(outpoints, inp.OutPoint())
 	}
 	if len(outpoints) == 0 {
@@ -748,7 +749,7 @@ func (t *TxPublisher) publishedTimeoutMempoolConflict(
 	if err != nil {
 		return nil
 	}
-	for _, inp := range timeouts {
+	for _, inp := range htlcInputs {
 		outpoint := inp.OutPoint()
 		spender, ok := spends[outpoint]
 		if !ok {
@@ -773,15 +774,17 @@ func (t *TxPublisher) publishedTimeoutMempoolConflict(
 	return nil
 }
 
-// isOutgoingTimeout reports whether an input is an outgoing HTLC timeout path
-// whose competing spend can invalidate an aggregate.
-func isOutgoingTimeout(inp input.Input) bool {
+// isMempoolConflictCandidate reports whether an aggregate input has a remote
+// competing path that can be positively attributed by a mempool lookup.
+func isMempoolConflictCandidate(inp input.Input) bool {
 	switch inp.WitnessType() {
 	case input.HtlcOfferedTimeoutSecondLevelInputConfirmed,
 		input.TaprootHtlcLocalOfferedTimeout,
 		input.HtlcOfferedRemoteTimeout,
 		input.TaprootHtlcOfferedRemoteTimeout,
-		input.TaprootHtlcOfferedRemoteTimeoutFinal:
+		input.TaprootHtlcOfferedRemoteTimeoutFinal,
+		input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
+		input.TaprootHtlcAcceptedLocalSuccess:
 
 		return true
 

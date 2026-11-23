@@ -744,6 +744,79 @@ func TestSweepPendingInputs(t *testing.T) {
 	// Assert the publication and funding calls through fixture cleanup.
 }
 
+// TestSweepPendingInputsReservesWalletInputs checks that asynchronously
+// published sets cannot select the same wallet input within one sweep round.
+func TestSweepPendingInputsReservesWalletInputs(t *testing.T) {
+	t.Parallel()
+
+	wallet := &MockWallet{}
+	defer wallet.AssertExpectations(t)
+	aggregator := &mockUtxoAggregator{}
+	defer aggregator.AssertExpectations(t)
+	publisher := &MockBumper{}
+	defer publisher.AssertExpectations(t)
+	estimator := &chainfee.MockEstimator{}
+	defer estimator.AssertExpectations(t)
+
+	const relayFeeRate = chainfee.SatPerKWeight(5_000)
+	estimator.On("RelayFeePerKW").Return(relayFeeRate).Twice()
+	wallet.On("WithCoinSelectLock", mock.Anything).Return(nil).Twice()
+
+	s := New(&UtxoSweeperConfig{
+		Wallet:       wallet,
+		Aggregator:   aggregator,
+		Publisher:    publisher,
+		FeeEstimator: estimator,
+		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
+			return fn.Ok(lnwallet.AddrWithKey{
+				DeliveryAddress: testPubKey.SerializeCompressed(),
+			})
+		},
+		MaxFeeRate: DefaultMaxFeeRate,
+	})
+
+	firstWalletInput := wire.OutPoint{Hash: chainhash.Hash{1}}
+	secondWalletInput := wire.OutPoint{Hash: chainhash.Hash{2}}
+	first := &MockInputSet{walletInputs: []wire.OutPoint{firstWalletInput}}
+	defer first.AssertExpectations(t)
+	second := &MockInputSet{walletInputs: []wire.OutPoint{secondWalletInput}}
+	defer second.AssertExpectations(t)
+
+	configureSet := func(set *MockInputSet) {
+		set.On("NeedWalletInput").Return(true).Once()
+		set.On("Inputs").Return(nil).Times(2)
+		set.On("DeadlineHeight").Return(testHeight).Once()
+		set.On("Budget").Return(btcutil.Amount(1)).Once()
+		set.On("StartingFeeRate").Return(
+			fn.None[chainfee.SatPerKWeight]()).Once()
+		set.On("Immediate").Return(false).Once()
+	}
+	configureSet(first)
+	configureSet(second)
+
+	first.On(
+		"AddWalletInputs", wallet, relayFeeRate,
+		mock.MatchedBy(func(excluded fn.Set[wire.OutPoint]) bool {
+			return excluded.IsEmpty()
+		}),
+	).Return(nil).Once()
+	second.On(
+		"AddWalletInputs", wallet, relayFeeRate,
+		mock.MatchedBy(func(excluded fn.Set[wire.OutPoint]) bool {
+			return excluded.Contains(firstWalletInput) &&
+				!excluded.Contains(secondWalletInput)
+		}),
+	).Return(nil).Once()
+
+	pis := make(InputsMap)
+	aggregator.On("ClusterInputs", pis).Return([]InputSet{
+		first, second,
+	}).Once()
+	publisher.On("Broadcast", mock.Anything).Return(nil).Twice()
+
+	s.sweepPendingInputs(pis, nil)
+}
+
 // TestPublishedTimeoutRecovery checks that restart recovery scans timeout
 // conflicts once, then reconstructs one complete accepted lineage.
 func TestPublishedTimeoutRecovery(t *testing.T) {
@@ -845,6 +918,137 @@ func TestPublishedTimeoutRecovery(t *testing.T) {
 	require.True(t, recovery.allowed.Equal(fn.NewSet(
 		rootTx.TxHash(), tipTx.TxHash(),
 	)))
+}
+
+func makeSecondLevelSuccessInput(t *testing.T,
+	witness input.WitnessType) input.Input {
+
+	t.Helper()
+
+	seed := createTestInput(10_000, witness)
+	signedTx := wire.NewMsgTx(2)
+	signedTx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: seed.OutPoint(),
+	})
+	signedTx.AddTxOut(&wire.TxOut{
+		Value: 9_000, PkScript: []byte{0x51},
+	})
+
+	switch witness {
+	case input.HtlcAcceptedSuccessSecondLevelInputConfirmed:
+		legacy := input.MakeHtlcSecondLevelSuccessAnchorInput(
+			signedTx, &input.SignDetails{}, lntypes.Preimage{1}, 0,
+		)
+		return &legacy
+
+	case input.TaprootHtlcAcceptedLocalSuccess:
+		taproot := input.MakeHtlcSecondLevelSuccessTaprootInput(
+			signedTx, &input.SignDetails{}, lntypes.Preimage{1}, 0,
+		)
+		return &taproot
+
+	default:
+		t.Fatalf("unexpected success witness type %v", witness)
+		return nil
+	}
+}
+
+// TestPublishedSuccessRecovery checks that restart recovery reconstructs a
+// wallet-funded accepted lineage for both second-level success variants.
+func TestPublishedSuccessRecovery(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name    string
+		witness input.WitnessType
+	}{
+		{
+			name:    "legacy",
+			witness: input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
+		},
+		{
+			name:    "taproot",
+			witness: input.TaprootHtlcAcceptedLocalSuccess,
+		},
+	}
+
+	for _, testCase := range testCases {
+		testCase := testCase
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			success := makeSecondLevelSuccessInput(t, testCase.witness)
+			sibling := createTestInput(20_000, input.WitnessKeyHash)
+			funder := wire.OutPoint{
+				Hash: chainhash.Hash{35}, Index: 2,
+			}
+			tipTx := wire.NewMsgTx(2)
+			for _, op := range []wire.OutPoint{
+				success.OutPoint(), sibling.OutPoint(), funder,
+			} {
+				tipTx.AddTxIn(&wire.TxIn{PreviousOutPoint: op})
+			}
+			tipTx.AddTxOut(success.RequiredTxOut())
+			tipRecord := &TxRecord{
+				Txid:            tipTx.TxHash(),
+				FeeRate:         1_000,
+				Fee:             500,
+				Published:       true,
+				WalletInputs:    []wire.OutPoint{funder},
+				DeliveryAddress: changePkScript.DeliveryAddress,
+				Inputs: []wire.OutPoint{
+					success.OutPoint(), sibling.OutPoint(),
+				},
+			}
+
+			store := NewMockSweeperStore()
+			watcher := chainntnfs.NewMockMempoolWatcher()
+			t.Cleanup(func() {
+				store.AssertExpectations(t)
+				watcher.AssertExpectations(t)
+			})
+			store.On("ListSweeps").Return(
+				[]chainhash.Hash{tipRecord.Txid}, nil,
+			).Once()
+			store.On("GetTx", tipRecord.Txid).Return(
+				tipRecord, nil,
+			).Once()
+
+			competitor := wire.NewMsgTx(2)
+			competitor.AddTxIn(&wire.TxIn{
+				PreviousOutPoint: success.OutPoint(),
+			})
+			watcher.On(
+				"LookupMempoolSpendsErr",
+				[]wire.OutPoint{success.OutPoint()},
+			).Return(map[wire.OutPoint]wire.MsgTx{
+				success.OutPoint(): *competitor,
+			}, nil).Once()
+
+			current := InputsMap{
+				success.OutPoint(): {
+					Input: success,
+					state: PublishFailed,
+				},
+				sibling.OutPoint(): {
+					Input: &sibling,
+					state: PublishFailed,
+				},
+			}
+			s := New(&UtxoSweeperConfig{
+				Store: store, Mempool: watcher,
+			})
+
+			recoveries := s.publishedTimeoutRecoveries(
+				current, chainhash.Hash{},
+			)
+			require.Len(t, recoveries, 1)
+			require.Equal(t, tipRecord, recoveries[0].tip)
+			require.True(t, recoveries[0].allowed.Equal(
+				fn.NewSet(tipRecord.Txid),
+			))
+		})
+	}
 }
 
 // TestPublishedTimeoutRecoveryRearmsAcceptedTip checks that a live handoff can
@@ -1501,10 +1705,10 @@ func TestWalletFunderSpenders(t *testing.T) {
 	}
 }
 
-// TestPublishHealthyTimeoutSubset checks that recovery revalidates authority
-// under the coin-selection lock, removes all disputed timeouts, and records
-// the accepted aggregate as the immediate survivor's parent.
-func TestPublishHealthyTimeoutSubset(t *testing.T) {
+// TestPublishHealthyHTLCSubset checks that recovery revalidates authority under
+// the coin-selection lock, removes disputed success inputs, and records the
+// accepted aggregate as the immediate survivor's parent.
+func TestPublishHealthyHTLCSubset(t *testing.T) {
 	t.Parallel()
 
 	walletMock := &MockWallet{}
@@ -1521,7 +1725,7 @@ func TestPublishHealthyTimeoutSubset(t *testing.T) {
 		estimator.AssertExpectations(t)
 	})
 
-	makeTimeout := func(value int64, expiry uint32) *input.BaseInput {
+	makeTimeout := func(value int64, expiry uint32) input.Input {
 		seed := createTestInput(value, input.HtlcOfferedRemoteTimeout)
 		outpoint := seed.OutPoint()
 		return input.NewCsvInputWithCltv(
@@ -1529,8 +1733,13 @@ func TestPublishHealthyTimeoutSubset(t *testing.T) {
 			seed.SignDesc(), 1, 0, expiry,
 		)
 	}
-	badOne := makeTimeout(10_000, 10)
-	badTwo := makeTimeout(10_000, 11)
+	badOne := makeSecondLevelSuccessInput(
+		t,
+		input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
+	)
+	badTwo := makeSecondLevelSuccessInput(
+		t, input.TaprootHtlcAcceptedLocalSuccess,
+	)
 	survivor := makeTimeout(10_000, 12)
 	funder := wire.OutPoint{Hash: chainhash.Hash{44}, Index: 2}
 
@@ -1566,6 +1775,8 @@ func TestPublishHealthyTimeoutSubset(t *testing.T) {
 	} {
 		tipTx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
 	}
+	tipTx.AddTxOut(badOne.RequiredTxOut())
+	tipTx.AddTxOut(badTwo.RequiredTxOut())
 	tipRecord := &TxRecord{
 		Txid:         tipTx.TxHash(),
 		Published:    true,

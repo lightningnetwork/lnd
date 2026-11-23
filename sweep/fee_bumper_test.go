@@ -1410,7 +1410,8 @@ func TestInitialMempoolConflictIsolatesInput(t *testing.T) {
 }
 
 // TestTimeoutMempoolConflict checks that pre-publication fee exhaustion
-// isolates an outgoing timeout only when the observed spend is incompatible.
+// isolates a controlled HTLC input only when its observed spend is
+// incompatible.
 func TestTimeoutMempoolConflict(t *testing.T) {
 	t.Parallel()
 
@@ -1426,6 +1427,20 @@ func TestTimeoutMempoolConflict(t *testing.T) {
 			TxOut: []*wire.TxOut{requiredOutput},
 		},
 		&input.SignDetails{}, 0,
+	)
+	legacySuccess := input.MakeHtlcSecondLevelSuccessAnchorInput(
+		&wire.MsgTx{
+			TxIn:  []*wire.TxIn{{PreviousOutPoint: outpoint}},
+			TxOut: []*wire.TxOut{requiredOutput},
+		},
+		&input.SignDetails{}, lntypes.Preimage{1}, 0,
+	)
+	taprootSuccess := input.MakeHtlcSecondLevelSuccessTaprootInput(
+		&wire.MsgTx{
+			TxIn:  []*wire.TxIn{{PreviousOutPoint: outpoint}},
+			TxOut: []*wire.TxOut{requiredOutput},
+		},
+		&input.SignDetails{}, lntypes.Preimage{1}, 0,
 	)
 	direct := input.NewCsvInputWithCltv(
 		&outpoint, input.HtlcOfferedRemoteTimeout,
@@ -1469,6 +1484,18 @@ func TestTimeoutMempoolConflict(t *testing.T) {
 			name:     "incompatible direct timeout locktime",
 			input:    direct,
 			spend:    fn.Some(lowerLockTime),
+			conflict: true,
+		},
+		{
+			name:     "incompatible legacy success output",
+			input:    &legacySuccess,
+			spend:    fn.Some(otherOutput),
+			conflict: true,
+		},
+		{
+			name:     "incompatible taproot success output",
+			input:    &taprootSuccess,
+			spend:    fn.Some(otherOutput),
 			conflict: true,
 		},
 		{
@@ -1533,13 +1560,15 @@ func TestTimeoutMempoolConflict(t *testing.T) {
 }
 
 // TestPublishedTimeoutMempoolConflict checks that a published aggregate is
-// handed off only for an incompatible external timeout spend with strict
-// backend evidence.
+// handed off only for an incompatible external HTLC spend with strict backend
+// evidence.
 func TestPublishedTimeoutMempoolConflict(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
 		name            string
+		witness         input.WitnessType
+		lockTime        uint32
 		spendAccepted   bool
 		compatibleSpend bool
 		lookupErr       error
@@ -1548,22 +1577,42 @@ func TestPublishedTimeoutMempoolConflict(t *testing.T) {
 	}{
 		{
 			name:           "external incompatible spend",
+			witness:        input.HtlcOfferedRemoteTimeout,
+			lockTime:       10,
+			expectConflict: true,
+		},
+		{
+			name:           "legacy success incompatible spend",
+			witness:        input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
+			expectConflict: true,
+		},
+		{
+			name:           "taproot success incompatible spend",
+			witness:        input.TaprootHtlcAcceptedLocalSuccess,
 			expectConflict: true,
 		},
 		{
 			name:          "accepted lineage spend",
+			witness:       input.HtlcOfferedRemoteTimeout,
+			lockTime:      10,
 			spendAccepted: true,
 		},
 		{
 			name:            "compatible timeout spend",
+			witness:         input.HtlcOfferedRemoteTimeout,
+			lockTime:        10,
 			compatibleSpend: true,
 		},
 		{
 			name:      "lookup error",
+			witness:   input.HtlcOfferedRemoteTimeout,
+			lockTime:  10,
 			lookupErr: errDummy,
 		},
 		{
 			name:         "no current spender",
+			witness:      input.HtlcOfferedRemoteTimeout,
+			lockTime:     10,
 			missingSpend: true,
 		},
 	}
@@ -1594,12 +1643,10 @@ func TestPublishedTimeoutMempoolConflict(t *testing.T) {
 				Value: 10_000, PkScript: []byte{0x51},
 			}
 			timeout := &input.MockInput{}
-			timeout.On("WitnessType").Return(
-				input.HtlcOfferedRemoteTimeout,
-			).Once()
+			timeout.On("WitnessType").Return(testCase.witness).Once()
 			timeout.On("OutPoint").Return(timeoutOp)
 			timeout.On("RequiredLockTime").Return(
-				uint32(10), true,
+				testCase.lockTime, true,
 			).Maybe()
 			timeout.On("RequiredTxOut").Return(requiredOut).Maybe()
 			t.Cleanup(func() {
@@ -1607,13 +1654,17 @@ func TestPublishedTimeoutMempoolConflict(t *testing.T) {
 			})
 
 			sibling := createTestInput(20_000, input.WitnessKeyHash)
-			acceptedTx := &wire.MsgTx{LockTime: 10}
+			acceptedTx := &wire.MsgTx{LockTime: testCase.lockTime}
 			acceptedTx.AddTxIn(&wire.TxIn{
 				PreviousOutPoint: timeoutOp,
 			})
 			acceptedTx.AddTxOut(requiredOut)
 
-			spender := &wire.MsgTx{LockTime: 9}
+			spenderLockTime := testCase.lockTime
+			if testCase.lockTime > 0 {
+				spenderLockTime--
+			}
+			spender := &wire.MsgTx{LockTime: spenderLockTime}
 			spender.AddTxIn(&wire.TxIn{
 				PreviousOutPoint: timeoutOp,
 			})
@@ -1621,7 +1672,7 @@ func TestPublishedTimeoutMempoolConflict(t *testing.T) {
 				Value: 1, PkScript: []byte{0x51},
 			})
 			if testCase.compatibleSpend {
-				spender.LockTime = 10
+				spender.LockTime = testCase.lockTime
 				spender.TxOut[0] = requiredOut
 			}
 			if testCase.spendAccepted {
@@ -1669,9 +1720,9 @@ func TestPublishedTimeoutMempoolConflict(t *testing.T) {
 	}
 }
 
-// TestIsOutgoingTimeout enumerates the pre-confirmation timeout paths where a
-// competing spend can invalidate an accepted aggregate.
-func TestIsOutgoingTimeout(t *testing.T) {
+// TestIsMempoolConflictCandidate enumerates the HTLC paths for which a strict
+// mempool lookup can positively attribute a competing spend.
+func TestIsMempoolConflictCandidate(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
@@ -1683,10 +1734,10 @@ func TestIsOutgoingTimeout(t *testing.T) {
 		{input.HtlcOfferedRemoteTimeout, true},
 		{input.TaprootHtlcOfferedRemoteTimeout, true},
 		{input.TaprootHtlcOfferedRemoteTimeoutFinal, true},
-		{input.HtlcOfferedTimeoutSecondLevel, false},
-		{input.LeaseHtlcOfferedTimeoutSecondLevel, false},
-		{input.TaprootHtlcOfferedTimeoutSecondLevel, false},
-		{input.TaprootHtlcOfferedTimeoutSecondLevelFinal, false},
+		{input.HtlcAcceptedSuccessSecondLevelInputConfirmed, true},
+		{input.TaprootHtlcAcceptedLocalSuccess, true},
+		{input.HtlcAcceptedSuccessSecondLevel, false},
+		{input.TaprootHtlcAcceptedSuccessSecondLevel, false},
 		{input.WitnessKeyHash, false},
 	}
 
@@ -1696,7 +1747,9 @@ func TestIsOutgoingTimeout(t *testing.T) {
 			t.Parallel()
 
 			inp := createTestInput(10_000, testCase.witness)
-			require.Equal(t, testCase.expected, isOutgoingTimeout(&inp))
+			require.Equal(
+				t, testCase.expected, isMempoolConflictCandidate(&inp),
+			)
 		})
 	}
 }
@@ -1720,95 +1773,116 @@ func TestPublishedTimeoutConflictAtFeeCeiling(t *testing.T) {
 		},
 	}
 
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
+	witnessTypes := []input.WitnessType{
+		input.HtlcOfferedRemoteTimeout,
+		input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
+		input.TaprootHtlcAcceptedLocalSuccess,
+	}
+	for _, witnessType := range witnessTypes {
+		witnessType := witnessType
+		for _, testCase := range testCases {
+			testCase := testCase
+			t.Run(witnessType.String()+"/"+testCase.name, func(t *testing.T) {
+				t.Parallel()
 
-			wallet := &MockWallet{}
-			watcher := chainntnfs.NewMockMempoolWatcher()
-			notifier := &strictMockNotifier{
-				MockChainNotifier:  watcherNotifier(),
-				MockMempoolWatcher: watcher,
-			}
-			feeFunc := &MockFeeFunction{}
-			t.Cleanup(func() {
-				wallet.AssertExpectations(t)
-				watcher.AssertExpectations(t)
-				feeFunc.AssertExpectations(t)
+				wallet := &MockWallet{}
+				watcher := chainntnfs.NewMockMempoolWatcher()
+				notifier := &strictMockNotifier{
+					MockChainNotifier:  watcherNotifier(),
+					MockMempoolWatcher: watcher,
+				}
+				feeFunc := &MockFeeFunction{}
+				t.Cleanup(func() {
+					wallet.AssertExpectations(t)
+					watcher.AssertExpectations(t)
+					feeFunc.AssertExpectations(t)
+				})
+
+				tp := NewTxPublisher(TxPublisherConfig{
+					Wallet:   wallet,
+					Notifier: notifier,
+				})
+
+				timeoutOp := wire.OutPoint{
+					Hash: chainhash.Hash{10}, Index: 1,
+				}
+				timeout := &input.MockInput{}
+				timeout.On("WitnessType").Return(witnessType).Once()
+				timeout.On("OutPoint").Return(timeoutOp)
+				lockTime := uint32(10)
+				var requiredOutput *wire.TxOut
+				if witnessType != input.HtlcOfferedRemoteTimeout {
+					lockTime = 0
+					requiredOutput = &wire.TxOut{Value: 10_000}
+					timeout.On("RequiredTxOut").Return(
+						requiredOutput,
+					).Once()
+				}
+				timeout.On("RequiredLockTime").Return(lockTime, true).Once()
+				t.Cleanup(func() {
+					timeout.AssertExpectations(t)
+				})
+
+				competitorLockTime := lockTime
+				if competitorLockTime > 0 {
+					competitorLockTime--
+				}
+				competitor := wire.MsgTx{LockTime: competitorLockTime}
+				competitor.AddTxIn(&wire.TxIn{
+					PreviousOutPoint: timeoutOp,
+				})
+				watcher.On(
+					"LookupMempoolSpendsErr", []wire.OutPoint{timeoutOp},
+				).Return(map[wire.OutPoint]wire.MsgTx{
+					timeoutOp: competitor,
+				}, nil).Once()
+
+				feeFunc.On(
+					"IncreaseFeeRate", uint32(1),
+				).Return(testCase.increased, testCase.err).Once()
+				feeFunc.On("FeeRate").Return(
+					chainfee.SatPerKWeight(1000),
+				).Once()
+
+				accepted := &wire.MsgTx{LockTime: lockTime}
+				accepted.AddTxIn(&wire.TxIn{
+					PreviousOutPoint: timeoutOp,
+				})
+				if requiredOutput != nil {
+					accepted.AddTxOut(requiredOutput)
+				}
+				sibling := createTestInput(20_000, input.WitnessKeyHash)
+				record := &monitorRecord{
+					requestID: 8,
+					tx:        accepted,
+					req: &BumpRequest{
+						Inputs:         []input.Input{timeout, &sibling},
+						DeadlineHeight: 100,
+					},
+					feeFunction: feeFunc,
+				}
+				results := make(chan *BumpResult, 1)
+				tp.records.Store(record.requestID, record)
+				tp.subscriberChans.Store(record.requestID, results)
+
+				tp.wg.Add(1)
+				tp.handleFeeBumpTx(record, 99)
+
+				select {
+				case result := <-results:
+					require.Equal(t, TxFailed, result.Event)
+					require.Equal(t, timeoutOp, *result.BadInput)
+					require.ErrorIs(
+						t, result.Err, chain.ErrMempoolConflict,
+					)
+				case <-time.After(time.Second):
+					t.Fatal("timeout waiting for conflict handoff")
+				}
+
+				_, ok := tp.records.Load(record.requestID)
+				require.False(t, ok)
 			})
-
-			tp := NewTxPublisher(TxPublisherConfig{
-				Wallet:   wallet,
-				Notifier: notifier,
-			})
-
-			timeoutOp := wire.OutPoint{
-				Hash: chainhash.Hash{10}, Index: 1,
-			}
-			timeout := &input.MockInput{}
-			timeout.On("WitnessType").Return(
-				input.HtlcOfferedRemoteTimeout,
-			).Once()
-			timeout.On("OutPoint").Return(timeoutOp)
-			timeout.On("RequiredLockTime").Return(
-				uint32(10), true,
-			).Once()
-			t.Cleanup(func() {
-				timeout.AssertExpectations(t)
-			})
-
-			competitor := wire.MsgTx{LockTime: 9}
-			competitor.AddTxIn(&wire.TxIn{
-				PreviousOutPoint: timeoutOp,
-			})
-			watcher.On(
-				"LookupMempoolSpendsErr", []wire.OutPoint{timeoutOp},
-			).Return(map[wire.OutPoint]wire.MsgTx{
-				timeoutOp: competitor,
-			}, nil).Once()
-
-			feeFunc.On(
-				"IncreaseFeeRate", uint32(1),
-			).Return(testCase.increased, testCase.err).Once()
-			feeFunc.On("FeeRate").Return(
-				chainfee.SatPerKWeight(1000),
-			).Once()
-
-			accepted := &wire.MsgTx{LockTime: 10}
-			accepted.AddTxIn(&wire.TxIn{
-				PreviousOutPoint: timeoutOp,
-			})
-			sibling := createTestInput(20_000, input.WitnessKeyHash)
-			record := &monitorRecord{
-				requestID: 8,
-				tx:        accepted,
-				req: &BumpRequest{
-					Inputs:         []input.Input{timeout, &sibling},
-					DeadlineHeight: 100,
-				},
-				feeFunction: feeFunc,
-			}
-			results := make(chan *BumpResult, 1)
-			tp.records.Store(record.requestID, record)
-			tp.subscriberChans.Store(record.requestID, results)
-
-			tp.wg.Add(1)
-			tp.handleFeeBumpTx(record, 99)
-
-			select {
-			case result := <-results:
-				require.Equal(t, TxFailed, result.Event)
-				require.Equal(t, timeoutOp, *result.BadInput)
-				require.ErrorIs(
-					t, result.Err, chain.ErrMempoolConflict,
-				)
-			case <-time.After(time.Second):
-				t.Fatal("timeout waiting for conflict handoff")
-			}
-
-			_, ok := tp.records.Load(record.requestID)
-			require.False(t, ok)
-		})
+		}
 	}
 }
 

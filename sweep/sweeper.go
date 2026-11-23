@@ -1777,6 +1777,11 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 	// Cluster all of our inputs based on the specific Aggregator.
 	sets := s.cfg.Aggregator.ClusterInputs(inputs)
 
+	// Reserve wallet inputs selected by earlier sets for the rest of this
+	// round. Publication is asynchronous, so the wallet may still report a
+	// selected input as unspent while the next set is being funded.
+	usedThisRound := fn.NewSet[wire.OutPoint]()
+
 	// sweepWithLock is a helper closure that executes the sweep within a
 	// coin select lock to prevent the coins being selected for other
 	// transactions like funding of a channel.
@@ -1790,13 +1795,23 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 
 		return s.cfg.Wallet.WithCoinSelectLock(func() error {
 			// Combine permanent quarantine with this retry chain's
-			// temporary conflicts without changing either set.
+			// temporary conflicts and this round's reservations without
+			// changing any source set.
 			err := set.AddWalletInputs(
 				s.cfg.Wallet, relayFeeRate,
-				s.excludedWalletInputs.Union(walletConflicts),
+				s.excludedWalletInputs.Union(walletConflicts).
+					Union(usedThisRound),
 			)
 			if err != nil {
 				return err
+			}
+
+			if walletSet, ok := set.(interface {
+				WalletInputOutpoints() []wire.OutPoint
+			}); ok {
+				for _, outpoint := range walletSet.WalletInputOutpoints() {
+					usedThisRound.Add(outpoint)
+				}
 			}
 
 			// Create sweeping transaction for each set.
@@ -2315,9 +2330,9 @@ func inputSetMatchesRecord(set *BudgetInputSet, record *TxRecord) bool {
 		trackedSet.Equal(fn.NewSet(record.Inputs...))
 }
 
-// publishedTimeoutRecoveries reconstructs provenance-bearing accepted tips.
-// A live handoff supplies preferred to restrict recovery to its exact failed
-// transaction. Restart recovery may return multiple disjoint lineages.
+// publishedTimeoutRecoveries reconstructs provenance-bearing accepted HTLC
+// tips. A live handoff supplies preferred to restrict recovery to its exact
+// failed transaction. Restart recovery may return multiple disjoint lineages.
 // Legacy, overlapping, cyclic, or incomplete lineages fail closed.
 func (s *UtxoSweeper) publishedTimeoutRecoveries(current InputsMap,
 	preferred chainhash.Hash) []*timeoutRecovery {
@@ -2327,10 +2342,12 @@ func (s *UtxoSweeper) publishedTimeoutRecoveries(current InputsMap,
 		return nil
 	}
 
-	timeouts := make([]wire.OutPoint, 0)
+	controlledInputs := make([]wire.OutPoint, 0)
 	for outpoint, pending := range current {
-		if !pending.terminated() && isOutgoingTimeout(pending.Input) {
-			timeouts = append(timeouts, outpoint)
+		if !pending.terminated() &&
+			isMempoolConflictCandidate(pending.Input) {
+
+			controlledInputs = append(controlledInputs, outpoint)
 		}
 	}
 	hashes, err := s.cfg.Store.ListSweeps()
@@ -2351,7 +2368,7 @@ func (s *UtxoSweeper) publishedTimeoutRecoveries(current InputsMap,
 
 	preliminary := fn.NewSet[wire.OutPoint]()
 	uncertain := fn.NewSet[wire.OutPoint]()
-	for _, outpoint := range timeouts {
+	for _, outpoint := range controlledInputs {
 		spends, err := watcher.LookupMempoolSpendsErr(
 			[]wire.OutPoint{outpoint},
 		)
@@ -2439,9 +2456,9 @@ func (s *UtxoSweeper) publishedTimeoutRecoveries(current InputsMap,
 			continue
 		}
 		var (
-			hasConflict, hasSurvivor bool
-			hasCurrent, hasTimeout   bool
-			hasUncertain             bool
+			hasConflict, hasSurvivor  bool
+			hasCurrent, hasControlled bool
+			hasUncertain              bool
 		)
 		allCurrent := true
 		for _, outpoint := range tip.Inputs {
@@ -2451,8 +2468,8 @@ func (s *UtxoSweeper) publishedTimeoutRecoveries(current InputsMap,
 				continue
 			}
 			hasCurrent = true
-			if isOutgoingTimeout(pending.Input) {
-				hasTimeout = true
+			if isMempoolConflictCandidate(pending.Input) {
+				hasControlled = true
 			}
 			if uncertain.Contains(outpoint) {
 				hasUncertain = true
@@ -2510,7 +2527,7 @@ func (s *UtxoSweeper) publishedTimeoutRecoveries(current InputsMap,
 			}
 			child = parent
 		}
-		if valid && (hasTimeout || shrunkLineage) {
+		if valid && (hasControlled || shrunkLineage) {
 			claimed := fn.NewSet(tip.Inputs...)
 			for _, funder := range tip.WalletInputs {
 				claimed.Add(funder)
@@ -2597,7 +2614,8 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 		)
 		for _, outpoint := range recovery.tip.Inputs {
 			if pending, ok := recovery.current[outpoint]; ok &&
-				!pending.terminated() && isOutgoingTimeout(pending.Input) {
+				!pending.terminated() &&
+				isMempoolConflictCandidate(pending.Input) {
 
 				targets = append(targets, outpoint)
 			}
@@ -2611,7 +2629,7 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 		for _, outpoint := range recovery.tip.Inputs {
 			pending, ok := recovery.current[outpoint]
 			if !ok || pending.terminated() ||
-				!isOutgoingTimeout(pending.Input) {
+				!isMempoolConflictCandidate(pending.Input) {
 
 				continue
 			}

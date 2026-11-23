@@ -261,6 +261,7 @@ func (m *MockWallet) GetTransactionDetails(txHash *chainhash.Hash) (
 // MockInputSet is a mock implementation of the InputSet interface.
 type MockInputSet struct {
 	mock.Mock
+	walletInputs []wire.OutPoint
 }
 
 // Compile-time constraint to ensure MockInputSet implements InputSet.
@@ -292,6 +293,11 @@ func (m *MockInputSet) AddWalletInputs(wallet Wallet,
 	args := m.Called(wallet, relayFeeRate, excludedInputs)
 
 	return args.Error(0)
+}
+
+// WalletInputOutpoints returns the wallet inputs selected by this set.
+func (m *MockInputSet) WalletInputOutpoints() []wire.OutPoint {
+	return append([]wire.OutPoint(nil), m.walletInputs...)
 }
 
 // NeedWalletInput returns true if the input set needs more wallet

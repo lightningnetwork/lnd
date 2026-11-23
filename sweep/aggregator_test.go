@@ -675,17 +675,22 @@ func TestBudgetInputSetClusterInputs(t *testing.T) {
 	// exclusive input and one for the non-batchable input.
 	require.Len(t, result, 5)
 
-	// Check the each of rest has exactly two inputs.
+	// Check the ordinary deadline groups and the two grouping-policy
+	// singletons without relying on their position in deadline order.
 	deadlines := make(map[int32]struct{})
-	for _, set := range result[:3] {
-		// We expect two inputs in each set.
-		require.Len(t, set.Inputs(), 2)
+	separateOutpoints := make(map[wire.OutPoint]struct{})
+	for _, set := range result {
+		switch len(set.Inputs()) {
+		case 1:
+			separateOutpoints[set.Inputs()[0].OutPoint()] = struct{}{}
 
-		// We expect each set to have the expected budget.
-		require.Equal(t, budgetHigh*2, set.Budget())
+		case 2:
+			require.Equal(t, budgetHigh*2, set.Budget())
+			deadlines[set.DeadlineHeight()] = struct{}{}
 
-		// Save the deadlines.
-		deadlines[set.DeadlineHeight()] = struct{}{}
+		default:
+			t.Fatalf("unexpected input set size: %d", len(set.Inputs()))
+		}
 	}
 
 	// We expect to see all three deadlines.
@@ -693,15 +698,192 @@ func TestBudgetInputSetClusterInputs(t *testing.T) {
 	require.Contains(t, deadlines, deadline1)
 	require.Contains(t, deadlines, deadline2)
 
-	// Both grouping policies create singleton sets. Map iteration makes
-	// their order intentionally unspecified.
-	separateOutpoints := make(map[wire.OutPoint]struct{})
-	for _, set := range result[3:] {
-		require.Len(t, set.Inputs(), 1)
-		separateOutpoints[set.Inputs()[0].OutPoint()] = struct{}{}
-	}
 	require.Contains(t, separateOutpoints, opExclusive)
 	require.Contains(t, separateOutpoints, opNoBatch)
+}
+
+// TestBudgetAggregatorBatchesSuccessInputsAcrossDeadlines checks that
+// second-level HTLC success inputs share a sweep even when their policy
+// deadlines differ. Their required transaction locktime is zero, so the
+// earliest deadline can safely protect the whole batch.
+func TestBudgetAggregatorBatchesSuccessInputsAcrossDeadlines(t *testing.T) {
+	t.Parallel()
+
+	const (
+		minFeeRate = chainfee.SatPerKWeight(1000)
+		witnessWU  = lntypes.WeightUnit(100)
+		budget     = btcutil.Amount(1000)
+	)
+
+	estimator := &chainfee.MockEstimator{}
+	defer estimator.AssertExpectations(t)
+	estimator.On("RelayFeePerKW").Return(minFeeRate).Once()
+
+	deadlines := []int32{testHeight + 3, testHeight + 1, testHeight + 2}
+	inputs := make(InputsMap, len(deadlines))
+	for i, deadline := range deadlines {
+		wt := &input.MockWitnessType{}
+		defer wt.AssertExpectations(t)
+		wt.On("SizeUpperBound").Return(witnessWU, true, nil).Once()
+		wt.On("String").Return("success witness").Maybe()
+
+		mockInput := &input.MockInput{}
+		defer mockInput.AssertExpectations(t)
+		op := wire.OutPoint{
+			Hash:  chainhash.Hash{byte(i + 1)},
+			Index: uint32(i),
+		}
+		mockInput.On("OutPoint").Return(op).Maybe()
+		mockInput.On("WitnessType").Return(wt).Maybe()
+		mockInput.On("RequiredTxOut").Return(&wire.TxOut{
+			Value:    400_000,
+			PkScript: bytes.Repeat([]byte{0}, input.P2WSHSize),
+		}).Maybe()
+		mockInput.On("RequiredLockTime").Return(uint32(0), true).Maybe()
+
+		inputs[op] = &SweeperInput{
+			Input: mockInput,
+			params: Params{
+				Budget:         budget,
+				DeadlineHeight: fn.Some(deadline),
+			},
+			DeadlineHeight: deadline,
+		}
+	}
+
+	aggregator := NewBudgetAggregator(
+		estimator, DefaultMaxInputsPerTx, fn.None[AuxSweeper](),
+	)
+	sets := aggregator.ClusterInputs(inputs)
+
+	require.Len(t, sets, 1)
+	require.Len(t, sets[0].Inputs(), len(deadlines))
+	require.Equal(t, testHeight+1, sets[0].DeadlineHeight())
+}
+
+// TestBudgetAggregatorKeepsImmediateSuccessInFirstPartition checks that an
+// immediate success input retains precedence when an equal-deadline group is
+// split at the maximum input count.
+func TestBudgetAggregatorKeepsImmediateSuccessInFirstPartition(t *testing.T) {
+	t.Parallel()
+
+	const maxInputs = uint32(2)
+	deadline := testHeight + 1
+
+	inputs := make([]SweeperInput, 0, maxInputs+1)
+	var immediate wire.OutPoint
+	for i, budget := range []btcutil.Amount{3_000, 2_000, 1_000} {
+		baseInput := createTestInput(
+			10_000, input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
+		)
+		isImmediate := i == 2
+		if isImmediate {
+			immediate = baseInput.OutPoint()
+		}
+
+		inputs = append(inputs, SweeperInput{
+			Input: &baseInput,
+			params: Params{
+				Budget:         budget,
+				DeadlineHeight: fn.Some(deadline),
+				Immediate:      isImmediate,
+			},
+			DeadlineHeight: deadline,
+		})
+	}
+
+	aggregator := NewBudgetAggregator(
+		&chainfee.MockEstimator{}, maxInputs, fn.None[AuxSweeper](),
+	)
+	sets := aggregator.createCrossDeadlineInputSets(inputs)
+	require.Len(t, sets, 2)
+	require.Len(t, sets[0].Inputs(), int(maxInputs))
+	require.Contains(t, []wire.OutPoint{
+		sets[0].Inputs()[0].OutPoint(), sets[0].Inputs()[1].OutPoint(),
+	}, immediate)
+}
+
+// TestBudgetAggregatorOrdersScarceWalletSets checks that set construction
+// origin does not override deadline, Immediate, and budget precedence when the
+// sweeper reserves wallet inputs.
+func TestBudgetAggregatorOrdersScarceWalletSets(t *testing.T) {
+	t.Parallel()
+
+	const (
+		minFeeRate = chainfee.SatPerKWeight(1_000)
+		witnessWU  = lntypes.WeightUnit(100)
+	)
+	deadline := testHeight + 1
+
+	estimator := &chainfee.MockEstimator{}
+	defer estimator.AssertExpectations(t)
+	estimator.On("RelayFeePerKW").Return(minFeeRate).Once()
+
+	witness := &input.MockWitnessType{}
+	defer witness.AssertExpectations(t)
+	witness.On("SizeUpperBound").Return(
+		witnessWU, true, nil,
+	).Maybe()
+	witness.On("String").Return("ordering witness").Maybe()
+
+	makeInput := func(tag byte, requiredOutput *wire.TxOut,
+		lockTime uint32, lockTimeRequired bool) (wire.OutPoint, *input.MockInput) {
+
+		op := wire.OutPoint{Hash: chainhash.Hash{tag}}
+		inp := &input.MockInput{}
+		t.Cleanup(func() { inp.AssertExpectations(t) })
+		inp.On("OutPoint").Return(op).Maybe()
+		inp.On("WitnessType").Return(witness).Maybe()
+		inp.On("RequiredTxOut").Return(requiredOutput).Maybe()
+		inp.On("RequiredLockTime").Return(
+			lockTime, lockTimeRequired,
+		).Maybe()
+
+		return op, inp
+	}
+
+	ordinaryOp, ordinary := makeInput(1, nil, 10, true)
+	successOp, success := makeInput(2, &wire.TxOut{
+		Value:    400_000,
+		PkScript: bytes.Repeat([]byte{0}, input.P2WSHSize),
+	}, 0, true)
+	noBatchOp, noBatch := makeInput(3, nil, 0, false)
+
+	inputs := InputsMap{
+		ordinaryOp: {
+			Input: ordinary,
+			params: Params{
+				Budget: 4_000,
+			},
+			DeadlineHeight: deadline,
+		},
+		successOp: {
+			Input: success,
+			params: Params{
+				Budget:         1_000,
+				Immediate:      true,
+				DeadlineHeight: fn.Some(deadline),
+			},
+			DeadlineHeight: deadline,
+		},
+		noBatchOp: {
+			Input: noBatch,
+			params: Params{
+				Budget:       2_000,
+				NoInputBatch: true,
+			},
+			DeadlineHeight: deadline,
+		},
+	}
+
+	aggregator := NewBudgetAggregator(
+		estimator, DefaultMaxInputsPerTx, fn.None[AuxSweeper](),
+	)
+	sets := aggregator.ClusterInputs(inputs)
+	require.Len(t, sets, 3)
+	require.Equal(t, successOp, sets[0].Inputs()[0].OutPoint())
+	require.Equal(t, ordinaryOp, sets[1].Inputs()[0].OutPoint())
+	require.Equal(t, noBatchOp, sets[2].Inputs()[0].OutPoint())
 }
 
 // TestSplitOnLocktime asserts `splitOnLocktime` works as expected.

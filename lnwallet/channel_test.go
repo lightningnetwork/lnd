@@ -12718,6 +12718,148 @@ var taprootOverlayChanType = channeldb.SingleFunderTweaklessBit |
 	channeldb.AnchorOutputsBit | channeldb.SimpleTaprootFeatureBit |
 	channeldb.TapscriptRootBit
 
+// TestRestartAfterAckedFeeUpdate tests that the opener preserves its first
+// update, an update_fee, across a restart that happens after it has processed
+// the peer's revocation and before it receives the peer's commitment signature.
+// The opener has never revoked, so nothing but the update_fee log entry stored
+// when the peer revoked lets the reloaded channel rebuild the commitment the
+// peer signed.
+func TestRestartAfterAckedFeeUpdate(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		chanType channeldb.ChannelType
+	}{
+		{
+			name:     "tweakless",
+			chanType: channeldb.SingleFunderTweaklessBit,
+		},
+		{
+			name: "anchors",
+			chanType: channeldb.SingleFunderTweaklessBit |
+				channeldb.AnchorOutputsBit,
+		},
+		{
+			name: "taproot",
+			chanType: channeldb.SingleFunderTweaklessBit |
+				channeldb.AnchorOutputsBit |
+				channeldb.SimpleTaprootFeatureBit,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			testRestartAfterAckedFeeUpdate(t, tc.chanType)
+		})
+	}
+}
+
+// testRestartAfterAckedFeeUpdate runs TestRestartAfterAckedFeeUpdate for one
+// channel type.
+func testRestartAfterAckedFeeUpdate(t *testing.T,
+	chanType channeldb.ChannelType) {
+
+	aliceChannel, bobChannel, err := CreateTestChannels(t, chanType)
+	require.NoError(t, err, "unable to create test channels")
+
+	// Alice, the opener, makes an update_fee her first update.
+	newRate := aliceChannel.CommitFeeRate() + 1000
+	require.NoError(t, aliceChannel.UpdateFee(newRate))
+	require.NoError(t, bobChannel.ReceiveUpdateFee(newRate))
+
+	// Alice signs for it, and Bob revokes and signs in turn.
+	aliceNewCommit, err := aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err)
+	require.NoError(
+		t, bobChannel.ReceiveNewCommitment(aliceNewCommit.CommitSigs),
+	)
+	bobRevocation, _, _, err := bobChannel.RevokeCurrentCommitment()
+	require.NoError(t, err)
+	bobNewCommit, err := bobChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err)
+
+	// Alice processes the revocation, which acks her fee update, but the
+	// connection drops before Bob's signature arrives.
+	_, _, err = aliceChannel.ReceiveRevocation(bobRevocation)
+	require.NoError(t, err)
+
+	aliceChannel, err = restartChannel(aliceChannel)
+	require.NoError(t, err, "unable to restart alice")
+
+	// By default Bob's signature is the one he produced before the drop.
+	bobSigs := bobNewCommit.CommitSigs
+
+	if chanType.IsTaproot() {
+		// Both sides restart, and the signature is retransmitted after the
+		// channel sync, as it would be over the wire. The link binds the
+		// verification nonces from the sync messages, which we do by hand.
+		bobChannel, err = restartChannel(bobChannel)
+		require.NoError(t, err, "unable to restart bob")
+
+		aliceSync, err := aliceChannel.channelState.ChanSyncMsg()
+		require.NoError(t, err)
+		bobSync, err := bobChannel.channelState.ChanSyncMsg()
+		require.NoError(t, err)
+
+		fundingTxid := aliceChannel.channelState.FundingOutpoint.Hash
+		aliceChannel.pendingVerificationNonce = &musig2.Nonces{
+			PubNonce: extractCommitmentNonce(
+				t, aliceSync, fundingTxid,
+			),
+		}
+		bobChannel.pendingVerificationNonce = &musig2.Nonces{
+			PubNonce: extractCommitmentNonce(
+				t, bobSync, fundingTxid,
+			),
+		}
+
+		bobMsgs, _, _, err := bobChannel.ProcessChanSyncMsg(
+			ctxb, aliceSync,
+		)
+		require.NoError(t, err)
+		require.Len(t, bobMsgs, 1)
+
+		commitSig, ok := bobMsgs[0].(*lnwire.CommitSig)
+		require.True(t, ok, "expected a commit sig, got %T", bobMsgs[0])
+
+		auxBlob, err := commitSig.CustomRecords.Serialize()
+		require.NoError(t, err)
+
+		bobSigs = &CommitSigs{
+			CommitSig:  commitSig.CommitSig,
+			HtlcSigs:   commitSig.HtlcSigs,
+			PartialSig: commitSig.PartialSig,
+			AuxSigBlob: auxBlob,
+		}
+
+		aliceMsgs, _, _, err := aliceChannel.ProcessChanSyncMsg(
+			ctxb, bobSync,
+		)
+		require.NoError(t, err)
+		require.Empty(t, aliceMsgs)
+	}
+
+	// Bob's signature covers the new fee rate, so Alice must accept it
+	// after the reload.
+	require.NoError(t, aliceChannel.ReceiveNewCommitment(bobSigs))
+
+	aliceRevocation, _, _, err := aliceChannel.RevokeCurrentCommitment()
+	require.NoError(t, err)
+	_, _, err = bobChannel.ReceiveRevocation(aliceRevocation)
+	require.NoError(t, err)
+
+	require.Equal(t, newRate, aliceChannel.CommitFeeRate())
+	require.Equal(t, newRate, bobChannel.CommitFeeRate())
+
+	// The update is now on both commitments, so nothing is left for the peer
+	// to sign.
+	unsigned, err := aliceChannel.channelState.RemoteUnsignedLocalUpdates()
+	require.NoError(t, err)
+	require.Empty(t, unsigned)
+}
+
 // auxHtlcAmt is the amount of the HTLCs added by createAuxHtlcChannels. It is
 // well above both channels' dust limit, so each such HTLC gets its own
 // commitment output and therefore its own signature.

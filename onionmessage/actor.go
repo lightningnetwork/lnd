@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"log/slog"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btclog/v2"
 	"github.com/lightningnetwork/lnd/actor"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -56,6 +57,11 @@ const (
 	// DefaultPeerOnionMsgKbps).
 	DefaultGlobalOnionMsgBurstBytes = 50 * 32 * 1024
 )
+
+// MaxDummyHops is the maximum number of hops to our own node in a row that an
+// onion message can have. Our own paths use far fewer, so a message with more
+// is not from one of our paths.
+const MaxDummyHops = 10
 
 // Compile-time assertion: DefaultMinREDThreshold must be strictly less than
 // DefaultOnionMailboxSize. If this overflows, the constants are misconfigured.
@@ -119,10 +125,10 @@ func NewOnionMessageServiceKey(
 }
 
 // OnionActorFactory is a function that spawns a new OnionPeerActor for a
-// given peer within the actor system. The factory captures shared dependencies
-// (router, resolver, sender, dispatcher) and only requires per-peer parameters
-// at spawn time. Callers may pass ActorOptions to customise the mailbox (size,
-// drop predicate, etc.) on a per-peer basis.
+// given peer within the actor system. The factory captures the shared
+// dependencies and only requires per-peer parameters at spawn time. Callers
+// may pass ActorOptions to customise the mailbox (size, drop predicate, etc.)
+// on a per-peer basis.
 type OnionActorFactory func(system *actor.ActorSystem,
 	peerPubKey [33]byte,
 	opts ...actor.ActorOption[*Request, *Response]) (OnionPeerActorRef,
@@ -136,6 +142,9 @@ type OnionPeerActor struct {
 	// peerPubKey is the compressed public key of the peer this actor
 	// handles messages for.
 	peerPubKey [33]byte
+
+	// ownPubKey is the compressed public key of our own node.
+	ownPubKey [33]byte
 
 	// peerSender is used to forward onion messages to other peers.
 	peerSender PeerMessageSender
@@ -177,11 +186,7 @@ func (a *OnionPeerActor) Receive(ctx context.Context,
 		btclog.HexN("onion_blob", req.msg.OnionBlob, 10),
 		slog.Int("blob_length", len(req.msg.OnionBlob)))
 
-	routingActionResult := processOnionMessage(
-		ctx, a.router, a.resolver, &req.msg,
-	)
-
-	routingAction, err := routingActionResult.Unpack()
+	routingAction, lastMsg, err := a.processMessage(ctx, &req.msg)
 	if err != nil {
 		log.ErrorS(logCtx, "Failed to handle onion message", err)
 
@@ -254,15 +259,16 @@ func (a *OnionPeerActor) Receive(ctx context.Context,
 			return dlvrAction.payload
 		})
 
-	// Convert path key to [33]byte.
+	// After dummy hops, the update carries the message at its last hop,
+	// whose path key belongs to the hop that the message arrived on.
 	var pathKeyArr [33]byte
-	copy(pathKeyArr[:], req.msg.PathKey.SerializeCompressed())
+	copy(pathKeyArr[:], lastMsg.PathKey.SerializeCompressed())
 
 	// Create the onion message update to send to subscribers.
 	update := &OnionMessageUpdate{
 		Peer:      a.peerPubKey,
 		PathKey:   pathKeyArr,
-		OnionBlob: req.msg.OnionBlob,
+		OnionBlob: lastMsg.OnionBlob,
 		Delivered: routingAction.IsRight(),
 		PathID:    pathID,
 	}
@@ -289,15 +295,57 @@ func (a *OnionPeerActor) Receive(ctx context.Context,
 	return fn.Ok(&Response{Success: true})
 }
 
+// processMessage processes an onion message and returns its routing action. A
+// hop whose next node is our own node is a dummy hop of one of our blinded
+// paths, so the actor peels it here instead of sending the message to itself.
+// It also returns the message at the last hop that it processed, whose path key
+// identifies the hop of the path that the message arrived on.
+func (a *OnionPeerActor) processMessage(ctx context.Context,
+	msg *lnwire.OnionMessage) (routingAction, *lnwire.OnionMessage, error) {
+
+	for numDummyHops := 0; ; numDummyHops++ {
+		action, err := processOnionMessage(
+			ctx, a.router, a.resolver, msg,
+		).Unpack()
+		if err != nil {
+			return action, msg, err
+		}
+
+		if action.IsRight() {
+			return action, msg, nil
+		}
+
+		fwdAction := action.UnwrapLeftOr(forwardAction{})
+		if !a.isOwnNode(fwdAction.nextNodeID) {
+			return action, msg, nil
+		}
+
+		if numDummyHops == MaxDummyHops {
+			return action, msg, ErrTooManyDummyHops
+		}
+
+		msg = lnwire.NewOnionMessage(
+			fwdAction.nextPathKey, fwdAction.nextPacket,
+		)
+	}
+}
+
+// isOwnNode returns true if the key is the key of our own node.
+func (a *OnionPeerActor) isOwnNode(key *btcec.PublicKey) bool {
+	var keyBytes [33]byte
+	copy(keyBytes[:], key.SerializeCompressed())
+
+	return keyBytes == a.ownPubKey
+}
+
 // NewOnionActorFactory creates a factory function that spawns OnionPeerActors
-// with shared dependencies. The returned factory captures the router,
-// resolver, peer sender, and update dispatcher, requiring only the actor
+// with shared dependencies. The returned factory requires only the actor
 // system, peer public key, and optional per-peer ActorOptions at spawn time.
 //
 // Callers supply ActorOptions (mailbox factory, size overrides, etc.) via the
 // opts variadic so that backpressure policy can be customised per peer.
-func NewOnionActorFactory(router OnionRouter, resolver NodeIDResolver,
-	peerSender PeerMessageSender,
+func NewOnionActorFactory(ownPubKey [33]byte, router OnionRouter,
+	resolver NodeIDResolver, peerSender PeerMessageSender,
 	dispatcher OnionMessageUpdateDispatcher) OnionActorFactory {
 
 	return func(system *actor.ActorSystem, peerPubKey [33]byte,
@@ -306,6 +354,7 @@ func NewOnionActorFactory(router OnionRouter, resolver NodeIDResolver,
 
 		peerActor := &OnionPeerActor{
 			peerPubKey:       peerPubKey,
+			ownPubKey:        ownPubKey,
 			peerSender:       peerSender,
 			router:           router,
 			resolver:         resolver,

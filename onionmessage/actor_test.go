@@ -103,6 +103,7 @@ func newActorHarness(t *testing.T) *actorHarness {
 
 	peerActor := &OnionPeerActor{
 		peerPubKey:       peerPubKey,
+		ownPubKey:        peerPubKey,
 		peerSender:       sender,
 		router:           router,
 		resolver:         resolver,
@@ -614,6 +615,140 @@ func TestOnionPeerActorSamePeerCycle(t *testing.T) {
 			default:
 			}
 		})
+	}
+}
+
+// buildDummyHops constructs a path of numHops hops to this node. Each hop but
+// the last names this node as the next node, so all but the last are dummy
+// hops. The last hop carries testPathID.
+func buildDummyHops(t *testing.T, h *actorHarness,
+	numHops int) *sphinx.BlindedPathInfo {
+
+	ownPub := h.nodeKey.PubKey()
+
+	// Each hop gets its own plaintext, since building the path encrypts
+	// it in place.
+	hops := make([]*sphinx.HopInfo, numHops)
+	for i := range hops {
+		rd := record.NewNonFinalBlindedRouteDataOnionMessage(
+			fn.NewLeft[*btcec.PublicKey, lnwire.ShortChannelID](
+				ownPub,
+			), nil, nil,
+		)
+		hops[i] = &sphinx.HopInfo{
+			NodePub:   ownPub,
+			PlainText: EncodeBlindedRouteData(t, rd),
+		}
+	}
+	hops[numHops-1].PlainText = EncodeBlindedRouteData(
+		t, &record.BlindedRouteData{
+			PathID: tlv.SomeRecordT(
+				tlv.NewPrimitiveRecord[tlv.TlvType6](
+					testPathID,
+				),
+			),
+		},
+	)
+
+	return BuildBlindedPath(t, hops)
+}
+
+// TestOnionPeerActorDummyHops verifies that the actor peels the dummy hops of
+// its own paths and delivers the message, up to MaxDummyHops of them.
+func TestOnionPeerActorDummyHops(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		numHops int
+	}{
+		{
+			name:    "few",
+			numHops: 3,
+		},
+		{
+			// The last hop is not a dummy hop.
+			name:    "limit",
+			numHops: MaxDummyHops + 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newActorHarness(t)
+			onionMsg, cipherTexts := BuildOnionMessage(
+				t, buildDummyHops(t, h, tc.numHops), nil,
+			)
+
+			result := h.actor.Receive(
+				t.Context(), &Request{msg: *onionMsg},
+			)
+			require.True(t, result.IsOk())
+
+			// The update carries the path key of the final hop.
+			finalPathKey := onionMsg.PathKey
+			for range tc.numHops - 1 {
+				var err error
+				finalPathKey, err = h.router.NextEphemeral(
+					finalPathKey,
+				)
+				require.NoError(t, err)
+			}
+
+			select {
+			case update := <-h.dispatcher.updates:
+				require.True(t, update.Delivered)
+				require.Equal(t, testPathID, update.PathID)
+				require.Equal(
+					t, pubKeyToArray(finalPathKey),
+					update.PathKey,
+				)
+				require.Equal(
+					t, cipherTexts[len(cipherTexts)-1],
+					update.EncryptedRecipientData,
+				)
+
+				// The blob is the one of the final hop, not
+				// the one that arrived.
+				require.NotEqual(
+					t, onionMsg.OnionBlob, update.OnionBlob,
+				)
+
+			default:
+				require.FailNow(t, "no update dispatched")
+			}
+
+			select {
+			case <-h.sender.sent:
+				require.FailNow(t, "dummy hop sent to a peer")
+			default:
+			}
+		})
+	}
+}
+
+// TestOnionPeerActorTooManyDummyHops verifies that the actor drops a message
+// with more than MaxDummyHops dummy hops.
+func TestOnionPeerActorTooManyDummyHops(t *testing.T) {
+	t.Parallel()
+
+	h := newActorHarness(t)
+	onionMsg, _ := BuildOnionMessage(
+		t, buildDummyHops(t, h, MaxDummyHops+2), nil,
+	)
+
+	result := h.actor.Receive(t.Context(), &Request{msg: *onionMsg})
+	require.True(t, result.IsErr())
+	result.WhenErr(func(err error) {
+		require.ErrorIs(t, err, ErrTooManyDummyHops)
+	})
+
+	select {
+	case <-h.dispatcher.updates:
+		require.FailNow(t, "update dispatched")
+	default:
 	}
 }
 

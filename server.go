@@ -2804,8 +2804,13 @@ func (s *server) Start(ctx context.Context) error {
 			resolver := onionmessage.NewGraphNodeResolver(
 				s.graphDB, s.identityECDH.PubKey(),
 			)
+			var ownPubKey [33]byte
+			copy(
+				ownPubKey[:],
+				s.identityECDH.PubKey().SerializeCompressed(),
+			)
 			s.onionActorFactory = onionmessage.NewOnionActorFactory(
-				s.sphinxOnionMsg, resolver, s,
+				ownPubKey, s.sphinxOnionMsg, resolver, s,
 				s.onionMessageServer,
 			)
 

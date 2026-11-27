@@ -15,6 +15,11 @@ var (
 	// the route data.
 	ErrSCIDEmpty = errors.New("short channel ID empty")
 
+	// ErrTooManyDummyHops is returned when an onion message has more than
+	// MaxDummyHops hops to our own node in a row.
+	ErrTooManyDummyHops = errors.New("onion message has too many " +
+		"dummy hops")
+
 	// ErrSamePeerCycle is returned when a forwarding onion message
 	// would be sent back to the same peer it was received from.
 	ErrSamePeerCycle = errors.New("onion message cycle: next " +

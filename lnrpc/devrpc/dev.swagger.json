@@ -81,6 +81,72 @@
         ]
       }
     },
+    "/v2/dev/disableoffer": {
+      "post": {
+        "summary": "lncli: `disableoffer`\nDisableOffer disables an offer of this node. A disabled offer takes no\nnew invoice requests and no new payments. It also takes no payments for\nthe invoices it already issued. Disabling a disabled offer succeeds. The\nnode must run with --protocol.bolt12-offers.",
+        "operationId": "Dev_DisableOffer",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/devrpcDisableOfferResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/devrpcDisableOfferRequest"
+            }
+          }
+        ],
+        "tags": [
+          "Dev"
+        ]
+      }
+    },
+    "/v2/dev/enableoffer": {
+      "post": {
+        "summary": "lncli: `enableoffer`\nEnableOffer enables an offer of this node again. An enabled offer takes\nnew invoice requests and new payments. Enabling an enabled offer\nsucceeds. The node must run with --protocol.bolt12-offers.",
+        "operationId": "Dev_EnableOffer",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/devrpcEnableOfferResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/devrpcEnableOfferRequest"
+            }
+          }
+        ],
+        "tags": [
+          "Dev"
+        ]
+      }
+    },
     "/v2/dev/importgraph": {
       "post": {
         "summary": "lncli: `importgraph`\nImportGraph imports a ChannelGraph into the graph database. Should only be\nused for development.",
@@ -108,6 +174,47 @@
             "schema": {
               "$ref": "#/definitions/lnrpcChannelGraph"
             }
+          }
+        ],
+        "tags": [
+          "Dev"
+        ]
+      }
+    },
+    "/v2/dev/offers": {
+      "get": {
+        "summary": "lncli: `listoffers`\nListOffers returns the offers of this node in creation order. The node\nmust run with --protocol.bolt12-offers.",
+        "operationId": "Dev_ListOffers",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/devrpcListOffersResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "index_offset",
+            "description": "The index of the offer after which the list starts. Zero starts at the\nfirst offer.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "uint64"
+          },
+          {
+            "name": "num_max_offers",
+            "description": "The maximum number of offers to return. Zero means 100.",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int64"
           }
         ],
         "tags": [
@@ -258,8 +365,80 @@
         }
       }
     },
+    "devrpcDisableOfferRequest": {
+      "type": "object",
+      "properties": {
+        "offer_hash": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 32-byte offer hash of the offer to disable."
+        }
+      }
+    },
+    "devrpcDisableOfferResponse": {
+      "type": "object"
+    },
+    "devrpcEnableOfferRequest": {
+      "type": "object",
+      "properties": {
+        "offer_hash": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 32-byte offer hash of the offer to enable."
+        }
+      }
+    },
+    "devrpcEnableOfferResponse": {
+      "type": "object"
+    },
     "devrpcImportGraphResponse": {
       "type": "object"
+    },
+    "devrpcListOffersResponse": {
+      "type": "object",
+      "properties": {
+        "offers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/devrpcOffer"
+          },
+          "description": "The offers in creation order."
+        },
+        "last_index_offset": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The index of the last offer in the list. Pass it as index_offset to\nget the next page. Zero if the list is empty."
+        }
+      }
+    },
+    "devrpcOffer": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The index of the offer. The offers of a node have increasing indices\nin creation order."
+        },
+        "offer": {
+          "type": "string",
+          "description": "The bech32-encoded offer string (lno1...)."
+        },
+        "offer_hash": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 32-byte offer hash: the SHA256 of the offer's TLV records."
+        },
+        "disabled": {
+          "type": "boolean",
+          "description": "Whether the offer is disabled. A disabled offer takes no new invoice\nrequests and no new payments."
+        },
+        "creation_date": {
+          "type": "string",
+          "format": "int64",
+          "description": "The time the offer was created, in seconds since epoch."
+        }
+      }
     },
     "devrpcQuiescenceRequest": {
       "type": "object",

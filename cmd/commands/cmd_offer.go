@@ -12,6 +12,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
 	"github.com/urfave/cli"
+	"google.golang.org/protobuf/proto"
 )
 
 // CreateOfferCommand defines the lncli createoffer command.
@@ -152,6 +153,135 @@ func flagOrArg(ctx *cli.Context, name string) (string, error) {
 	default:
 		return "", fmt.Errorf("%s argument required", name)
 	}
+}
+
+// ListOffersCommand defines the lncli listoffers command.
+var ListOffersCommand = cli.Command{
+	Name:     "listoffers",
+	Category: "Offers",
+	Usage:    "List the BOLT 12 offers of this node.",
+	Description: `
+	List the BOLT 12 offers of this node in creation order, with
+	their offer hash and whether they are disabled. Pass the
+	last_index_offset of a response as --index_offset to get the
+	next page.`,
+	Flags: []cli.Flag{
+		cli.Uint64Flag{
+			Name: "index_offset",
+			Usage: "the index of the offer after which the " +
+				"list starts",
+		},
+		cli.UintFlag{
+			Name:  "max_offers",
+			Usage: "the maximum number of offers to return",
+			Value: 100,
+		},
+	},
+	Action: actionDecorator(listOffers),
+}
+
+func listOffers(ctx *cli.Context) error {
+	ctxc := getContext()
+	client, cleanUp := getDevClient(ctx)
+	defer cleanUp()
+
+	resp, err := client.ListOffers(ctxc, &devrpc.ListOffersRequest{
+		IndexOffset:  ctx.Uint64("index_offset"),
+		NumMaxOffers: uint32(ctx.Uint("max_offers")),
+	})
+	if err != nil {
+		return err
+	}
+
+	printRespJSON(resp)
+
+	return nil
+}
+
+// DisableOfferCommand defines the lncli disableoffer command.
+var DisableOfferCommand = cli.Command{
+	Name:     "disableoffer",
+	Category: "Offers",
+	Usage:    "Disable a BOLT 12 offer of this node.",
+	Description: `
+	Disable the offer with the given hex-encoded offer hash. A
+	disabled offer takes no new invoice requests and no new
+	payments. It also takes no payments for the invoices it already
+	issued.`,
+	ArgsUsage: "offer_hash",
+	Flags: []cli.Flag{
+		cli.StringFlag{
+			Name:  "offer_hash",
+			Usage: "the hex-encoded offer hash",
+		},
+	},
+	Action: actionDecorator(disableOffer),
+}
+
+// EnableOfferCommand defines the lncli enableoffer command.
+var EnableOfferCommand = cli.Command{
+	Name:     "enableoffer",
+	Category: "Offers",
+	Usage:    "Enable a BOLT 12 offer of this node.",
+	Description: `
+	Enable the offer with the given hex-encoded offer hash. An
+	enabled offer takes new invoice requests and new payments again.`,
+	ArgsUsage: "offer_hash",
+	Flags: []cli.Flag{
+		cli.StringFlag{
+			Name:  "offer_hash",
+			Usage: "the hex-encoded offer hash",
+		},
+	},
+	Action: actionDecorator(enableOffer),
+}
+
+func disableOffer(ctx *cli.Context) error {
+	return setOfferDisabled(ctx, true)
+}
+
+func enableOffer(ctx *cli.Context) error {
+	return setOfferDisabled(ctx, false)
+}
+
+// setOfferDisabled disables the offer when disabled is true and enables it
+// otherwise, through the dev RPC.
+func setOfferDisabled(ctx *cli.Context, disabled bool) error {
+	ctxc := getContext()
+	client, cleanUp := getDevClient(ctx)
+	defer cleanUp()
+
+	offerHashStr, err := flagOrArg(ctx, "offer_hash")
+	if err != nil {
+		return err
+	}
+
+	offerHash, err := hex.DecodeString(offerHashStr)
+	if err != nil {
+		return fmt.Errorf("decode offer_hash: %w", err)
+	}
+
+	var resp proto.Message
+	if disabled {
+		resp, err = client.DisableOffer(
+			ctxc, &devrpc.DisableOfferRequest{
+				OfferHash: offerHash,
+			},
+		)
+	} else {
+		resp, err = client.EnableOffer(
+			ctxc, &devrpc.EnableOfferRequest{
+				OfferHash: offerHash,
+			},
+		)
+	}
+	if err != nil {
+		return err
+	}
+
+	printRespJSON(resp)
+
+	return nil
 }
 
 func createOffer(ctx *cli.Context) error {

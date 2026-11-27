@@ -494,6 +494,361 @@ func (x *DecodeOfferResponse) GetCurrency() string {
 	return ""
 }
 
+type ListOffersRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The index of the offer after which the list starts. Zero starts at the
+	// first offer.
+	IndexOffset uint64 `protobuf:"varint,1,opt,name=index_offset,json=indexOffset,proto3" json:"index_offset,omitempty"`
+	// The maximum number of offers to return. Zero means 100.
+	NumMaxOffers  uint32 `protobuf:"varint,2,opt,name=num_max_offers,json=numMaxOffers,proto3" json:"num_max_offers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListOffersRequest) Reset() {
+	*x = ListOffersRequest{}
+	mi := &file_devrpc_dev_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListOffersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListOffersRequest) ProtoMessage() {}
+
+func (x *ListOffersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_devrpc_dev_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListOffersRequest.ProtoReflect.Descriptor instead.
+func (*ListOffersRequest) Descriptor() ([]byte, []int) {
+	return file_devrpc_dev_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ListOffersRequest) GetIndexOffset() uint64 {
+	if x != nil {
+		return x.IndexOffset
+	}
+	return 0
+}
+
+func (x *ListOffersRequest) GetNumMaxOffers() uint32 {
+	if x != nil {
+		return x.NumMaxOffers
+	}
+	return 0
+}
+
+type Offer struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The index of the offer. The offers of a node have increasing indices
+	// in creation order.
+	Index uint64 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
+	// The bech32-encoded offer string (lno1...).
+	Offer string `protobuf:"bytes,2,opt,name=offer,proto3" json:"offer,omitempty"`
+	// The 32-byte offer hash: the SHA256 of the offer's TLV records.
+	OfferHash []byte `protobuf:"bytes,3,opt,name=offer_hash,json=offerHash,proto3" json:"offer_hash,omitempty"`
+	// Whether the offer is disabled. A disabled offer takes no new invoice
+	// requests and no new payments.
+	Disabled bool `protobuf:"varint,4,opt,name=disabled,proto3" json:"disabled,omitempty"`
+	// The time the offer was created, in seconds since epoch.
+	CreationDate  int64 `protobuf:"varint,5,opt,name=creation_date,json=creationDate,proto3" json:"creation_date,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Offer) Reset() {
+	*x = Offer{}
+	mi := &file_devrpc_dev_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Offer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Offer) ProtoMessage() {}
+
+func (x *Offer) ProtoReflect() protoreflect.Message {
+	mi := &file_devrpc_dev_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Offer.ProtoReflect.Descriptor instead.
+func (*Offer) Descriptor() ([]byte, []int) {
+	return file_devrpc_dev_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *Offer) GetIndex() uint64 {
+	if x != nil {
+		return x.Index
+	}
+	return 0
+}
+
+func (x *Offer) GetOffer() string {
+	if x != nil {
+		return x.Offer
+	}
+	return ""
+}
+
+func (x *Offer) GetOfferHash() []byte {
+	if x != nil {
+		return x.OfferHash
+	}
+	return nil
+}
+
+func (x *Offer) GetDisabled() bool {
+	if x != nil {
+		return x.Disabled
+	}
+	return false
+}
+
+func (x *Offer) GetCreationDate() int64 {
+	if x != nil {
+		return x.CreationDate
+	}
+	return 0
+}
+
+type ListOffersResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The offers in creation order.
+	Offers []*Offer `protobuf:"bytes,1,rep,name=offers,proto3" json:"offers,omitempty"`
+	// The index of the last offer in the list. Pass it as index_offset to
+	// get the next page. Zero if the list is empty.
+	LastIndexOffset uint64 `protobuf:"varint,2,opt,name=last_index_offset,json=lastIndexOffset,proto3" json:"last_index_offset,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ListOffersResponse) Reset() {
+	*x = ListOffersResponse{}
+	mi := &file_devrpc_dev_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListOffersResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListOffersResponse) ProtoMessage() {}
+
+func (x *ListOffersResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_devrpc_dev_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListOffersResponse.ProtoReflect.Descriptor instead.
+func (*ListOffersResponse) Descriptor() ([]byte, []int) {
+	return file_devrpc_dev_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ListOffersResponse) GetOffers() []*Offer {
+	if x != nil {
+		return x.Offers
+	}
+	return nil
+}
+
+func (x *ListOffersResponse) GetLastIndexOffset() uint64 {
+	if x != nil {
+		return x.LastIndexOffset
+	}
+	return 0
+}
+
+type DisableOfferRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The 32-byte offer hash of the offer to disable.
+	OfferHash     []byte `protobuf:"bytes,1,opt,name=offer_hash,json=offerHash,proto3" json:"offer_hash,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DisableOfferRequest) Reset() {
+	*x = DisableOfferRequest{}
+	mi := &file_devrpc_dev_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DisableOfferRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DisableOfferRequest) ProtoMessage() {}
+
+func (x *DisableOfferRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_devrpc_dev_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DisableOfferRequest.ProtoReflect.Descriptor instead.
+func (*DisableOfferRequest) Descriptor() ([]byte, []int) {
+	return file_devrpc_dev_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *DisableOfferRequest) GetOfferHash() []byte {
+	if x != nil {
+		return x.OfferHash
+	}
+	return nil
+}
+
+type DisableOfferResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DisableOfferResponse) Reset() {
+	*x = DisableOfferResponse{}
+	mi := &file_devrpc_dev_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DisableOfferResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DisableOfferResponse) ProtoMessage() {}
+
+func (x *DisableOfferResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_devrpc_dev_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DisableOfferResponse.ProtoReflect.Descriptor instead.
+func (*DisableOfferResponse) Descriptor() ([]byte, []int) {
+	return file_devrpc_dev_proto_rawDescGZIP(), []int{11}
+}
+
+type EnableOfferRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The 32-byte offer hash of the offer to enable.
+	OfferHash     []byte `protobuf:"bytes,1,opt,name=offer_hash,json=offerHash,proto3" json:"offer_hash,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EnableOfferRequest) Reset() {
+	*x = EnableOfferRequest{}
+	mi := &file_devrpc_dev_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EnableOfferRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EnableOfferRequest) ProtoMessage() {}
+
+func (x *EnableOfferRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_devrpc_dev_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EnableOfferRequest.ProtoReflect.Descriptor instead.
+func (*EnableOfferRequest) Descriptor() ([]byte, []int) {
+	return file_devrpc_dev_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *EnableOfferRequest) GetOfferHash() []byte {
+	if x != nil {
+		return x.OfferHash
+	}
+	return nil
+}
+
+type EnableOfferResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EnableOfferResponse) Reset() {
+	*x = EnableOfferResponse{}
+	mi := &file_devrpc_dev_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EnableOfferResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EnableOfferResponse) ProtoMessage() {}
+
+func (x *EnableOfferResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_devrpc_dev_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EnableOfferResponse.ProtoReflect.Descriptor instead.
+func (*EnableOfferResponse) Descriptor() ([]byte, []int) {
+	return file_devrpc_dev_proto_rawDescGZIP(), []int{13}
+}
+
 var File_devrpc_dev_proto protoreflect.FileDescriptor
 
 const file_devrpc_dev_proto_rawDesc = "" +
@@ -537,12 +892,37 @@ const file_devrpc_dev_proto_rawDesc = "" +
 	"\bcurrency\x18\v \x01(\tR\bcurrencyB\x0e\n" +
 	"\f_amount_msatB\x12\n" +
 	"\x10_absolute_expiryB\x0f\n" +
-	"\r_quantity_max2\x98\x02\n" +
+	"\r_quantity_max\"\\\n" +
+	"\x11ListOffersRequest\x12!\n" +
+	"\findex_offset\x18\x01 \x01(\x04R\vindexOffset\x12$\n" +
+	"\x0enum_max_offers\x18\x02 \x01(\rR\fnumMaxOffers\"\x93\x01\n" +
+	"\x05Offer\x12\x14\n" +
+	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x14\n" +
+	"\x05offer\x18\x02 \x01(\tR\x05offer\x12\x1d\n" +
+	"\n" +
+	"offer_hash\x18\x03 \x01(\fR\tofferHash\x12\x1a\n" +
+	"\bdisabled\x18\x04 \x01(\bR\bdisabled\x12#\n" +
+	"\rcreation_date\x18\x05 \x01(\x03R\fcreationDate\"g\n" +
+	"\x12ListOffersResponse\x12%\n" +
+	"\x06offers\x18\x01 \x03(\v2\r.devrpc.OfferR\x06offers\x12*\n" +
+	"\x11last_index_offset\x18\x02 \x01(\x04R\x0flastIndexOffset\"4\n" +
+	"\x13DisableOfferRequest\x12\x1d\n" +
+	"\n" +
+	"offer_hash\x18\x01 \x01(\fR\tofferHash\"\x16\n" +
+	"\x14DisableOfferResponse\"3\n" +
+	"\x12EnableOfferRequest\x12\x1d\n" +
+	"\n" +
+	"offer_hash\x18\x01 \x01(\fR\tofferHash\"\x15\n" +
+	"\x13EnableOfferResponse2\xf0\x03\n" +
 	"\x03Dev\x12?\n" +
 	"\vImportGraph\x12\x13.lnrpc.ChannelGraph\x1a\x1b.devrpc.ImportGraphResponse\x12@\n" +
 	"\aQuiesce\x12\x19.devrpc.QuiescenceRequest\x1a\x1a.devrpc.QuiescenceResponse\x12F\n" +
 	"\vCreateOffer\x12\x1a.devrpc.CreateOfferRequest\x1a\x1b.devrpc.CreateOfferResponse\x12F\n" +
-	"\vDecodeOffer\x12\x1a.devrpc.DecodeOfferRequest\x1a\x1b.devrpc.DecodeOfferResponseB.Z,github.com/lightningnetwork/lnd/lnrpc/devrpcb\x06proto3"
+	"\vDecodeOffer\x12\x1a.devrpc.DecodeOfferRequest\x1a\x1b.devrpc.DecodeOfferResponse\x12C\n" +
+	"\n" +
+	"ListOffers\x12\x19.devrpc.ListOffersRequest\x1a\x1a.devrpc.ListOffersResponse\x12I\n" +
+	"\fDisableOffer\x12\x1b.devrpc.DisableOfferRequest\x1a\x1c.devrpc.DisableOfferResponse\x12F\n" +
+	"\vEnableOffer\x12\x1a.devrpc.EnableOfferRequest\x1a\x1b.devrpc.EnableOfferResponseB.Z,github.com/lightningnetwork/lnd/lnrpc/devrpcb\x06proto3"
 
 var (
 	file_devrpc_dev_proto_rawDescOnce sync.Once
@@ -556,7 +936,7 @@ func file_devrpc_dev_proto_rawDescGZIP() []byte {
 	return file_devrpc_dev_proto_rawDescData
 }
 
-var file_devrpc_dev_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_devrpc_dev_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_devrpc_dev_proto_goTypes = []any{
 	(*ImportGraphResponse)(nil),     // 0: devrpc.ImportGraphResponse
 	(*QuiescenceRequest)(nil),       // 1: devrpc.QuiescenceRequest
@@ -565,28 +945,42 @@ var file_devrpc_dev_proto_goTypes = []any{
 	(*CreateOfferResponse)(nil),     // 4: devrpc.CreateOfferResponse
 	(*DecodeOfferRequest)(nil),      // 5: devrpc.DecodeOfferRequest
 	(*DecodeOfferResponse)(nil),     // 6: devrpc.DecodeOfferResponse
-	(*lnrpc.ChannelPoint)(nil),      // 7: lnrpc.ChannelPoint
-	(*lnrpc.BlindedPathConfig)(nil), // 8: lnrpc.BlindedPathConfig
-	(*lnrpc.BlindedPath)(nil),       // 9: lnrpc.BlindedPath
-	(*lnrpc.ChannelGraph)(nil),      // 10: lnrpc.ChannelGraph
+	(*ListOffersRequest)(nil),       // 7: devrpc.ListOffersRequest
+	(*Offer)(nil),                   // 8: devrpc.Offer
+	(*ListOffersResponse)(nil),      // 9: devrpc.ListOffersResponse
+	(*DisableOfferRequest)(nil),     // 10: devrpc.DisableOfferRequest
+	(*DisableOfferResponse)(nil),    // 11: devrpc.DisableOfferResponse
+	(*EnableOfferRequest)(nil),      // 12: devrpc.EnableOfferRequest
+	(*EnableOfferResponse)(nil),     // 13: devrpc.EnableOfferResponse
+	(*lnrpc.ChannelPoint)(nil),      // 14: lnrpc.ChannelPoint
+	(*lnrpc.BlindedPathConfig)(nil), // 15: lnrpc.BlindedPathConfig
+	(*lnrpc.BlindedPath)(nil),       // 16: lnrpc.BlindedPath
+	(*lnrpc.ChannelGraph)(nil),      // 17: lnrpc.ChannelGraph
 }
 var file_devrpc_dev_proto_depIdxs = []int32{
-	7,  // 0: devrpc.QuiescenceRequest.chan_id:type_name -> lnrpc.ChannelPoint
-	8,  // 1: devrpc.CreateOfferRequest.blinded_path_config:type_name -> lnrpc.BlindedPathConfig
-	9,  // 2: devrpc.DecodeOfferResponse.offer_paths:type_name -> lnrpc.BlindedPath
-	10, // 3: devrpc.Dev.ImportGraph:input_type -> lnrpc.ChannelGraph
-	1,  // 4: devrpc.Dev.Quiesce:input_type -> devrpc.QuiescenceRequest
-	3,  // 5: devrpc.Dev.CreateOffer:input_type -> devrpc.CreateOfferRequest
-	5,  // 6: devrpc.Dev.DecodeOffer:input_type -> devrpc.DecodeOfferRequest
-	0,  // 7: devrpc.Dev.ImportGraph:output_type -> devrpc.ImportGraphResponse
-	2,  // 8: devrpc.Dev.Quiesce:output_type -> devrpc.QuiescenceResponse
-	4,  // 9: devrpc.Dev.CreateOffer:output_type -> devrpc.CreateOfferResponse
-	6,  // 10: devrpc.Dev.DecodeOffer:output_type -> devrpc.DecodeOfferResponse
-	7,  // [7:11] is the sub-list for method output_type
-	3,  // [3:7] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	14, // 0: devrpc.QuiescenceRequest.chan_id:type_name -> lnrpc.ChannelPoint
+	15, // 1: devrpc.CreateOfferRequest.blinded_path_config:type_name -> lnrpc.BlindedPathConfig
+	16, // 2: devrpc.DecodeOfferResponse.offer_paths:type_name -> lnrpc.BlindedPath
+	8,  // 3: devrpc.ListOffersResponse.offers:type_name -> devrpc.Offer
+	17, // 4: devrpc.Dev.ImportGraph:input_type -> lnrpc.ChannelGraph
+	1,  // 5: devrpc.Dev.Quiesce:input_type -> devrpc.QuiescenceRequest
+	3,  // 6: devrpc.Dev.CreateOffer:input_type -> devrpc.CreateOfferRequest
+	5,  // 7: devrpc.Dev.DecodeOffer:input_type -> devrpc.DecodeOfferRequest
+	7,  // 8: devrpc.Dev.ListOffers:input_type -> devrpc.ListOffersRequest
+	10, // 9: devrpc.Dev.DisableOffer:input_type -> devrpc.DisableOfferRequest
+	12, // 10: devrpc.Dev.EnableOffer:input_type -> devrpc.EnableOfferRequest
+	0,  // 11: devrpc.Dev.ImportGraph:output_type -> devrpc.ImportGraphResponse
+	2,  // 12: devrpc.Dev.Quiesce:output_type -> devrpc.QuiescenceResponse
+	4,  // 13: devrpc.Dev.CreateOffer:output_type -> devrpc.CreateOfferResponse
+	6,  // 14: devrpc.Dev.DecodeOffer:output_type -> devrpc.DecodeOfferResponse
+	9,  // 15: devrpc.Dev.ListOffers:output_type -> devrpc.ListOffersResponse
+	11, // 16: devrpc.Dev.DisableOffer:output_type -> devrpc.DisableOfferResponse
+	13, // 17: devrpc.Dev.EnableOffer:output_type -> devrpc.EnableOfferResponse
+	11, // [11:18] is the sub-list for method output_type
+	4,  // [4:11] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_devrpc_dev_proto_init() }
@@ -602,7 +996,7 @@ func file_devrpc_dev_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_devrpc_dev_proto_rawDesc), len(file_devrpc_dev_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

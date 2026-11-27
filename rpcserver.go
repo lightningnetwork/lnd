@@ -9037,6 +9037,68 @@ func marshalOfferPaths(offer *bolt12.Offer) []*lnrpc.BlindedPath {
 	return paths
 }
 
+// ListOffers returns at most limit offers of this node whose index is greater
+// than afterIndex, in creation order.
+//
+// NOTE: This is part of the devrpc.Bolt12Backend interface.
+func (r *rpcServer) ListOffers(ctx context.Context, afterIndex uint64,
+	limit uint32) ([]*devrpc.Offer, error) {
+
+	if r.server.offerStore == nil {
+		return nil, devrpc.ErrBolt12Disabled
+	}
+
+	// The store indexes offers with a signed ID, so an index past its
+	// range lists no offers.
+	afterID := int64(min(afterIndex, math.MaxInt64))
+
+	stored, err := r.server.offerStore.ListOffers(ctx, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	list := make([]*devrpc.Offer, 0, len(stored))
+	for _, o := range stored {
+		list = append(list, &devrpc.Offer{
+			Index:        uint64(o.ID),
+			Offer:        o.Encoded,
+			OfferHash:    o.Hash[:],
+			Disabled:     o.IsDisabled,
+			CreationDate: o.CreatedAt.Unix(),
+		})
+	}
+
+	return list, nil
+}
+
+// DisableOffer disables the offer with the given offer hash. It returns
+// devrpc.ErrBolt12Disabled when the node has no offer store.
+//
+// NOTE: This is part of the devrpc.Bolt12Backend interface.
+func (r *rpcServer) DisableOffer(ctx context.Context,
+	offerHash [32]byte) error {
+
+	if r.server.offerStore == nil {
+		return devrpc.ErrBolt12Disabled
+	}
+
+	return r.server.offerStore.DisableOffer(ctx, offerHash)
+}
+
+// EnableOffer enables the offer with the given offer hash. It returns
+// devrpc.ErrBolt12Disabled when the node has no offer store.
+//
+// NOTE: This is part of the devrpc.Bolt12Backend interface.
+func (r *rpcServer) EnableOffer(ctx context.Context,
+	offerHash [32]byte) error {
+
+	if r.server.offerStore == nil {
+		return devrpc.ErrBolt12Disabled
+	}
+
+	return r.server.offerStore.EnableOffer(ctx, offerHash)
+}
+
 // ListAliases returns the set of all aliases we have ever allocated along with
 // their base SCIDs and possibly a separate confirmed SCID in the case of
 // zero-conf.

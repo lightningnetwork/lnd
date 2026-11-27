@@ -51,6 +51,27 @@ service Dev {
     DecodePayReq for BOLT 11. It needs no offer store.
     */
     rpc DecodeOffer (DecodeOfferRequest) returns (DecodeOfferResponse);
+
+    /* lncli: `listoffers`
+    ListOffers returns the offers of this node in creation order. The node
+    must run with --protocol.bolt12-offers.
+    */
+    rpc ListOffers (ListOffersRequest) returns (ListOffersResponse);
+
+    /* lncli: `disableoffer`
+    DisableOffer disables an offer of this node. A disabled offer takes no
+    new invoice requests and no new payments. It also takes no payments for
+    the invoices it already issued. Disabling a disabled offer succeeds. The
+    node must run with --protocol.bolt12-offers.
+    */
+    rpc DisableOffer (DisableOfferRequest) returns (DisableOfferResponse);
+
+    /* lncli: `enableoffer`
+    EnableOffer enables an offer of this node again. An enabled offer takes
+    new invoice requests and new payments. Enabling an enabled offer
+    succeeds. The node must run with --protocol.bolt12-offers.
+    */
+    rpc EnableOffer (EnableOfferRequest) returns (EnableOfferResponse);
 }
 
 message ImportGraphResponse {
@@ -154,4 +175,57 @@ message DecodeOfferResponse {
     // amount is denominated in the chain's native unit (msat for
     // bitcoin).
     string currency = 11;
+}
+
+message ListOffersRequest {
+    // The index of the offer after which the list starts. Zero starts at the
+    // first offer.
+    uint64 index_offset = 1;
+
+    // The maximum number of offers to return. Zero means 100.
+    uint32 num_max_offers = 2;
+}
+
+message Offer {
+    // The index of the offer. The offers of a node have increasing indices
+    // in creation order.
+    uint64 index = 1;
+
+    // The bech32-encoded offer string (lno1...).
+    string offer = 2;
+
+    // The 32-byte offer hash: the SHA256 of the offer's TLV records.
+    bytes offer_hash = 3;
+
+    // Whether the offer is disabled. A disabled offer takes no new invoice
+    // requests and no new payments.
+    bool disabled = 4;
+
+    // The time the offer was created, in seconds since epoch.
+    int64 creation_date = 5;
+}
+
+message ListOffersResponse {
+    // The offers in creation order.
+    repeated Offer offers = 1;
+
+    // The index of the last offer in the list. Pass it as index_offset to
+    // get the next page. Zero if the list is empty.
+    uint64 last_index_offset = 2;
+}
+
+message DisableOfferRequest {
+    // The 32-byte offer hash of the offer to disable.
+    bytes offer_hash = 1;
+}
+
+message DisableOfferResponse {
+}
+
+message EnableOfferRequest {
+    // The 32-byte offer hash of the offer to enable.
+    bytes offer_hash = 1;
+}
+
+message EnableOfferResponse {
 }

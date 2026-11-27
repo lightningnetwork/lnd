@@ -3,11 +3,14 @@ package bolt12handler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/routing/route"
 )
 
@@ -31,20 +34,28 @@ type OnionReplier interface {
 // A compile-time check that ServerOnionReplier implements OnionReplier.
 var _ OnionReplier = (*ServerOnionReplier)(nil)
 
+// RouteToIntroNode finds a route of onion message hops from this node to the
+// reply path's introduction node. The route excludes this node and ends at the
+// introduction node. The search ends when the context ends.
+type RouteToIntroNode func(ctx context.Context,
+	introNode route.Vertex) ([]route.Vertex, error)
+
 // ServerOnionReplier implements OnionReplier by constructing an onion message
 // from the reply path and sending it via the daemon's SendOnionMessage method.
-// The reply path's introduction node must be a direct peer for now.
 type ServerOnionReplier struct {
-	sender OnionMessageSender
+	sender    OnionMessageSender
+	findRoute RouteToIntroNode
 }
 
 // NewServerOnionReplier creates a new OnionReplier backed by the daemon's onion
-// message sender.
-func NewServerOnionReplier(
-	sender OnionMessageSender) *ServerOnionReplier {
+// message sender. With a nil findRoute, the replier sends only to a reply path
+// whose introduction node is a peer.
+func NewServerOnionReplier(sender OnionMessageSender,
+	findRoute RouteToIntroNode) *ServerOnionReplier {
 
 	return &ServerOnionReplier{
-		sender: sender,
+		sender:    sender,
+		findRoute: findRoute,
 	}
 }
 
@@ -74,13 +85,32 @@ func (r *ServerOnionReplier) SendInvoiceReply(ctx context.Context,
 		},
 	}
 
-	// TODO: Find a route to an introduction node that is not a peer, and
-	// send the reply through the nodes on that route. Until then, a payer
-	// whose reply path starts at a non-peer gets no invoice.
-	return r.sendDirect(ctx, replyPath, finalHopTLVs)
+	if r.findRoute == nil {
+		return r.sendDirect(ctx, replyPath, finalHopTLVs)
+	}
+
+	// The introduction node is chosen by the payer and need not be a peer.
+	// Without a route, the introduction node can still be a peer that is
+	// absent from the graph, so try to send directly.
+	introNode := route.NewVertex(replyPath.IntroductionPoint)
+	routeHops, err := r.findRoute(ctx, introNode)
+	if err != nil {
+		log.Debugf("No route to reply path introduction node %v, "+
+			"sending directly: %v", introNode, err)
+
+		return r.sendDirect(ctx, replyPath, finalHopTLVs)
+	}
+
+	pathInfo, err := BuildForwardPathToBlinded(routeHops, replyPath)
+	if err != nil {
+		return fmt.Errorf("build path to introduction node: %w", err)
+	}
+
+	return r.sendDirect(ctx, pathInfo.Path, finalHopTLVs)
 }
 
-// sendDirect sends the reply onion directly to the reply path's intro node.
+// sendDirect sends the reply onion to the path's introduction node, which
+// must be a peer.
 func (r *ServerOnionReplier) sendDirect(ctx context.Context,
 	replyPath *sphinx.BlindedPath,
 	finalHopTLVs []*lnwire.FinalHopTLV) error {
@@ -117,4 +147,102 @@ func (r *ServerOnionReplier) sendDirect(ctx context.Context,
 	return r.sender.SendOnionMessage(
 		ctx, peerPub, replyPath.BlindingPoint, buf.Bytes(),
 	)
+}
+
+// errRouteEndsElsewhere is returned when a route does not end at the
+// introduction node of the blinded path that it joins.
+var errRouteEndsElsewhere = errors.New("route does not end at the " +
+	"introduction node")
+
+// BuildForwardPathToBlinded joins a route of cleartext hops to a blinded path.
+// The route must end at the blinded path's introduction node. The last
+// cleartext hop before it carries the blinded path's path key as its next
+// path key override. A route of at most one hop returns the blinded path
+// unchanged, with a nil SessionKey. For a longer route, SessionKey is the key
+// of the cleartext hops only, not of the blinded path.
+func BuildForwardPathToBlinded(routeHops []route.Vertex,
+	blindedPath *sphinx.BlindedPath) (*sphinx.BlindedPathInfo, error) {
+
+	if len(routeHops) > 0 {
+		intro := route.NewVertex(blindedPath.IntroductionPoint)
+		if routeHops[len(routeHops)-1] != intro {
+			return nil, fmt.Errorf("%w %v", errRouteEndsElsewhere,
+				intro)
+		}
+	}
+
+	if len(routeHops) <= 1 {
+		return &sphinx.BlindedPathInfo{
+			Path: blindedPath,
+		}, nil
+	}
+
+	sessionKey, err := btcec.NewPrivateKey()
+	if err != nil {
+		return nil, fmt.Errorf("generate session key: %w", err)
+	}
+
+	numCleartext := len(routeHops) - 1
+	cleartextHops := make([]*sphinx.HopInfo, numCleartext)
+
+	for i := range numCleartext {
+		hopPub, err := btcec.ParsePubKey(routeHops[i][:])
+		if err != nil {
+			return nil, fmt.Errorf("parse hop %d: %w", i, err)
+		}
+
+		// Each cleartext hop points to the next hop. The last one
+		// points to the introduction node and carries the path key
+		// override, so the introduction node can read its blinded
+		// data.
+		nextPub := blindedPath.IntroductionPoint
+		var nextPathKey *btcec.PublicKey
+		if i == numCleartext-1 {
+			nextPathKey = blindedPath.BlindingPoint
+		} else {
+			nextPub, err = btcec.ParsePubKey(routeHops[i+1][:])
+			if err != nil {
+				return nil, fmt.Errorf("parse hop %d: %w",
+					i+1, err)
+			}
+		}
+
+		data := record.NewNonFinalBlindedRouteDataOnionMessage(
+			fn.NewLeft[*btcec.PublicKey, lnwire.ShortChannelID](
+				nextPub,
+			),
+			nextPathKey, nil,
+		)
+
+		plainText, err := record.EncodeBlindedRouteData(data)
+		if err != nil {
+			return nil, fmt.Errorf("encode hop %d: %w", i, err)
+		}
+
+		cleartextHops[i] = &sphinx.HopInfo{
+			NodePub:   hopPub,
+			PlainText: plainText,
+		}
+	}
+
+	cleartextPath, err := sphinx.BuildBlindedPath(
+		sessionKey, cleartextHops,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("build cleartext path: %w", err)
+	}
+
+	combined := &sphinx.BlindedPath{
+		IntroductionPoint: cleartextPath.Path.IntroductionPoint,
+		BlindingPoint:     cleartextPath.Path.BlindingPoint,
+		BlindedHops: append(
+			cleartextPath.Path.BlindedHops,
+			blindedPath.BlindedHops...,
+		),
+	}
+
+	return &sphinx.BlindedPathInfo{
+		Path:       combined,
+		SessionKey: cleartextPath.SessionKey,
+	}, nil
 }

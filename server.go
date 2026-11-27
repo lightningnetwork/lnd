@@ -474,6 +474,9 @@ type server struct {
 	// generates signed invoices in response.
 	bolt12Handler *bolt12handler.Handler
 
+	// bolt12Replier sends invoice replies via onion messages.
+	bolt12Replier *bolt12handler.ServerOnionReplier
+
 	// offerStore persists and queries BOLT 12 offers.
 	offerStore offers.Store
 
@@ -970,7 +973,9 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			cc.KeyRing, nodeKeyDesc.KeyLocator,
 			nodeKeyECDH.PubKey(),
 		)
-		replier := bolt12handler.NewServerOnionReplier(s)
+		s.bolt12Replier = bolt12handler.NewServerOnionReplier(
+			s, s.findReplyRoute,
+		)
 
 		var pathIDKey bolt12handler.PathIDKey
 		pathIDKey, err = bolt12handler.DerivePathIDKey(nodeKeyECDH)
@@ -980,7 +985,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 		// Use the final CLTV delta of BOLT 11 invoices.
 		s.bolt12Handler, err = bolt12handler.NewHandler(
-			s.offerStore, replier, signer, pathIDKey,
+			s.offerStore, s.bolt12Replier, signer, pathIDKey,
 			nil,
 			clock.NewDefaultClock(),
 			*s.cfg.ActiveNetParams.GenesisHash,
@@ -6042,6 +6047,39 @@ func (s *server) SendOnionMessage(ctx context.Context, peerPub [33]byte,
 	// Send the message as low-priority. For now we assume that all
 	// application-defined message are low priority.
 	return peer.SendMessageLazy(true, msg)
+}
+
+// replyRouteTimeout bounds the search for a route to the introduction node of
+// a BOLT 12 reply path. The payer chooses that node, and a node without a
+// route from us makes the search walk the whole graph.
+const replyRouteTimeout = 5 * time.Second
+
+// findReplyRoute finds a route of onion message hops to the introduction node
+// of a BOLT 12 reply path. The first hop of the route is a connected peer.
+func (s *server) findReplyRoute(ctx context.Context,
+	introNode route.Vertex) ([]route.Vertex, error) {
+
+	ctx, cancel := context.WithTimeout(ctx, replyRouteTimeout)
+	defer cancel()
+
+	// A first hop that is not connected cannot take the message, so the
+	// search must not use it when another route exists.
+	selfNode := route.NewVertex(s.identityECDH.PubKey())
+	graph := onionmessage.NewConnectedFirstHopGraph(
+		s.v1Graph, selfNode, func(peerKey route.Vertex) bool {
+			_, err := s.FindPeerByPubStr(string(peerKey[:]))
+
+			return err == nil
+		},
+	)
+
+	// TODO: Refine the search with the disabled flag. The node X of a hop
+	// X -> Y sets the flag in its policy when Y is not connected, so X
+	// judges Y. Skipping disabled hops would avoid some offline relays
+	// beyond our first hop.
+	return onionmessage.FindPath(
+		ctx, graph, selfNode, introNode, sphinx.NumMaxHops,
+	)
 }
 
 // SendToPeer sends an onion message to the peer identified by the given

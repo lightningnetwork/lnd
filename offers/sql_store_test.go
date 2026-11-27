@@ -5,6 +5,7 @@ package offers
 import (
 	"crypto/sha256"
 	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 
@@ -124,4 +125,124 @@ func TestGetUnknownOffer(t *testing.T) {
 
 	_, err := store.GetOfferByHash(t.Context(), [32]byte{1})
 	require.ErrorIs(t, err, ErrOfferNotFound)
+}
+
+// insertTestOffers inserts n offers with distinct offer hashes and returns
+// them in insertion order.
+func insertTestOffers(t *testing.T, store *SQLStore, n int) []*Offer {
+	t.Helper()
+
+	inserted := make([]*Offer, 0, n)
+	for i := range n {
+		result, err := CreateOffer(
+			t.Context(), store, testClock, CreateOfferParams{
+				Identity: issuerIdentity(
+					testIssuerKey(t).PubKey(),
+				),
+				Description: fmt.Sprintf("test offer %d", i),
+				AmountMsat:  uint64(i + 1),
+			},
+		)
+		require.NoError(t, err)
+
+		offer, err := store.GetOfferByHash(
+			t.Context(), result.Hash,
+		)
+		require.NoError(t, err)
+
+		inserted = append(inserted, offer)
+	}
+
+	return inserted
+}
+
+// TestListOffers verifies that the store lists offers in insertion order and
+// that a caller pages through them with the ID of the last offer it got.
+func TestListOffers(t *testing.T) {
+	t.Parallel()
+
+	store := newTestSQLStore(t, newTestFixture(t))
+	ctx := t.Context()
+
+	got, err := store.ListOffers(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Empty(t, got)
+
+	inserted := insertTestOffers(t, store, 3)
+
+	got, err = store.ListOffers(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, inserted, got)
+
+	// A page of two, then the rest after the ID of the last offer.
+	got, err = store.ListOffers(ctx, 0, 2)
+	require.NoError(t, err)
+	require.Equal(t, inserted[:2], got)
+
+	got, err = store.ListOffers(ctx, got[1].ID, 2)
+	require.NoError(t, err)
+	require.Equal(t, inserted[2:], got)
+
+	got, err = store.ListOffers(ctx, inserted[2].ID, 2)
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+// testOfferState verifies that the store stores the requested enabled state
+// and that a repeated call succeeds. Other offers stay enabled, and the store
+// rejects an unknown offer hash.
+func testOfferState(t *testing.T, enable bool) {
+	t.Helper()
+
+	store := newTestSQLStore(t, newTestFixture(t))
+	ctx := t.Context()
+	inserted := insertTestOffers(t, store, 2)
+
+	set := store.DisableOffer
+	if enable {
+		set = store.EnableOffer
+	}
+
+	// Put the offer in the opposite state first, so the call under test
+	// changes it.
+	if enable {
+		require.NoError(
+			t, store.DisableOffer(ctx, inserted[0].Hash),
+		)
+	} else {
+		require.NoError(
+			t, store.EnableOffer(ctx, inserted[0].Hash),
+		)
+	}
+
+	require.NoError(t, set(ctx, inserted[0].Hash))
+	require.NoError(t, set(ctx, inserted[0].Hash))
+
+	got, err := store.GetOfferByHash(ctx, inserted[0].Hash)
+	require.NoError(t, err)
+	require.Equal(t, !enable, got.IsDisabled)
+
+	got, err = store.GetOfferByHash(ctx, inserted[1].Hash)
+	require.NoError(t, err)
+	require.False(t, got.IsDisabled)
+
+	err = set(ctx, [32]byte{1})
+	require.ErrorIs(t, err, ErrOfferNotFound)
+}
+
+// TestDisableOffer verifies that a disabled offer is stored as disabled and
+// that a second disable succeeds. Other offers stay enabled, and the store
+// rejects an unknown offer hash.
+func TestDisableOffer(t *testing.T) {
+	t.Parallel()
+
+	testOfferState(t, false)
+}
+
+// TestEnableOffer verifies that an enabled offer is stored as enabled and
+// that a second enable succeeds. The store rejects an unknown offer hash.
+func TestEnableOffer(t *testing.T) {
+	t.Parallel()
+
+	testOfferState(t, true)
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/lightningnetwork/lnd/clock"
@@ -26,6 +27,19 @@ type SQLOfferQueries interface {
 	// sql.ErrNoRows when no row has it.
 	GetOfferByHash(ctx context.Context,
 		offerHash []byte) (sqlc.Offer, error)
+
+	// ListOffers returns at most NumLimit offer rows whose ID is greater
+	// than IDCursor, in ascending ID order.
+	ListOffers(ctx context.Context,
+		arg sqlc.ListOffersParams) ([]sqlc.Offer, error)
+
+	// DisableOffer disables the offer row with the given offer hash and
+	// returns the number of rows that matched it.
+	DisableOffer(ctx context.Context, offerHash []byte) (int64, error)
+
+	// EnableOffer enables the offer row with the given offer hash and
+	// returns the number of rows that matched it.
+	EnableOffer(ctx context.Context, offerHash []byte) (int64, error)
 }
 
 // BatchedSQLOfferQueries combines the offer queries interface with batched
@@ -127,6 +141,103 @@ func (s *SQLStore) GetOfferByHash(ctx context.Context, offerHash [32]byte) (
 	}
 
 	return offer, nil
+}
+
+// ListOffers returns at most limit offers whose ID is greater than afterID,
+// in ascending ID order. An afterID of zero starts at the first offer.
+func (s *SQLStore) ListOffers(ctx context.Context, afterID int64,
+	limit uint32) ([]*Offer, error) {
+
+	// The query takes a 32-bit limit, so cap it there.
+	limit = min(limit, math.MaxInt32)
+
+	var result []*Offer
+
+	err := s.db.ExecTx(
+		ctx, sqldb.ReadTxOpt(),
+		func(q SQLOfferQueries) error {
+			rows, err := q.ListOffers(ctx, sqlc.ListOffersParams{
+				IDCursor: afterID,
+				NumLimit: int32(limit),
+			})
+			if err != nil {
+				return err
+			}
+
+			for _, row := range rows {
+				offer, err := marshalOffer(row)
+				if err != nil {
+					return err
+				}
+
+				result = append(result, offer)
+			}
+
+			return nil
+		},
+		func() {
+			result = nil
+		},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list offers: %w", err)
+	}
+
+	return result, nil
+}
+
+// DisableOffer disables the offer with the given offer hash, so that it takes
+// no new invoice requests and no new payments. Disabling a disabled offer
+// succeeds. It returns ErrOfferNotFound if no offer has that hash.
+func (s *SQLStore) DisableOffer(ctx context.Context,
+	offerHash [32]byte) error {
+
+	return s.setOfferDisabled(ctx, offerHash, true)
+}
+
+// EnableOffer enables the offer with the given offer hash, so that it takes
+// new invoice requests and new payments again. Enabling an enabled offer
+// succeeds. It returns ErrOfferNotFound if no offer has that hash.
+func (s *SQLStore) EnableOffer(ctx context.Context,
+	offerHash [32]byte) error {
+
+	return s.setOfferDisabled(ctx, offerHash, false)
+}
+
+// setOfferDisabled sets the disabled flag of the offer with the given hash.
+// It returns ErrOfferNotFound if no offer has that hash.
+func (s *SQLStore) setOfferDisabled(ctx context.Context, offerHash [32]byte,
+	disabled bool) error {
+
+	var matched int64
+
+	err := s.db.ExecTx(
+		ctx, sqldb.WriteTxOpt(),
+		func(q SQLOfferQueries) error {
+			var err error
+			if disabled {
+				matched, err = q.DisableOffer(
+					ctx, offerHash[:],
+				)
+			} else {
+				matched, err = q.EnableOffer(
+					ctx, offerHash[:],
+				)
+			}
+
+			return err
+		},
+		sqldb.NoOpReset,
+	)
+	if err != nil {
+		return fmt.Errorf("set offer state: %w", err)
+	}
+
+	if matched == 0 {
+		return ErrOfferNotFound
+	}
+
+	return nil
 }
 
 // marshalOffer converts a sqlc.Offer row to our domain Offer type. It returns

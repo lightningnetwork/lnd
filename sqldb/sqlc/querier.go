@@ -36,6 +36,12 @@ type Querier interface {
 	DeletePruneLogEntriesInRange(ctx context.Context, arg DeletePruneLogEntriesInRangeParams) error
 	DeleteUnconnectedNodes(ctx context.Context) ([][]byte, error)
 	DeleteZombieChannel(ctx context.Context, arg DeleteZombieChannelParams) (sql.Result, error)
+	// DisableOffer marks the offer with the given offer hash as disabled and
+	// returns the number of rows that matched it.
+	DisableOffer(ctx context.Context, hash []byte) (int64, error)
+	// EnableOffer marks the offer with the given offer hash as enabled and
+	// returns the number of rows that matched it.
+	EnableOffer(ctx context.Context, hash []byte) (int64, error)
 	FailAttempt(ctx context.Context, arg FailAttemptParams) error
 	FailPayment(ctx context.Context, arg FailPaymentParams) (sql.Result, error)
 	FetchAMPSubInvoiceHTLCs(ctx context.Context, arg FetchAMPSubInvoiceHTLCsParams) ([]FetchAMPSubInvoiceHTLCsRow, error)
@@ -249,6 +255,10 @@ type Querier interface {
 	ListChannelsWithPoliciesForCachePaginated(ctx context.Context, arg ListChannelsWithPoliciesForCachePaginatedParams) ([]ListChannelsWithPoliciesForCachePaginatedRow, error)
 	ListChannelsWithPoliciesPaginated(ctx context.Context, arg ListChannelsWithPoliciesPaginatedParams) ([]ListChannelsWithPoliciesPaginatedRow, error)
 	ListNodeIDsAndPubKeys(ctx context.Context, arg ListNodeIDsAndPubKeysParams) ([]ListNodeIDsAndPubKeysRow, error)
+	// ListOffers returns the offers whose id is greater than id_cursor, in
+	// ascending id order. id_cursor is an exclusive lower bound for cursor-based
+	// pagination.
+	ListOffers(ctx context.Context, arg ListOffersParams) ([]Offer, error)
 	ListPreferredChannelsPaginated(ctx context.Context, arg ListPreferredChannelsPaginatedParams) ([]ListPreferredChannelsPaginatedRow, error)
 	ListPreferredNodesPaginated(ctx context.Context, arg ListPreferredNodesPaginatedParams) ([]ListPreferredNodesPaginatedRow, error)
 	NextInvoiceSettleIndex(ctx context.Context) (int64, error)

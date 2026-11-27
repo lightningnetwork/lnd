@@ -151,7 +151,7 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 		return fmt.Errorf("validate against offer: %w", err)
 	}
 
-	result, err := GenerateInvoice(&InvoiceConfig{
+	result, err := GenerateInvoice(ctx, &InvoiceConfig{
 		Signer:         h.signer,
 		PathIDKey:      h.pathIDKey,
 		PathBuilder:    h.paymentPathBuilder,

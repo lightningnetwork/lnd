@@ -30,6 +30,7 @@ import (
 	"github.com/lightningnetwork/lnd/actor"
 	"github.com/lightningnetwork/lnd/aliasmgr"
 	"github.com/lightningnetwork/lnd/autopilot"
+	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/bolt12handler"
 	"github.com/lightningnetwork/lnd/brontide"
 	"github.com/lightningnetwork/lnd/build"
@@ -80,6 +81,7 @@ import (
 	"github.com/lightningnetwork/lnd/queue"
 	"github.com/lightningnetwork/lnd/reputation"
 	"github.com/lightningnetwork/lnd/routing"
+	"github.com/lightningnetwork/lnd/routing/blindedpath"
 	"github.com/lightningnetwork/lnd/routing/localchans"
 	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/signal"
@@ -986,7 +988,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		// Use the final CLTV delta of BOLT 11 invoices.
 		s.bolt12Handler, err = bolt12handler.NewHandler(
 			s.offerStore, s.bolt12Replier, signer, pathIDKey,
-			nil,
+			s,
 			clock.NewDefaultClock(),
 			*s.cfg.ActiveNetParams.GenesisHash,
 			uint16(cfg.Bitcoin.TimeLockDelta),
@@ -6498,4 +6500,149 @@ func isClosedSCID(db closedChannelSource,
 	}
 
 	return false, nil
+}
+
+// bolt12PaymentPathLifetime is the number of blocks for which a BOLT 12
+// payment path stays valid. The path's max_cltv_expiry bounds the CLTV of the
+// payer's HTLC. A payer adds slack to the final CLTV that the receiver does
+// not see, so the lifetime must be much larger than the invoice expiry. The
+// value equals htlcswitch.DefaultMaxOutgoingCltvExpiry.
+const bolt12PaymentPathLifetime = 2016
+
+// A compile-time check that the server builds BOLT 12 payment paths.
+var _ bolt12handler.PaymentPathBuilder = (*server)(nil)
+
+// BuildPaymentPaths builds blinded payment paths for a BOLT 12 invoice with
+// the router's blinded path search. It runs only after Start, when the router
+// has started. The router search takes no context, so ctx ends only the
+// channel lookups that follow it.
+//
+// NOTE: This is part of the bolt12handler.PaymentPathBuilder interface.
+func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
+	pathID, invoiceEnvelope []byte) (*bolt12handler.PaymentPathResult,
+	error) {
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	blindCfg := s.cfg.Routing.BlindedPaths
+
+	// Use the routing.blinding options of BOLT 11 invoices. A node without
+	// a path gets the single-hop path of the invoice generator.
+	restrictions := &routing.BlindedPathRestrictions{
+		MinDistanceFromIntroNode: blindCfg.MinNumRealHops,
+		NumHops:                  blindCfg.NumHops,
+		MaxNumPaths:              blindCfg.MaxNumPaths,
+		NodeOmissionSet:          fn.NewSet[route.Vertex](),
+	}
+
+	selfNode := route.NewVertex(s.identityECDH.PubKey())
+	finalCLTVDelta := uint16(s.cfg.Bitcoin.TimeLockDelta)
+
+	paths, err := blindedpath.BuildBlindedPaymentPaths(
+		&blindedpath.BuildBlindedPathCfg{
+			FindRoutes: func(value lnwire.MilliSatoshi) (
+				[]*route.Route, error) {
+
+				// Any peer can start this search with an
+				// invoice request. The search takes no
+				// context, so Handler.Stop waits for a search
+				// in flight. No cache shares the paths between
+				// invoices. The request rate limit and the
+				// in-flight limit of the handler bound the
+				// cost.
+				return s.chanRouter.FindBlindedPaths(
+					selfNode, value,
+					s.defaultMC.GetProbability,
+					restrictions,
+				)
+			},
+			FetchChannelEdgesByID: func(chanID uint64) (
+				*models.ChannelEdgeInfo,
+				*models.ChannelEdgePolicy,
+				*models.ChannelEdgePolicy, error) {
+
+				return s.v1Graph.FetchChannelEdgesByID(
+					ctx, chanID,
+				)
+			},
+			BestHeight: s.cc.BestBlockTracker.BestHeight,
+			FetchOurOpenChannels: s.chanStateDB.
+				FetchAllOpenChannels,
+			AddPolicyBuffer: func(
+				p *blindedpath.BlindedHopPolicy) (
+				*blindedpath.BlindedHopPolicy, error) {
+
+				return blindedpath.AddPolicyBuffer(
+					p, blindCfg.PolicyIncreaseMultiplier,
+					blindCfg.PolicyDecreaseMultiplier,
+				)
+			},
+			PathID:          pathID,
+			InvoiceEnvelope: invoiceEnvelope,
+			ValueMsat:       lnwire.MilliSatoshi(amountMsat),
+
+			// With blinded paths, the receiver adds the block
+			// padding, see bolt12handler.InvoiceConfig.
+			MinFinalCLTVExpiryDelta: uint32(finalCLTVDelta) +
+				uint32(routing.BlockPadding),
+			BlocksUntilExpiry: bolt12PaymentPathLifetime,
+			MinNumHops:        restrictions.NumHops,
+
+			// The dummy-hop policy matches the one of BOLT 11
+			// AddInvoice. The router uses it only for a path
+			// without real hops, and then sets the max HTLC to
+			// the average capacity of our own channels.
+			DefaultDummyHopPolicy: &blindedpath.BlindedHopPolicy{
+				CLTVExpiryDelta: finalCLTVDelta,
+				FeeRate:         uint32(s.cfg.Bitcoin.FeeRate),
+				BaseFee:         s.cfg.Bitcoin.BaseFee,
+				MinHTLCMsat:     s.cfg.Bitcoin.MinHTLCIn,
+				MaxHTLCMsat:     0,
+			},
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	result := &bolt12handler.PaymentPathResult{
+		Paths:    make([]lnwire.BlindedPath, len(paths)),
+		PayInfos: make([]bolt12.BlindedPayInfo, len(paths)),
+	}
+
+	for i, p := range paths {
+		hops := make([]lnwire.BlindedHop, len(p.Hops))
+		for j, hop := range p.Hops {
+			hops[j] = lnwire.BlindedHop{
+				BlindedNodeID: hop.BlindedNodePub,
+				EncryptedData: hop.CipherText,
+			}
+		}
+
+		// The first hop carries the real key of the introduction
+		// node.
+		introNode, err := lnwire.NewPubkeyIntro(
+			p.Hops[0].BlindedNodePub,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		result.Paths[i] = lnwire.BlindedPath{
+			IntroductionNode: introNode,
+			BlindingPoint:    p.FirstEphemeralBlindingPoint,
+			Hops:             hops,
+		}
+		result.PayInfos[i] = bolt12.BlindedPayInfo{
+			FeeBaseMsat:               p.FeeBaseMsat,
+			FeeProportionalMillionths: p.FeeRate,
+			CltvExpiryDelta:           p.CltvExpiryDelta,
+			HtlcMinimumMsat:           p.HTLCMinMsat,
+			HtlcMaximumMsat:           p.HTLCMaxMsat,
+		}
+	}
+
+	return result, nil
 }

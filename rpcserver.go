@@ -36,6 +36,7 @@ import (
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	proxy "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/lightningnetwork/lnd/autopilot"
+	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/chanacceptor"
@@ -843,12 +844,15 @@ func (r *rpcServer) addDeps(ctx context.Context, s *server,
 		subServerPerms []lnrpc.MacaroonPerms
 	)
 
-	// The dev RPC creates offers only when the node runs with BOLT 12
-	// offers.
+	// The dev RPC serves the BOLT 12 offer store only when the node runs
+	// with BOLT 12 offers.
 	var offerCreator fn.Option[devrpc.OfferCreator]
 	if s.offerStore != nil {
 		offerCreator = fn.Some[devrpc.OfferCreator](s)
 	}
+
+	// DecodeOffer needs no offer store, so the backend is always set.
+	bolt12Backend := fn.Some[devrpc.Bolt12Backend](r)
 
 	// Before we create any of the sub-servers, we need to ensure that all
 	// the dependencies they need are properly populated within each sub
@@ -863,7 +867,7 @@ func (r *rpcServer) addDeps(ctx context.Context, s *server,
 		genInvoiceFeatures, genAmpInvoiceFeatures,
 		s.getNodeAnnouncement, s.updateAndBroadcastSelfNode, parseAddr,
 		rpcsLog, s.aliasMgr, r.implCfg.AuxDataParser,
-		invoiceHtlcModifier, offerCreator,
+		invoiceHtlcModifier, offerCreator, bolt12Backend,
 	)
 	if err != nil {
 		return err
@@ -8980,6 +8984,57 @@ func marshallBlindedPath(p *lnwire.BlindedPath) *lnrpc.BlindedPath {
 	}
 
 	return bp
+}
+
+// maxDecodeOfferLen bounds the RPC input. A one mebibyte TLV payload
+// expands to at most two mebibytes in bech32.
+const maxDecodeOfferLen = 2 << 20
+
+// DecodeOffer decodes a bech32-encoded BOLT 12 offer string and returns the
+// decoded fields. This is a stateless utility analogous to DecodePayReq for
+// BOLT 11. It returns an error when the string does not decode, when the
+// offer has expired, or when the offer does not list the node's chain.
+//
+// NOTE: This is part of the devrpc.Bolt12Backend interface.
+func (r *rpcServer) DecodeOffer(_ context.Context,
+	req *devrpc.DecodeOfferRequest) (*devrpc.DecodeOfferResponse, error) {
+
+	if len(req.Offer) > maxDecodeOfferLen {
+		return nil, status.Error(codes.InvalidArgument, "offer string "+
+			"is too large")
+	}
+
+	offer, err := bolt12.DecodeOfferString(
+		req.Offer, time.Now(),
+		*r.server.cfg.ActiveNetParams.GenesisHash,
+	)
+	if err != nil {
+		return nil, status.Error(
+			codes.InvalidArgument, "decode offer: "+err.Error(),
+		)
+	}
+
+	return devrpc.MarshalOfferResponse(offer, marshalOfferPaths(offer))
+}
+
+// marshalOfferPaths converts the offer paths of a decoded BOLT 12 offer into
+// their RPC form. The introduction node passes through as bytes, so a public
+// key and a short-channel-id direction both survive.
+func marshalOfferPaths(offer *bolt12.Offer) []*lnrpc.BlindedPath {
+	var paths []*lnrpc.BlindedPath
+
+	offer.OfferPaths.WhenSome(
+		func(r tlv.RecordT[tlv.TlvType16, lnwire.BlindedPaths]) {
+			for i := range r.Val.Paths {
+				paths = append(
+					paths,
+					marshallBlindedPath(&r.Val.Paths[i]),
+				)
+			}
+		},
+	)
+
+	return paths
 }
 
 // ListAliases returns the set of all aliases we have ever allocated along with

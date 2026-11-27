@@ -49,6 +49,38 @@
         ]
       }
     },
+    "/v2/dev/decodeoffer/{offer}": {
+      "get": {
+        "summary": "lncli: `decodeoffer`\nDecodeOffer takes a bech32-encoded BOLT 12 offer string (lno1...) and\nreturns the decoded fields. This is a stateless utility analogous to\nDecodePayReq for BOLT 11. It needs no offer store.",
+        "operationId": "Dev_DecodeOffer",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/devrpcDecodeOfferResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "offer",
+            "description": "The bech32-encoded offer string (lno1...).",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "Dev"
+        ]
+      }
+    },
     "/v2/dev/importgraph": {
       "post": {
         "summary": "lncli: `importgraph`\nImportGraph imports a ChannelGraph into the graph database. Should only be\nused for development.",
@@ -164,6 +196,68 @@
         }
       }
     },
+    "devrpcDecodeOfferResponse": {
+      "type": "object",
+      "properties": {
+        "offer_hash": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 32-byte offer hash: the SHA256 of the offer's TLV records."
+        },
+        "description": {
+          "type": "string",
+          "description": "The UTF-8 description of the purpose of the payment."
+        },
+        "amount_msat": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The amount per item. It is in millisatoshis when currency is empty,\notherwise in the currency unit adjusted by its ISO 4217 exponent.\nUnset when the payer chooses."
+        },
+        "issuer": {
+          "type": "string",
+          "description": "The offer issuer's free-form name or identifier."
+        },
+        "absolute_expiry": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Seconds since epoch after which the offer expires. Unset when the\noffer has no expiry."
+        },
+        "quantity_max": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Maximum number of items per invoice. Zero means unlimited. Unset\nwhen the offer does not support quantity selection."
+        },
+        "offer_issuer_id": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 33-byte compressed pubkey of the offer issuer, if the offer\nnames one. An offer may carry this together with offer_paths."
+        },
+        "offer_paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/lnrpcBlindedPath"
+          },
+          "description": "Blinded paths for reaching the offer issuer, if the offer has them.\nThey are used even when offer_issuer_id is also set."
+        },
+        "features": {
+          "type": "string",
+          "format": "byte",
+          "description": "The raw feature bits advertised by the offer."
+        },
+        "chains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The chains this offer is valid for, as hex-encoded 32-byte\nchain hashes. Empty implies bitcoin only."
+        },
+        "currency": {
+          "type": "string",
+          "description": "The currency for offer_amount (e.g. \"USD\"). Empty means the\namount is denominated in the chain's native unit (msat for\nbitcoin)."
+        }
+      }
+    },
     "devrpcImportGraphResponse": {
       "type": "object"
     },
@@ -182,6 +276,44 @@
         "initiator": {
           "type": "boolean",
           "title": "Indicates whether or not we hold the initiator role or not once the\nnegotiation completes"
+        }
+      }
+    },
+    "lnrpcBlindedHop": {
+      "type": "object",
+      "properties": {
+        "blinded_node": {
+          "type": "string",
+          "format": "byte",
+          "description": "The blinded public key of the node."
+        },
+        "encrypted_data": {
+          "type": "string",
+          "format": "byte",
+          "description": "An encrypted blob of data provided to the blinded node."
+        }
+      }
+    },
+    "lnrpcBlindedPath": {
+      "type": "object",
+      "properties": {
+        "introduction_node": {
+          "type": "string",
+          "format": "byte",
+          "description": "The unblinded pubkey of the introduction node for the route."
+        },
+        "blinding_point": {
+          "type": "string",
+          "format": "byte",
+          "description": "The ephemeral pubkey used by nodes in the blinded route."
+        },
+        "blinded_hops": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/lnrpcBlindedHop"
+          },
+          "description": "A set of blinded node keys and data blobs for the blinded portion of the\nroute. Note that the first hop is expected to be the introduction node,\nso the route is always expected to have at least one hop."
         }
       }
     },

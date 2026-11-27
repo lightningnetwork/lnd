@@ -53,6 +53,10 @@ var (
 			Entity: "offchain",
 			Action: "write",
 		}},
+		"/devrpc.Dev/DecodeOffer": {{
+			Entity: "offchain",
+			Action: "read",
+		}},
 	}
 )
 
@@ -445,4 +449,12 @@ func (s *Server) CreateOffer(ctx context.Context,
 		Offer:     result.Encoded,
 		OfferHash: result.Hash[:],
 	}, nil
+}
+
+// DecodeOffer returns the fields of a bech32-encoded BOLT 12 offer string.
+// It returns an error if the offer string is malformed.
+func (s *Server) DecodeOffer(ctx context.Context,
+	req *DecodeOfferRequest) (*DecodeOfferResponse, error) {
+
+	return s.cfg.Bolt12Backend.DecodeOffer(ctx, req)
 }

@@ -305,6 +305,195 @@ func (x *CreateOfferResponse) GetOfferHash() []byte {
 	return nil
 }
 
+type DecodeOfferRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The bech32-encoded offer string (lno1...).
+	Offer         string `protobuf:"bytes,1,opt,name=offer,proto3" json:"offer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DecodeOfferRequest) Reset() {
+	*x = DecodeOfferRequest{}
+	mi := &file_devrpc_dev_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DecodeOfferRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DecodeOfferRequest) ProtoMessage() {}
+
+func (x *DecodeOfferRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_devrpc_dev_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DecodeOfferRequest.ProtoReflect.Descriptor instead.
+func (*DecodeOfferRequest) Descriptor() ([]byte, []int) {
+	return file_devrpc_dev_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *DecodeOfferRequest) GetOffer() string {
+	if x != nil {
+		return x.Offer
+	}
+	return ""
+}
+
+type DecodeOfferResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The 32-byte offer hash: the SHA256 of the offer's TLV records.
+	OfferHash []byte `protobuf:"bytes,1,opt,name=offer_hash,json=offerHash,proto3" json:"offer_hash,omitempty"`
+	// The UTF-8 description of the purpose of the payment.
+	Description string `protobuf:"bytes,2,opt,name=description,proto3" json:"description,omitempty"`
+	// The amount per item. It is in millisatoshis when currency is empty,
+	// otherwise in the currency unit adjusted by its ISO 4217 exponent.
+	// Unset when the payer chooses.
+	AmountMsat *uint64 `protobuf:"varint,3,opt,name=amount_msat,json=amountMsat,proto3,oneof" json:"amount_msat,omitempty"`
+	// The offer issuer's free-form name or identifier.
+	Issuer string `protobuf:"bytes,4,opt,name=issuer,proto3" json:"issuer,omitempty"`
+	// Seconds since epoch after which the offer expires. Unset when the
+	// offer has no expiry.
+	AbsoluteExpiry *uint64 `protobuf:"varint,5,opt,name=absolute_expiry,json=absoluteExpiry,proto3,oneof" json:"absolute_expiry,omitempty"`
+	// Maximum number of items per invoice. Zero means unlimited. Unset
+	// when the offer does not support quantity selection.
+	QuantityMax *uint64 `protobuf:"varint,6,opt,name=quantity_max,json=quantityMax,proto3,oneof" json:"quantity_max,omitempty"`
+	// The 33-byte compressed pubkey of the offer issuer, if the offer
+	// names one. An offer may carry this together with offer_paths.
+	OfferIssuerId []byte `protobuf:"bytes,7,opt,name=offer_issuer_id,json=offerIssuerId,proto3" json:"offer_issuer_id,omitempty"`
+	// Blinded paths for reaching the offer issuer, if the offer has them.
+	// They are used even when offer_issuer_id is also set.
+	OfferPaths []*lnrpc.BlindedPath `protobuf:"bytes,8,rep,name=offer_paths,json=offerPaths,proto3" json:"offer_paths,omitempty"`
+	// The raw feature bits advertised by the offer.
+	Features []byte `protobuf:"bytes,9,opt,name=features,proto3" json:"features,omitempty"`
+	// The chains this offer is valid for, as hex-encoded 32-byte
+	// chain hashes. Empty implies bitcoin only.
+	Chains []string `protobuf:"bytes,10,rep,name=chains,proto3" json:"chains,omitempty"`
+	// The currency for offer_amount (e.g. "USD"). Empty means the
+	// amount is denominated in the chain's native unit (msat for
+	// bitcoin).
+	Currency      string `protobuf:"bytes,11,opt,name=currency,proto3" json:"currency,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DecodeOfferResponse) Reset() {
+	*x = DecodeOfferResponse{}
+	mi := &file_devrpc_dev_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DecodeOfferResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DecodeOfferResponse) ProtoMessage() {}
+
+func (x *DecodeOfferResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_devrpc_dev_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DecodeOfferResponse.ProtoReflect.Descriptor instead.
+func (*DecodeOfferResponse) Descriptor() ([]byte, []int) {
+	return file_devrpc_dev_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *DecodeOfferResponse) GetOfferHash() []byte {
+	if x != nil {
+		return x.OfferHash
+	}
+	return nil
+}
+
+func (x *DecodeOfferResponse) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *DecodeOfferResponse) GetAmountMsat() uint64 {
+	if x != nil && x.AmountMsat != nil {
+		return *x.AmountMsat
+	}
+	return 0
+}
+
+func (x *DecodeOfferResponse) GetIssuer() string {
+	if x != nil {
+		return x.Issuer
+	}
+	return ""
+}
+
+func (x *DecodeOfferResponse) GetAbsoluteExpiry() uint64 {
+	if x != nil && x.AbsoluteExpiry != nil {
+		return *x.AbsoluteExpiry
+	}
+	return 0
+}
+
+func (x *DecodeOfferResponse) GetQuantityMax() uint64 {
+	if x != nil && x.QuantityMax != nil {
+		return *x.QuantityMax
+	}
+	return 0
+}
+
+func (x *DecodeOfferResponse) GetOfferIssuerId() []byte {
+	if x != nil {
+		return x.OfferIssuerId
+	}
+	return nil
+}
+
+func (x *DecodeOfferResponse) GetOfferPaths() []*lnrpc.BlindedPath {
+	if x != nil {
+		return x.OfferPaths
+	}
+	return nil
+}
+
+func (x *DecodeOfferResponse) GetFeatures() []byte {
+	if x != nil {
+		return x.Features
+	}
+	return nil
+}
+
+func (x *DecodeOfferResponse) GetChains() []string {
+	if x != nil {
+		return x.Chains
+	}
+	return nil
+}
+
+func (x *DecodeOfferResponse) GetCurrency() string {
+	if x != nil {
+		return x.Currency
+	}
+	return ""
+}
+
 var File_devrpc_dev_proto protoreflect.FileDescriptor
 
 const file_devrpc_dev_proto_rawDesc = "" +
@@ -327,11 +516,33 @@ const file_devrpc_dev_proto_rawDesc = "" +
 	"\x13CreateOfferResponse\x12\x14\n" +
 	"\x05offer\x18\x01 \x01(\tR\x05offer\x12\x1d\n" +
 	"\n" +
-	"offer_hash\x18\x02 \x01(\fR\tofferHash2\xd0\x01\n" +
+	"offer_hash\x18\x02 \x01(\fR\tofferHash\"*\n" +
+	"\x12DecodeOfferRequest\x12\x14\n" +
+	"\x05offer\x18\x01 \x01(\tR\x05offer\"\xcc\x03\n" +
+	"\x13DecodeOfferResponse\x12\x1d\n" +
+	"\n" +
+	"offer_hash\x18\x01 \x01(\fR\tofferHash\x12 \n" +
+	"\vdescription\x18\x02 \x01(\tR\vdescription\x12$\n" +
+	"\vamount_msat\x18\x03 \x01(\x04H\x00R\n" +
+	"amountMsat\x88\x01\x01\x12\x16\n" +
+	"\x06issuer\x18\x04 \x01(\tR\x06issuer\x12,\n" +
+	"\x0fabsolute_expiry\x18\x05 \x01(\x04H\x01R\x0eabsoluteExpiry\x88\x01\x01\x12&\n" +
+	"\fquantity_max\x18\x06 \x01(\x04H\x02R\vquantityMax\x88\x01\x01\x12&\n" +
+	"\x0foffer_issuer_id\x18\a \x01(\fR\rofferIssuerId\x123\n" +
+	"\voffer_paths\x18\b \x03(\v2\x12.lnrpc.BlindedPathR\n" +
+	"offerPaths\x12\x1a\n" +
+	"\bfeatures\x18\t \x01(\fR\bfeatures\x12\x16\n" +
+	"\x06chains\x18\n" +
+	" \x03(\tR\x06chains\x12\x1a\n" +
+	"\bcurrency\x18\v \x01(\tR\bcurrencyB\x0e\n" +
+	"\f_amount_msatB\x12\n" +
+	"\x10_absolute_expiryB\x0f\n" +
+	"\r_quantity_max2\x98\x02\n" +
 	"\x03Dev\x12?\n" +
 	"\vImportGraph\x12\x13.lnrpc.ChannelGraph\x1a\x1b.devrpc.ImportGraphResponse\x12@\n" +
 	"\aQuiesce\x12\x19.devrpc.QuiescenceRequest\x1a\x1a.devrpc.QuiescenceResponse\x12F\n" +
-	"\vCreateOffer\x12\x1a.devrpc.CreateOfferRequest\x1a\x1b.devrpc.CreateOfferResponseB.Z,github.com/lightningnetwork/lnd/lnrpc/devrpcb\x06proto3"
+	"\vCreateOffer\x12\x1a.devrpc.CreateOfferRequest\x1a\x1b.devrpc.CreateOfferResponse\x12F\n" +
+	"\vDecodeOffer\x12\x1a.devrpc.DecodeOfferRequest\x1a\x1b.devrpc.DecodeOfferResponseB.Z,github.com/lightningnetwork/lnd/lnrpc/devrpcb\x06proto3"
 
 var (
 	file_devrpc_dev_proto_rawDescOnce sync.Once
@@ -345,31 +556,37 @@ func file_devrpc_dev_proto_rawDescGZIP() []byte {
 	return file_devrpc_dev_proto_rawDescData
 }
 
-var file_devrpc_dev_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_devrpc_dev_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_devrpc_dev_proto_goTypes = []any{
 	(*ImportGraphResponse)(nil),     // 0: devrpc.ImportGraphResponse
 	(*QuiescenceRequest)(nil),       // 1: devrpc.QuiescenceRequest
 	(*QuiescenceResponse)(nil),      // 2: devrpc.QuiescenceResponse
 	(*CreateOfferRequest)(nil),      // 3: devrpc.CreateOfferRequest
 	(*CreateOfferResponse)(nil),     // 4: devrpc.CreateOfferResponse
-	(*lnrpc.ChannelPoint)(nil),      // 5: lnrpc.ChannelPoint
-	(*lnrpc.BlindedPathConfig)(nil), // 6: lnrpc.BlindedPathConfig
-	(*lnrpc.ChannelGraph)(nil),      // 7: lnrpc.ChannelGraph
+	(*DecodeOfferRequest)(nil),      // 5: devrpc.DecodeOfferRequest
+	(*DecodeOfferResponse)(nil),     // 6: devrpc.DecodeOfferResponse
+	(*lnrpc.ChannelPoint)(nil),      // 7: lnrpc.ChannelPoint
+	(*lnrpc.BlindedPathConfig)(nil), // 8: lnrpc.BlindedPathConfig
+	(*lnrpc.BlindedPath)(nil),       // 9: lnrpc.BlindedPath
+	(*lnrpc.ChannelGraph)(nil),      // 10: lnrpc.ChannelGraph
 }
 var file_devrpc_dev_proto_depIdxs = []int32{
-	5, // 0: devrpc.QuiescenceRequest.chan_id:type_name -> lnrpc.ChannelPoint
-	6, // 1: devrpc.CreateOfferRequest.blinded_path_config:type_name -> lnrpc.BlindedPathConfig
-	7, // 2: devrpc.Dev.ImportGraph:input_type -> lnrpc.ChannelGraph
-	1, // 3: devrpc.Dev.Quiesce:input_type -> devrpc.QuiescenceRequest
-	3, // 4: devrpc.Dev.CreateOffer:input_type -> devrpc.CreateOfferRequest
-	0, // 5: devrpc.Dev.ImportGraph:output_type -> devrpc.ImportGraphResponse
-	2, // 6: devrpc.Dev.Quiesce:output_type -> devrpc.QuiescenceResponse
-	4, // 7: devrpc.Dev.CreateOffer:output_type -> devrpc.CreateOfferResponse
-	5, // [5:8] is the sub-list for method output_type
-	2, // [2:5] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	7,  // 0: devrpc.QuiescenceRequest.chan_id:type_name -> lnrpc.ChannelPoint
+	8,  // 1: devrpc.CreateOfferRequest.blinded_path_config:type_name -> lnrpc.BlindedPathConfig
+	9,  // 2: devrpc.DecodeOfferResponse.offer_paths:type_name -> lnrpc.BlindedPath
+	10, // 3: devrpc.Dev.ImportGraph:input_type -> lnrpc.ChannelGraph
+	1,  // 4: devrpc.Dev.Quiesce:input_type -> devrpc.QuiescenceRequest
+	3,  // 5: devrpc.Dev.CreateOffer:input_type -> devrpc.CreateOfferRequest
+	5,  // 6: devrpc.Dev.DecodeOffer:input_type -> devrpc.DecodeOfferRequest
+	0,  // 7: devrpc.Dev.ImportGraph:output_type -> devrpc.ImportGraphResponse
+	2,  // 8: devrpc.Dev.Quiesce:output_type -> devrpc.QuiescenceResponse
+	4,  // 9: devrpc.Dev.CreateOffer:output_type -> devrpc.CreateOfferResponse
+	6,  // 10: devrpc.Dev.DecodeOffer:output_type -> devrpc.DecodeOfferResponse
+	7,  // [7:11] is the sub-list for method output_type
+	3,  // [3:7] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_devrpc_dev_proto_init() }
@@ -378,13 +595,14 @@ func file_devrpc_dev_proto_init() {
 		return
 	}
 	file_devrpc_dev_proto_msgTypes[3].OneofWrappers = []any{}
+	file_devrpc_dev_proto_msgTypes[6].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_devrpc_dev_proto_rawDesc), len(file_devrpc_dev_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

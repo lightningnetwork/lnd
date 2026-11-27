@@ -44,6 +44,13 @@ service Dev {
     must run with --protocol.bolt12-offers.
     */
     rpc CreateOffer (CreateOfferRequest) returns (CreateOfferResponse);
+
+    /* lncli: `decodeoffer`
+    DecodeOffer takes a bech32-encoded BOLT 12 offer string (lno1...) and
+    returns the decoded fields. This is a stateless utility analogous to
+    DecodePayReq for BOLT 11. It needs no offer store.
+    */
+    rpc DecodeOffer (DecodeOfferRequest) returns (DecodeOfferResponse);
 }
 
 message ImportGraphResponse {
@@ -98,4 +105,53 @@ message CreateOfferResponse {
 
     // The 32-byte offer hash: the SHA256 of the offer's TLV records.
     bytes offer_hash = 2;
+}
+
+message DecodeOfferRequest {
+    // The bech32-encoded offer string (lno1...).
+    string offer = 1;
+}
+
+message DecodeOfferResponse {
+    // The 32-byte offer hash: the SHA256 of the offer's TLV records.
+    bytes offer_hash = 1;
+
+    // The UTF-8 description of the purpose of the payment.
+    string description = 2;
+
+    // The amount per item. It is in millisatoshis when currency is empty,
+    // otherwise in the currency unit adjusted by its ISO 4217 exponent.
+    // Unset when the payer chooses.
+    optional uint64 amount_msat = 3;
+
+    // The offer issuer's free-form name or identifier.
+    string issuer = 4;
+
+    // Seconds since epoch after which the offer expires. Unset when the
+    // offer has no expiry.
+    optional uint64 absolute_expiry = 5;
+
+    // Maximum number of items per invoice. Zero means unlimited. Unset
+    // when the offer does not support quantity selection.
+    optional uint64 quantity_max = 6;
+
+    // The 33-byte compressed pubkey of the offer issuer, if the offer
+    // names one. An offer may carry this together with offer_paths.
+    bytes offer_issuer_id = 7;
+
+    // Blinded paths for reaching the offer issuer, if the offer has them.
+    // They are used even when offer_issuer_id is also set.
+    repeated lnrpc.BlindedPath offer_paths = 8;
+
+    // The raw feature bits advertised by the offer.
+    bytes features = 9;
+
+    // The chains this offer is valid for, as hex-encoded 32-byte
+    // chain hashes. Empty implies bitcoin only.
+    repeated string chains = 10;
+
+    // The currency for offer_amount (e.g. "USD"). Empty means the
+    // amount is denominated in the chain's native unit (msat for
+    // bitcoin).
+    string currency = 11;
 }

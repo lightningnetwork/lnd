@@ -4,6 +4,7 @@
 package kvdb
 
 import (
+	"context"
 	"errors"
 
 	"github.com/lightningnetwork/lnd/kvdb/postgres"
@@ -17,4 +18,12 @@ func NewPostgresFixture(dbName string) (postgres.Fixture, error) {
 
 func StartEmbeddedPostgres() (func() error, error) {
 	return nil, errors.New("postgres backend not available")
+}
+
+// HasPostgresRootBucket is a stub returning an error when the PostgreSQL KV
+// backend is unavailable in the current build.
+func HasPostgresRootBucket(_ context.Context, _ *postgres.Config,
+	_ string, _ []byte) (bool, error) {
+
+	return false, errors.New("postgres backend not available")
 }

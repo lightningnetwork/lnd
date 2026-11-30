@@ -17,7 +17,15 @@ permissions:
 
 concurrency:
   group: pr-severity-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  # Only an event that classifies the PR, or the skip label, replaces a running
+  # classification. Any other label would cancel the run and then skip its own,
+  # leaving the PR unlabeled; such a run waits its turn instead.
+  cancel-in-progress: >-
+    ${{
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'reclassify' ||
+      github.event.label.name == 'skip-severity-check'
+    }}
 
 jobs:
   classify:

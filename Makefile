@@ -422,7 +422,13 @@ lint: check-go-version lint-config-check lint-source
 #? build-native-linter: Build the custom golangci-lint binary natively
 build-native-linter:
 	@$(call print, "Building custom linter natively.")
-	cd tools && CGO_ENABLED=0 $(GOCC) tool $(GOLINT_PKG) custom
+	# Replace the binary atomically so macOS validates the new code signature.
+	cd tools && \
+	  build_dir=$$(mktemp -d .custom-gcl.XXXXXXXX) && \
+	  trap 'rm -rf "$$build_dir"' EXIT && \
+	  CGO_ENABLED=0 $(GOCC) tool $(GOLINT_PKG) custom \
+	    --destination "$$build_dir" && \
+	  mv -f "$$build_dir/custom-gcl" custom-gcl
 
 #? lint-native: Run static code analysis without Docker (faster on macOS)
 lint-native: check-go-version lint-config-check build-native-linter

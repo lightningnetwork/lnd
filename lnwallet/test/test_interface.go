@@ -308,7 +308,9 @@ func loadTestCredits(miner *rpctest.Harness, w *lnwallet.LightningWallet,
 	}
 	ticker.Stop()
 
-	return nil
+	// Ensure the wallet finishes scanning all generated blocks before
+	// callers trigger resync or tx creation.
+	return waitForWalletSync(miner, w)
 }
 
 // createTestWallet creates a test LightningWallet will a total of 20BTC
@@ -3293,7 +3295,8 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 	chainNotifier chainntnfs.ChainNotifier) bool {
 
 	var (
-		bio lnwallet.BlockChainIO
+		aliceBio lnwallet.BlockChainIO
+		bobBio   lnwallet.BlockChainIO
 
 		aliceSigner input.Signer
 		bobSigner   input.Signer
@@ -3464,11 +3467,13 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 		if err != nil {
 			t.Fatalf("unable to create btcwallet: %v", err)
 		}
-		aliceSigner = aliceWalletController.(*btcwallet.BtcWallet)
+		aliceWallet, ok := aliceWalletController.(*btcwallet.BtcWallet)
+		require.True(t, ok)
+		aliceSigner = aliceWallet
 		aliceKeyRing = keychain.NewBtcWalletKeyRing(
-			aliceWalletController.(*btcwallet.BtcWallet).InternalWallet(),
-			keychain.CoinTypeTestnet,
+			aliceWallet.InternalWallet(), keychain.CoinTypeTestnet,
 		)
+		aliceBio = aliceWallet
 
 		bobSeed := sha256.New()
 		bobSeed.Write([]byte(backEnd))
@@ -3495,12 +3500,13 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 		if err != nil {
 			t.Fatalf("unable to create btcwallet: %v", err)
 		}
-		bobSigner = bobWalletController.(*btcwallet.BtcWallet)
+		bobWallet, ok := bobWalletController.(*btcwallet.BtcWallet)
+		require.True(t, ok)
+		bobSigner = bobWallet
 		bobKeyRing = keychain.NewBtcWalletKeyRing(
-			bobWalletController.(*btcwallet.BtcWallet).InternalWallet(),
-			keychain.CoinTypeTestnet,
+			bobWallet.InternalWallet(), keychain.CoinTypeTestnet,
 		)
-		bio = bobWalletController.(*btcwallet.BtcWallet)
+		bobBio = bobWallet
 	default:
 		t.Fatalf("unknown wallet driver: %v", walletType)
 	}
@@ -3509,18 +3515,22 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 	alice := createTestWallet(
 		t, tempTestDirAlice, miningNode, netParams,
 		chainNotifier, aliceWalletController, aliceKeyRing,
-		aliceSigner, bio,
+		aliceSigner, aliceBio,
 	)
 
 	bob := createTestWallet(
 		t, tempTestDirBob, miningNode, netParams,
-		chainNotifier, bobWalletController, bobKeyRing, bobSigner, bio,
+		chainNotifier, bobWalletController, bobKeyRing, bobSigner,
+		bobBio,
 	)
 
-	// Both wallets should now have 80BTC available for
-	// spending.
+	// Both wallets should now have 80BTC available for spending. Wait for
+	// Alice to finish scanning the blocks mined while funding Bob (Bob's
+	// loadTestCredits already synced Bob to the current tip) before
+	// executing subtests.
 	assertProperBalance(t, alice, 1, 80)
 	assertProperBalance(t, bob, 1, 80)
+	require.NoError(t, waitForWalletSync(miningNode, alice))
 
 	// Execute every test, clearing possibly mutated
 	// wallet state after each step.
@@ -3554,6 +3564,11 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 
 			t.Fatalf("unable to wipe wallet state: %v", err)
 		}
+
+		// Drain any blocks mined at the end of the subtest so the next
+		// subtest starts with both wallets synced at the chain tip.
+		require.NoError(t, waitForWalletSync(miningNode, alice))
+		require.NoError(t, waitForWalletSync(miningNode, bob))
 	}
 
 	return true

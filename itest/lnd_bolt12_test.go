@@ -221,67 +221,15 @@ func testBolt12ReceiveSettle(ht *lntest.HarnessTest) {
 		&lnrpc.InvoiceSubscription{},
 	)
 
-	bobMessages := subscribeOnionMessages(ht, bob)
-	ir, signedIRBytes, payerKey := buildInvoiceRequest(
-		ht, offerResp.Offer, amtMsat,
+	invoice, payerKey := requestBolt12Invoice(
+		ht, alice, bob, offerResp.Offer, amtMsat,
 	)
-
-	bobPubKey, err := btcec.ParsePubKey(bob.PubKey[:])
-	require.NoError(ht, err)
-	alicePubKey, err := btcec.ParsePubKey(alice.PubKey[:])
-	require.NoError(ht, err)
-
-	bobHop := &sphinx.HopInfo{
-		NodePub: bobPubKey,
-		PlainText: onionmessage.EncodeBlindedRouteData(
-			ht.T, &record.BlindedRouteData{},
-		),
-	}
-
-	sendInvoiceRequest(
-		ht, alice, bob, signedIRBytes, []*sphinx.HopInfo{bobHop},
-	)
-	invoice := expectInvoiceReply(ht, bobMessages, ir, alicePubKey)
-	require.NotNil(ht, invoice)
 
 	// Alice keeps no invoice until the payment arrives.
 	invoices := alice.RPC.ListInvoices(&lnrpc.ListInvoiceRequest{})
 	require.Empty(ht, invoices.Invoices)
 
-	paths := invoice.InvoicePaths.ValOpt().UnwrapOr(
-		lnwire.BlindedPaths{},
-	).Paths
-	payInfos := invoice.InvoiceBlindedPay.ValOpt().UnwrapOr(
-		bolt12.BlindedPayInfos{},
-	).Infos
-	require.Len(ht, paths, 1, "invoice paths")
-	require.Len(ht, payInfos, 1, "invoice blinded pay infos")
-
-	// The path has a single hop, so Alice is its introduction node.
-	path, payInfo := paths[0], payInfos[0]
-	require.Equal(ht, alice.PubKey[:], path.IntroductionNode.Bytes())
-
-	hops := make([]*lnrpc.BlindedHop, len(path.Hops))
-	for i, hop := range path.Hops {
-		hops[i] = &lnrpc.BlindedHop{
-			BlindedNode:   hop.BlindedNodeID.SerializeCompressed(),
-			EncryptedData: hop.EncryptedData,
-		}
-	}
-
-	blindingPoint := path.BlindingPoint.SerializeCompressed()
-	blindedPath := &lnrpc.BlindedPaymentPath{
-		BlindedPath: &lnrpc.BlindedPath{
-			IntroductionNode: path.IntroductionNode.Bytes(),
-			BlindingPoint:    blindingPoint,
-			BlindedHops:      hops,
-		},
-		BaseFeeMsat:         uint64(payInfo.FeeBaseMsat),
-		ProportionalFeeRate: payInfo.FeeProportionalMillionths,
-		TotalCltvDelta:      uint32(payInfo.CltvExpiryDelta),
-		HtlcMinMsat:         payInfo.HtlcMinimumMsat,
-		HtlcMaxMsat:         payInfo.HtlcMaximumMsat,
-	}
+	blindedPath := bolt12PaymentPath(ht, alice, invoice)
 
 	routes := bob.RPC.QueryRoutes(&lnrpc.QueryRoutesRequest{
 		AmtMsat:             amtMsat,
@@ -302,8 +250,8 @@ func testBolt12ReceiveSettle(ht *lntest.HarnessTest) {
 	require.Equal(ht, lnrpc.HTLCAttempt_SUCCEEDED, attempt.Status)
 	require.Equal(ht, hash, sha256.Sum256(attempt.Preimage))
 
-	// Alice stored the invoice with its BOLT 12 detail when the HTLC
-	// arrived. The invoice goes through PENDING_SETTLE, and the payer can
+	// Alice stored the invoice with its BOLT 12 detail when the HTLC set
+	// completed. The invoice goes through PENDING_SETTLE, and the payer can
 	// finish before Alice locks in the settle, so wait for the settled
 	// state first.
 	inv := alice.RPC.LookupInvoice(hash[:])
@@ -324,7 +272,7 @@ func testBolt12ReceiveSettle(ht *lntest.HarnessTest) {
 	require.Equal(ht, hash[:], invoices.Invoices[0].RHash)
 	require.NotNil(ht, invoices.Invoices[0].Bolt12Detail)
 
-	// The subscriber gets the Open event when Alice keeps the HTLC, and
+	// The subscriber gets the Open event when the HTLC set completes, and
 	// then the Settled event.
 	opened := ht.ReceiveInvoiceUpdate(aliceInvoices)
 	require.Equal(ht, hash[:], opened.RHash)
@@ -361,6 +309,130 @@ func testBolt12ReceiveSettle(ht *lntest.HarnessTest) {
 
 	inv = alice.RPC.LookupInvoice(hash[:])
 	require.EqualValues(ht, amtMsat, inv.AmtPaidMsat)
+}
+
+// testBolt12MultiPartSettle checks that a BOLT 12 payment in two parts settles
+// after the receiver restarts while it holds the first part. The parts come
+// from two payers, because SendToRoute accepts a second part for a payment
+// hash only with an MPP record, and a blinded route must not have one. The
+// held part is rebuilt from the channel state.
+//
+// TODO(bitromortac): use one payer when SendToRoute accepts a second
+// part of a payment to a blinded path.
+func testBolt12MultiPartSettle(ht *lntest.HarnessTest) {
+	alice := ht.NewNode("Alice", bolt12NodeArgs(ht))
+	bob := ht.NewNode("Bob", bolt12NodeArgs(ht))
+	carol := ht.NewNode("Carol", bolt12NodeArgs(ht))
+
+	ht.EnsureConnected(alice, bob)
+	ht.EnsureConnected(alice, carol)
+
+	ht.FundCoins(btcutil.SatoshiPerBitcoin, bob)
+	ht.FundCoins(btcutil.SatoshiPerBitcoin, carol)
+	bobChan := ht.OpenChannel(
+		bob, alice, lntest.OpenChannelParams{Amt: 500_000},
+	)
+	defer ht.CloseChannel(bob, bobChan)
+	carolChan := ht.OpenChannel(
+		carol, alice, lntest.OpenChannelParams{Amt: 500_000},
+	)
+	defer ht.CloseChannel(carol, carolChan)
+
+	const amtMsat = 100_000
+
+	offerResp := alice.RPC.CreateOffer(&invoicesrpc.CreateOfferRequest{
+		Description:  "multi-part test",
+		AmountMsat:   amtMsat,
+		PublicNodeId: true,
+	})
+
+	invoice, _ := requestBolt12Invoice(
+		ht, alice, bob, offerResp.Offer, amtMsat,
+	)
+	blindedPath := bolt12PaymentPath(ht, alice, invoice)
+	hash, err := invoice.InvoicePaymentHash.UnwrapOrErrV(
+		errors.New("invoice has no payment hash"),
+	)
+	require.NoError(ht, err)
+
+	// sendPart sends half the amount over the blinded path, with the full
+	// amount as the total of the final hop. It waits for the result.
+	sendPart := func(payer *node.HarnessNode) *lnrpc.HTLCAttempt {
+		routes := payer.RPC.QueryRoutes(&lnrpc.QueryRoutesRequest{
+			AmtMsat: amtMsat / 2,
+			BlindedPaymentPaths: []*lnrpc.BlindedPaymentPath{
+				blindedPath,
+			},
+		})
+		require.NotEmpty(ht, routes.Routes, "no route to the path")
+
+		rt := routes.Routes[0]
+		rt.Hops[len(rt.Hops)-1].TotalAmtMsat = amtMsat
+
+		return payer.RPC.SendToRouteV2(&routerrpc.SendToRouteRequest{
+			PaymentHash: hash[:],
+			Route:       rt,
+		})
+	}
+
+	// Alice holds Bob's part until the set completes.
+	bobResult := make(chan *lnrpc.HTLCAttempt, 1)
+	go func() {
+		bobResult <- sendPart(bob)
+	}()
+	ht.AssertNumActiveHtlcs(alice, 1)
+
+	invoices := alice.RPC.ListInvoices(&lnrpc.ListInvoiceRequest{})
+	require.Empty(ht, invoices.Invoices)
+
+	// The restart loses the memory set. The link replays the held part
+	// from the channel state when the channel with Bob is active again.
+	ht.RestartNode(alice)
+	ht.AssertChannelActive(alice, bobChan)
+	ht.AssertChannelActive(alice, carolChan)
+
+	invoices = alice.RPC.ListInvoices(&lnrpc.ListInvoiceRequest{})
+	require.Empty(ht, invoices.Invoices)
+
+	// The stream sends no backlog without an add index, so the first
+	// event is the Open event of the write.
+	aliceInvoices := alice.RPC.SubscribeInvoices(
+		&lnrpc.InvoiceSubscription{},
+	)
+
+	attempt := sendPart(carol)
+	require.Nil(ht, attempt.Failure)
+	require.Equal(ht, lnrpc.HTLCAttempt_SUCCEEDED, attempt.Status)
+	require.Equal(ht, hash, sha256.Sum256(attempt.Preimage))
+
+	select {
+	case attempt := <-bobResult:
+		require.Nil(ht, attempt.Failure)
+		require.Equal(ht, lnrpc.HTLCAttempt_SUCCEEDED, attempt.Status)
+
+	case <-time.After(lntest.DefaultTimeout):
+		ht.Fatal("Bob's part did not settle")
+	}
+
+	opened := ht.ReceiveInvoiceUpdate(aliceInvoices)
+	require.Equal(ht, hash[:], opened.RHash)
+	require.Equal(ht, lnrpc.Invoice_OPEN, opened.State)
+	require.NotZero(ht, opened.AddIndex)
+
+	settled := ht.ReceiveInvoiceUpdate(aliceInvoices)
+	require.Equal(ht, hash[:], settled.RHash)
+	require.Equal(ht, lnrpc.Invoice_SETTLED, settled.State)
+	require.NotZero(ht, settled.SettleIndex)
+
+	invoices = alice.RPC.ListInvoices(&lnrpc.ListInvoiceRequest{})
+	require.Len(ht, invoices.Invoices, 1)
+	inv := invoices.Invoices[0]
+	require.Equal(ht, lnrpc.Invoice_SETTLED, inv.State)
+	require.EqualValues(ht, amtMsat, inv.AmtPaidMsat)
+	require.Len(ht, inv.Htlcs, 2)
+	for _, htlc := range inv.Htlcs {
+		require.Equal(ht, lnrpc.InvoiceHTLCState_SETTLED, htlc.State)
+	}
 }
 
 // subscribeOnionMessages subscribes hn to onion messages for the test. The
@@ -557,6 +629,81 @@ func expectInvoiceError(ht *lntest.HarnessTest,
 	}
 
 	return ""
+}
+
+// requestBolt12Invoice has the payer request an invoice for the offer of the
+// receiver, over a reply path that ends at the payer. It returns the checked
+// invoice and the payer key of the request.
+func requestBolt12Invoice(ht *lntest.HarnessTest, receiver,
+	payer *node.HarnessNode, offer string,
+	amtMsat uint64) (*bolt12.Invoice, *btcec.PrivateKey) {
+
+	payerMessages := subscribeOnionMessages(ht, payer)
+	ir, signedIRBytes, payerKey := buildInvoiceRequest(ht, offer, amtMsat)
+
+	payerPubKey, err := btcec.ParsePubKey(payer.PubKey[:])
+	require.NoError(ht, err)
+	receiverPubKey, err := btcec.ParsePubKey(receiver.PubKey[:])
+	require.NoError(ht, err)
+
+	payerHop := &sphinx.HopInfo{
+		NodePub: payerPubKey,
+		PlainText: onionmessage.EncodeBlindedRouteData(
+			ht.T, &record.BlindedRouteData{},
+		),
+	}
+
+	sendInvoiceRequest(
+		ht, receiver, payer, signedIRBytes,
+		[]*sphinx.HopInfo{payerHop},
+	)
+	invoice := expectInvoiceReply(ht, payerMessages, ir, receiverPubKey)
+	require.NotNil(ht, invoice)
+
+	return invoice, payerKey
+}
+
+// bolt12PaymentPath returns the blinded payment path of the invoice in RPC
+// form. The path must have a single hop, so the receiver is its introduction
+// node.
+func bolt12PaymentPath(ht *lntest.HarnessTest, receiver *node.HarnessNode,
+	invoice *bolt12.Invoice) *lnrpc.BlindedPaymentPath {
+
+	paths := invoice.InvoicePaths.ValOpt().UnwrapOr(
+		lnwire.BlindedPaths{},
+	).Paths
+	payInfos := invoice.InvoiceBlindedPay.ValOpt().UnwrapOr(
+		bolt12.BlindedPayInfos{},
+	).Infos
+	require.Len(ht, paths, 1, "invoice paths")
+	require.Len(ht, payInfos, 1, "invoice blinded pay infos")
+
+	path, payInfo := paths[0], payInfos[0]
+	require.Equal(ht, receiver.PubKey[:], path.IntroductionNode.Bytes())
+
+	hops := make([]*lnrpc.BlindedHop, len(path.Hops))
+	for i, hop := range path.Hops {
+		hops[i] = &lnrpc.BlindedHop{
+			BlindedNode:   hop.BlindedNodeID.SerializeCompressed(),
+			EncryptedData: hop.EncryptedData,
+		}
+	}
+
+	blindingPoint := path.BlindingPoint.SerializeCompressed()
+	blindedPath := &lnrpc.BlindedPaymentPath{
+		BlindedPath: &lnrpc.BlindedPath{
+			IntroductionNode: path.IntroductionNode.Bytes(),
+			BlindingPoint:    blindingPoint,
+			BlindedHops:      hops,
+		},
+		BaseFeeMsat:         uint64(payInfo.FeeBaseMsat),
+		ProportionalFeeRate: payInfo.FeeProportionalMillionths,
+		TotalCltvDelta:      uint32(payInfo.CltvExpiryDelta),
+		HtlcMinMsat:         payInfo.HtlcMinimumMsat,
+		HtlcMaxMsat:         payInfo.HtlcMaximumMsat,
+	}
+
+	return blindedPath
 }
 
 // bolt12NodeArgs returns the node arguments that enable BOLT 12 offers. It

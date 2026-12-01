@@ -51,4 +51,9 @@ var (
 	// forwarding onion message contains a path ID, which only the final
 	// hop may receive.
 	ErrForwardPathID = errors.New("path ID in forwarding onion message")
+
+	// ErrPaymentPathMessage is returned for an onion message that ends on
+	// a blinded payment path of this node. Such a message is dropped.
+	ErrPaymentPathMessage = errors.New("onion message arrived on a " +
+		"payment path")
 )

@@ -145,6 +145,80 @@ func TestProcessOnionMessage(t *testing.T) {
 	}
 }
 
+// TestProcessOnionMessagePaymentPath checks that an onion message that ends on
+// the final hop of a blinded payment path is dropped. An invoice request sent
+// along such a path then gets no reply.
+func TestProcessOnionMessagePaymentPath(t *testing.T) {
+	t.Parallel()
+
+	nodeKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	router := sphinx.NewRouter(
+		&sphinx.PrivKeyECDH{PrivKey: nodeKey},
+		sphinx.NewNoOpReplayLog(),
+	)
+	require.NoError(t, router.Start())
+	defer router.Stop()
+
+	constraints := &record.PaymentConstraints{
+		MaxCltvExpiry:   1000,
+		HtlcMinimumMsat: 1,
+	}
+
+	tests := []struct {
+		name      string
+		routeData *record.BlindedRouteData
+	}{
+		{
+			name: "payment constraints",
+			routeData: record.NewFinalHopBlindedRouteData(
+				constraints, []byte{1}, nil,
+			),
+		},
+		{
+			name: "invoice envelope",
+			routeData: record.NewFinalHopBlindedRouteData(
+				nil, []byte{1}, []byte{2},
+			),
+		},
+		{
+			name: "payment relay",
+			routeData: &record.BlindedRouteData{
+				RelayInfo: tlv.SomeRecordT(
+					tlv.NewRecordT[tlv.TlvType10](
+						record.PaymentRelayInfo{},
+					),
+				),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			plainText, err := record.EncodeBlindedRouteData(
+				tc.routeData,
+			)
+			require.NoError(t, err)
+
+			blindedPath := BuildBlindedPath(t, []*sphinx.HopInfo{{
+				NodePub:   nodeKey.PubKey(),
+				PlainText: plainText,
+			}})
+			msg, _ := BuildOnionMessage(t, blindedPath, nil)
+
+			result := processOnionMessage(
+				t.Context(), router, newMockNodeIDResolver(),
+				msg,
+			)
+			_, err = result.Unpack()
+			require.ErrorIs(t, err, ErrPaymentPathMessage)
+		})
+	}
+}
+
 // testProcessOnionMessageCase is a helper that executes a single test case for
 // processOnionMessage, building the blinded path and verifying the result.
 func testProcessOnionMessageCase(t *testing.T, router OnionRouter,

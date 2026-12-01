@@ -237,9 +237,11 @@ type MessageSignerRing interface {
 
 	// SignMessageSchnorr signs the given message, single or double SHA256
 	// hashing it first, with the private key described in the key locator
-	// and the optional Taproot tweak applied to the private key.
+	// and the optional tweaks applied to the private key. The optional
+	// mulTweak is a 32-byte scalar that multiplies the key modulo the
+	// curve order. It applies before the optional Taproot tweak.
 	SignMessageSchnorr(keyLoc KeyLocator, msg []byte,
-		doubleHash bool, taprootTweak []byte,
+		doubleHash bool, taprootTweak []byte, mulTweak []byte,
 		tag []byte) (*schnorr.Signature, error)
 }
 

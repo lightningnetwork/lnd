@@ -24,6 +24,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -3018,6 +3019,16 @@ func (w *WalletKit) ListAddresses(ctx context.Context,
 			if scopeI.Coin == scopeJ.Coin {
 				acntNumI := accounts[i].AccountNumber
 				acntNumJ := accounts[j].AccountNumber
+
+				// Break ties by account name so accounts that
+				// share a key scope and account number are
+				// ordered deterministically instead of
+				// depending on Go map iteration order.
+				if acntNumI == acntNumJ {
+					return accounts[i].AccountName <
+						accounts[j].AccountName
+				}
+
 				return acntNumI < acntNumJ
 			}
 
@@ -3252,6 +3263,44 @@ func (w *WalletKit) VerifyMessageWithAddr(_ context.Context,
 	}, nil
 }
 
+// normalizeHybridBIP49PubKey rewrites a BIP-0044-versioned extended public key
+// onto its network's SLIP-0132 BIP-0049 version when importing a hybrid
+// BIP-0049Plus account so ImportAccount selects KeyScopeBIP0049Plus.
+func normalizeHybridBIP49PubKey(pubKey *hdkeychain.ExtendedKey,
+	chainParams *chaincfg.Params) (*hdkeychain.ExtendedKey, error) {
+
+	// Leave extended private keys and keys whose BIP-0044 version does not
+	// match the configured network untouched so btcwallet preserves its
+	// own private-key and network-mismatch rejection errors.
+	if pubKey.IsPrivate() || !pubKey.IsForNet(chainParams) {
+		return pubKey, nil
+	}
+
+	// Map each network's BIP-0044 extended public key version to its
+	// corresponding SLIP-0132 BIP-0049 version (simnet shares mainnet
+	// BIP-0049 version bytes in btcwallet).
+	var targetVersion waddrmgr.HDVersion
+	switch waddrmgr.HDVersion(binary.BigEndian.Uint32(pubKey.Version())) {
+	case waddrmgr.HDVersionMainNetBIP0044,
+		waddrmgr.HDVersionSimNetBIP0044:
+
+		targetVersion = waddrmgr.HDVersionMainNetBIP0049
+
+	case waddrmgr.HDVersionTestNetBIP0044:
+		targetVersion = waddrmgr.HDVersionTestNetBIP0049
+
+	default:
+		return pubKey, nil
+	}
+
+	// Encode the target HD version in big-endian and clone the extended
+	// key with that prefix while preserving all key material and depth.
+	var verBytes [4]byte
+	binary.BigEndian.PutUint32(verBytes[:], uint32(targetVersion))
+
+	return pubKey.CloneWithVersion(verBytes[:])
+}
+
 // ImportAccount imports an account backed by an account extended public key.
 // The master key fingerprint denotes the fingerprint of the root key
 // corresponding to the account public key (also known as the key with
@@ -3295,6 +3344,19 @@ func (w *WalletKit) ImportAccount(_ context.Context,
 	addrType, err := parseAddrType(req.AddressType, false)
 	if err != nil {
 		return nil, err
+	}
+
+	// Normalize BIP-0044 public keys matching the configured network to
+	// SLIP-0132 BIP-0049 for hybrid imports because parseAddrType maps
+	// hybrid BIP-0049 to WitnessPubKey, which btcwallet otherwise resolves
+	// to KeyScopeBIP0084 on BIP-0044 prefixes.
+	if req.AddressType == AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH {
+		accountPubKey, err = normalizeHybridBIP49PubKey(
+			accountPubKey, w.cfg.ChainParams,
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	accountProps, extAddrs, intAddrs, err := w.cfg.Wallet.ImportAccount(

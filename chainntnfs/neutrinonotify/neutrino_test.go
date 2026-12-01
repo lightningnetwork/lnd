@@ -1,6 +1,7 @@
 package neutrinonotify
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil/v2/gcs/builder"
@@ -33,9 +34,16 @@ func TestHistoricalConfDetailsAfterRollback(t *testing.T) {
 	// Arrange a two-header chain so rollback removes the original scan end
 	// from the same store that historicalConfDetails will actually read.
 	dir := t.TempDir()
-	db, cleanup, err := kvdb.GetTestBackend(dir, "headers.db")
+
+	// Use Bolt for Neutrino's header store under every kvdb build tag.
+	db, err := kvdb.Create(
+		kvdb.BoltBackendName, filepath.Join(dir, "headers.db"), true,
+		kvdb.DefaultDBTimeout, false,
+	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
 	params := &chaincfg.RegressionNetParams
 	headers, err := headerfs.NewBlockHeaderStore(dir, db, params)
 	require.NoError(t, err)

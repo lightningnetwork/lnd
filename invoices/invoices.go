@@ -927,7 +927,9 @@ func ValidateInvoice(i *Invoice, paymentHash lntypes.Hash) error {
 		return errors.New("this invoice must have a preimage")
 	}
 
-	if len(i.Htlcs) > 0 {
+	// Only a BOLT 12 invoice gets its row when its HTLC set completes, so
+	// only such an invoice can have HTLCs when it is added.
+	if len(i.Htlcs) > 0 && !i.IsBolt12 {
 		return ErrInvoiceHasHtlcs
 	}
 

@@ -2,10 +2,12 @@ package lnd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
@@ -575,4 +577,138 @@ func TestChannelPolicyFromRequest(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+type balanceAccountCall struct {
+	name     string
+	hasScope bool
+	scope    waddrmgr.KeyScope
+}
+
+// TestListWalletBalanceAccountsDefaultScopesSuccess verifies that unfiltered
+// balance account lookups query only waddrmgr.DefaultKeyScopes, preserve
+// returned accounts, and skip absent scopes or accounts.
+func TestListWalletBalanceAccountsDefaultScopesSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Map each default key scope to either test account data or a
+	// benign missing-scope/account error, and record every query received.
+	type scopeResult struct {
+		accounts []string
+		err      error
+	}
+
+	scopeErrMissing := waddrmgr.ManagerError{
+		ErrorCode: waddrmgr.ErrScopeNotFound,
+	}
+	acctErrMissing := waddrmgr.ManagerError{
+		ErrorCode: waddrmgr.ErrAccountNotFound,
+	}
+
+	responses := map[waddrmgr.KeyScope]scopeResult{
+		waddrmgr.KeyScopeBIP0049Plus: {
+			accounts: []string{"default-np2wkh"},
+		},
+		waddrmgr.KeyScopeBIP0084: {
+			accounts: []string{"default-p2wkh", "custom"},
+		},
+		waddrmgr.KeyScopeBIP0086: {
+			err: scopeErrMissing,
+		},
+		waddrmgr.KeyScopeBIP0044: {
+			err: acctErrMissing,
+		},
+	}
+
+	var calls []balanceAccountCall
+	listFn := func(name string,
+		scope *waddrmgr.KeyScope) ([]string, error) {
+
+		require.NotNil(t, scope)
+		calls = append(calls, balanceAccountCall{
+			name:     name,
+			hasScope: true,
+			scope:    *scope,
+		})
+
+		res := responses[*scope]
+
+		return res.accounts, res.err
+	}
+
+	expCalls := make(
+		[]balanceAccountCall, 0, len(waddrmgr.DefaultKeyScopes),
+	)
+	for _, scope := range waddrmgr.DefaultKeyScopes {
+		expCalls = append(expCalls, balanceAccountCall{
+			name:     "",
+			hasScope: true,
+			scope:    scope,
+		})
+	}
+
+	// Act: Fetch wallet balance accounts with an empty account name filter.
+	got, err := listWalletBalanceAccounts(listFn, "")
+
+	// Assert: Verify no error occurred, only default scopes were queried,
+	// and all returned accounts were collected in scope order.
+	require.NoError(t, err)
+	require.Equal(t, expCalls, calls)
+	require.Equal(
+		t, []string{"default-np2wkh", "default-p2wkh", "custom"}, got,
+	)
+}
+
+// TestListWalletBalanceAccountsNamedFilterSuccess verifies that a non-empty
+// account name filter delegates directly with a nil key scope filter.
+func TestListWalletBalanceAccountsNamedFilterSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Record calls to confirm named lookups bypass per-scope
+	// iteration and forward a nil scope filter.
+	var calls []balanceAccountCall
+	expAccounts := []string{"custom"}
+	listFn := func(name string,
+		scope *waddrmgr.KeyScope) ([]string, error) {
+
+		calls = append(calls, balanceAccountCall{
+			name:     name,
+			hasScope: scope != nil,
+		})
+
+		return expAccounts, nil
+	}
+
+	// Act: Fetch wallet balance accounts for an explicit account filter.
+	got, err := listWalletBalanceAccounts(listFn, "custom")
+
+	// Assert: Confirm a single unfiltered-scope lookup occurred and matched
+	// the expected account slice.
+	require.NoError(t, err)
+	require.Equal(t, []balanceAccountCall{{
+		name:     "custom",
+		hasScope: false,
+	}}, calls)
+	require.Equal(t, expAccounts, got)
+}
+
+// TestListWalletBalanceAccountsError verifies that unexpected backend errors
+// during default-scope enumeration are returned to the caller.
+func TestListWalletBalanceAccountsError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Inject a non-not-found backend failure on the first scope
+	// lookup.
+	dbErr := errors.New("wallet db failure")
+	listFn := func(string, *waddrmgr.KeyScope) ([]string, error) {
+		return nil, dbErr
+	}
+
+	// Act: Attempt to list balance accounts with an empty filter.
+	got, err := listWalletBalanceAccounts(listFn, "")
+
+	// Assert: Verify the underlying backend error is propagated with no
+	// accounts returned.
+	require.ErrorIs(t, err, dbErr)
+	require.Nil(t, got)
 }

@@ -1137,7 +1137,7 @@
         },
         "bolt12_detail": {
           "$ref": "#/definitions/lnrpcOfferInvoiceDetail",
-          "description": "BOLT 12-specific invoice context, set only for an invoice that the\nnode made with the BOLT 12 offer protocol. A client checks that it is\nset to find a BOLT 12 invoice. Contains offer identity, payer identity,\nand negotiation parameters that have no BOLT 11 equivalent. Old callers\ncan safely ignore this field.\n\nThe node stores a received BOLT 12 invoice when its first HTLC arrives,\nand it does not keep the signed lni1... invoice. So payment_request is\nempty, and no RPC returns the lni1... invoice. SubscribeInvoices sends\nthe Open event when the node stores the invoice. If no HTLC set pays\nthe invoice, the node cancels it at its expiry.\nNote: Output only, don't specify for creating an invoice."
+          "description": "BOLT 12-specific invoice context, set only for an invoice that the\nnode made with the BOLT 12 offer protocol. A client checks that it is\nset to find a BOLT 12 invoice. Contains offer identity, payer identity,\nand negotiation parameters that have no BOLT 11 equivalent. Old callers\ncan safely ignore this field.\n\nThe node stores a received BOLT 12 invoice when its HTLC set completes,\nand it does not keep the signed lni1... invoice. So payment_request is\nempty, and no RPC returns the lni1... invoice. SubscribeInvoices sends\nthe Open event when the node stores the invoice, and the Settled event\nwhen its HTLCs are final. The node does not store an unpaid invoice.\nNote: Output only, don't specify for creating an invoice."
         }
       }
     },

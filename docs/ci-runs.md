@@ -293,7 +293,6 @@ seed corpus without replacing existing seeds.
 | `verify-release.yaml` | Published release or dispatch | Verifies signatures and release binaries. |
 | `docker.yml` | `v*` tag push or daily at midnight UTC | Builds and pushes multi-architecture images, and checks signing-key expiry without gating the image build. |
 | `backport.yml` | Merged PR with `backport-v*` labels | Opens backport PRs. See the [backport guide](backport-workflow.md). |
-| `pr-severity.yml` | PR opened, synchronized, or labeled | Classifies PRs and applies severity labels. |
 | `stats.yml` | PR opened | Publishes PR statistics. |
 | `claude.yml`, `claude-dedupe-issues.yml`, `gateway.yml` | Matching issue or comment events | Handles repository assistant and gateway requests. These aren't code-validation gates. |
 

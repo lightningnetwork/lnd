@@ -9,6 +9,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/chainntnfs"
@@ -1060,48 +1061,6 @@ func TestHtlcIncomingResolverExitSettleAMPAtExpiry(t *testing.T) {
 	require.Zero(t, ctx.registry.notifyCalls.Load())
 }
 
-// TestHtlcIncomingResolverTimestampSettleCached asserts that a preimage
-// durably cached by an older version takes precedence over the new timestamp
-// admission rule.
-func TestHtlcIncomingResolverTimestampSettleCached(t *testing.T) {
-	t.Parallel()
-	defer timeout()()
-
-	ctx := newIncomingResolverTestContext(t, true)
-	ctx.resolver.htlcExpiry = maxValidLockTimeHeight
-	ctx.witnessBeacon.lookupPreimage[testResHash] = testResPreimage
-
-	ctx.resolve()
-	ctx.waitForResult(true)
-	require.Zero(t, ctx.registry.notifyCalls.Load())
-}
-
-// TestHtlcIncomingResolverTimestampSettleInvoice verifies that an ordinary
-// invoice preimage is recovered only after this exact HTLC released it.
-func TestHtlcIncomingResolverTimestampSettleInvoice(t *testing.T) {
-	t.Parallel()
-	defer timeout()()
-
-	ctx := newIncomingResolverTestContext(t, true)
-	ctx.resolver.htlcExpiry = maxValidLockTimeHeight
-	ctx.registry.invoices = map[lntypes.Hash]invoices.Invoice{
-		testResHash: {
-			Terms: invoices.ContractTerm{
-				PaymentPreimage: &testResPreimage,
-			},
-			Htlcs: map[models.CircuitKey]*invoices.InvoiceHTLC{
-				testResCircuitKey: {
-					State: invoices.HtlcStatePendingSettle,
-				},
-			},
-		},
-	}
-
-	ctx.resolve()
-	ctx.waitForResult(true)
-	require.Zero(t, ctx.registry.notifyCalls.Load())
-}
-
 // TestLookupInvoicePreimageRequiresRelease verifies that an unpublished
 // invoice secret is not considered available for on-chain recovery.
 func TestLookupInvoicePreimageRequiresRelease(t *testing.T) {
@@ -1499,7 +1458,7 @@ func TestHtlcIncomingResolverInvalidFinalResolvesAtomically(t *testing.T) {
 		defer timeout()()
 
 		ctx := newIncomingResolverTestContext(t, true)
-		ctx.resolver.htlcExpiry = maxValidLockTimeHeight + 10
+		ctx.resolver.htlcExpiry = txscript.LockTimeThreshold + 10
 		ctx.registry.invoices = map[lntypes.Hash]invoices.Invoice{
 			testResHash: {
 				State: invoices.ContractAccepted,

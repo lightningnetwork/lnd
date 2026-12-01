@@ -296,17 +296,6 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 	log.Debugf("%T(%v): Resolving incoming HTLC(expiry=%v, height=%v)", h,
 		h.htlcResolution.ClaimOutpoint, h.htlcExpiry, currentHeight)
 
-	// Recover a settlement made before timestamp expiries were rejected.
-	if isTimestampExpiry(h.htlcExpiry) {
-		applied, err := h.findAndapplyPreimage()
-		if err != nil {
-			return nil, err
-		}
-		if applied {
-			return h.htlcSuccessResolver, nil
-		}
-	}
-
 	circuitKey := models.CircuitKey{
 		ChanID: h.ShortChanID,
 		HtlcID: h.htlc.HtlcIndex,
@@ -1051,13 +1040,7 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 		return applied, err
 	}
 
-	// Current policy still rejects new invalid final-hop HTLCs. The
-	// timestamp exception recovers settlements made by an older version
-	// before
-	// this admission rule existed.
-	if h.invalidFinalHtlc(payload, h.broadcastHeight) &&
-		!isTimestampExpiry(h.htlcExpiry) {
-
+	if h.invalidFinalHtlc(payload, h.broadcastHeight) {
 		return false, nil
 	}
 

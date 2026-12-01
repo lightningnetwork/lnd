@@ -130,29 +130,27 @@ func (b *BtcWallet) ScriptForOutput(output *wire.TxOut) (
 	return &info, nil
 }
 
-// deriveKeyByBIP32Path derives a key described by a BIP32 path. We expect the
-// first three elements of the path to be hardened according to BIP44, so they
-// must be a number >= 2^31.
-func (b *BtcWallet) deriveKeyByBIP32Path(path []uint32) (*btcec.PrivateKey,
-	error) {
-
+// resolveBIP32Path validates a 5-element hardened-prefix BIP32 path and
+// converts it into a wallet.BIP32Path for this wallet's configured scopes.
+func (b *BtcWallet) resolveBIP32Path(path []uint32) (base.BIP32Path, error) {
 	// Make sure we get a full path with exactly 5 elements. A path is
-	// either custom purpose one with 4 dynamic and one static elements:
+	// either a custom purpose one with 4 dynamic and one static elements:
 	//    m/1017'/coinType'/keyFamily'/0/index
 	// Or a default BIP49/89 one with 5 elements:
 	//    m/purpose'/coinType'/account'/change/index
 	const expectedDerivationPathDepth = 5
 	if len(path) != expectedDerivationPathDepth {
-		return nil, fmt.Errorf("invalid BIP32 derivation path, "+
-			"expected path length %d, instead was %d",
-			expectedDerivationPathDepth, len(path))
+		return base.BIP32Path{}, fmt.Errorf("invalid BIP32 "+
+			"derivation path, expected path length %d, instead "+
+			"was %d", expectedDerivationPathDepth, len(path))
 	}
 
 	// Assert that the first three parts of the path are actually hardened
 	// to avoid under-flowing the uint32 type.
 	if err := assertHardened(path[0], path[1], path[2]); err != nil {
-		return nil, fmt.Errorf("invalid BIP32 derivation path, "+
-			"expected first three elements to be hardened: %w", err)
+		return base.BIP32Path{}, fmt.Errorf("invalid BIP32 "+
+			"derivation path, expected first three elements to "+
+			"be hardened: %w", err)
 	}
 
 	purpose := path[0] - hdkeychain.HardenedKeyStart
@@ -166,15 +164,18 @@ func (b *BtcWallet) deriveKeyByBIP32Path(path []uint32) (*btcec.PrivateKey,
 		// Make sure it's for the same coin type as our wallet's
 		// keychain scope.
 		if coinType != b.chainKeyScope.Coin {
-			return nil, fmt.Errorf("invalid BIP32 derivation "+
-				"path, expected coin type %d, instead was %d",
-				b.chainKeyScope.Coin, coinType)
+			return base.BIP32Path{}, fmt.Errorf("invalid BIP32 "+
+				"derivation path, expected coin type %d, "+
+				"instead was %d", b.chainKeyScope.Coin,
+				coinType)
 		}
 
-		return b.deriveKeyByLocator(keychain.KeyLocator{
-			Family: keychain.KeyFamily(account),
-			Index:  index,
-		})
+		return keychain.LightningBIP32Path(
+			b.chainKeyScope, keychain.KeyLocator{
+				Family: keychain.KeyFamily(account),
+				Index:  index,
+			},
+		), nil
 
 	// Is it a standard, BIP defined purpose that the wallet understands?
 	case waddrmgr.KeyScopeBIP0044.Purpose,
@@ -186,42 +187,37 @@ func (b *BtcWallet) deriveKeyByBIP32Path(path []uint32) (*btcec.PrivateKey,
 		// unnecessary indentation for this default case.
 
 	// Currently, there is no way to import any other key scopes than the
-	// one custom purpose or three standard ones into lnd's wallet. So we
+	// one custom purpose or standard ones into lnd's wallet. So we
 	// shouldn't accept any other scopes to sign for.
 	default:
-		return nil, fmt.Errorf("invalid BIP32 derivation path, "+
-			"unknown purpose %d", purpose)
+		return base.BIP32Path{}, fmt.Errorf("invalid BIP32 "+
+			"derivation path, unknown purpose %d", purpose)
 	}
 
-	// Okay, we made sure it's a BIP49/84 key, so we need to derive it now.
-	// Interestingly, the btcwallet never actually uses a coin type other
-	// than 0 for those keys, so we need to make sure this behavior is
-	// replicated here.
+	// Okay, we made sure it's a BIP49/84/86 key, so we need to build its
+	// base.BIP32Path now. Interestingly, btcwallet never actually uses a
+	// coin type other than 0 for those keys, so we need to make sure this
+	// behavior is replicated here.
 	if coinType != 0 {
-		return nil, fmt.Errorf("invalid BIP32 derivation path, coin " +
-			"type must be 0 for BIP49/84 btcwallet keys")
+		return base.BIP32Path{}, fmt.Errorf("invalid BIP32 " +
+			"derivation path, coin type must be 0 for BIP49/84 " +
+			"btcwallet keys")
 	}
 
-	// We only expect to be asked to sign with key scopes that we know
-	// about. So if the scope doesn't exist, we don't create it.
 	scope := waddrmgr.KeyScope{
 		Purpose: purpose,
 		Coin:    coinType,
 	}
-	keyPath := waddrmgr.DerivationPath{
-		InternalAccount: account,
-		Account:         account,
-		Branch:          change,
-		Index:           index,
-	}
 
-	privKey, err := b.wallet.DeriveFromKeyPath(scope, keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("error deriving key from path %#v: %w",
-			keyPath, err)
-	}
-
-	return privKey, nil
+	return base.BIP32Path{
+		KeyScope: scope,
+		DerivationPath: waddrmgr.DerivationPath{
+			InternalAccount: account,
+			Account:         account,
+			Branch:          change,
+			Index:           index,
+		},
+	}, nil
 }
 
 // assertHardened makes sure each given element is >= 2^31.
@@ -241,21 +237,10 @@ func assertHardened(elements ...uint32) error {
 func (b *BtcWallet) deriveKeyByLocator(
 	keyLoc keychain.KeyLocator) (*btcec.PrivateKey, error) {
 
-	// We'll assume the special lightning key scope in this case.
-	scope := b.chainKeyScope
-	path := waddrmgr.DerivationPath{
-		InternalAccount: uint32(keyLoc.Family),
-		Account:         uint32(keyLoc.Family),
-		Branch:          0,
-		Index:           keyLoc.Index,
-	}
-
-	key, err := b.wallet.DeriveFromKeyPathAddAccount(scope, path)
-	if err != nil {
-		return nil, err
-	}
-
-	return key, nil
+	return b.wallet.DerivePrivKey(
+		context.Background(),
+		keychain.LightningBIP32Path(b.chainKeyScope, keyLoc),
+	)
 }
 
 // fetchPrivKey attempts to retrieve the raw private key corresponding to the
@@ -263,10 +248,9 @@ func (b *BtcWallet) deriveKeyByLocator(
 func (b *BtcWallet) fetchPrivKey(
 	keyDesc *keychain.KeyDescriptor) (*btcec.PrivateKey, error) {
 
-	// If the key locator within the descriptor *isn't* empty, then we can
-	// directly derive the keys raw.
-	emptyLocator := keyDesc.KeyLocator.IsEmpty()
-	if !emptyLocator || keyDesc.PubKey == nil {
+	ctx := context.Background()
+
+	if !keyDesc.KeyLocator.IsEmpty() || keyDesc.PubKey == nil {
 		return b.deriveKeyByLocator(keyDesc.KeyLocator)
 	}
 
@@ -276,16 +260,13 @@ func (b *BtcWallet) fetchPrivKey(
 		return nil, err
 	}
 
-	// Otherwise, we'll attempt to derive the key based on the address.
-	// This will only work if we've already derived this address in the
-	// past, since the wallet relies on a mapping of addr -> key.
-	key, err := b.wallet.PrivKeyForAddress(addr)
+	key, err := b.wallet.GetPrivKeyForAddress(ctx, addr)
 	switch {
 	// If we didn't find this key in the wallet, then there's a chance that
 	// this is actually an "empty" key locator. The legacy KeyLocator
 	// format failed to properly distinguish an empty key locator from the
 	// very first in the index (0, 0).IsEmpty() == true.
-	case waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) && emptyLocator:
+	case errors.Is(err, base.ErrAddressNotFound):
 		return b.deriveKeyByLocator(keyDesc.KeyLocator)
 
 	case err != nil:

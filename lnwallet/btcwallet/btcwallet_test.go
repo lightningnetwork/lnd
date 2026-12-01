@@ -1,10 +1,12 @@
 package btcwallet
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
@@ -46,6 +48,20 @@ func (w *syncStateWallet) SyncedTo() waddrmgr.BlockStamp {
 // LockedOutpoint reports that the test output is already locked in memory.
 func (w *lockedOutpointWallet) LockedOutpoint(wire.OutPoint) bool {
 	return true
+}
+
+// derivePrivKeyByBIP32PathForTest resolves path via BtcWallet.resolveBIP32Path
+// and derives the corresponding private key from the internal wallet for test
+// fixtures.
+func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
+	path []uint32) (*btcec.PrivateKey, error) {
+
+	walletPath, err := w.resolveBIP32Path(path)
+	if err != nil {
+		return nil, err
+	}
+
+	return w.wallet.DerivePrivKey(context.Background(), walletPath)
 }
 
 // TestLeaseOutputRejectsInMemoryLock verifies that the legacy lease path

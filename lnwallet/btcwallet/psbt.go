@@ -2,6 +2,7 @@ package btcwallet
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -242,7 +243,15 @@ func (b *BtcWallet) signPsbtInput(packet *psbt.Packet,
 		// Let's try and derive the key now. This method will decide if
 		// it's a BIP49/84/86 key for normal on-chain funds or a key of
 		// the custom purpose 1017 key scope.
-		privKey, err := b.deriveKeyByBIP32Path(derivationInfo.Bip32Path)
+		walletPath, err := b.resolveBIP32Path(derivationInfo.Bip32Path)
+		if err != nil {
+			log.Warnf("SignPsbt: Skipping derivation on input %d, "+
+				"error resolving signing path: %v", idx, err)
+			continue
+		}
+		privKey, err := b.wallet.DerivePrivKey(
+			context.Background(), walletPath,
+		)
 		if err != nil {
 			log.Warnf("SignPsbt: Skipping derivation on input %d, "+
 				"error deriving signing key: %v", idx, err)
@@ -301,7 +310,16 @@ func (b *BtcWallet) signPsbtInputTaprootDerivations(in *psbt.PInput,
 			continue
 		}
 
-		privKey, err := b.deriveKeyByBIP32Path(trDeriv.Bip32Path)
+		walletPath, err := b.resolveBIP32Path(trDeriv.Bip32Path)
+		if err != nil {
+			log.Warnf("SignPsbt: Skipping taproot derivation on "+
+				"input %d, error resolving signing path: %v",
+				idx, err)
+			continue
+		}
+		privKey, err := b.wallet.DerivePrivKey(
+			context.Background(), walletPath,
+		)
 		if err != nil {
 			log.Warnf("SignPsbt: Skipping taproot derivation on "+
 				"input %d, error deriving signing key: %v",

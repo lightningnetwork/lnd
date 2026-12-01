@@ -286,7 +286,9 @@ func TestSignPsbt(t *testing.T) {
 	for _, tc := range testCases {
 
 		// This is the private key we're going to sign with.
-		privKey, err := w.deriveKeyByBIP32Path(tc.inputType.keyPath())
+		privKey, err := derivePrivKeyByBIP32PathForTest(
+			w, tc.inputType.keyPath(),
+		)
 		require.NoError(t, err)
 
 		txOut, witnessScript := tc.inputType.output(t, privKey)
@@ -717,7 +719,9 @@ func new2of2MultisigFixture(t *testing.T, w *BtcWallet,
 		hardenedKey(uint32(keychain.KeyFamilyMultiSig)),
 		0, 0,
 	}
-	walletPrivKey, err := w.deriveKeyByBIP32Path(walletKeyPath)
+	walletPrivKey, err := derivePrivKeyByBIP32PathForTest(
+		w, walletKeyPath,
+	)
 	require.NoError(t, err)
 	walletPub := walletPrivKey.PubKey()
 
@@ -1037,7 +1041,7 @@ func TestSignAndFinalizePsbtIdempotency(t *testing.T) {
 
 	t.Run("P2WPKH with omitted SighashType", func(t *testing.T) {
 		keyPath := plainP2WKH.keyPath()
-		privKey, err := w.deriveKeyByBIP32Path(keyPath)
+		privKey, err := derivePrivKeyByBIP32PathForTest(w, keyPath)
 		require.NoError(t, err)
 
 		txOut, _ := plainP2WKH.output(t, privKey)
@@ -1052,7 +1056,7 @@ func TestSignAndFinalizePsbtIdempotency(t *testing.T) {
 
 	t.Run("NP2WPKH", func(t *testing.T) {
 		keyPath := nestedP2WKH.keyPath()
-		privKey, err := w.deriveKeyByBIP32Path(keyPath)
+		privKey, err := derivePrivKeyByBIP32PathForTest(w, keyPath)
 		require.NoError(t, err)
 
 		txOut, _ := nestedP2WKH.output(t, privKey)
@@ -1074,7 +1078,7 @@ func TestSignAndFinalizePsbtIdempotency(t *testing.T) {
 			hardenedKey(0),
 			0, 0,
 		}
-		privKey, err := w.deriveKeyByBIP32Path(keyPath)
+		privKey, err := derivePrivKeyByBIP32PathForTest(w, keyPath)
 		require.NoError(t, err)
 
 		taprootKey := txscript.ComputeTaprootKeyNoScript(
@@ -1108,7 +1112,7 @@ func TestSignAndFinalizePsbtIdempotency(t *testing.T) {
 			hardenedKey(uint32(keychain.KeyFamilyMultiSig)),
 			0, 1,
 		}
-		privKey, err := w.deriveKeyByBIP32Path(keyPath)
+		privKey, err := derivePrivKeyByBIP32PathForTest(w, keyPath)
 		require.NoError(t, err)
 
 		xOnlyPub := schnorr.SerializePubKey(privKey.PubKey())
@@ -1369,7 +1373,7 @@ func TestFinalizePsbtSurfacesSigningError(t *testing.T) {
 		hardenedKey(0),
 		0, 0,
 	}
-	p2trPrivKey, err := w.deriveKeyByBIP32Path(p2trPath)
+	p2trPrivKey, err := derivePrivKeyByBIP32PathForTest(w, p2trPath)
 	require.NoError(t, err)
 	p2trOutKey := txscript.ComputeTaprootKeyNoScript(p2trPrivKey.PubKey())
 	p2trPkScript, err := txscript.PayToTaprootScript(p2trOutKey)
@@ -1382,7 +1386,9 @@ func TestFinalizePsbtSurfacesSigningError(t *testing.T) {
 		hardenedKey(uint32(keychain.KeyFamilyMultiSig)),
 		0, 0,
 	}
-	multisigPrivKey, err := w.deriveKeyByBIP32Path(multisigPath)
+	multisigPrivKey, err := derivePrivKeyByBIP32PathForTest(
+		w, multisigPath,
+	)
 	require.NoError(t, err)
 	externalPrivKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)

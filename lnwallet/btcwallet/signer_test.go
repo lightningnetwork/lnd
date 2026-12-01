@@ -20,6 +20,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
@@ -76,133 +77,182 @@ var (
 	)
 
 	testCases = []struct {
-		name string
-		path []uint32
-		err  string
-		wif  string
-	}{{
-		name: "m/84'/0'/0'/0/0",
-		path: []uint32{
-			hardenedKey(84), hardenedKey(0), hardenedKey(0), 0, 0,
+		name      string
+		path      []uint32
+		err       string
+		targetErr error
+		wif       string
+	}{
+		{
+			name: "m/84'/0'/0'/0/0",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(0), hardenedKey(0),
+				0, 0,
+			},
+			wif: "cPp3XUewCBQVg3pgwVWbtpzDwhWTQp" +
+				"Hhu8saN3SdGRTkiLpu1R6h",
 		},
-		wif: "cPp3XUewCBQVg3pgwVWbtpzDwhWTQpHhu8saN3SdGRTkiLpu1R6h",
-	}, {
-		name: "m/84'/0'/0'/1/0",
-		path: []uint32{
-			hardenedKey(84), hardenedKey(0), hardenedKey(0), 1, 0,
+		{
+			name: "m/84'/0'/0'/1/0",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(0), hardenedKey(0),
+				1, 0,
+			},
+			wif: "cPUR1nFAeYAtSWSkKoWB6WbzRTbDSG" +
+				"drGRmv1kVLRPyo7QXph2gt",
 		},
-		wif: "cPUR1nFAeYAtSWSkKoWB6WbzRTbDSGdrGRmv1kVLRPyo7QXph2gt",
-	}, {
-		name: "m/84'/0'/0'/0/12345",
-		path: []uint32{
-			hardenedKey(84), hardenedKey(0), hardenedKey(0), 0,
-			12345,
+		{
+			name: "m/84'/0'/0'/0/12345",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(0), hardenedKey(0),
+				0, 12345,
+			},
+			wif: "cQCdGxqKeGZKiC2uRYMAGenJHkDvaj" +
+				"iPieT4Yg7k1BKawjKkywvz",
 		},
-		wif: "cQCdGxqKeGZKiC2uRYMAGenJHkDvajiPieT4Yg7k1BKawjKkywvz",
-	}, {
-		name: "m/49'/0'/0'/0/0",
-		path: []uint32{
-			hardenedKey(49), hardenedKey(0), hardenedKey(0), 0, 0,
+		{
+			name: "m/49'/0'/0'/0/0",
+			path: []uint32{
+				hardenedKey(49), hardenedKey(0), hardenedKey(0),
+				0, 0,
+			},
+			wif: "cMwVK2bcTzivPZfcCH585rBGghqsJA" +
+				"P9MdVy8inRti1wZvLn5DvY",
 		},
-		wif: "cMwVK2bcTzivPZfcCH585rBGghqsJAP9MdVy8inRti1wZvLn5DvY",
-	}, {
-		name: "m/49'/0'/0'/1/0",
-		path: []uint32{
-			hardenedKey(49), hardenedKey(0), hardenedKey(0), 1, 0,
+		{
+			name: "m/49'/0'/0'/1/0",
+			path: []uint32{
+				hardenedKey(49), hardenedKey(0), hardenedKey(0),
+				1, 0,
+			},
+			wif: "cNPW9bMtdc2YGBzWzSCXFN4excjrT3" +
+				"4nZzGYtfkzkazUrt3dXuv7",
 		},
-		wif: "cNPW9bMtdc2YGBzWzSCXFN4excjrT34nZzGYtfkzkazUrt3dXuv7",
-	}, {
-		name: "m/49'/0'/0'/1/12345",
-		path: []uint32{
-			hardenedKey(49), hardenedKey(0), hardenedKey(0), 1,
-			12345,
+		{
+			name: "m/49'/0'/0'/1/12345",
+			path: []uint32{
+				hardenedKey(49), hardenedKey(0), hardenedKey(0),
+				1, 12345,
+			},
+			wif: "cNdJt2fSNUJYVSb8JFjhosPcQgNvJ9" +
+				"2SjNeNpsf1gUwDVDv2KVRa",
 		},
-		wif: "cNdJt2fSNUJYVSb8JFjhosPcQgNvJ92SjNeNpsf1gUwDVDv2KVRa",
-	}, {
-		name: "m/1017'/1'/0'/0/0",
-		path: []uint32{
-			hardenedKey(1017), hardenedKey(1), hardenedKey(0), 0, 0,
+		{
+			name: "m/1017'/1'/0'/0/0",
+			path: []uint32{
+				hardenedKey(1017), hardenedKey(1),
+				hardenedKey(0), 0, 0,
+			},
+			wif: "cPsCmbWQENgptj3eTiyd85QSAD1xqY" +
+				"KPM9jUkfvm7vgN3SoVPWSP",
 		},
-		wif: "cPsCmbWQENgptj3eTiyd85QSAD1xqYKPM9jUkfvm7vgN3SoVPWSP",
-	}, {
-		name: "m/1017'/1'/6'/0/0",
-		path: []uint32{
-			hardenedKey(1017), hardenedKey(1), hardenedKey(6), 0, 0,
+		{
+			name: "m/1017'/1'/6'/0/0",
+			path: []uint32{
+				hardenedKey(1017), hardenedKey(1),
+				hardenedKey(6), 0, 0,
+			},
+			wif: "cPeQdpcGJmLqpdmvokh3DK9ZtjYAXx" +
+				"iw4p4ELNUWkWt6bMRqArEV",
 		},
-		wif: "cPeQdpcGJmLqpdmvokh3DK9ZtjYAXxiw4p4ELNUWkWt6bMRqArEV",
-	}, {
-		name: "m/1017'/1'/7'/0/123",
-		path: []uint32{
-			hardenedKey(1017), hardenedKey(1), hardenedKey(7), 0,
-			123,
+		{
+			name: "m/1017'/1'/7'/0/123",
+			path: []uint32{
+				hardenedKey(1017), hardenedKey(1),
+				hardenedKey(7), 0, 123,
+			},
+			wif: "cPcWZMqY4YErkcwjtFJaYoXkzd7bKx" +
+				"rfxAVzhDgy3n5BGH8CU8sn",
 		},
-		wif: "cPcWZMqY4YErkcwjtFJaYoXkzd7bKxrfxAVzhDgy3n5BGH8CU8sn",
-	}, {
-		name: "m/84'/1'/0'/0/0",
-		path: []uint32{
-			hardenedKey(84), hardenedKey(1), hardenedKey(0), 0, 0,
+		{
+			name: "m/84'/1'/0'/0/0",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(1), hardenedKey(0),
+				0, 0,
+			},
+			err: "coin type must be 0 for BIP49/84 btcwallet keys",
 		},
-		err: "coin type must be 0 for BIP49/84 btcwallet keys",
-	}, {
-		name: "m/1017'/0'/0'/0/0",
-		path: []uint32{
-			hardenedKey(1017), hardenedKey(0), hardenedKey(0), 0, 0,
+		{
+			name: "m/1017'/0'/0'/0/0",
+			path: []uint32{
+				hardenedKey(1017), hardenedKey(0),
+				hardenedKey(0), 0, 0,
+			},
+			err: "expected coin type 1, instead was 0",
 		},
-		err: "expected coin type 1, instead was 0",
-	}, {
-		name: "m/84'/0'/1'/0/0",
-		path: []uint32{
-			hardenedKey(84), hardenedKey(0), hardenedKey(1), 0, 0,
+		{
+			name: "m/84'/0'/1'/0/0",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(0), hardenedKey(1),
+				0, 0,
+			},
+			targetErr: base.ErrAccountNotInStore,
 		},
-		err: "account 1 not found",
-	}, {
-		name: "m/49'/0'/1'/0/0",
-		path: []uint32{
-			hardenedKey(49), hardenedKey(0), hardenedKey(1), 0, 0,
+		{
+			name: "m/49'/0'/1'/0/0",
+			path: []uint32{
+				hardenedKey(49), hardenedKey(0), hardenedKey(1),
+				0, 0,
+			},
+			targetErr: base.ErrAccountNotInStore,
 		},
-		err: "account 1 not found",
-	}, {
-		name: "non-hardened purpose m/84/0/0/0/0",
-		path: []uint32{84, 0, 0, 0, 0},
-		err:  "element at index 0 is not hardened",
-	}, {
-		name: "non-hardened account m/84'/0'/0/0/0",
-		path: []uint32{hardenedKey(84), hardenedKey(0), 0, 0, 0},
-		err:  "element at index 2 is not hardened",
-	}}
+		{
+			name: "non-hardened purpose m/84/0/0/0/0",
+			path: []uint32{84, 0, 0, 0, 0},
+			err:  "element at index 0 is not hardened",
+		},
+		{
+			name: "non-hardened account m/84'/0'/0/0/0",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(0), 0, 0, 0,
+			},
+			err: "element at index 2 is not hardened",
+		},
+	}
 )
 
 // TestBip32KeyDerivation makes sure that private keys can be derived from a
 // BIP32 key path correctly.
 func TestBip32KeyDerivation(t *testing.T) {
+	// Initialize a legacy KVDB regtest wallet from seedBytes and verify its
+	// first BIP-0084 address matches firstAddress before exercising
+	// positive and negative BIP-0032 path cases.
 	netParams := &chaincfg.RegressionNetParams
 	w, _ := newTestWallet(t, netParams, seedBytes)
 
-	// This is just a sanity check that the wallet was initialized
-	// correctly. We make sure the first derived address is the expected
-	// one.
 	firstDerivedAddr, err := w.NewAddress(
 		lnwallet.WitnessPubKey, false, lnwallet.DefaultAccountName,
 	)
 	require.NoError(t, err)
 	require.Equal(t, firstAddress, firstDerivedAddr.String())
 
-	// Let's go through the test cases now that we know our wallet is ready.
 	for _, tc := range testCases {
-
 		t.Run(tc.name, func(t *testing.T) {
-			privKey, err := w.deriveKeyByBIP32Path(tc.path)
+			// Resolve the 5-element BIP-0032 path against the
+			// wallet's configured scopes and derive the private key
+			// via the managed wallet API.
+			privKey, err := derivePrivKeyByBIP32PathForTest(
+				w, tc.path,
+			)
 
-			if tc.err == "" {
+			// Verify unallocated accounts by sentinel error
+			// identity, malformed paths by validation message
+			// substring, and valid paths by exact compressed WIF
+			// bytes.
+			switch {
+			case tc.targetErr != nil:
+				require.ErrorIs(t, err, tc.targetErr)
+
+			case tc.err != "":
+				require.ErrorContains(t, err, tc.err)
+
+			default:
 				require.NoError(t, err)
 				wif, err := btcutil.NewWIF(
 					privKey, netParams, true,
 				)
 				require.NoError(t, err)
 				require.Equal(t, tc.wif, wif.String())
-			} else {
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.err)
 			}
 		})
 	}

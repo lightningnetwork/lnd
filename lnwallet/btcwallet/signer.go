@@ -762,23 +762,30 @@ var _ input.Signer = (*BtcWallet)(nil)
 func (b *BtcWallet) SignMessage(keyLoc keychain.KeyLocator,
 	msg []byte, doubleHash bool) (*ecdsa.Signature, error) {
 
-	// First attempt to fetch the private key which corresponds to the
-	// specified public key.
-	privKey, err := b.fetchPrivKey(&keychain.KeyDescriptor{
-		KeyLocator: keyLoc,
-	})
-	if err != nil {
-		return nil, err
-	}
+	ctx := context.Background()
+	path := keychain.LightningBIP32Path(b.chainKeyScope, keyLoc)
 
-	// Double hash and sign the data.
 	var msgDigest []byte
 	if doubleHash {
 		msgDigest = chainhash.DoubleHashB(msg)
 	} else {
 		msgDigest = chainhash.HashB(msg)
 	}
-	return ecdsa.Sign(privKey, msgDigest), nil
+
+	sig, err := b.wallet.SignDigest(ctx, path, &base.SignDigestIntent{
+		Digest:  msgDigest,
+		SigType: base.SigTypeECDSA,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ecdsaSig, ok := sig.(base.ECDSASignature)
+	if !ok {
+		return nil, fmt.Errorf("unexpected signature type %T", sig)
+	}
+
+	return ecdsaSig.Signature, nil
 }
 
 // SignCompactWithAddr signs a 32-byte message digest using Bitcoin's
@@ -791,9 +798,9 @@ func (b *BtcWallet) SignCompactWithAddr(addr address.Address,
 	digest []byte) ([]byte, error) {
 
 	// Validate inputs at the exported package boundary: reject a nil
-	// address interface before calling into waddrmgr, and require an exact
-	// 32-byte digest so ecdsa.SignCompact cannot silently truncate or pad
-	// a wrong-length input into a valid signature over a different digest.
+	// address interface before calling into the wallet, and require an
+	// exact 32-byte digest so signing cannot silently truncate or pad a
+	// wrong-length input into a signature over a different digest.
 	if addr == nil {
 		return nil, errors.New("address cannot be nil")
 	}
@@ -802,30 +809,58 @@ func (b *BtcWallet) SignCompactWithAddr(addr address.Address,
 			len(digest), chainhash.HashSize)
 	}
 
-	// Resolve the address record from the wallet database and verify the
-	// wallet manages the corresponding public/private key pair.
-	managedAddr, err := b.wallet.AddressInfoDeprecated(addr)
+	ctx := context.Background()
+
+	addrInfo, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        addr,
+		SkipBalance: true,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("address could not be found in the "+
 			"wallet database: %w", err)
 	}
-
-	pubKey, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
+	if addrInfo.PubKey == nil {
 		return nil, errors.New("private key to address is unknown")
 	}
 
-	// Fetch the address private key and produce a recoverable compact
-	// ECDSA signature preserving the address key compression flag.
-	privKey, err := pubKey.PrivKey()
+	if addrInfo.Derivation != nil {
+		path, err := b.verifiedSpendableBIP32Path(
+			ctx, addrInfo.Derivation, addrInfo.PubKey,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("no private key could be "+
+				"fetched from wallet database: %w", err)
+		}
+
+		sig, err := b.wallet.SignDigest(
+			ctx, path, &base.SignDigestIntent{
+				Digest:     digest,
+				SigType:    base.SigTypeECDSA,
+				CompactSig: true,
+			},
+		)
+		if err != nil {
+			return nil, fmt.Errorf("no private key could be "+
+				"fetched from wallet database: %w", err)
+		}
+
+		compactSig, ok := sig.(base.CompactSignature)
+		if !ok {
+			return nil, fmt.Errorf("unexpected compact signature "+
+				"type %T", sig)
+		}
+
+		return []byte(compactSig), nil
+	}
+
+	privKey, err := b.wallet.GetPrivKeyForAddress(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("no private key could be "+
 			"fetched from wallet database: %w", err)
 	}
 
-	return ecdsa.SignCompact(privKey, digest, pubKey.Compressed()), nil
+	return ecdsa.SignCompact(privKey, digest, addrInfo.Compressed), nil
 }
 
-// A compile time check to ensure that BtcWallet implements the MessageSigner
-// interface.
+// Compile-time check to ensure that BtcWallet implements MessageSigner.
 var _ lnwallet.MessageSigner = (*BtcWallet)(nil)

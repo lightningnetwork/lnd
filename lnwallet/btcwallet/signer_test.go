@@ -15,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -23,6 +24,7 @@ import (
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/input"
+	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/stretchr/testify/require"
@@ -556,8 +558,7 @@ func TestSignCompactWithAddrSuccess(t *testing.T) {
 
 // TestSignCompactWithAddrError verifies that SignCompactWithAddr enforces
 // public-boundary validation for nil addresses and non-32-byte digests and
-// wraps waddrmgr.ErrAddressNotFound when given an address not owned by the
-// wallet.
+// wraps base.ErrAddressNotFound when given an address not owned by the wallet.
 func TestSignCompactWithAddrError(t *testing.T) {
 	// Arrange: Initialize a test regtest wallet, derive one owned address
 	// for digest-length checks, and prepare a valid 32-byte digest shared
@@ -622,11 +623,256 @@ func TestSignCompactWithAddrError(t *testing.T) {
 		)
 
 		// Assert: Confirm nil signature bytes and that the returned
-		// error wraps waddrmgr.ManagerError with ErrAddressNotFound.
+		// error wraps base.ErrAddressNotFound.
 		require.Nil(t, sigBytes)
-
-		var mgrErr waddrmgr.ManagerError
-		require.ErrorAs(t, signErr, &mgrErr)
-		require.Equal(t, waddrmgr.ErrAddressNotFound, mgrErr.ErrorCode)
+		require.ErrorIs(t, signErr, base.ErrAddressNotFound)
 	})
+}
+
+// TestImportedXPubSignerError verifies that a spendable wallet importing an
+// external watch-only account xpub colliding with local account 0 rejects
+// SignCompactWithAddr, SignOutputRaw, and tweaked ComputeInputScript instead of
+// signing with the local wallet's account-0 private key.
+func TestImportedXPubSignerError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a spendable wallet, derive a foreign m/84'/0'/0'
+	// xpub from an independent seed, import it as "hw-acct", and obtain its
+	// first external BIP-0084 address metadata.
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	foreignSeed := make([]byte, 32)
+	for i := range foreignSeed {
+		foreignSeed[i] = 0x42
+	}
+	foreignMaster, err := hdkeychain.NewMaster(foreignSeed, netParams)
+	require.NoError(t, err)
+	purposeKey, err := foreignMaster.Derive(hardenedKey(84))
+	require.NoError(t, err)
+	coinKey, err := purposeKey.Derive(hardenedKey(0))
+	require.NoError(t, err)
+	acctKey, err := coinKey.Derive(hardenedKey(0))
+	require.NoError(t, err)
+	acctXPub, err := acctKey.Neuter()
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	fp := base.MasterFingerprint(0x01020304)
+	_, err = w.wallet.ImportAccount(ctx, base.ImportAccountParams{
+		XPub:                 acctXPub,
+		MasterKeyFingerprint: &fp,
+		Name:                 "hw-acct",
+		AddrType:             waddrmgr.WitnessPubKey,
+	}, false)
+	require.NoError(t, err)
+
+	importedAddrInfo, err := w.wallet.NewAddress(
+		ctx, base.NewAccountSelectorByName(
+			waddrmgr.KeyScopeBIP0084, "hw-acct",
+		), false,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, importedAddrInfo.PubKey)
+	require.NotNil(t, importedAddrInfo.Derivation)
+	require.Zero(t, importedAddrInfo.Derivation.Account)
+	require.NotEqual(
+		t, firstAddressPubKey,
+		hex.EncodeToString(importedAddrInfo.PubKey.SerializeCompressed()),
+	)
+
+	pkScript, err := txscript.PayToAddrScript(importedAddrInfo.Addr)
+	require.NoError(t, err)
+
+	prevOut := &wire.TxOut{
+		Value:    100_000,
+		PkScript: pkScript,
+	}
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0xaa},
+				Index: 0,
+			},
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    90_000,
+			PkScript: pkScript,
+		}},
+	}
+	sigHashes := txscript.NewTxSigHashes(
+		tx, txscript.NewCannedPrevOutputFetcher(
+			prevOut.PkScript, prevOut.Value,
+		),
+	)
+	digest := sha256.Sum256([]byte("watch-only collision test"))
+	singleTweak := make([]byte, 32)
+	singleTweak[0] = 0x07
+
+	// Act: Call SignCompactWithAddr on the imported watch-only address.
+	compactSig, err := w.SignCompactWithAddr(
+		importedAddrInfo.Addr, digest[:],
+	)
+
+	// Assert: Signing must reject the watch-only imported address with
+	// ErrNoAssocPrivateKey rather than using colliding local account 0.
+	require.Nil(t, compactSig)
+	require.ErrorIs(t, err, base.ErrNoAssocPrivateKey)
+
+	// Act: Call SignOutputRaw with an empty KeyLocator and the imported
+	// public key.
+	rawSig, err := w.SignOutputRaw(tx, &input.SignDescriptor{
+		KeyDesc: keychain.KeyDescriptor{
+			PubKey: importedAddrInfo.PubKey,
+		},
+		Output:        prevOut,
+		WitnessScript: pkScript,
+		SigHashes:     sigHashes,
+		HashType:      txscript.SigHashAll,
+		SignMethod:    input.WitnessV0SignMethod,
+		InputIndex:    0,
+	})
+
+	// Assert: Raw output signing must reject the imported public key with
+	// ErrNoAssocPrivateKey.
+	require.Nil(t, rawSig)
+	require.ErrorIs(t, err, base.ErrNoAssocPrivateKey)
+
+	// Act: Call ComputeInputScript with a single tweak on the imported
+	// watch-only output.
+	scriptSig, err := w.ComputeInputScript(tx, &input.SignDescriptor{
+		SingleTweak: singleTweak,
+		Output:      prevOut,
+		SigHashes:   sigHashes,
+		HashType:    txscript.SigHashAll,
+		SignMethod:  input.WitnessV0SignMethod,
+		InputIndex:  0,
+	})
+
+	// Assert: Tweaked input script computation must reject the imported
+	// output with ErrNoAssocPrivateKey.
+	require.Nil(t, scriptSig)
+	require.ErrorIs(t, err, base.ErrNoAssocPrivateKey)
+}
+
+// TestComputeInputScriptTaprootMissingSigHashesError verifies that
+// ComputeInputScript rejects a tweaked multi-input Taproot spend when neither
+// PrevOutputFetcher nor SigHashes is provided.
+func TestComputeInputScriptTaprootMissingSigHashesError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a spendable wallet, a wallet-owned P2TR output, and a tweaked
+	// two-input tx with both PrevOutputFetcher and SigHashes absent.
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	addr, err := w.NewAddress(
+		lnwallet.TaprootPubkey, false, lnwallet.DefaultAccountName,
+	)
+	require.NoError(t, err)
+
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0x01},
+				Index: 0,
+			}},
+			{PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0x02},
+				Index: 0,
+			}},
+		},
+		TxOut: []*wire.TxOut{{
+			Value:    50_000,
+			PkScript: pkScript,
+		}},
+	}
+	singleTweak := make([]byte, 32)
+	singleTweak[0] = 1
+	signDesc := &input.SignDescriptor{
+		Output: &wire.TxOut{
+			Value:    60_000,
+			PkScript: pkScript,
+		},
+		SingleTweak: singleTweak,
+		HashType:    txscript.SigHashDefault,
+		InputIndex:  0,
+	}
+
+	// Act by computing the tweaked Taproot input script through the public
+	// signing entry point without multi-input sighash context.
+	script, err := w.ComputeInputScript(tx, signDesc)
+
+	// Assert an explicit error is returned instead of building a
+	// single-input canned fetcher.
+	require.Nil(t, script)
+	require.ErrorContains(t, err, "multi-input taproot spend")
+}
+
+// TestSignOutputRawTaprootSigHashesSuccess verifies that SignOutputRaw rebuilds
+// Taproot sighashes from PrevOutputFetcher even when a caller supplies a
+// v0-only TxSigHashes cache.
+func TestSignOutputRawTaprootSigHashesSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a spendable wallet and a two-input tx spending a Taproot
+	// key-path output where SigHashes is v0-only while PrevOutputFetcher
+	// has all input prevouts.
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	keyRing := keychain.NewBtcWalletKeyRing(
+		w.InternalWallet(), netParams.HDCoinType,
+	)
+	keyDesc, err := keyRing.DeriveNextKey(keychain.KeyFamilyMultiSig)
+	require.NoError(t, err)
+
+	tapKey := txscript.ComputeTaprootKeyNoScript(keyDesc.PubKey)
+	pkScript, err := txscript.PayToTaprootScript(tapKey)
+	require.NoError(t, err)
+
+	op0 := wire.OutPoint{Hash: chainhash.Hash{0x01}, Index: 0}
+	op1 := wire.OutPoint{Hash: chainhash.Hash{0x02}, Index: 0}
+	out0 := &wire.TxOut{Value: 80_000, PkScript: pkScript}
+	out1 := &wire.TxOut{Value: 40_000, PkScript: pkScript}
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: op0},
+			{PreviousOutPoint: op1},
+		},
+		TxOut: []*wire.TxOut{{Value: 100_000, PkScript: pkScript}},
+	}
+	fetcher := txscript.NewMultiPrevOutFetcher(
+		map[wire.OutPoint]*wire.TxOut{op0: out0, op1: out1},
+	)
+	signDesc := &input.SignDescriptor{
+		KeyDesc:           keyDesc,
+		Output:            out0,
+		SigHashes:         input.NewTxSigHashesV0Only(tx),
+		PrevOutputFetcher: fetcher,
+		HashType:          txscript.SigHashDefault,
+		SignMethod:        input.TaprootKeySpendBIP0086SignMethod,
+		InputIndex:        0,
+	}
+
+	// Act by generating a raw Taproot key-path signature.
+	sig, err := w.SignOutputRaw(tx, signDesc)
+	require.NoError(t, err)
+
+	// Assert the resulting witness signature executes cleanly against the
+	// full multi-input Taproot sighash cache.
+	tx.TxIn[0].Witness = wire.TxWitness{sig.Serialize()}
+	fullHashes := txscript.NewTxSigHashes(tx, fetcher)
+	vm, err := txscript.NewEngine(
+		out0.PkScript, tx, 0, txscript.StandardVerifyFlags, nil,
+		fullHashes, out0.Value, fetcher,
+	)
+	require.NoError(t, err)
+	require.NoError(t, vm.Execute())
 }

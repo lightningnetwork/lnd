@@ -58,13 +58,12 @@ func setUpNotifier(t *testing.T, bitcoindConn *chain.BitcoindConn,
 
 	t.Helper()
 
-	notifier := New(
+	notifier, err := New(
 		bitcoindConn, unittest.NetParams, spendHintCache,
 		confirmHintCache, blockCache,
 	)
-	if err := notifier.Start(); err != nil {
-		t.Fatalf("unable to start notifier: %v", err)
-	}
+	require.NoError(t, err, "unable to create notifier")
+	require.NoError(t, notifier.Start(), "unable to start notifier")
 	t.Cleanup(func() {
 		require.NoError(t, notifier.Stop())
 	})

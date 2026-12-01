@@ -707,9 +707,12 @@ var interfaceImpls = []struct {
 			)
 			blockCache := blockcache.NewBlockCache(10000)
 
-			chainView := NewBitcoindFilteredChainView(
+			chainView, err := NewBitcoindFilteredChainView(
 				chainConn, blockCache,
 			)
+			if err != nil {
+				return nil, err
+			}
 
 			return chainView, nil
 		},
@@ -727,9 +730,12 @@ var interfaceImpls = []struct {
 			)
 			blockCache := blockcache.NewBlockCache(10000)
 
-			chainView := NewBitcoindFilteredChainView(
+			chainView, err := NewBitcoindFilteredChainView(
 				chainConn, blockCache,
 			)
+			if err != nil {
+				return nil, err
+			}
 
 			// When running in rpc polling mode, the `reorg` method
 			// in `BitcoindClient`'s `ntfnHandler` may be invoked to

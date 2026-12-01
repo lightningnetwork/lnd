@@ -92,7 +92,7 @@ var _ chainntnfs.MempoolWatcher = (*BitcoindNotifier)(nil)
 func New(chainConn *chain.BitcoindConn, chainParams *chaincfg.Params,
 	spendHintCache chainntnfs.SpendHintCache,
 	confirmHintCache chainntnfs.ConfirmHintCache,
-	blockCache *blockcache.BlockCache) *BitcoindNotifier {
+	blockCache *blockcache.BlockCache) (*BitcoindNotifier, error) {
 
 	notifier := &BitcoindNotifier{
 		chainParams: chainParams,
@@ -113,7 +113,7 @@ func New(chainConn *chain.BitcoindConn, chainParams *chaincfg.Params,
 
 	notifier.chainConn = chainConn.NewBitcoindClient()
 
-	return notifier
+	return notifier, nil
 }
 
 // Start connects to the running bitcoind node over websockets, registers for

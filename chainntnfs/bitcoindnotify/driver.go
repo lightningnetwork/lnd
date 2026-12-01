@@ -48,8 +48,10 @@ func createNewNotifier(args ...interface{}) (chainntnfs.ChainNotifier, error) {
 			"is incorrect, expected a *blockcache.BlockCache")
 	}
 
-	return New(chainConn, chainParams, spendHintCache,
-		confirmHintCache, blockCache), nil
+	return New(
+		chainConn, chainParams, spendHintCache, confirmHintCache,
+		blockCache,
+	)
 }
 
 // init registers a driver for the BtcdNotifier concrete implementation of the

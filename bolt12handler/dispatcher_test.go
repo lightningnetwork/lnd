@@ -21,7 +21,8 @@ import (
 )
 
 // TestInvoiceRequest checks that invoiceRequest accepts only invoice requests
-// that are delivered to this node and carry a reply path.
+// that are delivered to this node and carry a reply path, and that it passes
+// on the path id of the arrival path.
 func TestInvoiceRequest(t *testing.T) {
 	t.Parallel()
 
@@ -36,6 +37,7 @@ func TestInvoiceRequest(t *testing.T) {
 		name   string
 		update any
 		ok     bool
+		pathID []byte
 	}{
 		{
 			name: "delivered request",
@@ -67,9 +69,12 @@ func TestInvoiceRequest(t *testing.T) {
 			update: &onionmessage.OnionMessageUpdate{
 				CustomRecords: records,
 				ReplyPath:     replyPath,
+				PathKey:       testPathKey(pathKey),
 				PathID:        []byte{1},
 				Delivered:     true,
 			},
+			ok:     true,
+			pathID: []byte{1},
 		},
 		{
 			name: "no reply path",
@@ -104,6 +109,7 @@ func TestInvoiceRequest(t *testing.T) {
 			require.Equal(t, invreq, got.invreq)
 			require.Same(t, replyPath, got.replyPath)
 			require.True(t, pathKey.IsEqual(got.pathKey))
+			require.Equal(t, tc.pathID, got.pathID)
 		})
 	}
 }

@@ -386,6 +386,10 @@ type server struct {
 
 	controlTower routing.ControlTower
 
+	// bolt12PathIDKey computes the path ids of the blinded paths that this
+	// node makes to itself.
+	bolt12PathIDKey bolt12handler.PathIDKey
+
 	authGossiper *discovery.AuthenticatedGossiper
 
 	localChanMgr *localchans.Manager
@@ -979,15 +983,17 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			s, s.findReplyRoute,
 		)
 
-		var pathIDKey bolt12handler.PathIDKey
-		pathIDKey, err = bolt12handler.DerivePathIDKey(nodeKeyECDH)
+		s.bolt12PathIDKey, err = bolt12handler.DerivePathIDKey(
+			nodeKeyECDH,
+		)
 		if err != nil {
 			return nil, err
 		}
 
 		// Use the final CLTV delta of BOLT 11 invoices.
 		s.bolt12Handler, err = bolt12handler.NewHandler(
-			s.offerStore, s.bolt12Replier, signer, pathIDKey,
+			s.offerStore, s.bolt12Replier, signer,
+			s.bolt12PathIDKey,
 			s,
 			clock.NewDefaultClock(),
 			*s.cfg.ActiveNetParams.GenesisHash,
@@ -1001,7 +1007,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		// envelope of its first HTLC.
 		registryConfig.Bolt12Reconstructor =
 			bolt12handler.NewReconstructor(
-				pathIDKey, s.offerStore,
+				s.bolt12PathIDKey, s.offerStore,
 				*s.cfg.ActiveNetParams.GenesisHash,
 				uint16(cfg.Bitcoin.TimeLockDelta),
 				registryConfig.Clock,
@@ -4790,9 +4796,9 @@ func (s *server) CreateOffer(ctx context.Context,
 	absoluteExpiry uint64,
 	quantityMax fn.Option[uint64]) (*offers.CreateOfferResult, error) {
 
-	identity := fn.NewLeft[
-		*btcec.PublicKey, []lnwire.BlindedPath,
-	](s.identityECDH.PubKey())
+	identity := fn.NewLeft[*btcec.PublicKey, offers.PathsBuilder](
+		s.identityECDH.PubKey(),
+	)
 
 	chains := offerChains(*s.cfg.ActiveNetParams.GenesisHash)
 

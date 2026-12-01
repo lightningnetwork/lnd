@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/clock"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
@@ -223,4 +224,21 @@ func blindedNodeID(signer Signer,
 	}
 
 	return signer.PubKey(key)
+}
+
+// arrivalKeyRef returns the arrival key of a request that arrived under
+// pathKey, or none for a nil pathKey.
+func arrivalKeyRef(t *testing.T, signer Signer,
+	pathKey *btcec.PublicKey) fn.Option[KeyRef] {
+
+	t.Helper()
+
+	if pathKey == nil {
+		return fn.None[KeyRef]()
+	}
+
+	key, err := blindedKeyRef(signer, pathKey)
+	require.NoError(t, err)
+
+	return fn.Some(key)
 }

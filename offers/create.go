@@ -18,14 +18,19 @@ import (
 // creation time, so no payer could use the offer.
 var ErrExpiryNotInFuture = errors.New("absolute expiry is not in the future")
 
+// PathsBuilder builds the offer_paths of a new offer. It gets the offer hash
+// without offer_paths, so the node can bind the paths to the offer before the
+// paths exist.
+type PathsBuilder func(offerHash [32]byte) ([]lnwire.BlindedPath, error)
+
 // CreateOfferParams holds the fields of a new offer. Each field maps to a
 // matching offer TLV record.
 type CreateOfferParams struct {
 	// Identity specifies how the offer identifies the receiver. Left holds
 	// the issuer public key (offer_issuer_id), which reveals the node
-	// identity. Right holds blinded message paths (offer_paths), which
+	// identity. Right builds the blinded message paths (offer_paths), which
 	// preserve privacy.
-	Identity fn.Either[*btcec.PublicKey, []lnwire.BlindedPath]
+	Identity fn.Either[*btcec.PublicKey, PathsBuilder]
 
 	// Description is the UTF-8 description of the payment purpose. Required
 	// when Amount is set.
@@ -85,18 +90,6 @@ func CreateOffer(ctx context.Context, store Store, clk clock.Clock,
 			},
 		)
 	})
-	params.Identity.WhenRight(func(paths []lnwire.BlindedPath) {
-		offer.OfferPaths = tlv.SomeRecordT(
-			tlv.RecordT[
-				tlv.TlvType16, lnwire.BlindedPaths,
-			]{
-				Val: lnwire.BlindedPaths{
-					Paths: paths,
-				},
-			},
-		)
-	})
-
 	if len(params.Chains) > 0 {
 		offer.OfferChains = tlv.SomeRecordT(
 			tlv.RecordT[tlv.TlvType2, bolt12.ChainsRecord]{
@@ -141,6 +134,12 @@ func CreateOffer(ctx context.Context, store Store, clk clock.Clock,
 		)
 	})
 
+	// The paths come last, because they are bound to the hash of every
+	// other offer field.
+	if err := setOfferPaths(offer, params.Identity); err != nil {
+		return nil, err
+	}
+
 	encoded, err := bolt12.EncodeOfferString(offer)
 	if err != nil {
 		return nil, fmt.Errorf("encode offer: %w", err)
@@ -176,4 +175,37 @@ func CreateOffer(ctx context.Context, store Store, clk clock.Clock,
 		Hash:    offerHash,
 		Encoded: encoded,
 	}, nil
+}
+
+// setOfferPaths builds the offer_paths of an offer whose identity is a paths
+// builder, and adds them to the offer.
+func setOfferPaths(offer *bolt12.Offer,
+	identity fn.Either[*btcec.PublicKey, PathsBuilder]) error {
+
+	if !identity.IsRight() {
+		return nil
+	}
+
+	build := identity.RightToSome().UnwrapOr(nil)
+	if build == nil {
+		return errors.New("offer paths builder is nil")
+	}
+
+	offerHash, err := bolt12.OfferHashWithoutPaths(offer)
+	if err != nil {
+		return fmt.Errorf("offer hash without paths: %w", err)
+	}
+
+	paths, err := build(offerHash)
+	if err != nil {
+		return fmt.Errorf("build offer paths: %w", err)
+	}
+
+	offer.OfferPaths = tlv.SomeRecordT(
+		tlv.RecordT[tlv.TlvType16, lnwire.BlindedPaths]{
+			Val: lnwire.BlindedPaths{Paths: paths},
+		},
+	)
+
+	return nil
 }

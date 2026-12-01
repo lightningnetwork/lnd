@@ -168,6 +168,10 @@ type incomingRequest struct {
 	// invoice for an offer published as offer_paths is signed under the
 	// blinded identity that this key gives.
 	pathKey *btcec.PublicKey
+
+	// pathID is the path_id of the final hop, if the message arrived on a
+	// blinded path that has one.
+	pathID []byte
 }
 
 // invoiceRequest returns the invoice request and the reply path of an onion
@@ -176,20 +180,6 @@ type incomingRequest struct {
 func invoiceRequest(update any) (*incomingRequest, bool) {
 	msg, ok := update.(*onionmessage.OnionMessageUpdate)
 	if !ok || !msg.Delivered {
-		return nil, false
-	}
-
-	// BOLT 12 says to ignore a request for an offer without offer_paths
-	// when it arrives on a blinded path, so that an answer does not link
-	// such a path to this node. Every offer of this node has no
-	// offer_paths, and a path that this node made carries a path_id.
-	//
-	// TODO: Move this check into HandleInvoiceRequest, where the offer is
-	// known, when offers can have offer_paths.
-	if len(msg.PathID) > 0 {
-		log.Debugf("Skipping invoice request that arrived on a " +
-			"blinded path")
-
 		return nil, false
 	}
 
@@ -221,6 +211,7 @@ func invoiceRequest(update any) (*incomingRequest, bool) {
 		invreq:    invreq,
 		replyPath: msg.ReplyPath,
 		pathKey:   pathKey,
+		pathID:    msg.PathID,
 	}, true
 }
 
@@ -268,7 +259,7 @@ func (h *Handler) answerInvoiceRequest(ctx context.Context,
 	}
 
 	err = h.HandleInvoiceRequest(
-		ctx, req.invreq, sphinxReplyPath, req.pathKey,
+		ctx, req.invreq, sphinxReplyPath, req.pathKey, req.pathID,
 	)
 	if err != nil {
 		log.Debugf("Failed to handle invoice request: %v", err)

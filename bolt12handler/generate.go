@@ -144,12 +144,12 @@ type InvoiceResult struct {
 // cfg.PathBuilder is nil or fails, the invoice uses a single-hop blinded path
 // to this node, unless the offer hides the node. An invoice that hides the
 // node never names it, so it fails with errNoBlindedOfferPath instead.
-// pathKey is the key that the request arrived under, and an offer without
-// offer_issuer_id needs it. If ctx ends during the path search,
-// GenerateInvoice returns the error of ctx.
+// arrivalKey is the key behind the blinded node id that the request arrived
+// at, and an offer without offer_issuer_id needs it. If ctx ends during the
+// path search, GenerateInvoice returns the error of ctx.
 func GenerateInvoice(ctx context.Context, cfg *InvoiceConfig,
 	ir *bolt12.InvoiceRequest, offerHash [32]byte,
-	pathKey *btcec.PublicKey) (*InvoiceResult, error) {
+	arrivalKey fn.Option[KeyRef]) (*InvoiceResult, error) {
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -161,7 +161,7 @@ func GenerateInvoice(ctx context.Context, cfg *InvoiceConfig,
 	// under our identity key would produce an invoice the payer must
 	// reject.
 	invoiceNodeID, signingKey, err := invoiceSigningIdentity(
-		ir, cfg.Signer, pathKey,
+		ir, cfg.Signer, arrivalKey,
 	)
 	if err != nil {
 		return nil, err
@@ -324,7 +324,7 @@ func GenerateInvoice(ctx context.Context, cfg *InvoiceConfig,
 // request arrived on. If that path key is unknown, signing fails here, because
 // a payer rejects an invoice signed under the wrong identity.
 func invoiceSigningIdentity(ir *bolt12.InvoiceRequest, signer Signer,
-	pathKey *btcec.PublicKey) (*btcec.PublicKey, KeyRef, error) {
+	arrivalKey fn.Option[KeyRef]) (*btcec.PublicKey, KeyRef, error) {
 
 	if ir.OfferIssuerID.IsSome() {
 		issuerID := ir.OfferIssuerID.ValOpt().UnwrapOr(nil)
@@ -335,14 +335,9 @@ func invoiceSigningIdentity(ir *bolt12.InvoiceRequest, signer Signer,
 		return signer.NodePubKey(), KeyRef{}, nil
 	}
 
-	if pathKey == nil {
-		return nil, KeyRef{}, errNoArrivalPathKey
-	}
-
-	key, err := blindedKeyRef(signer, pathKey)
+	key, err := arrivalKey.UnwrapOrErr(errNoArrivalPathKey)
 	if err != nil {
-		return nil, KeyRef{}, fmt.Errorf("derive blinded node key: %w",
-			err)
+		return nil, KeyRef{}, err
 	}
 
 	blindedNodeID, err := signer.PubKey(key)

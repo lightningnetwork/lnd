@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/lightningnetwork/lnd/bolt12"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/offers"
 )
@@ -21,42 +21,55 @@ var (
 	// another offer.
 	ErrWrongArrivalPath = errors.New("invoice request did not arrive " +
 		"on one of the offer's paths")
+
+	// ErrArrivedOnBlindedPath is returned when an invoice request for an
+	// offer without offer_paths arrived on a blinded path that this node
+	// made. The reader must ignore such a request, so a node never reveals
+	// that its node id and one of its blinded paths belong together.
+	ErrArrivedOnBlindedPath = errors.New("invoice request for an offer " +
+		"without offer_paths arrived on a blinded path")
 )
 
-// CheckArrivalPath enforces the reader rule that an invoice request for an
-// offer with offer_paths must arrive on one of those paths. pathKey is the key
-// the onion message arrived under at this node.
+// CheckArrivalPath enforces the reader rules on the path that an invoice
+// request arrived on. arrivalKey is the key behind the blinded node id that
+// the request arrived at, if it arrived on a blinded path, and pathID is the
+// path_id of its final hop, if any.
 //
-// The check needs no state. The final hop of each offer path names this node
-// by a blinded node id, and the node derives the same id from the path key it
-// received only when the message came along that path. Any other path, also
-// one the node made for a different offer, gives a different id.
+// For an offer with offer_paths, the request must arrive on one of those
+// paths. The final hop of each offer path names this node by a blinded node id,
+// and the node derives the same id from the path key only when the message came
+// along that path. The path id must also be the one this node made for this
+// offer.
 //
-// The rule for an offer without offer_paths, that the request must not arrive
-// on a blinded path the node made, needs the path_id of the arrival path, and
-// the onion message layer does not pass it on yet.
+// For an offer without offer_paths, the request must not arrive on a blinded
+// path. The node can only see this for a path it made, through its path id. A
+// path that someone else made to this node tells nothing about this node, so
+// the request counts as direct.
+//
+// Both checks need no state.
 func CheckArrivalPath(ir *bolt12.InvoiceRequest, signer Signer,
-	pathKey *btcec.PublicKey) error {
+	key PathIDKey, arrivalKey fn.Option[KeyRef], pathID []byte) error {
 
 	if !ir.OfferPaths.IsSome() {
+		if isOwnPath(key, pathID) {
+			return ErrArrivedOnBlindedPath
+		}
+
 		return nil
 	}
 	paths := ir.OfferPaths.ValOpt().UnwrapOr(lnwire.BlindedPaths{})
 
-	if pathKey == nil {
-		return ErrWrongArrivalPath
-	}
-
-	arrivalKey, err := blindedKeyRef(signer, pathKey)
+	arrivalKeyRef, err := arrivalKey.UnwrapOrErr(ErrWrongArrivalPath)
 	if err != nil {
-		return fmt.Errorf("derive arrival blinded key: %w", err)
+		return err
 	}
 
-	arrivalID, err := signer.PubKey(arrivalKey)
+	arrivalID, err := signer.PubKey(arrivalKeyRef)
 	if err != nil {
 		return fmt.Errorf("derive arrival blinded node id: %w", err)
 	}
 
+	found := false
 	for _, path := range paths.Paths {
 		if len(path.Hops) == 0 {
 			continue
@@ -64,11 +77,31 @@ func CheckArrivalPath(ir *bolt12.InvoiceRequest, signer Signer,
 
 		final := path.Hops[len(path.Hops)-1].BlindedNodeID
 		if final != nil && final.IsEqual(arrivalID) {
-			return nil
+			found = true
+
+			break
 		}
 	}
+	if !found {
+		return ErrWrongArrivalPath
+	}
 
-	return ErrWrongArrivalPath
+	offerHash, err := bolt12.OfferHashWithoutPaths(ir)
+	if err != nil {
+		return err
+	}
+	if !key.matches(PathIDOffer, pathID, offerHash) {
+		return ErrWrongArrivalPath
+	}
+
+	return nil
+}
+
+// isOwnPath reports whether pathID belongs to any kind of blinded path that
+// this node makes.
+func isOwnPath(key PathIDKey, pathID []byte) bool {
+	return key.isOurs(PathIDOffer, pathID) ||
+		key.isOurs(PathIDReply, pathID)
 }
 
 // validateInvoiceRequestForOffer performs the offer-specific validation of an

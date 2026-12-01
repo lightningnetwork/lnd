@@ -124,9 +124,11 @@ var errNoReplyPath = errors.New("invoice request has no reply path")
 // pathKey is the route-blinding ephemeral key the request arrived under, or
 // nil when it reached us unblinded. The invoice for an offer that published
 // offer_paths is signed under the blinded identity that this key gives, which
-// is the identity the payer expects.
+// is the identity the payer expects. pathID is the path_id of the final hop, if
+// the request arrived on a path that has one.
 func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
-	replyPath *sphinx.BlindedPath, pathKey *btcec.PublicKey) error {
+	replyPath *sphinx.BlindedPath, pathKey *btcec.PublicKey,
+	pathID []byte) error {
 
 	// Check the reply path first, so that a request without one costs no
 	// decode and no signature.
@@ -157,9 +159,24 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 		return fmt.Errorf("validate against offer: %w", err)
 	}
 
+	// Only an offer with offer_paths needs the key behind the blinded node
+	// id of the arrival path. It costs an ECDH with the node key, which
+	// can be a remote signer call, so the handler derives it once.
+	arrivalKey := fn.None[KeyRef]()
+	if ir.OfferPaths.IsSome() && pathKey != nil {
+		key, err := blindedKeyRef(h.signer, pathKey)
+		if err != nil {
+			return fmt.Errorf("derive blinded node key: %w", err)
+		}
+
+		arrivalKey = fn.Some(key)
+	}
+
 	// An offer with offer_paths answers only requests that arrived on one
-	// of those paths.
-	if err := CheckArrivalPath(ir, h.signer, pathKey); err != nil {
+	// of those paths, and an offer without them only requests that did not
+	// arrive on a path of this node.
+	err = CheckArrivalPath(ir, h.signer, h.pathIDKey, arrivalKey, pathID)
+	if err != nil {
 		return err
 	}
 
@@ -169,7 +186,7 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 		PathBuilder:    h.paymentPathBuilder,
 		Clock:          h.clock,
 		FinalCLTVDelta: h.finalCLTVDelta,
-	}, ir, offer.Hash, pathKey)
+	}, ir, offer.Hash, arrivalKey)
 	if err != nil {
 		return fmt.Errorf("generate invoice: %w", err)
 	}

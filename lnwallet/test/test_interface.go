@@ -1548,6 +1548,10 @@ func testTransactionSubscriptions(miner *rpctest.Harness,
 		}
 	}
 
+	// Wait for Alice's wallet to finish syncing the mined block before
+	// funding the next tx.
+	require.NoError(t, waitForWalletSync(miner, alice))
+
 	// We'll also ensure that the client is able to send our new
 	// notifications when we _create_ transactions ourselves that spend our
 	// own outputs.
@@ -1606,8 +1610,11 @@ func scriptFromKey(pubkey *btcec.PublicKey) ([]byte, error) {
 	return keyScript, nil
 }
 
-// mineAndAssert mines a block and ensures the passed TX is part of that block.
-func mineAndAssert(r *rpctest.Harness, tx *wire.MsgTx) error {
+// mineAndAssert mines a block, ensures the passed tx is part of that block,
+// and waits for the wallet to sync to the new chain tip.
+func mineAndAssert(r *rpctest.Harness, w *lnwallet.LightningWallet,
+	tx *wire.MsgTx) error {
+
 	txid := tx.TxHash()
 	err := waitForMempoolTx(r, &txid)
 	if err != nil {
@@ -1634,10 +1641,7 @@ func mineAndAssert(r *rpctest.Harness, tx *wire.MsgTx) error {
 		return fmt.Errorf("incorrect transaction was mined")
 	}
 
-	// Sleep for a second before returning, to make sure the block has
-	// propagated.
-	time.Sleep(1 * time.Second)
-	return nil
+	return waitForWalletSync(r, w)
 }
 
 // txFromOutput takes a tx paying to fromPubKey, and creates a new tx that
@@ -1758,18 +1762,14 @@ func newTx(t *testing.T, r *rpctest.Harness, pubKey *btcec.PublicKey,
 
 	// Query for the transaction generated above so we can located the
 	// index of our output.
-	if err := mineAndAssert(r, tx); err != nil {
-		t.Fatalf("unable to mine tx: %v", err)
-	}
+	require.NoError(t, mineAndAssert(r, alice, tx), "unable to mine tx")
 
 	// Create a new unconfirmed tx that spends this output.
 	txFee := btcutil.Amount(0.001 * btcutil.SatoshiPerBitcoin)
 	tx1, err := txFromOutput(
 		tx, alice.Cfg.Signer, pubKey, pubKey, txFee, rbf,
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	return tx1
 }
@@ -1830,6 +1830,7 @@ func testPublishTransaction(r *rpctest.Harness,
 		// Mine the transaction.
 		_, err := r.Client.Generate(1)
 		require.NoError(t, err)
+		require.NoError(t, waitForWalletSync(r, alice))
 	})
 
 	t.Run("no_error_on_minged_tx", func(t *testing.T) {
@@ -1847,7 +1848,7 @@ func testPublishTransaction(r *rpctest.Harness,
 		require.NoError(t, err)
 
 		// Mine the transaction.
-		err := mineAndAssert(r, tx2)
+		err := mineAndAssert(r, alice, tx2)
 		require.NoError(t, err)
 
 		// Publish the transaction again. It is already mined, and we
@@ -1877,7 +1878,7 @@ func testPublishTransaction(r *rpctest.Harness,
 		require.NoError(t, err)
 
 		// Mine the transaction.
-		err = mineAndAssert(r, tx3)
+		err = mineAndAssert(r, alice, tx3)
 		require.NoError(t, err)
 
 		// Now we create a transaction that spends the output
@@ -1945,7 +1946,7 @@ func testPublishTransaction(r *rpctest.Harness,
 		require.NoError(t, err)
 
 		// Mine the tx spending tx3.
-		err = mineAndAssert(r, tx3Spend)
+		err = mineAndAssert(r, alice, tx3Spend)
 		require.NoError(t, err)
 	})
 
@@ -1958,6 +1959,8 @@ func testPublishTransaction(r *rpctest.Harness,
 		// and will accept it. Should look into if this is the behavior
 		// also for bitcoind, and update test accordingly.
 		if alice.BackEnd() != "neutrino" {
+			require.NotNil(t, tx3)
+
 			// Create another tx spending tx3.
 			pubKey4, err := alice.DeriveNextKey(
 				keychain.KeyFamilyMultiSig,
@@ -1977,6 +1980,8 @@ func testPublishTransaction(r *rpctest.Harness,
 	})
 
 	t.Run("test_tx_size_limit", func(t *testing.T) {
+		require.NotNil(t, tx3)
+
 		// In this test, we'll try to create a massive transaction that
 		// can't be mined as dictacted by widely deployed transaction
 		// policy.
@@ -2459,9 +2464,10 @@ func testSpendUnconfirmed(miner *rpctest.Harness,
 func testLastUnusedAddr(miner *rpctest.Harness,
 	alice, bob *lnwallet.LightningWallet, t *testing.T) {
 
-	if _, err := miner.Client.Generate(1); err != nil {
-		t.Fatalf("unable to generate block: %v", err)
-	}
+	_, err := miner.Client.Generate(1)
+	require.NoError(t, err, "unable to generate block")
+	require.NoError(t, waitForWalletSync(miner, alice))
+	require.NoError(t, waitForWalletSync(miner, bob))
 
 	// We'll repeat this test for each address type to ensure they're all
 	// rotated properly.

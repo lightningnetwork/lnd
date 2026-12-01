@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -4902,30 +4901,23 @@ func TestFundingManagerMaxConfs(t *testing.T) {
 	select {
 	case aliceMsg = <-alice.msgChan:
 	case err := <-initReq.Err:
-		t.Fatalf("error init funding workflow: %v", err)
+		require.FailNowf(t, "error initializing funding workflow", "%v",
+			err)
 	case <-time.After(time.Second * 5):
-		t.Fatalf("alice did not send OpenChannel message")
+		require.FailNow(t, "alice did not send OpenChannel message")
 	}
 
-	openChannelReq, ok := aliceMsg.(*lnwire.OpenChannel)
-	if !ok {
-		errorMsg, gotError := aliceMsg.(*lnwire.Error)
-		if gotError {
-			t.Fatalf("expected OpenChannel to be sent "+
-				"from bob, instead got error: %v",
-				errorMsg.Error())
-		}
-		t.Fatalf("expected OpenChannel to be sent from "+
-			"alice, instead got %T", aliceMsg)
-	}
+	require.IsType(t, &lnwire.OpenChannel{}, aliceMsg)
+	openChannelReq, _ := aliceMsg.(*lnwire.OpenChannel)
 
 	// Let Bob handle the init message.
 	bob.fundingMgr.ProcessFundingMsg(openChannelReq, alice)
 
 	// Bob should answer with an AcceptChannel message.
-	acceptChannelResponse := assertFundingMsgSent(
+	acceptChannelResponse, ok := assertFundingMsgSent(
 		t, bob.msgChan, "AcceptChannel",
 	).(*lnwire.AcceptChannel)
+	require.True(t, ok)
 
 	// Modify the AcceptChannel message Bob is proposing to including a
 	// MinAcceptDepth Alice won't be willing to accept.
@@ -4935,11 +4927,11 @@ func TestFundingManagerMaxConfs(t *testing.T) {
 
 	// Alice should respond back with an error indicating MinAcceptDepth is
 	// too large.
-	err := assertFundingMsgSent(t, alice.msgChan, "Error").(*lnwire.Error)
-	if !strings.Contains(err.Error(), "minimum depth") {
-		t.Fatalf("expected ErrNumConfsTooLarge, got \"%v\"",
-			err.Error())
-	}
+	fundingErr, ok := assertFundingMsgSent(
+		t, alice.msgChan, "Error",
+	).(*lnwire.Error)
+	require.True(t, ok)
+	require.Contains(t, fundingErr.Error(), "minimum depth")
 }
 
 // TestFundingManagerFundAll tests that we can initiate a funding request to
@@ -5003,7 +4995,10 @@ func TestFundingManagerFundAll(t *testing.T) {
 			tearDownFundingManagers(t, alice, bob)
 		})
 
-		alice.fundingMgr.cfg.Wallet.WalletController.(*mock.WalletController).Utxos = allCoins
+		controller := alice.fundingMgr.cfg.Wallet.WalletController
+		wallet, ok := controller.(*mock.WalletController)
+		require.True(t, ok)
+		wallet.Utxos = allCoins
 
 		// We will consume the channel updates as we go, so no
 		// buffering is needed.
@@ -5017,28 +5012,17 @@ func TestFundingManagerFundAll(t *testing.T) {
 		)
 
 		// Check whether the expected change output is present.
-		if test.change && len(fundingTx.TxOut) != 2 {
-			t.Fatalf("expected 2 outputs, had %v",
-				len(fundingTx.TxOut))
+		expectedOutputs := 1
+		if test.change {
+			expectedOutputs = 2
 		}
-
-		if !test.change && len(fundingTx.TxOut) != 1 {
-			t.Fatalf("expected 1 output, had %v",
-				len(fundingTx.TxOut))
-		}
+		require.Len(t, fundingTx.TxOut, expectedOutputs)
 
 		// Inputs should be all funds in the wallet.
-		if len(fundingTx.TxIn) != len(allCoins) {
-			t.Fatalf("Had %d inputs, expected %d",
-				len(fundingTx.TxIn), len(allCoins))
-		}
-
+		require.Len(t, fundingTx.TxIn, len(allCoins))
 		for i, txIn := range fundingTx.TxIn {
-			if txIn.PreviousOutPoint != allCoins[i].OutPoint {
-				t.Fatalf("expected outpoint to be %v, was %v",
-					allCoins[i].OutPoint,
-					txIn.PreviousOutPoint)
-			}
+			require.Equal(t, allCoins[i].OutPoint,
+				txIn.PreviousOutPoint)
 		}
 	}
 }

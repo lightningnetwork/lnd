@@ -5,6 +5,7 @@ package walletrpc
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1491,4 +1492,165 @@ func TestListAddressesSortsEqualAccountNumbersByName(t *testing.T) {
 	require.Len(t, resp.AccountWithAddresses, 2)
 	require.Equal(t, "alpha", resp.AccountWithAddresses[0].Name)
 	require.Equal(t, "zeta", resp.AccountWithAddresses[1].Name)
+}
+
+// compactMessageSignerMock mocks the optional addressMessageSigner capability
+// on a WalletController for SignMessageWithAddr unit tests.
+type compactMessageSignerMock struct {
+	lnwallet.WalletController
+	testifymock.Mock
+}
+
+// Compile-time assertion ensuring compactMessageSignerMock stays aligned with
+// addressMessageSigner.
+var _ addressMessageSigner = (*compactMessageSignerMock)(nil)
+
+// SignCompactWithAddr records a compact address signing call on the mock.
+func (m *compactMessageSignerMock) SignCompactWithAddr(addr address.Address,
+	digest []byte) ([]byte, error) {
+
+	args := m.Called(addr, digest)
+	sig, _ := args.Get(0).([]byte)
+
+	return sig, args.Error(1)
+}
+
+// TestSignMessageWithAddrSuccess verifies that WalletKit.SignMessageWithAddr
+// resolves the compact address signing capability through a
+// WalletControllerWrapper, forwards the Bitcoin Signed Message double-SHA256
+// digest, and returns the base64-encoded signature.
+func TestSignMessageWithAddrSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Construct a valid mainnet P2WKH address, message payload,
+	// expected Bitcoin Signed Message digest, deterministic signature
+	// bytes, and a LightningWallet adapter wrapping the compact signer mock
+	// so ResolveWalletCapability must unwrap WalletControllerWrapper.
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x11}, 20), &chaincfg.MainNetParams,
+	)
+	require.NoError(t, err)
+
+	msg := []byte("hello lightning")
+	expDigest, err := doubleHashMessage(msgSignaturePrefix, string(msg))
+	require.NoError(t, err)
+
+	rawSig := bytes.Repeat([]byte{0x22}, 65)
+	expSig := base64.StdEncoding.EncodeToString(rawSig)
+
+	signerMock := &compactMessageSignerMock{}
+	defer signerMock.AssertExpectations(t)
+
+	signerMock.On(
+		"SignCompactWithAddr", addr, expDigest,
+	).Return(rawSig, nil).Once()
+
+	wrapped := &lnwallet.LightningWallet{
+		WalletController: signerMock,
+	}
+	server := &WalletKit{
+		cfg: &Config{
+			Wallet:      wrapped,
+			ChainParams: &chaincfg.MainNetParams,
+		},
+	}
+
+	// Act: Invoke SignMessageWithAddr through the wrapped wallet adapter.
+	resp, rpcErr := server.SignMessageWithAddr(
+		t.Context(),
+		&SignMessageWithAddrRequest{
+			Msg:  msg,
+			Addr: addr.EncodeAddress(),
+		},
+	)
+
+	// Assert: Verify capability resolution succeeded across the wrapper
+	// and produced the expected base64 signature while deferred mock
+	// verification checks the exact address and digest arguments.
+	require.NoError(t, rpcErr)
+	require.Equal(t, expSig, resp.Signature)
+}
+
+// TestSignMessageWithAddrError verifies that WalletKit.SignMessageWithAddr
+// returns an error when the wallet does not implement addressMessageSigner and
+// propagates errors returned by SignCompactWithAddr.
+func TestSignMessageWithAddrError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a valid mainnet P2WKH address, message payload, and
+	// expected digest shared by the capability-missing and signer-failure
+	// error subtests.
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x33}, 20), &chaincfg.MainNetParams,
+	)
+	require.NoError(t, err)
+
+	msg := []byte("error test")
+	expDigest, err := doubleHashMessage(msgSignaturePrefix, string(msg))
+	require.NoError(t, err)
+
+	t.Run("unsupported wallet capability", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Configure WalletKit with a controller that does not
+		// implement addressMessageSigner or WalletControllerWrapper.
+		walletMock := &walletAccountMock{}
+		defer walletMock.AssertExpectations(t)
+
+		server := &WalletKit{
+			cfg: &Config{
+				Wallet:      walletMock,
+				ChainParams: &chaincfg.MainNetParams,
+			},
+		}
+
+		// Act: Invoke SignMessageWithAddr on the unsupported wallet.
+		resp, rpcErr := server.SignMessageWithAddr(
+			t.Context(),
+			&SignMessageWithAddrRequest{
+				Msg:  msg,
+				Addr: addr.EncodeAddress(),
+			},
+		)
+
+		// Assert: Verify nil response and the unsupported-capability
+		// sentinel error.
+		require.Nil(t, resp)
+		require.ErrorIs(t, rpcErr, errAddressMessageSigningUnsupported)
+	})
+
+	t.Run("signer error propagated", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Configure compactMessageSignerMock to fail with a
+		// sentinel error on the single expected signing call.
+		signerMock := &compactMessageSignerMock{}
+		defer signerMock.AssertExpectations(t)
+
+		signErr := errors.New("key unavailable")
+		signerMock.On(
+			"SignCompactWithAddr", addr, expDigest,
+		).Return(nil, signErr).Once()
+
+		server := &WalletKit{
+			cfg: &Config{
+				Wallet:      signerMock,
+				ChainParams: &chaincfg.MainNetParams,
+			},
+		}
+
+		// Act: Invoke SignMessageWithAddr when the signer fails.
+		resp, rpcErr := server.SignMessageWithAddr(
+			t.Context(),
+			&SignMessageWithAddrRequest{
+				Msg:  msg,
+				Addr: addr.EncodeAddress(),
+			},
+		)
+
+		// Assert: Confirm the underlying signer error is propagated
+		// verbatim with a nil response.
+		require.Nil(t, resp)
+		require.ErrorIs(t, rpcErr, signErr)
+	})
 }

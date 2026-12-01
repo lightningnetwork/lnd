@@ -321,6 +321,12 @@ func newTestWallet(t *testing.T, netParams *chaincfg.Params,
 		t.Fatalf("starting wallet failed: %v", err)
 	}
 
+	// Ensure the started wallet and its background goroutines are stopped
+	// cleanly before the test miner tears down.
+	t.Cleanup(func() {
+		require.NoError(t, w.Stop())
+	})
+
 	return w, miner
 }
 
@@ -529,4 +535,117 @@ func TestMaybeTweakPrivKey(t *testing.T) {
 			tc.validate(t, result, pubKey)
 		})
 	}
+}
+
+// TestSignCompactWithAddrSuccess verifies that SignCompactWithAddr produces a
+// recoverable compact ECDSA signature whose recovered public key matches the
+// wallet-derived address public key.
+func TestSignCompactWithAddrSuccess(t *testing.T) {
+	// Arrange: Initialize a test regtest wallet with the deterministic
+	// test seed, derive its first P2WKH address, and compute a 32-byte
+	// message digest to sign.
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	addr, err := w.NewAddress(
+		lnwallet.WitnessPubKey, false, lnwallet.DefaultAccountName,
+	)
+	require.NoError(t, err)
+	require.Equal(t, firstAddress, addr.String())
+
+	digest := sha256.Sum256([]byte("compact address signing test"))
+
+	// Act: Sign the 32-byte digest with the private key backing addr.
+	sigBytes, err := w.SignCompactWithAddr(addr, digest[:])
+
+	// Assert: Verify signing succeeds and recovering the compact signature
+	// yields the exact compressed public key associated with firstAddress.
+	require.NoError(t, err)
+
+	recoveredPubKey, compressed, err := ecdsa.RecoverCompact(
+		sigBytes, digest[:],
+	)
+	require.NoError(t, err)
+	require.True(t, compressed)
+	require.Equal(
+		t, firstAddressPubKey,
+		hex.EncodeToString(recoveredPubKey.SerializeCompressed()),
+	)
+}
+
+// TestSignCompactWithAddrError verifies that SignCompactWithAddr enforces
+// public-boundary validation for nil addresses and non-32-byte digests and
+// wraps waddrmgr.ErrAddressNotFound when given an address not owned by the
+// wallet.
+func TestSignCompactWithAddrError(t *testing.T) {
+	// Arrange: Initialize a test regtest wallet, derive one owned address
+	// for digest-length checks, and prepare a valid 32-byte digest shared
+	// across the error cases.
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	ownedAddr, err := w.NewAddress(
+		lnwallet.WitnessPubKey, false, lnwallet.DefaultAccountName,
+	)
+	require.NoError(t, err)
+
+	validDigest := sha256.Sum256([]byte("compact error test"))
+
+	validationCases := []struct {
+		name   string
+		addr   address.Address
+		digest []byte
+		errSub string
+	}{
+		{
+			name:   "nil address rejected",
+			addr:   nil,
+			digest: validDigest[:],
+			errSub: "address cannot be nil",
+		},
+		{
+			name:   "short digest rejected",
+			addr:   ownedAddr,
+			digest: validDigest[:31],
+			errSub: "invalid digest length",
+		},
+	}
+
+	for _, tc := range validationCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Act: Call SignCompactWithAddr with the invalid
+			// public-boundary input for this case.
+			sigBytes, signErr := w.SignCompactWithAddr(
+				tc.addr, tc.digest,
+			)
+
+			// Assert: Confirm the boundary validation error is
+			// returned with no signature bytes.
+			require.Nil(t, sigBytes)
+			require.ErrorContains(t, signErr, tc.errSub)
+		})
+	}
+
+	t.Run("unknown external address rejected", func(t *testing.T) {
+		// Arrange: Construct a valid regtest P2WKH address from a
+		// zeroed hash that is absent from the test wallet's database.
+		unknownAddr, err := address.NewAddressWitnessPubKeyHash(
+			make([]byte, 20), netParams,
+		)
+		require.NoError(t, err)
+
+		// Act: Call SignCompactWithAddr with the external address and
+		// the parent wallet's valid 32-byte digest.
+		sigBytes, signErr := w.SignCompactWithAddr(
+			unknownAddr, validDigest[:],
+		)
+
+		// Assert: Confirm nil signature bytes and that the returned
+		// error wraps waddrmgr.ManagerError with ErrAddressNotFound.
+		require.Nil(t, sigBytes)
+
+		var mgrErr waddrmgr.ManagerError
+		require.ErrorAs(t, signErr, &mgrErr)
+		require.Equal(t, waddrmgr.ErrAddressNotFound, mgrErr.ErrorCode)
+	})
 }

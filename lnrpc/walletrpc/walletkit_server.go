@@ -3095,6 +3095,23 @@ func parseAddrType(addrType AddressType,
 // follows the same standard as bitcoin core and btcd.
 const msgSignaturePrefix = "Bitcoin Signed Message:\n"
 
+// errAddressMessageSigningUnsupported is returned when the underlying wallet
+// controller does not expose the compact address-signing capability.
+var errAddressMessageSigningUnsupported = errors.New(
+	"wallet does not support signing messages with addresses",
+)
+
+// addressMessageSigner is an optional wallet capability for signing a 32-byte
+// digest in compact recoverable ECDSA format using the private key backing a
+// wallet-managed address.
+type addressMessageSigner interface {
+	SignCompactWithAddr(addr address.Address, digest []byte) ([]byte, error)
+}
+
+// Compile-time assertion ensuring BtcWallet satisfies addressMessageSigner so
+// signature drift cannot silently disable SignMessageWithAddr.
+var _ addressMessageSigner = (*btcwallet.BtcWallet)(nil)
+
 // SignMessageWithAddr signs a message with the private key of the provided
 // address. The address needs to belong to the lnd wallet.
 func (w *WalletKit) SignMessageWithAddr(_ context.Context,
@@ -3110,39 +3127,28 @@ func (w *WalletKit) SignMessageWithAddr(_ context.Context,
 			"the wrong network %s", req.Addr)
 	}
 
-	// Fetch address infos from own wallet and check whether it belongs
-	// to the lnd wallet.
-	managedAddr, err := w.cfg.Wallet.AddressInfo(addr)
-	if err != nil {
-		return nil, fmt.Errorf("address could not be found in the "+
-			"wallet database: %w", err)
-	}
-
-	// Verifying by checking the interface type that the wallet knows about
-	// the public and private keys so it can sign the message with the
-	// private key of this address.
-	pubKey, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		return nil, fmt.Errorf("private key to address is unknown")
-	}
-
+	// Compute the Bitcoin Signed Message double-SHA256 digest before
+	// delegating compact ECDSA signing to the wallet capability.
 	digest, err := doubleHashMessage(msgSignaturePrefix, string(req.Msg))
 	if err != nil {
 		return nil, err
 	}
 
-	// For all address types (P2WKH, NP2WKH,P2TR) the ECDSA compact signing
-	// algorithm is used. For P2TR addresses this represents a special case.
-	// ECDSA is used to create a compact signature which makes the public
-	// key of the signature recoverable. For Schnorr no known compact
-	// signing algorithm exists yet.
-	privKey, err := pubKey.PrivKey()
-	if err != nil {
-		return nil, fmt.Errorf("no private key could be "+
-			"fetched from wallet database: %w", err)
+	// Resolve the optional compact-signing capability across any wallet
+	// wrapper adapters so WalletKit never casts managed addresses directly.
+	msgSigner, ok := lnwallet.ResolveWalletCapability[addressMessageSigner](
+		w.cfg.Wallet,
+	)
+	if !ok {
+		return nil, errAddressMessageSigningUnsupported
 	}
 
-	sigBytes := ecdsa.SignCompact(privKey, digest, pubKey.Compressed())
+	// For all address types (P2WKH, NP2WKH, P2TR) the ECDSA compact
+	// signing algorithm is used so that the public key is recoverable.
+	sigBytes, err := msgSigner.SignCompactWithAddr(addr, digest)
+	if err != nil {
+		return nil, err
+	}
 
 	// Bitcoin signatures are base64 encoded (being compatible with
 	// bitcoin-core and btcd).

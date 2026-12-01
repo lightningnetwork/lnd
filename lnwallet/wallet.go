@@ -634,25 +634,37 @@ func (l *LightningWallet) LockedOutpoints() []*wire.OutPoint {
 	return outPoints
 }
 
+// ResolveWalletCapability returns the optional capability T implemented by a
+// wallet controller. It traverses WalletControllerWrapper adapters so the
+// result reflects the underlying controller rather than a wrapper's method set.
+func ResolveWalletCapability[T any](wallet WalletController) (T, bool) {
+	var zero T
+
+	// Walk adapter layers (such as LightningWallet or RPCKeyRing) until
+	// finding a controller implementing T or reaching a leaf controller
+	// that does not implement it.
+	for {
+		resolved, ok := wallet.(T)
+		if ok {
+			return resolved, true
+		}
+
+		wrapper, ok := wallet.(WalletControllerWrapper)
+		if !ok {
+			return zero, false
+		}
+
+		wallet = wrapper.UnwrapWalletController()
+	}
+}
+
 // ResolveOutputLeaser returns the optional output lease capability implemented
 // by a wallet controller. It traverses wallet adapters so the result reflects
 // the concrete controller rather than a wrapper's method set.
 func ResolveOutputLeaser(wallet WalletController) (
 	OutputLeaserWithOptions, bool) {
 
-	for {
-		leaser, ok := wallet.(OutputLeaserWithOptions)
-		if ok {
-			return leaser, true
-		}
-
-		wrapper, ok := wallet.(WalletControllerWrapper)
-		if !ok {
-			return nil, false
-		}
-
-		wallet = wrapper.UnwrapWalletController()
-	}
+	return ResolveWalletCapability[OutputLeaserWithOptions](wallet)
 }
 
 // UnwrapWalletController returns the base wallet controller wrapped by the

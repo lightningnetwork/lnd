@@ -534,4 +534,38 @@ func runSignVerifyMessage(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 
 	_, err = alice.RPC.Signer.SignMessage(ctxt, signMsgReq)
 	require.ErrorContains(ht, err, "tag cannot be TapSighash")
+
+	// Verify that a multiplicative tweak signs with the tweaked key.
+	mulTweak := sha256.Sum256([]byte("some mul tweak"))
+	signMsgReq = &signrpc.SignMessageReq{
+		Msg:                aliceMsg,
+		KeyLoc:             keyLoc,
+		SchnorrSig:         true,
+		SchnorrSigMulTweak: mulTweak[:],
+	}
+	signMsgResp = alice.RPC.SignMessageSigner(signMsgReq)
+
+	mulTweakedPubKey, err := keychain.MulTweakPubKey(
+		customPubKey, mulTweak[:],
+	)
+	require.NoError(ht, err, "failed to tweak pubkey")
+
+	verifyReq = &signrpc.VerifyMessageReq{
+		Msg:          aliceMsg,
+		Signature:    signMsgResp.Signature,
+		Pubkey:       schnorr.SerializePubKey(mulTweakedPubKey),
+		IsSchnorrSig: true,
+	}
+	verifyResp = alice.RPC.VerifyMessageSigner(verifyReq)
+	require.True(ht, verifyResp.Valid, "failed to verify message")
+
+	// A multiplicative tweak is invalid without a Schnorr signature.
+	signMsgReq = &signrpc.SignMessageReq{
+		Msg:                aliceMsg,
+		KeyLoc:             keyLoc,
+		SchnorrSigMulTweak: mulTweak[:],
+	}
+	_, err = alice.RPC.Signer.SignMessage(ctxt, signMsgReq)
+	require.ErrorContains(ht, err, "multiplicative tweak can only be "+
+		"used when the Schnorr signature option is set")
 }

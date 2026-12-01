@@ -547,6 +547,7 @@ func (r *RPCKeyRing) SignMessageSchnorr(keyLoc keychain.KeyLocator,
 			DoubleHash:         doubleHash,
 			SchnorrSig:         true,
 			SchnorrSigTapTweak: taprootTweak,
+			SchnorrSigMulTweak: mulTweak,
 			Tag:                tag,
 		},
 	)

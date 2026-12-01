@@ -1671,7 +1671,6 @@ func (l *LightningWallet) handleContributionMsg(req *addContributionMsg) {
 		pendingReservation.fundingIntent,
 		req.contribution.MultiSigKey.PubKey,
 	); err != nil {
-
 		req.err <- err
 		return
 	}
@@ -2141,7 +2140,6 @@ func (l *LightningWallet) handleSingleContribution(req *addSingleContributionMsg
 		pendingReservation.fundingIntent,
 		req.contribution.MultiSigKey.PubKey,
 	); err != nil {
-
 		req.err <- err
 		return
 	}

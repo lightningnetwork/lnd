@@ -1924,6 +1924,7 @@ func archiveClosedChannel(tx kvdb.RwTx, chanKey []byte,
 	// Return the enriched summary only after a successful commit. A retry
 	// must derive its fallback from the channel state it reads.
 	tx.OnCommit(func() { *summary = archived })
+
 	return nil
 }
 

@@ -174,7 +174,7 @@ func decodeOutpoints(r io.Reader, val interface{}, buf *[8]byte,
 	}
 
 	decoded := make([]wire.OutPoint, 0, count)
-	for i := uint64(0); i < count; i++ {
+	for range count {
 		var outpoint wire.OutPoint
 		if _, err := io.ReadFull(r, outpoint.Hash[:]); err != nil {
 			return err

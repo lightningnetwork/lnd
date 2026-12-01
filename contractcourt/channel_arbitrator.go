@@ -1524,6 +1524,7 @@ func (c *ChannelArbitrator) stateStep(
 				if fresh {
 					launch = append(launch, resolver)
 				}
+
 				continue
 			}
 			if _, ok := persistedKeys[string(key)]; ok {

@@ -10681,7 +10681,7 @@ func (lc *LightningChannel) WorstCaseFeeRate() chainfee.SatPerKWeight {
 		break
 	}
 
-	return chainfee.SatPerKWeight(feeRate)
+	return feeRate
 }
 
 // WorstCaseCommitFee returns the highest transaction fee on any currently

@@ -1063,6 +1063,7 @@ func (s *UtxoSweeper) markInputsPendingPublish(set InputSet) {
 // transaction is published.
 func (s *UtxoSweeper) storeSweepTx(tr *TxRecord, set InputSet,
 	published bool) error {
+
 	walletInputs := fn.NewSet[wire.OutPoint]()
 	if set != nil {
 		if walletSet, ok := set.(interface {

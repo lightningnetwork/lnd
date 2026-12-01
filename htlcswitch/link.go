@@ -3675,6 +3675,7 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 					add, sourceRef, NewLinkError(failure),
 					obfuscator, false, blinded,
 				)
+
 				continue
 			}
 

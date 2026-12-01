@@ -728,7 +728,6 @@ func (t *TxPublisher) publishedTimeoutMempoolConflict(
 
 	watcher, ok := t.cfg.Notifier.(chainntnfs.MempoolWatcherWithError)
 	if !ok || r.tx == nil || len(r.req.Inputs) < 2 {
-
 		return nil
 	}
 

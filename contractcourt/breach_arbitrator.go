@@ -808,6 +808,7 @@ justiceTxBroadcast:
 	if lockedTx != nil && leaseMaturity.ready(
 		lockedTx.justiceTx.LockTime, currentHeight,
 	) {
+
 		brarLog.Debugf("Broadcasting mature lease justice tx: %v",
 			lnutils.SpewLogClosure(lockedTx))
 
@@ -2344,6 +2345,7 @@ func selectJusticeInputs(feePerKw chainfee.SatPerKWeight,
 					"HTLC output %v: value=%v, marginal_fee=%v, "+
 					"marginal_weight=%v", inp.OutPoint(), value,
 					marginalFee, marginalWeight)
+
 				continue
 			}
 		}

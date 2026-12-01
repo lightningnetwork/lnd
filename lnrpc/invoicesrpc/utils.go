@@ -28,7 +28,7 @@ import (
 func ParseAuxDataOrKeepRaw(parse func(proto.Message) error,
 	invoice *lnrpc.Invoice) *lnrpc.Invoice {
 
-	formatted := proto.Clone(invoice).(*lnrpc.Invoice)
+	formatted := proto.CloneOf(invoice)
 
 	err := parse(formatted)
 	if err == nil {

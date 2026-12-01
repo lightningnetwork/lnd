@@ -406,3 +406,53 @@ func init() {
 	// private key scan test.
 	MaxKeyRangeScan = 3
 }
+
+// TestMissingAccountSigningAndECDHError verifies that ECDH and SignMessage on
+// an un-derived custom key family above the 0..255 range return
+// ErrAccountNotFound without implicitly creating the account.
+func TestMissingAccountSigningAndECDHError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a fresh spendable wallet and keyring with an
+	// un-derived custom key family above 255.
+	baseWallet, err := createTestBtcWallet(t)
+	require.NoError(t, err)
+
+	keyRing := NewBtcWalletKeyRing(baseWallet, CoinTypeBitcoin)
+
+	_, targetPub := btcec.PrivKeyFromBytes(testHDSeed[:])
+	remotePriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	const missingFamily = KeyFamily(300)
+	keyDesc := KeyDescriptor{
+		PubKey: targetPub,
+		KeyLocator: KeyLocator{
+			Family: missingFamily,
+		},
+	}
+	signLoc := KeyLocator{
+		Family: missingFamily,
+		Index:  1,
+	}
+
+	// Act: Call ECDH and SignMessage before any derivation for the family.
+	_, ecdhErr := keyRing.ECDH(keyDesc, remotePriv.PubKey())
+	_, signErr := keyRing.SignMessage(signLoc, []byte("msg"), false)
+
+	// Assert: Both calls fail with ErrAccountNotFound and leave family
+	// 300 uncreated in the wallet store.
+	require.ErrorIs(t, ecdhErr, wallet.ErrAccountNotFound)
+	require.ErrorIs(t, signErr, wallet.ErrAccountNotFound)
+
+	chainScope := waddrmgr.KeyScope{
+		Purpose: BIP0043Purpose,
+		Coin:    CoinTypeBitcoin,
+	}
+	_, acctErr := baseWallet.GetAccount(
+		t.Context(), wallet.NewAccountSelectorByNumber(
+			chainScope, wallet.AccountNumber(missingFamily),
+		),
+	)
+	require.ErrorIs(t, acctErr, wallet.ErrAccountNotFound)
+}

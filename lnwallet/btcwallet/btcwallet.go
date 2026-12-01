@@ -1097,7 +1097,7 @@ func (b *BtcWallet) ImportAccount(name string, accountPubKey *hdkeychain.Extende
 func (b *BtcWallet) ImportPublicKey(pubKey *btcec.PublicKey,
 	addrType waddrmgr.AddressType) error {
 
-	return b.wallet.ImportPublicKeyDeprecated(pubKey, addrType)
+	return b.wallet.ImportPublicKey(context.Background(), pubKey, addrType)
 }
 
 // ImportTaprootScript imports a user-provided taproot script into the address

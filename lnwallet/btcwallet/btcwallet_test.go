@@ -1,12 +1,15 @@
 package btcwallet
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -159,126 +162,189 @@ func TestIsSyncedBlockStamp(t *testing.T) {
 	}
 }
 
-type previousOutpointsTest struct {
-	name     string
-	tx       *wire.MsgTx
-	myInputs []wallet.TransactionSummaryInput
-	expRes   []lnwallet.PreviousOutPoint
-}
+// TestWalletTxDetailToLnwalletSuccess verifies that walletTxDetailToLnwallet
+// preserves owned and foreign previous outpoint flags, output details, and
+// optional confirmation block metadata.
+func TestWalletTxDetailToLnwalletSuccess(t *testing.T) {
+	t.Parallel()
 
-var previousOutpointsTests = []previousOutpointsTest{{
-	name: "both outpoints are wallet controlled",
-	tx: &wire.MsgTx{
-		TxIn: []*wire.TxIn{{
-			PreviousOutPoint: wire.OutPoint{Index: 0},
-		}, {
-			PreviousOutPoint: wire.OutPoint{Index: 1},
-		}},
-	},
-	myInputs: []wallet.TransactionSummaryInput{{
-		Index: 0,
-	}, {
-		Index: 1,
-	}},
-	expRes: []lnwallet.PreviousOutPoint{{
-		OutPoint:    wire.OutPoint{Index: 0}.String(),
-		IsOurOutput: true,
-	}, {
-		OutPoint:    wire.OutPoint{Index: 1}.String(),
-		IsOurOutput: true,
-	}},
-}, {
-	name: "only one outpoint is wallet controlled",
-	tx: &wire.MsgTx{
-		TxIn: []*wire.TxIn{{
-			PreviousOutPoint: wire.OutPoint{Index: 0},
-		}, {
-			PreviousOutPoint: wire.OutPoint{Index: 1},
-		}},
-	},
-	myInputs: []wallet.TransactionSummaryInput{{
-		Index: 0,
-	}, {
-		Index: 2,
-	}},
-	expRes: []lnwallet.PreviousOutPoint{{
-		OutPoint:    wire.OutPoint{Index: 0}.String(),
-		IsOurOutput: true,
-	}, {
-		OutPoint:    wire.OutPoint{Index: 1}.String(),
-		IsOurOutput: false,
-	}},
-}, {
-	name: "no outpoint is wallet controlled",
-	tx: &wire.MsgTx{
-		TxIn: []*wire.TxIn{{
-			PreviousOutPoint: wire.OutPoint{Index: 0},
-		}, {
-			PreviousOutPoint: wire.OutPoint{Index: 1},
-		}},
-	},
-	myInputs: []wallet.TransactionSummaryInput{{
-		Index: 2,
-	}, {
-		Index: 3,
-	}},
-	expRes: []lnwallet.PreviousOutPoint{{
-		OutPoint:    wire.OutPoint{Index: 0}.String(),
-		IsOurOutput: false,
-	}, {
-		OutPoint:    wire.OutPoint{Index: 1}.String(),
-		IsOurOutput: false,
-	}},
-}, {
-	name: "tx is empty",
-	tx: &wire.MsgTx{
-		TxIn: []*wire.TxIn{},
-	},
-	myInputs: []wallet.TransactionSummaryInput{{
-		Index: 2,
-	}, {
-		Index: 3,
-	}},
-	expRes: []lnwallet.PreviousOutPoint{},
-}, {
-	name: "wallet controlled input set is empty",
-	tx: &wire.MsgTx{
-		TxIn: []*wire.TxIn{{
-			PreviousOutPoint: wire.OutPoint{Index: 0},
-		}, {
-			PreviousOutPoint: wire.OutPoint{Index: 1},
-		}},
-	},
-	myInputs: []wallet.TransactionSummaryInput{},
-	expRes: []lnwallet.PreviousOutPoint{{
-		OutPoint:    wire.OutPoint{Index: 0}.String(),
-		IsOurOutput: false,
-	}, {
-		OutPoint:    wire.OutPoint{Index: 1}.String(),
-		IsOurOutput: false,
-	}},
-}}
+	// Arrange: Pre-configure an unconfirmed mixed-ownership tx fixture
+	// (whose fee is left zero by btcwallet when any input is foreign) and
+	// a confirmed tx fixture whose block timestamp overrides receipt time.
+	ourAddr, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, 20), &chaincfg.RegressionNetParams,
+	)
+	require.NoError(t, err)
+	ourPkScript, err := txscript.PayToAddrScript(ourAddr)
+	require.NoError(t, err)
+	const ourOutType = txscript.WitnessV0PubKeyHashTy
+	ourAddrs := []address.Address{ourAddr}
 
-// TestPreviousOutpoints tests if we are able to get the previous
-// outpoints correctly.
-func TestPreviousOutpoints(t *testing.T) {
-	for _, test := range previousOutpointsTests {
-		t.Run(test.name, func(t *testing.T) {
-			respOutpoints := getPreviousOutpoints(
-				test.tx, test.myInputs,
-			)
+	in1Op := wire.OutPoint{Hash: chainhash.Hash{0x01}, Index: 0}
+	in2Op := wire.OutPoint{Hash: chainhash.Hash{0x02}, Index: 1}
+	mixedTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: in1Op},
+			{PreviousOutPoint: in2Op},
+		},
+		TxOut: []*wire.TxOut{{
+			Value:    42_000,
+			PkScript: ourPkScript,
+		}},
+	}
+	var rawMixed bytes.Buffer
+	require.NoError(t, mixedTx.Serialize(&rawMixed))
+	mixedRawTx := rawMixed.Bytes()
+	mixedHash := mixedTx.TxHash()
 
-			for idx, respOutpoint := range respOutpoints {
-				expRes := test.expRes[idx]
-				require.Equal(
-					t, expRes.OutPoint,
-					respOutpoint.OutPoint,
-				)
-				require.Equal(
-					t, expRes.IsOurOutput,
-					respOutpoint.IsOurOutput,
-				)
-			}
+	in3Op := wire.OutPoint{Hash: chainhash.Hash{0x03}, Index: 0}
+	confirmedTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: in3Op},
+		},
+		TxOut: []*wire.TxOut{{
+			Value:    10_000,
+			PkScript: ourPkScript,
+		}},
+	}
+	var rawConfirmed bytes.Buffer
+	require.NoError(t, confirmedTx.Serialize(&rawConfirmed))
+	confirmedRawTx := rawConfirmed.Bytes()
+	confirmedHash := confirmedTx.TxHash()
+
+	blockHash := chainhash.Hash{0xbb}
+	receivedAt := time.Unix(1_700_000_000, 0)
+
+	testCases := []struct {
+		name      string
+		detail    *wallet.TxDetail
+		expResult *lnwallet.TransactionDetail
+	}{
+		{
+			name: "unconfirmed mixed owned and foreign prevouts",
+			detail: &wallet.TxDetail{
+				Hash:         mixedHash,
+				Value:        42_000,
+				Fee:          0,
+				ReceivedTime: receivedAt,
+				RawTx:        mixedRawTx,
+				Label:        "mixed-inputs",
+				PrevOuts: []wallet.PrevOut{
+					{
+						OutPoint: in1Op,
+						IsOurs:   true,
+					},
+					{
+						OutPoint: in2Op,
+						IsOurs:   false,
+					},
+				},
+				Outputs: []wallet.Output{
+					{
+						Type:      ourOutType,
+						Addresses: ourAddrs,
+						Index:     0,
+						Amount:    42_000,
+						PkScript:  ourPkScript,
+						IsOurs:    true,
+					},
+				},
+			},
+			expResult: &lnwallet.TransactionDetail{
+				Hash:      mixedHash,
+				Value:     42_000,
+				TotalFees: 0,
+				Timestamp: receivedAt.Unix(),
+				RawTx:     mixedRawTx,
+				Label:     "mixed-inputs",
+				PreviousOutpoints: []lnwallet.PreviousOutPoint{
+					{
+						OutPoint:    in1Op.String(),
+						IsOurOutput: true,
+					},
+					{
+						OutPoint:    in2Op.String(),
+						IsOurOutput: false,
+					},
+				},
+				OutputDetails: []lnwallet.OutputDetail{
+					{
+						OutputType:   ourOutType,
+						Addresses:    ourAddrs,
+						OutputIndex:  0,
+						Value:        42_000,
+						PkScript:     ourPkScript,
+						IsOurAddress: true,
+					},
+				},
+			},
+		},
+		{
+			name: "confirmed block overrides timestamp",
+			detail: &wallet.TxDetail{
+				Hash:          confirmedHash,
+				Value:         10_000,
+				Confirmations: 3,
+				ReceivedTime:  receivedAt,
+				RawTx:         confirmedRawTx,
+				PrevOuts: []wallet.PrevOut{{
+					OutPoint: in3Op,
+					IsOurs:   false,
+				}},
+				Outputs: []wallet.Output{{
+					Type:      ourOutType,
+					Addresses: ourAddrs,
+					Index:     0,
+					Amount:    10_000,
+					PkScript:  ourPkScript,
+					IsOurs:    true,
+				}},
+				Block: &wallet.BlockDetails{
+					Hash:      blockHash,
+					Height:    120,
+					Timestamp: 1_700_000_600,
+				},
+			},
+			expResult: &lnwallet.TransactionDetail{
+				Hash:             confirmedHash,
+				Value:            10_000,
+				NumConfirmations: 3,
+				BlockHash:        &blockHash,
+				BlockHeight:      120,
+				Timestamp:        1_700_000_600,
+				RawTx:            confirmedRawTx,
+				PreviousOutpoints: []lnwallet.PreviousOutPoint{
+					{
+						OutPoint:    in3Op.String(),
+						IsOurOutput: false,
+					},
+				},
+				OutputDetails: []lnwallet.OutputDetail{{
+					OutputType:   ourOutType,
+					Addresses:    ourAddrs,
+					OutputIndex:  0,
+					Value:        10_000,
+					PkScript:     ourPkScript,
+					IsOurAddress: true,
+				}},
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act: Convert the managed wallet detail into an
+			// lnwallet.TransactionDetail.
+			got := walletTxDetailToLnwallet(testCase.detail)
+
+			// Assert: Verify per-input ownership flags, output
+			// details, and confirmed block timestamp override match
+			// expected values.
+			require.Equal(t, testCase.expResult, got)
 		})
 	}
 }

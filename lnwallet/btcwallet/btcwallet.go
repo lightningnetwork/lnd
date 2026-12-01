@@ -2112,43 +2112,68 @@ func getPreviousOutpoints(wireTx *wire.MsgTx,
 	return previousOutpoints
 }
 
+// walletTxDetailToLnwallet converts a managed wallet.TxDetail into an
+// lnwallet.TransactionDetail.
+func walletTxDetailToLnwallet(
+	detail *base.TxDetail) *lnwallet.TransactionDetail {
+
+	outputs := make([]lnwallet.OutputDetail, len(detail.Outputs))
+	for i, o := range detail.Outputs {
+		outputs[i] = lnwallet.OutputDetail{
+			OutputType:   o.Type,
+			Addresses:    o.Addresses,
+			PkScript:     o.PkScript,
+			OutputIndex:  o.Index,
+			Value:        o.Amount,
+			IsOurAddress: o.IsOurs,
+		}
+	}
+
+	prevOuts := make([]lnwallet.PreviousOutPoint, len(detail.PrevOuts))
+	for i, p := range detail.PrevOuts {
+		prevOuts[i] = lnwallet.PreviousOutPoint{
+			OutPoint:    p.OutPoint.String(),
+			IsOurOutput: p.IsOurs,
+		}
+	}
+
+	res := &lnwallet.TransactionDetail{
+		Hash:              detail.Hash,
+		Value:             detail.Value,
+		NumConfirmations:  detail.Confirmations,
+		TotalFees:         int64(detail.Fee),
+		Timestamp:         detail.ReceivedTime.Unix(),
+		OutputDetails:     outputs,
+		RawTx:             detail.RawTx,
+		Label:             detail.Label,
+		PreviousOutpoints: prevOuts,
+	}
+	if detail.Block != nil {
+		hashCopy := detail.Block.Hash
+		res.BlockHash = &hashCopy
+		res.BlockHeight = detail.Block.Height
+		res.Timestamp = detail.Block.Timestamp
+	}
+
+	return res
+}
+
 // GetTransactionDetails returns details of a transaction given its
 // transaction hash.
 func (b *BtcWallet) GetTransactionDetails(
 	txHash *chainhash.Hash) (*lnwallet.TransactionDetail, error) {
 
-	// Grab the best block the wallet knows of, we'll use this to calculate
-	// # of confirmations shortly below.
-	bestBlock := b.wallet.SyncedTo()
-	currentHeight := bestBlock.Height
-	tx, err := b.wallet.GetTransaction(*txHash)
+	detail, err := b.wallet.GetTx(context.Background(), *txHash)
 	if err != nil {
+		if errors.Is(err, base.ErrTxNotFound) {
+			return nil, fmt.Errorf("%w: txid %v", base.ErrNoTx,
+				txHash)
+		}
+
 		return nil, err
 	}
 
-	// For both confirmed and unconfirmed transactions, create a
-	// TransactionDetail which re-packages the data returned by the base
-	// wallet.
-	if tx.Confirmations > 0 {
-		txDetails, err := minedTransactionsToDetails(
-			currentHeight,
-			base.Block{
-				Transactions: []base.TransactionSummary{
-					tx.Summary,
-				},
-				Hash:      tx.BlockHash,
-				Height:    tx.Height,
-				Timestamp: tx.Summary.Timestamp},
-			b.netParams,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		return txDetails[0], nil
-	}
-
-	return unminedTransactionsToDetail(tx.Summary, b.netParams)
+	return walletTxDetailToLnwallet(detail), nil
 }
 
 // minedTransactionsToDetails is a helper function which converts a summary
@@ -2325,19 +2350,7 @@ func transactionDetailsPage(txDetails []*lnwallet.TransactionDetail,
 }
 
 // ListTransactionDetails returns a list of all transactions which are relevant
-// to the wallet over [startHeight;endHeight]. To include unconfirmed
-// transactions, endHeight should be set to the special value -1. This will
-// return transactions from the tip of the chain until the start height
-// (inclusive) and unconfirmed transactions. The account parameter serves as
-// a filter to retrieve the transactions relevant to a specific account. When
-// empty, transactions of all wallet accounts are returned.
-//
-// The returned confirmed transactions are ordered from the oldest to the
-// newest when startHeight is not greater than endHeight. If startHeight is
-// greater than endHeight, the blocks are read in reverse and the confirmed
-// transactions are ordered from the newest to the oldest instead. Unconfirmed
-// transactions always come last. Pagination (indexOffset/maxTransactions) is
-// applied over this ordering. Any presentation ordering is left to the caller.
+// to the wallet over [startHeight;endHeight].
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) ListTransactionDetails(startHeight, endHeight int32,
@@ -2345,42 +2358,22 @@ func (b *BtcWallet) ListTransactionDetails(startHeight, endHeight int32,
 	maxTransactions uint32) ([]*lnwallet.TransactionDetail, uint64, uint64,
 	error) {
 
-	// Grab the best block the wallet knows of, we'll use this to calculate
-	// # of confirmations shortly below.
-	bestBlock := b.wallet.SyncedTo()
-	currentHeight := bestBlock.Height
-
-	// We'll attempt to find all transactions from start to end height.
-	start := base.NewBlockIdentifierFromHeight(startHeight)
-	stop := base.NewBlockIdentifierFromHeight(endHeight)
-	txns, err := b.wallet.GetTransactions(start, stop, accountFilter, nil)
+	ctx := context.Background()
+	txns, err := b.wallet.ListTxns(ctx, base.TxQuery{
+		StartHeight: startHeight,
+		EndHeight:   endHeight,
+		Account:     accountFilter,
+	})
 	if err != nil {
 		return nil, 0, 0, err
 	}
 
-	txDetails := make([]*lnwallet.TransactionDetail, 0,
-		len(txns.MinedTransactions)+len(txns.UnminedTransactions))
-
-	// For both confirmed and unconfirmed transactions, create a
-	// TransactionDetail which re-packages the data returned by the base
-	// wallet.
-	for _, blockPackage := range txns.MinedTransactions {
-		details, err := minedTransactionsToDetails(
-			currentHeight, blockPackage, b.netParams,
-		)
-		if err != nil {
-			return nil, 0, 0, err
+	txDetails := make([]*lnwallet.TransactionDetail, 0, len(txns))
+	for _, tx := range txns {
+		if tx.Status != base.TxStatusPublished {
+			continue
 		}
-
-		txDetails = append(txDetails, details...)
-	}
-	for _, tx := range txns.UnminedTransactions {
-		detail, err := unminedTransactionsToDetail(tx, b.netParams)
-		if err != nil {
-			return nil, 0, 0, err
-		}
-
-		txDetails = append(txDetails, detail)
+		txDetails = append(txDetails, walletTxDetailToLnwallet(tx))
 	}
 
 	page, firstIndex, lastIndex := transactionDetailsPage(

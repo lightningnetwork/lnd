@@ -1,0 +1,213 @@
+package invoices
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/lightningnetwork/lnd/lntypes"
+	"github.com/lightningnetwork/lnd/lnwire"
+)
+
+// memoryInvoiceUpdater is an InvoiceUpdater that writes nothing. UpdateInvoice
+// changes the invoice itself, so this updater lets the update logic run on a
+// memory set.
+type memoryInvoiceUpdater struct{}
+
+// AddHtlc does nothing.
+func (memoryInvoiceUpdater) AddHtlc(CircuitKey, *InvoiceHTLC) error {
+	return nil
+}
+
+// ResolveHtlc does nothing.
+func (memoryInvoiceUpdater) ResolveHtlc(CircuitKey, HtlcState,
+	time.Time) error {
+
+	return nil
+}
+
+// AddAmpHtlcPreimage does nothing.
+func (memoryInvoiceUpdater) AddAmpHtlcPreimage([32]byte, CircuitKey,
+	lntypes.Preimage) error {
+
+	return nil
+}
+
+// UpdateInvoiceState does nothing.
+func (memoryInvoiceUpdater) UpdateInvoiceState(ContractState,
+	*lntypes.Preimage) error {
+
+	return nil
+}
+
+// UpdateInvoiceAmtPaid does nothing.
+func (memoryInvoiceUpdater) UpdateInvoiceAmtPaid(lnwire.MilliSatoshi) error {
+	return nil
+}
+
+// UpdateAmpState does nothing.
+func (memoryInvoiceUpdater) UpdateAmpState([32]byte, InvoiceStateAMP,
+	CircuitKey) error {
+
+	return nil
+}
+
+// Finalize does nothing.
+func (memoryInvoiceUpdater) Finalize(UpdateType) error {
+	return nil
+}
+
+// isInvoiceNotFound returns true for the errors that mean that no single
+// invoice row matches a reference.
+func isInvoiceNotFound(err error) bool {
+	return errors.Is(err, ErrInvoiceNotFound) ||
+		errors.Is(err, ErrNoInvoicesCreated) ||
+		errors.Is(err, ErrInvRefEquivocation)
+}
+
+// rebuildsBolt12 returns true when the HTLC has an invoice envelope and a path
+// id, and the registry has a reconstructor to rebuild the invoice.
+func (i *InvoiceRegistry) rebuildsBolt12(ctx *invoiceUpdateCtx) bool {
+	return ctx.invoiceEnvelope != nil && ctx.pathID != nil &&
+		i.cfg.Bolt12Reconstructor != nil
+}
+
+// rebuildBolt12Invoice rebuilds the BOLT 12 invoice of the HTLC from its
+// invoice envelope, with an empty HTLC set.
+func (i *InvoiceRegistry) rebuildBolt12Invoice(
+	ctx *invoiceUpdateCtx) (*Invoice, error) {
+
+	// TODO: take the context from NotifyExitHopHtlc when it gets one.
+	invoice, err := i.cfg.Bolt12Reconstructor.ReconstructInvoice(
+		context.TODO(), ctx.invoiceEnvelope, *ctx.pathID, ctx.hash,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	invoice.Htlcs = make(map[CircuitKey]*InvoiceHTLC)
+
+	return invoice, nil
+}
+
+// lookupInvoice returns the invoice row of the reference, or else a copy of
+// the memory set of its payment hash. It reports whether the invoice comes
+// from a memory set. When neither exists, it returns the error of the row
+// lookup.
+func (i *InvoiceRegistry) lookupInvoice(ctx context.Context,
+	ref InvoiceRef) (Invoice, bool, error) {
+
+	invoice, err := i.idb.LookupInvoice(ctx, ref)
+	hash := ref.PayHash()
+	if !isInvoiceNotFound(err) || hash == nil {
+		return invoice, false, err
+	}
+
+	i.bolt12SetsMtx.Lock()
+	entry, ok := i.bolt12Sets[*hash]
+	i.bolt12SetsMtx.Unlock()
+	if !ok {
+		return invoice, false, err
+	}
+
+	memory, err := CopyInvoice(entry)
+	if err != nil {
+		return Invoice{}, false, err
+	}
+
+	return *memory, true, nil
+}
+
+// updateInvoice updates the invoice of the reference. It is the one place that
+// updates a memory set. A memory set that releases the preimage gets its row
+// here, before the caller can give out the preimage.
+func (i *InvoiceRegistry) updateInvoice(ctx context.Context, ref InvoiceRef,
+	setID *SetID, rebuilt *Invoice,
+	callback InvoiceUpdateCallback) (*Invoice, error) {
+
+	hash := ref.PayHash()
+	if hash == nil {
+		return i.idb.UpdateInvoice(ctx, ref, setID, callback)
+	}
+
+	invoice, opened, inMemory, err := i.updateBolt12Set(
+		ctx, *hash, rebuilt, callback,
+	)
+	if !inMemory {
+		return i.idb.UpdateInvoice(ctx, ref, setID, callback)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// The event loop reads the events, and it can wait for the mutex of
+	// the memory sets. So the Open event goes out after the update.
+	if opened != nil {
+		i.notifyClients(*hash, opened, nil)
+	}
+
+	return invoice, nil
+}
+
+// updateBolt12Set runs the update logic on a copy of the memory set of the
+// hash, or of the rebuilt invoice when no memory set exists. It reports
+// whether either exists. A result that released the preimage goes to the
+// invoice database. The returned opened invoice is the content of the Open
+// event of the new row. On an error, the memory set does not change.
+func (i *InvoiceRegistry) updateBolt12Set(ctx context.Context,
+	hash lntypes.Hash, rebuilt *Invoice,
+	callback InvoiceUpdateCallback) (*Invoice, *Invoice, bool, error) {
+
+	i.bolt12SetsMtx.Lock()
+	defer i.bolt12SetsMtx.Unlock()
+
+	entry, ok := i.bolt12Sets[hash]
+	if !ok {
+		if rebuilt == nil {
+			return nil, nil, false, nil
+		}
+
+		entry = rebuilt
+	}
+
+	invoice, err := CopyInvoice(entry)
+	if err != nil {
+		return nil, nil, true, err
+	}
+
+	invoice, err = UpdateInvoice(
+		&hash, invoice, i.cfg.Clock.Now(), callback,
+		memoryInvoiceUpdater{},
+	)
+	if err != nil {
+		return nil, nil, true, err
+	}
+
+	switch {
+	case invoice.State.PreimageReleased():
+		_, err := i.idb.AddInvoice(ctx, invoice, hash)
+		if err != nil {
+			return nil, nil, true, fmt.Errorf("unable to write "+
+				"BOLT 12 invoice %v: %w", hash, err)
+		}
+		delete(i.bolt12Sets, hash)
+
+		// The Open event shows the invoice as it was before the
+		// update. No one changes the entry, so the event can keep
+		// it.
+		opened := *entry
+		opened.AddIndex = invoice.AddIndex
+
+		return invoice, &opened, true, nil
+
+	// A set without an accepted HTLC holds nothing, so it goes.
+	case len(invoice.HTLCSet(nil, HtlcStateAccepted)) == 0:
+		delete(i.bolt12Sets, hash)
+
+	default:
+		i.bolt12Sets[hash] = invoice
+	}
+
+	return invoice, nil, true, nil
+}

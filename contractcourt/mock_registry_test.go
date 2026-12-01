@@ -16,6 +16,7 @@ type notifyExitHopData struct {
 	hodlChan      chan<- interface{}
 	expiry        uint32
 	currentHeight int32
+	envelope      []byte
 }
 
 type mockRegistry struct {
@@ -53,6 +54,7 @@ func (r *mockRegistry) NotifyExitHopHtlc(payHash lntypes.Hash,
 		paidAmount:    paidAmount,
 		expiry:        expiry,
 		currentHeight: currentHeight,
+		envelope:      payload.InvoiceEnvelope(),
 	}
 
 	return r.notifyResolution, r.notifyErr

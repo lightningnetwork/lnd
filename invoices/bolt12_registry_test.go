@@ -20,6 +20,7 @@ import (
 	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/sqldb"
 	"github.com/lightningnetwork/lnd/sqldb/sqlc"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,16 +36,20 @@ var bolt12Features = lnwire.NewFeatureVector(
 // errTestOfferDisabled stands in for the handler's disabled-offer error.
 var errTestOfferDisabled = errors.New("offer is disabled")
 
+// errTestInvoiceExpired stands in for the handler's expired-envelope error.
+var errTestInvoiceExpired = errors.New("invoice expired")
+
 // fakeReconstructor rebuilds a fixed BOLT 12 invoice, as the handler's
-// reconstructor does from a valid envelope, and reports whether its offer is
-// disabled.
+// reconstructor does from a valid envelope. It refuses the invoice when its
+// offer is disabled or when the invoice expired.
 type fakeReconstructor struct {
 	invoice  *invpkg.Invoice
 	disabled atomic.Bool
+	clock    clock.Clock
 }
 
 // ReconstructInvoice returns a copy of the fixed invoice, or refuses it when
-// the offer is disabled.
+// the offer is disabled or the invoice expired after its last second.
 func (f *fakeReconstructor) ReconstructInvoice(context.Context, []byte,
 	chainhash.Hash, lntypes.Hash) (*invpkg.Invoice, error) {
 
@@ -52,18 +57,14 @@ func (f *fakeReconstructor) ReconstructInvoice(context.Context, []byte,
 		return nil, errTestOfferDisabled
 	}
 
+	expiry := f.invoice.CreationDate.Add(f.invoice.Terms.Expiry)
+	if f.clock.Now().Unix() > expiry.Unix() {
+		return nil, errTestInvoiceExpired
+	}
+
 	invoice := *f.invoice
 
 	return &invoice, nil
-}
-
-// CheckOfferActive refuses the offer once it is disabled.
-func (f *fakeReconstructor) CheckOfferActive(context.Context, []byte) error {
-	if f.disabled.Load() {
-		return errTestOfferDisabled
-	}
-
-	return nil
 }
 
 // newBolt12RegistryContext creates a registry over a BOLT 12 enabled SQLite
@@ -115,6 +116,8 @@ func newBolt12RegistryContext(t *testing.T,
 			InvreqPayerID:  payerID,
 		},
 	}
+
+	reconstructor.clock = testClock
 
 	cfg := defaultRegistryConfig()
 	cfg.Bolt12Reconstructor = reconstructor
@@ -204,23 +207,146 @@ func requireNoInvoice(t *testing.T, ctx *testContext, hash lntypes.Hash) {
 	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
 }
 
-// TestBolt12SettlesWhileOfferActive verifies that the reconstructed invoice
-// settles when both shards of an MPP payment arrive while the offer is
-// active.
+// restartBolt12Registry starts a new registry on the store of ctx, as a node
+// restart does. The new registry has no memory set. The old registry keeps
+// running, but the test sends it nothing more.
+func restartBolt12Registry(t *testing.T, ctx *testContext,
+	reconstructor *fakeReconstructor) *testContext {
+
+	t.Helper()
+
+	cfg := defaultRegistryConfig()
+	cfg.Bolt12Reconstructor = reconstructor
+
+	return newTestContext(
+		t, &cfg, func(*testing.T) (invpkg.InvoiceDB, *clock.TestClock) {
+			return ctx.idb, ctx.clock
+		},
+	)
+}
+
+// subscribeAll returns a subscription to all invoice events of the registry.
+func subscribeAll(t *testing.T,
+	ctx *testContext) *invpkg.InvoiceSubscription {
+
+	t.Helper()
+
+	subscription, err := ctx.registry.SubscribeNotifications(
+		t.Context(), 0, 0,
+	)
+	require.NoError(t, err)
+	t.Cleanup(subscription.Cancel)
+
+	return subscription
+}
+
+// receiveEvent waits for the next invoice event and fails the test on timeout.
+func receiveEvent(t *testing.T, events chan *invpkg.Invoice) *invpkg.Invoice {
+	t.Helper()
+
+	select {
+	case invoice := <-events:
+		return invoice
+
+	case <-time.After(testTimeout):
+		t.Fatal("no invoice event")
+
+		return nil
+	}
+}
+
+// requireNoBolt12OpenEvent checks that the subscription got no Open event for
+// a BOLT 12 invoice: the next Open event is the one of a BOLT 11 invoice that
+// the test adds now.
+func requireNoBolt12OpenEvent(t *testing.T, ctx *testContext,
+	subscription *invpkg.InvoiceSubscription) {
+
+	t.Helper()
+
+	_, err := ctx.registry.AddInvoice(
+		t.Context(), newInvoice(t, false, false),
+		testInvoicePaymentHash,
+	)
+	require.NoError(t, err)
+	require.False(t, receiveEvent(t, subscription.NewInvoices).IsBolt12)
+}
+
+// requireHeld checks that the registry did not resolve the HTLC of the hodl
+// channel.
+func requireHeld(t *testing.T, hodlChan chan interface{}) {
+	t.Helper()
+
+	select {
+	case <-hodlChan:
+		t.Fatal("held HTLC was resolved")
+
+	default:
+	}
+}
+
+// receiveResolution waits for the next resolution on the hodl channel and
+// fails the test on timeout.
+func receiveResolution(t *testing.T,
+	hodlChan chan interface{}) invpkg.HtlcResolution {
+
+	t.Helper()
+
+	select {
+	case res := <-hodlChan:
+		resolution, ok := res.(invpkg.HtlcResolution)
+		require.True(t, ok)
+
+		return resolution
+
+	case <-time.After(testTimeout):
+		t.Fatal("no HTLC resolution")
+
+		return nil
+	}
+}
+
+// requirePendingSettleRow checks that the store has the invoice of the hash
+// in PendingSettle with the given HTLCs in PendingSettle.
+func requirePendingSettleRow(t *testing.T, ctx *testContext,
+	hash lntypes.Hash, htlcIDs ...uint64) {
+
+	t.Helper()
+
+	invoice, err := ctx.registry.LookupInvoice(t.Context(), hash)
+	require.NoError(t, err)
+	require.True(t, invoice.IsBolt12)
+	require.Equal(t, invpkg.ContractPendingSettle, invoice.State)
+	require.Equal(t, testInvoiceAmount, invoice.AmtPaid)
+	require.Len(t, invoice.Htlcs, len(htlcIDs))
+	for _, id := range htlcIDs {
+		htlc, ok := invoice.Htlcs[getCircuitKey(id)]
+		require.True(t, ok)
+		require.Equal(t, invpkg.HtlcStatePendingSettle, htlc.State)
+	}
+}
+
+// TestBolt12SettlesWhileOfferActive verifies that the rebuilt invoice settles
+// when both parts of an MPP payment arrive while the offer is active. The
+// first part leaves no row, and the second part writes the row with both
+// HTLCs.
 func TestBolt12SettlesWhileOfferActive(t *testing.T) {
 	t.Parallel()
 
 	ctx, _, preimage, pathID := newBolt12RegistryContext(t)
 
-	resolution, _ := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
 	require.Nil(t, resolution)
+	requireNoInvoice(t, ctx, preimage.Hash())
 
 	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 2)
 	checkSettleResolution(t, resolution, preimage)
+	checkSettleResolution(t, receiveResolution(t, hodlChan), preimage)
+
+	requirePendingSettleRow(t, ctx, preimage.Hash(), 1, 2)
 }
 
-// TestBolt12RefusesShardAfterOfferDisabled verifies that a later shard is
-// refused when the offer is disabled after the first shard arrived. No shard
+// TestBolt12RefusesShardAfterOfferDisabled verifies that a later part is
+// refused when the offer is disabled after the first part arrived. No part
 // settles, so the payment of the disabled offer never completes.
 func TestBolt12RefusesShardAfterOfferDisabled(t *testing.T) {
 	t.Parallel()
@@ -233,49 +359,22 @@ func TestBolt12RefusesShardAfterOfferDisabled(t *testing.T) {
 	reconstructor.disabled.Store(true)
 
 	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 2)
-	checkFailResolution(t, resolution, invpkg.ResultInvoiceNotOpen)
-
-	// The first shard is still held, not settled.
-	select {
-	case <-hodlChan:
-		t.Fatal("first shard was resolved")
-
-	default:
-	}
-
-	invoice, err := ctx.registry.LookupInvoice(
-		t.Context(), preimage.Hash(),
-	)
-	require.NoError(t, err)
-	require.Equal(t, invpkg.ContractOpen, invoice.State)
-}
-
-// TestBolt12RefusesFirstShardOfDisabledOffer verifies that no invoice is
-// created when the first shard arrives for a disabled offer.
-func TestBolt12RefusesFirstShardOfDisabledOffer(t *testing.T) {
-	t.Parallel()
-
-	ctx, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
-	reconstructor.disabled.Store(true)
-
-	resolution, _ := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
 	checkFailResolution(t, resolution, invpkg.ResultInvoiceNotFound)
 
-	_, err := ctx.registry.LookupInvoice(t.Context(), preimage.Hash())
-	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
+	requireHeld(t, hodlChan)
+	requireNoInvoice(t, ctx, preimage.Hash())
 }
 
-// TestBolt12SettlesInvoiceWithoutOffer verifies that the disabled-offer check
-// skips an invoice that answers an invoice request without an offer. Such an
-// invoice is stored when it is created, so it never goes through the
-// reconstructor, and it has no offer to disable.
+// TestBolt12SettlesInvoiceWithoutOffer verifies that an invoice that answers
+// an invoice request without an offer settles from its row. Such an invoice is
+// stored when it is created, so it never goes through the reconstructor.
 func TestBolt12SettlesInvoiceWithoutOffer(t *testing.T) {
 	t.Parallel()
 
 	ctx, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
 
-	// The reconstructor reports every offer as disabled, so a settled
-	// payment proves that the check did not run.
+	// The reconstructor refuses every invoice, so a settled payment
+	// proves that the rebuild did not run.
 	reconstructor.disabled.Store(true)
 
 	encoded, err := envelope.Encode(
@@ -344,62 +443,52 @@ func TestBolt12RebuildNeedsEnvelopeAndPathID(t *testing.T) {
 	}
 }
 
-// TestBolt12SendsOneOpenEvent verifies that an all-invoice subscriber gets one
-// Open event for a rebuilt BOLT 12 invoice, with the add index of the stored
-// row and no HTLC, and then the Settled event. A BOLT 11 invoice that is added
-// after it gets the next add index.
-func TestBolt12SendsOneOpenEvent(t *testing.T) {
+// TestBolt12SendsOpenAtWrite verifies that a part of a set sends no event.
+// The complete set sends one Open event with the add index of the new row.
+// The Settled event carries a settle index and comes when both HTLCs are
+// final. A BOLT 11 invoice that is added after it gets the next add index.
+func TestBolt12SendsOpenAtWrite(t *testing.T) {
 	t.Parallel()
 
 	ctx, _, preimage, pathID := newBolt12RegistryContext(t)
-
-	subscription, err := ctx.registry.SubscribeNotifications(
-		t.Context(), 0, 0,
-	)
-	require.NoError(t, err)
-	defer subscription.Cancel()
-
-	receive := func(events chan *invpkg.Invoice) *invpkg.Invoice {
-		t.Helper()
-
-		select {
-		case invoice := <-events:
-			return invoice
-
-		case <-time.After(testTimeout):
-			t.Fatal("no invoice event")
-
-			return nil
-		}
-	}
+	subscription := subscribeAll(t, ctx)
 
 	resolution, _ := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
 	require.Nil(t, resolution)
+
+	select {
+	case invoice := <-subscription.NewInvoices:
+		t.Fatalf("unexpected Open event: %v", invoice)
+
+	default:
+	}
+
+	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 2)
+	checkSettleResolution(t, resolution, preimage)
 
 	stored, err := ctx.registry.LookupInvoice(
 		t.Context(), preimage.Hash(),
 	)
 	require.NoError(t, err)
 
-	opened := receive(subscription.NewInvoices)
+	opened := receiveEvent(t, subscription.NewInvoices)
 	require.True(t, opened.IsBolt12)
 	require.Equal(t, invpkg.ContractOpen, opened.State)
+	require.NotZero(t, opened.AddIndex)
 	require.Equal(t, stored.AddIndex, opened.AddIndex)
-	require.Empty(t, opened.Htlcs)
-
-	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 2)
-	checkSettleResolution(t, resolution, preimage)
 
 	// The settle moves the invoice to PendingSettle, which sends no
-	// event. The Settled event comes when both shards have their final
+	// event. The Settled event comes when both parts have their final
 	// outcome.
 	ref := invpkg.InvoiceRefByHash(preimage.Hash())
 	ctx.finalizeHtlc(ref, getCircuitKey(1), true)
 	ctx.finalizeHtlc(ref, getCircuitKey(2), true)
 
-	settled := receive(subscription.SettledInvoices)
+	settled := receiveEvent(t, subscription.SettledInvoices)
 	require.True(t, settled.IsBolt12)
+	require.Equal(t, invpkg.ContractSettled, settled.State)
 	require.Equal(t, stored.AddIndex, settled.AddIndex)
+	require.NotZero(t, settled.SettleIndex)
 
 	_, err = ctx.registry.AddInvoice(
 		t.Context(), newInvoice(t, false, false),
@@ -407,157 +496,255 @@ func TestBolt12SendsOneOpenEvent(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// The rebuilt invoice sent one Open event, so the next one is the
-	// BOLT 11 invoice, with the next add index.
-	bolt11 := receive(subscription.NewInvoices)
+	bolt11 := receiveEvent(t, subscription.NewInvoices)
 	require.False(t, bolt11.IsBolt12)
 	require.Equal(t, stored.AddIndex+1, bolt11.AddIndex)
 }
 
-// receiveOpen returns the next Open event of the all-invoice subscription.
-func receiveOpen(t *testing.T,
-	subscription *invpkg.InvoiceSubscription) *invpkg.Invoice {
-
-	t.Helper()
-
-	select {
-	case invoice := <-subscription.NewInvoices:
-		return invoice
-
-	case <-time.After(testTimeout):
-		t.Fatal("no Open event")
-
-		return nil
-	}
-}
-
-// requireOneOpenEvent checks that the subscription got exactly one Open event
-// for the rebuilt invoice: the next Open event is the one of a BOLT 11 invoice
-// that the test adds now.
-func requireOneOpenEvent(t *testing.T, ctx *testContext,
-	subscription *invpkg.InvoiceSubscription) {
-
-	t.Helper()
-
-	_, err := ctx.registry.AddInvoice(
-		t.Context(), newInvoice(t, false, false),
-		testInvoicePaymentHash,
-	)
-	require.NoError(t, err)
-	require.False(t, receiveOpen(t, subscription).IsBolt12)
-}
-
-// TestBolt12FailedFirstShardKeepsRow verifies that a first HTLC that fails a
-// check leaves the rebuilt row open. The row sent one Open event, and the
-// expiry watcher cancels it at its expiry.
-func TestBolt12FailedFirstShardKeepsRow(t *testing.T) {
+// TestBolt12FailedFirstShardLeavesNoRow verifies that a first HTLC that fails
+// the update leaves no row and sends no event.
+func TestBolt12FailedFirstShardLeavesNoRow(t *testing.T) {
 	t.Parallel()
 
-	ctx, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
-
-	subscription, err := ctx.registry.SubscribeNotifications(
-		t.Context(), 0, 0,
-	)
-	require.NoError(t, err)
-	defer subscription.Cancel()
+	ctx, _, preimage, pathID := newBolt12RegistryContext(t)
+	subscription := subscribeAll(t, ctx)
 
 	// The MPP total is below the invoice amount, so the update refuses
-	// the shard after the registry stored the rebuilt row.
+	// the part.
 	payload := bolt12Payload(pathID, testInvoiceAmount/2)
 	resolution, _ := notifyBolt12Payload(t, ctx, preimage, payload, 1)
 	checkFailResolution(t, resolution, invpkg.ResultHtlcSetTotalTooLow)
 
-	opened := receiveOpen(t, subscription)
-	require.True(t, opened.IsBolt12)
-
-	invoice, err := ctx.registry.LookupInvoice(
-		t.Context(), preimage.Hash(),
-	)
-	require.NoError(t, err)
-	require.Equal(t, invpkg.ContractOpen, invoice.State)
-	require.Equal(t, opened.AddIndex, invoice.AddIndex)
-
-	// The expiry watcher cancels the row after its last second.
-	expiry := testTime.Add(reconstructor.invoice.Terms.Expiry)
-	ctx.clock.SetTime(expiry.Add(time.Second))
-	require.Eventually(t, func() bool {
-		invoice, err := ctx.registry.LookupInvoice(
-			t.Context(), preimage.Hash(),
-		)
-
-		return err == nil && invoice.State == invpkg.ContractCanceled
-	}, testTimeout, 10*time.Millisecond)
-
-	requireOneOpenEvent(t, ctx, subscription)
+	requireNoInvoice(t, ctx, preimage.Hash())
+	requireNoBolt12OpenEvent(t, ctx, subscription)
 }
 
-// TestBolt12MppTimeoutKeepsRow verifies that a partial MPP set that times out
-// leaves the rebuilt row open with one Open event, and that a replay of the
-// timed-out shard finds the row and gets the replay result, as on master.
-func TestBolt12MppTimeoutKeepsRow(t *testing.T) {
+// TestBolt12MppTimeoutFreesSet verifies that a partial set that times out
+// fails its part and leaves no row and no event, and that a later complete set
+// settles.
+func TestBolt12MppTimeoutFreesSet(t *testing.T) {
+	t.Parallel()
+
+	ctx, _, preimage, pathID := newBolt12RegistryContext(t)
+	subscription := subscribeAll(t, ctx)
+
+	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	ctx.clock.SetTime(testTime.Add(30 * time.Second))
+	checkFailResolution(
+		t, receiveResolution(t, hodlChan), invpkg.ResultMppTimeout,
+	)
+
+	requireNoInvoice(t, ctx, preimage.Hash())
+	requireNoBolt12OpenEvent(t, ctx, subscription)
+
+	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 2)
+	require.Nil(t, resolution)
+
+	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 3)
+	checkSettleResolution(t, resolution, preimage)
+
+	requirePendingSettleRow(t, ctx, preimage.Hash(), 2, 3)
+}
+
+// TestBolt12CancelSetFreesSet verifies that a CancelSet answer of the HTLC
+// interceptor fails the parts of a memory set and leaves no row.
+func TestBolt12CancelSetFreesSet(t *testing.T) {
+	t.Parallel()
+
+	interceptor := &invpkg.MockHtlcModifier{}
+	ctx, _, preimage, pathID := newBolt12RegistryContext(
+		t, func(cfg *invpkg.RegistryConfig) {
+			cfg.HtlcInterceptor = interceptor
+		},
+	)
+
+	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	interceptor.On("Intercept", mock.Anything, mock.Anything).Return(
+		nil, invpkg.HtlcModifyResponse{CancelSet: true},
+	)
+
+	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 2)
+	checkFailResolution(t, resolution, invpkg.ExternalValidationFailed)
+	checkFailResolution(
+		t, receiveResolution(t, hodlChan),
+		invpkg.ExternalValidationFailed,
+	)
+
+	requireNoInvoice(t, ctx, preimage.Hash())
+}
+
+// TestBolt12InterceptorSeesMemorySet verifies that the HTLC interceptor gets
+// the held HTLCs of a memory set with a later part.
+func TestBolt12InterceptorSeesMemorySet(t *testing.T) {
+	t.Parallel()
+
+	interceptor := &invpkg.MockHtlcModifier{}
+	ctx, _, preimage, pathID := newBolt12RegistryContext(
+		t, func(cfg *invpkg.RegistryConfig) {
+			cfg.HtlcInterceptor = interceptor
+		},
+	)
+
+	var requests []invpkg.HtlcModifyRequest
+	interceptor.On("Intercept", mock.Anything, mock.Anything).Run(
+		func(args mock.Arguments) {
+			req := args.Get(0).(invpkg.HtlcModifyRequest)
+			requests = append(requests, req)
+		},
+	).Return(nil, invpkg.HtlcModifyResponse{})
+
+	resolution, _ := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 2)
+	checkSettleResolution(t, resolution, preimage)
+
+	require.Len(t, requests, 2)
+	require.Empty(t, requests[0].Invoice.Htlcs)
+	require.Len(t, requests[1].Invoice.Htlcs, 1)
+	require.Contains(t, requests[1].Invoice.Htlcs, getCircuitKey(1))
+}
+
+// failingAddDB is an invoice store whose AddInvoice fails.
+type failingAddDB struct {
+	invpkg.InvoiceDB
+}
+
+// errAddInvoice is the error of failingAddDB.AddInvoice.
+var errAddInvoice = errors.New("add invoice failed")
+
+// AddInvoice fails.
+func (f *failingAddDB) AddInvoice(context.Context, *invpkg.Invoice,
+	lntypes.Hash) (uint64, error) {
+
+	return 0, errAddInvoice
+}
+
+// TestBolt12WriteFailKeepsPreimage verifies that a complete set whose write
+// fails settles no HTLC, so the preimage does not leave the registry.
+func TestBolt12WriteFailKeepsPreimage(t *testing.T) {
+	t.Parallel()
+
+	base, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
+	cfg := defaultRegistryConfig()
+	cfg.Bolt12Reconstructor = reconstructor
+	ctx := newTestContext(
+		t, &cfg, func(*testing.T) (invpkg.InvoiceDB, *clock.TestClock) {
+			return &failingAddDB{InvoiceDB: base.idb}, base.clock
+		},
+	)
+
+	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	_, err := ctx.registry.NotifyExitHopHtlc(
+		preimage.Hash(), testInvoiceAmount/2, testHtlcExpiry,
+		testCurrentHeight, getCircuitKey(2), nil, nil,
+		bolt12Payload(pathID, testInvoiceAmount),
+	)
+	require.ErrorIs(t, err, errAddInvoice)
+
+	requireHeld(t, hodlChan)
+	requireNoInvoice(t, ctx, preimage.Hash())
+}
+
+// TestBolt12RefusesHtlcWithoutPathID verifies that a memory set refuses a
+// plain HTLC that does not pay through its blinded path, even when the HTLC
+// pays the whole amount.
+func TestBolt12RefusesHtlcWithoutPathID(t *testing.T) {
 	t.Parallel()
 
 	ctx, _, preimage, pathID := newBolt12RegistryContext(t)
 
-	subscription, err := ctx.registry.SubscribeNotifications(
-		t.Context(), 0, 0,
+	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	resolution, err := ctx.registry.NotifyExitHopHtlc(
+		preimage.Hash(), testInvoiceAmount, testHtlcExpiry,
+		testCurrentHeight, getCircuitKey(2), nil, nil, &mockPayload{},
 	)
 	require.NoError(t, err)
-	defer subscription.Cancel()
+	checkFailResolution(t, resolution, invpkg.ResultInvoiceNotFound)
+
+	requireHeld(t, hodlChan)
+	requireNoInvoice(t, ctx, preimage.Hash())
+}
+
+// TestBolt12RestartDuringAccumulation verifies that a restart loses the
+// memory set, and that the replay of the held part rebuilds it. The replay
+// gets a hodl channel, and the next part settles both.
+func TestBolt12RestartDuringAccumulation(t *testing.T) {
+	t.Parallel()
+
+	ctx, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
+
+	resolution, _ := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	ctx = restartBolt12Registry(t, ctx, reconstructor)
 
 	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
 	require.Nil(t, resolution)
-	require.True(t, receiveOpen(t, subscription).IsBolt12)
+	requireNoInvoice(t, ctx, preimage.Hash())
 
-	ctx.clock.SetTime(testTime.Add(30 * time.Second))
-	select {
-	case res := <-hodlChan:
-		checkFailResolution(
-			t, res.(invpkg.HtlcResolution),
-			invpkg.ResultMppTimeout,
-		)
+	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 2)
+	checkSettleResolution(t, resolution, preimage)
+	checkSettleResolution(t, receiveResolution(t, hodlChan), preimage)
 
-	case <-time.After(testTimeout):
-		t.Fatal("no MPP timeout")
-	}
-
-	invoice, err := ctx.registry.LookupInvoice(
-		t.Context(), preimage.Hash(),
-	)
-	require.NoError(t, err)
-	require.Equal(t, invpkg.ContractOpen, invoice.State)
-	require.Equal(
-		t, invpkg.HtlcStateCanceled,
-		invoice.Htlcs[getCircuitKey(1)].State,
-	)
-
-	// A replay of the timed-out shard, for example after a restart
-	// before its fail was committed, gets the replay result.
-	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 1)
-	checkFailResolution(t, resolution, invpkg.ResultReplayToCanceled)
-
-	requireOneOpenEvent(t, ctx, subscription)
+	requirePendingSettleRow(t, ctx, preimage.Hash(), 1, 2)
 }
 
-// TestBolt12LaterShardExpiry verifies that a later shard settles up to the last
-// second of the stored invoice and is refused after it. The rebuild checks the
-// expiry only for the first shard.
-func TestBolt12LaterShardExpiry(t *testing.T) {
+// TestBolt12ReplayAfterWrite verifies that a replay of a part after the write
+// and a restart finds the row and settles again, without a rebuild.
+func TestBolt12ReplayAfterWrite(t *testing.T) {
+	t.Parallel()
+
+	ctx, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
+
+	resolution, _ := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 2)
+	checkSettleResolution(t, resolution, preimage)
+
+	// The reconstructor refuses every invoice, so a settle proves that
+	// the replay used the row.
+	reconstructor.disabled.Store(true)
+	ctx = restartBolt12Registry(t, ctx, reconstructor)
+
+	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	settle := checkSettleResolution(t, resolution, preimage)
+	require.Equal(t, invpkg.ResultReplayToSettled, settle.Outcome)
+
+	requirePendingSettleRow(t, ctx, preimage.Hash(), 1, 2)
+}
+
+// TestBolt12ReplayRefusedAfterRestart verifies that the replay of a held part
+// after a restart fails when the offer is now disabled or the invoice expired.
+func TestBolt12ReplayRefusedAfterRestart(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
-		elapsed time.Duration
-		settles bool
+		name   string
+		change func(ctx *testContext, reconstructor *fakeReconstructor)
 	}{
 		{
-			name:    "last second",
-			elapsed: 10 * time.Second,
-			settles: true,
+			name: "disabled offer",
+			change: func(_ *testContext, r *fakeReconstructor) {
+				r.disabled.Store(true)
+			},
 		},
 		{
-			name:    "after expiry",
-			elapsed: 11 * time.Second,
+			name: "expired invoice",
+			change: func(ctx *testContext, r *fakeReconstructor) {
+				r.invoice.Terms.Expiry = 10 * time.Second
+				expired := testTime.Add(11 * time.Second)
+				ctx.clock.SetTime(expired)
+			},
 		},
 	}
 
@@ -568,79 +755,72 @@ func TestBolt12LaterShardExpiry(t *testing.T) {
 			ctx, reconstructor, preimage, pathID :=
 				newBolt12RegistryContext(t)
 
-			// The invoice expires before the MPP timeout, so the
-			// first shard is still held when the second arrives.
-			reconstructor.invoice.Terms.Expiry = 10 * time.Second
-
 			resolution, _ := notifyBolt12Shard(
 				t, ctx, preimage, pathID, 1,
 			)
 			require.Nil(t, resolution)
 
-			ctx.clock.SetTime(testTime.Add(test.elapsed))
-			resolution, _ = notifyBolt12Shard(
-				t, ctx, preimage, pathID, 2,
-			)
-			if test.settles {
-				checkSettleResolution(t, resolution, preimage)
+			ctx = restartBolt12Registry(t, ctx, reconstructor)
+			test.change(ctx, reconstructor)
 
-				return
-			}
-			checkFailResolution(
-				t, resolution, invpkg.ResultInvoiceNotOpen,
+			resolution, _ = notifyBolt12Shard(
+				t, ctx, preimage, pathID, 1,
 			)
+			checkFailResolution(
+				t, resolution, invpkg.ResultInvoiceNotFound,
+			)
+
+			requireNoInvoice(t, ctx, preimage.Hash())
 		})
 	}
 }
 
-// TestBolt12ReplayAfterExpiry verifies that a replay of an accepted shard after
-// the invoice expiry gets its replay result. The expiry check of later HTLCs
-// must not fail an HTLC that the invoice already counts as accepted.
+// TestBolt12ReplayAfterExpiry verifies that a replay of a held shard keeps
+// its hold after the invoice expires or its offer is disabled. The rebuild
+// checks only an HTLC that joins the set, not an HTLC that the set holds.
 func TestBolt12ReplayAfterExpiry(t *testing.T) {
 	t.Parallel()
 
-	ctx, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
+	tests := []struct {
+		name   string
+		refuse func(*testContext, *fakeReconstructor)
+	}{{
+		name: "expired invoice",
+		refuse: func(ctx *testContext, _ *fakeReconstructor) {
+			ctx.clock.SetTime(testTime.Add(11 * time.Second))
+		},
+	}, {
+		name: "disabled offer",
+		refuse: func(_ *testContext, r *fakeReconstructor) {
+			r.disabled.Store(true)
+		},
+	}}
 
-	// The invoice expires before the MPP timeout, so the shard is still
-	// held at the replay.
-	reconstructor.invoice.Terms.Expiry = 10 * time.Second
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 
-	resolution, _ := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
-	require.Nil(t, resolution)
+			ctx, reconstructor, preimage, pathID :=
+				newBolt12RegistryContext(t)
 
-	// A replay, for example after a restart, comes after the expiry. The
-	// expiry watcher can cancel the invoice before the replay, and the
-	// replay then gets the replay result of the canceled HTLC.
-	ctx.clock.SetTime(testTime.Add(11 * time.Second))
-	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 1)
-	if resolution != nil {
-		checkFailResolution(
-			t, resolution, invpkg.ResultReplayToCanceled,
-		)
+			// The invoice expires before the MPP timeout, so the
+			// shard is still held at the replay.
+			reconstructor.invoice.Terms.Expiry = 10 * time.Second
+
+			resolution, hodlChan := notifyBolt12Shard(
+				t, ctx, preimage, pathID, 1,
+			)
+			require.Nil(t, resolution)
+
+			test.refuse(ctx, reconstructor)
+
+			resolution, replayChan := notifyBolt12Shard(
+				t, ctx, preimage, pathID, 1,
+			)
+			require.Nil(t, resolution)
+			requireHeld(t, hodlChan)
+			requireHeld(t, replayChan)
+			requireNoInvoice(t, ctx, preimage.Hash())
+		})
 	}
-}
-
-// TestBolt12RefusesHtlcWithoutPathID verifies that a BOLT 12 invoice refuses a
-// plain HTLC that does not pay through its blinded path, even when the HTLC
-// pays the whole amount.
-func TestBolt12RefusesHtlcWithoutPathID(t *testing.T) {
-	t.Parallel()
-
-	ctx, _, preimage, pathID := newBolt12RegistryContext(t)
-
-	resolution, _ := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
-	require.Nil(t, resolution)
-
-	resolution, err := ctx.registry.NotifyExitHopHtlc(
-		preimage.Hash(), testInvoiceAmount, testHtlcExpiry,
-		testCurrentHeight, getCircuitKey(2), nil, nil, &mockPayload{},
-	)
-	require.NoError(t, err)
-	checkFailResolution(t, resolution, invpkg.ResultAddressMismatch)
-
-	invoice, err := ctx.registry.LookupInvoice(
-		t.Context(), preimage.Hash(),
-	)
-	require.NoError(t, err)
-	require.Equal(t, invpkg.ContractOpen, invoice.State)
 }

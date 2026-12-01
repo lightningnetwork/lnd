@@ -90,7 +90,7 @@ type RegistryConfig struct {
 	SettleReconcileInterval time.Duration
 
 	// Bolt12Reconstructor rebuilds BOLT 12 invoices from the invoice
-	// envelopes of their first HTLCs. When nil, the registry rebuilds no
+	// envelopes of their HTLCs. When nil, the registry rebuilds no
 	// invoice.
 	Bolt12Reconstructor Bolt12Reconstructor
 }
@@ -172,6 +172,17 @@ type InvoiceRegistry struct {
 	// The registry lock protects it through preimage release/finalization.
 	pendingSettles map[CircuitKey]lntypes.Hash
 
+	// bolt12SetsMtx locks bolt12Sets. The HTLC timer of the event loop
+	// cancels HTLCs of a memory set without the registry lock, and a
+	// holder of the registry lock can wait for that loop. So the memory
+	// sets need a separate mutex.
+	bolt12SetsMtx sync.Mutex
+
+	// bolt12Sets maps the payment hash of a rebuilt BOLT 12 invoice
+	// without a row to that invoice and its HTLC set. An entry is never
+	// changed, only replaced.
+	bolt12Sets map[lntypes.Hash]*Invoice
+
 	wg   sync.WaitGroup
 	quit chan struct{}
 }
@@ -198,6 +209,7 @@ func NewRegistry(idb InvoiceDB, expiryWatcher *InvoiceExpiryWatcher,
 		),
 		cfg:                 cfg,
 		htlcAutoReleaseChan: make(chan *htlcReleaseEvent),
+		bolt12Sets:          make(map[lntypes.Hash]*Invoice),
 		expiryWatcher:       expiryWatcher,
 		pendingSettles:      make(map[CircuitKey]lntypes.Hash),
 		quit:                make(chan struct{}),
@@ -815,8 +827,8 @@ func (i *InvoiceRegistry) cancelSingleHtlc(invoiceRef InvoiceRef,
 	setID := (*SetID)(invoiceRef.SetID())
 
 	var updated bool
-	invoice, err := i.idb.UpdateInvoice(
-		context.Background(), invoiceRef, setID,
+	invoice, err := i.updateInvoice(
+		context.Background(), invoiceRef, setID, nil,
 		func(invoice *Invoice) (
 			*InvoiceUpdateDesc, error) {
 
@@ -1121,12 +1133,6 @@ func (i *InvoiceRegistry) NotifyExitHopHtlc(rHash lntypes.Hash,
 		&ctx, hodlChan,
 	)
 	i.Unlock()
-
-	// A rebuilt row stays even when the rest of the update fails, so the
-	// expiry watcher must get it before the error return.
-	if ctx.rebuiltExpiry != nil {
-		i.expiryWatcher.AddInvoices(ctx.rebuiltExpiry)
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -1182,83 +1188,43 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 	// Look up the current invoice state to detect replays and provide
 	// existing HTLCs to the interceptor.
-	//
-	// reconstructedBolt12 records that this HTLC rebuilt the BOLT 12
-	// invoice. The rebuild already checked the expiry and the offer.
-	var reconstructedBolt12 bool
-	existingInvoice, err := i.idb.LookupInvoice(
+	existingInvoice, inMemory, err := i.lookupInvoice(
 		context.Background(), invoiceRef,
 	)
+
+	// rebuilt is the invoice of an HTLC with an invoice envelope and no
+	// invoice row. The update adds it as a memory set if none exists.
+	var rebuilt *Invoice
+	_, held := existingInvoice.Htlcs[ctx.circuitKey]
 	switch {
-	case (errors.Is(err, ErrInvoiceNotFound) ||
-		errors.Is(err, ErrNoInvoicesCreated) ||
-		errors.Is(err, ErrInvRefEquivocation)) &&
-		ctx.invoiceEnvelope != nil &&
-		ctx.pathID != nil &&
-		i.cfg.Bolt12Reconstructor != nil:
+	// A replay of an HTLC that the memory set holds takes the replay path.
+	// Its rebuild could refuse an HTLC that the set already counts.
+	case inMemory && held:
 
-		// The rebuild runs when the store has no row for the HTLC,
-		// the HTLC carries an invoice envelope and a payment path id,
-		// and the registry has a Bolt12Reconstructor. This runs under
-		// i.Lock(), so only the first shard of a payment rebuilds and
-		// stores the invoice. Later shards find the stored row.
-		//
-		// TODO: the canceled-invoice GC can delete a canceled BOLT 12
-		// invoice, and this case then rebuilds it before its expiry.
-		log.Debugf("Attempting BOLT 12 invoice reconstruction "+
-			"for hash=%v", ctx.hash)
-
-		// TODO: take the context from NotifyExitHopHtlc when it
-		// gets one.
-		reconstructed, rErr := i.cfg.Bolt12Reconstructor.
-			ReconstructInvoice(
-				context.TODO(), ctx.invoiceEnvelope,
-				*ctx.pathID, ctx.hash,
-			)
+	case (inMemory || isInvoiceNotFound(err)) && i.rebuildsBolt12(ctx):
+		// Each HTLC of a set runs the rebuild, so each HTLC passes
+		// the checks of the envelope, the expiry and the offer.
+		var rErr error
+		rebuilt, rErr = i.rebuildBolt12Invoice(ctx)
 		if rErr != nil {
-			log.Debugf("BOLT 12 reconstruction failed: %v",
-				rErr)
+			log.Debugf("BOLT 12 reconstruction failed for "+
+				"hash=%v: %v", ctx.hash, rErr)
 
-			return NewFailResolution(
-				ctx.circuitKey, ctx.currentHeight,
-				ResultInvoiceNotFound,
-			), nil, nil
+			return ctx.failRes(ResultInvoiceNotFound), nil, nil
 		}
 
-		// The first shard stores the reconstructed invoice, and the
-		// store sets the add index of the new row.
-		//
-		// TODO: take the context from NotifyExitHopHtlc when it
-		// gets one.
-		_, addErr := i.idb.AddInvoice(
-			context.TODO(), reconstructed, ctx.hash,
-		)
-		if addErr != nil {
-			log.Errorf("Failed to insert reconstructed "+
-				"invoice: %v", addErr)
-
-			return NewFailResolution(
-				ctx.circuitKey, ctx.currentHeight,
-				ResultInvoiceNotFound,
-			), nil, nil
+		if !inMemory {
+			existingInvoice = *rebuilt
 		}
 
-		// The stored row is a new invoice, so it gets its Open event
-		// at once, with its add index, before any event of its HTLCs.
-		// The row stays whatever happens to this HTLC, so the expiry
-		// watcher gets it too and cancels it at its expiry if no HTLC
-		// set completes.
-		stored := *reconstructed
-		i.notifyClients(ctx.hash, &stored, nil)
-		ctx.rebuiltExpiry = makeInvoiceExpiry(ctx.hash, &stored)
+	// Only an HTLC with an envelope that rebuilds can join a memory set.
+	case inMemory:
+		log.Debugf("HTLC without invoice envelope or path id for "+
+			"BOLT 12 set hash=%v, failing htlc", ctx.hash)
 
-		existingInvoice = *reconstructed
-		reconstructedBolt12 = true
+		return ctx.failRes(ResultInvoiceNotFound), nil, nil
 
-	case errors.Is(err, ErrInvoiceNotFound) ||
-		errors.Is(err, ErrNoInvoicesCreated) ||
-		errors.Is(err, ErrInvRefEquivocation):
-
+	case isInvoiceNotFound(err):
 		log.Debugf("Invoice not found with error: %v, failing htlc",
 			err)
 
@@ -1281,15 +1247,6 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	)
 	if err != nil {
 		return nil, nil, err
-	}
-
-	if !isReplayed && !reconstructedBolt12 && existingInvoice.IsBolt12 &&
-		existingInvoice.State == ContractOpen {
-
-		res := i.checkLaterBolt12Htlc(ctx, &existingInvoice)
-		if res != nil {
-			return res, nil, nil
-		}
 	}
 
 	resolution := replayResolution
@@ -1406,8 +1363,9 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 			return updateDesc, nil
 		}
 
-		invoice, err = i.idb.UpdateInvoice(
-			context.Background(), invoiceRef, setID, callback,
+		invoice, err = i.updateInvoice(
+			context.Background(), invoiceRef, setID, rebuilt,
+			callback,
 		)
 
 		var duplicateSetIDErr ErrDuplicateSetID
@@ -1595,44 +1553,6 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	return resolution, invoiceToExpire, nil
 }
 
-// checkLaterBolt12Htlc checks a later HTLC of an open BOLT 12 invoice that an
-// earlier HTLC stored. It returns a fail resolution when the HTLC must be
-// refused, or nil when the HTLC can go on. The rebuild checked the invoice
-// expiry and the offer for the first HTLC, so a later HTLC must pass the same
-// checks. The invoice can expire, and the offer can be disabled, after the
-// first HTLC. No HTLC of the set has settled. A refused HTLC lets the set time
-// out, and the expiry watcher cancels the invoice at its expiry.
-func (i *InvoiceRegistry) checkLaterBolt12Htlc(ctx *invoiceUpdateCtx,
-	invoice *Invoice) HtlcResolution {
-
-	// The invoice expires after its last second, as the rebuild reads it.
-	expiry := invoice.CreationDate.Add(invoice.Terms.Expiry)
-	if i.cfg.Clock.Now().Unix() > expiry.Unix() {
-		log.Debugf("Refusing HTLC for expired BOLT 12 invoice "+
-			"hash=%v", ctx.hash)
-
-		return ctx.failRes(ResultInvoiceNotOpen)
-	}
-
-	// An invoice without an offer has nothing to disable.
-	if len(invoice.OfferHash) == 0 || i.cfg.Bolt12Reconstructor == nil {
-		return nil
-	}
-
-	// TODO: take the context from NotifyExitHopHtlc when it gets one.
-	err := i.cfg.Bolt12Reconstructor.CheckOfferActive(
-		context.TODO(), invoice.OfferHash,
-	)
-	if err != nil {
-		log.Debugf("Refusing HTLC for BOLT 12 invoice hash=%v: %v",
-			ctx.hash, err)
-
-		return ctx.failRes(ResultInvoiceNotOpen)
-	}
-
-	return nil
-}
-
 // SettleHodlInvoice sets the preimage of a hodl invoice.
 func (i *InvoiceRegistry) SettleHodlInvoice(ctx context.Context,
 	preimage lntypes.Preimage) error {
@@ -1765,8 +1685,8 @@ func (i *InvoiceRegistry) cancelInvoiceImpl(ctx context.Context,
 	// different setIDs.
 	setID := (*SetID)(nil)
 	invoiceRef := InvoiceRefByHash(payHash)
-	invoice, err := i.idb.UpdateInvoice(
-		ctx, invoiceRef, setID, updateInvoice,
+	invoice, err := i.updateInvoice(
+		ctx, invoiceRef, setID, nil, updateInvoice,
 	)
 
 	// Implement idempotency by returning success if the invoice was already
@@ -1805,6 +1725,12 @@ func (i *InvoiceRegistry) cancelInvoiceImpl(ctx context.Context,
 				key, int32(htlc.AcceptHeight), ResultCanceled,
 			),
 		)
+	}
+
+	// A memory set has no row, so it gets no event and has nothing to
+	// delete.
+	if invoice.AddIndex == 0 {
+		return nil
 	}
 
 	i.notifyClients(payHash, invoice, nil)

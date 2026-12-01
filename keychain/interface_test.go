@@ -12,7 +12,6 @@ import (
 	"github.com/btcsuite/btcwallet/snacl"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
-	"github.com/btcsuite/btcwallet/walletdb"
 	_ "github.com/btcsuite/btcwallet/walletdb/bdb" // Required in order to create the default database.
 	"github.com/davecgh/go-spew/spew"
 	"github.com/stretchr/testify/require"
@@ -57,7 +56,15 @@ func createTestBtcWallet(t testing.TB, coinType uint32) (*wallet.Wallet, error) 
 		return nil, err
 	}
 
-	if err := baseWallet.Unlock(pass, nil); err != nil {
+	// Start the wallet locker so the fixture can unlock the newly
+	// created wallet and clean up its workers after the test.
+	baseWallet.StartDeprecated()
+	t.Cleanup(func() {
+		baseWallet.StopDeprecated()
+		baseWallet.WaitForShutdown()
+	})
+
+	if err := baseWallet.UnlockDeprecated(pass, nil); err != nil {
 		return nil, err
 	}
 
@@ -71,23 +78,18 @@ func createTestBtcWallet(t testing.TB, coinType uint32) (*wallet.Wallet, error) 
 	// We'll now ensure that the KeyScope: (1017, coinType) exists within
 	// the internal waddrmgr. We'll need this in order to properly generate
 	// the keys required for signing various contracts.
-	_, err = baseWallet.Manager.FetchScopedKeyManager(chainKeyScope)
+	_, err = baseWallet.AddrManager().FetchScopedKeyManager(chainKeyScope)
 	if err != nil {
-		err := walletdb.Update(baseWallet.Database(), func(tx walletdb.ReadWriteTx) error {
-			addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-			_, err := baseWallet.Manager.NewScopedKeyManager(
-				addrmgrNs, chainKeyScope, lightningAddrSchema,
-			)
-			return err
-		})
+		_, err = baseWallet.AddScopeManager(
+			chainKeyScope, lightningAddrSchema,
+		)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	t.Cleanup(func() {
-		baseWallet.Lock()
+		baseWallet.LockDeprecated()
 	})
 
 	return baseWallet, nil

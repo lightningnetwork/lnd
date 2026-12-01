@@ -388,7 +388,11 @@ func NewPartialChainControl(cfg *Config) (*PartialChainControl, func(), error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		cc.ChainSource = bitcoindConn.NewBitcoindClient()
+
+		cc.ChainSource, err = bitcoindConn.NewBitcoindClient()
+		if err != nil {
+			return nil, nil, err
+		}
 
 		// Initialize config to connect to bitcoind RPC.
 		rpcConfig := &rpcclient.ConnConfig{

@@ -94,7 +94,15 @@ func New(chainConn *chain.BitcoindConn, chainParams *chaincfg.Params,
 	confirmHintCache chainntnfs.ConfirmHintCache,
 	blockCache *blockcache.BlockCache) (*BitcoindNotifier, error) {
 
+	// Create a dedicated bitcoind client for this notifier before wiring
+	// internal channels so RPC batch client setup errors fail fast.
+	client, err := chainConn.NewBitcoindClient()
+	if err != nil {
+		return nil, fmt.Errorf("create bitcoind client: %w", err)
+	}
+
 	notifier := &BitcoindNotifier{
+		chainConn:   client,
 		chainParams: chainParams,
 
 		notificationCancels:  make(chan interface{}),
@@ -110,8 +118,6 @@ func New(chainConn *chain.BitcoindConn, chainParams *chaincfg.Params,
 
 		quit: make(chan struct{}),
 	}
-
-	notifier.chainConn = chainConn.NewBitcoindClient()
 
 	return notifier, nil
 }

@@ -141,7 +141,7 @@ func (b *BtcWallet) FundPsbt(packet *psbt.Packet, minConfs int32,
 
 	// Let the wallet handle coin selection and/or fee estimation based on
 	// the partial TX information in the packet.
-	return b.wallet.FundPsbt(
+	return b.wallet.FundPsbtDeprecated(
 		packet, keyScope, minConfs, accountNum, feeSatPerKB,
 		strategy, opts...,
 	)
@@ -175,7 +175,10 @@ func (b *BtcWallet) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 	// there are inputs that we don't know how to sign, we won't return any
 	// error. So it's possible we're not the final signer.
 	tx := packet.UnsignedTx
-	prevOutputFetcher := wallet.PsbtPrevOutputFetcher(packet)
+	prevOutputFetcher, err := wallet.PsbtPrevOutputFetcher(packet)
+	if err != nil {
+		return nil, err
+	}
 	sigHashes := txscript.NewTxSigHashes(tx, prevOutputFetcher)
 	for idx := range tx.TxIn {
 		signed, err := b.signPsbtInput(packet, sigHashes, idx)
@@ -212,8 +215,18 @@ func (b *BtcWallet) signPsbtInput(packet *psbt.Packet,
 		return false, nil
 	}
 
-	// Skip this input if there is no BIP32 derivation info available.
+	// Skip this input if there is no derivation info available.
+	// DecorateInputsDeprecated populates only TaprootBip32Derivation for
+	// P2TR inputs per BIP-371, so handle that when Bip32Derivation is empty.
 	if len(in.Bip32Derivation) == 0 {
+		if txscript.IsPayToTaproot(in.WitnessUtxo.PkScript) &&
+			len(in.TaprootBip32Derivation) > 0 {
+
+			return b.signPsbtInputTaprootDerivations(
+				in, tx, sigHashes, idx,
+			)
+		}
+
 		return false, nil
 	}
 
@@ -257,6 +270,55 @@ func (b *BtcWallet) signPsbtInput(packet *psbt.Packet,
 
 		// What kind of signature is expected from us and do we have all
 		// information we need?
+		signMethod, err := validateSigningMethod(in)
+		if err != nil {
+			return false, err
+		}
+
+		signed, err := signPsbtInputWithKey(
+			in, tx, sigHashes, idx, privKey, signMethod,
+		)
+		if err != nil {
+			return false, err
+		}
+		if signed {
+			inputSigned = true
+		}
+	}
+
+	return inputSigned, nil
+}
+
+// signPsbtInputTaprootDerivations attempts to sign a Taproot PSBT input when
+// only TaprootBip32Derivation records are populated.
+func (b *BtcWallet) signPsbtInputTaprootDerivations(in *psbt.PInput,
+	tx *wire.MsgTx, sigHashes *txscript.TxSigHashes,
+	idx int) (bool, error) {
+
+	var inputSigned bool
+	for _, trDeriv := range in.TaprootBip32Derivation {
+		if trDeriv == nil {
+			continue
+		}
+
+		privKey, err := b.deriveKeyByBIP32Path(trDeriv.Bip32Path)
+		if err != nil {
+			log.Warnf("SignPsbt: Skipping taproot derivation on "+
+				"input %d, error deriving signing key: %v",
+				idx, err)
+			continue
+		}
+
+		derivedXOnly := schnorr.SerializePubKey(privKey.PubKey())
+		if !bytes.Equal(trDeriv.XOnlyPubKey, derivedXOnly) {
+			log.Warnf("SignPsbt: Skipping taproot derivation on "+
+				"input %d, derived public key %x does not "+
+				"match taproot derivation key %x", idx,
+				derivedXOnly, trDeriv.XOnlyPubKey)
+			continue
+		}
+
+		privKey = maybeTweakPrivKeyPsbt(in.Unknowns, privKey)
 		signMethod, err := validateSigningMethod(in)
 		if err != nil {
 			return false, err
@@ -716,7 +778,7 @@ func (b *BtcWallet) FinalizePsbt(packet *psbt.Packet, accountName string) error 
 		signErr = b.signNonWalletInputs(packet)
 	}
 
-	err = b.wallet.FinalizePsbt(keyScope, accountNum, packet)
+	err = b.wallet.FinalizePsbtDeprecated(keyScope, accountNum, packet)
 	if err != nil {
 		if signErr != nil {
 			return fmt.Errorf("%w (prior BIP32 signing error: %w)",
@@ -790,7 +852,10 @@ func (b *BtcWallet) signNonWalletInputs(packet *psbt.Packet) error {
 	}
 
 	tx := packet.UnsignedTx
-	prevOutputFetcher := wallet.PsbtPrevOutputFetcher(packet)
+	prevOutputFetcher, err := wallet.PsbtPrevOutputFetcher(packet)
+	if err != nil {
+		return err
+	}
 	sigHashes := txscript.NewTxSigHashes(tx, prevOutputFetcher)
 
 	var signErrs []error
@@ -850,7 +915,7 @@ func clearFinalizedInputFields(in *psbt.PInput) {
 func (b *BtcWallet) DecorateInputs(packet *psbt.Packet,
 	failOnUnknown bool) error {
 
-	return b.wallet.DecorateInputs(packet, failOnUnknown)
+	return b.wallet.DecorateInputsDeprecated(packet, failOnUnknown)
 }
 
 // lookupFirstCustomAccount returns the first custom account found. In theory,

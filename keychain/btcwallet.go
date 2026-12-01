@@ -108,9 +108,15 @@ func (b *BtcWalletKeyRing) keyScope() (*waddrmgr.ScopedKeyManager, error) {
 		return nil, err
 	}
 
-	b.lightningScope = lnScope
+	scopedMgr, ok := lnScope.(*waddrmgr.ScopedKeyManager)
+	if !ok {
+		return nil, fmt.Errorf("unexpected scope manager type %T",
+			lnScope)
+	}
 
-	return lnScope, nil
+	b.lightningScope = scopedMgr
+
+	return scopedMgr, nil
 }
 
 // createAccountIfNotExists will create the corresponding account for a key

@@ -61,7 +61,7 @@ func (b *BtcWallet) FetchDerivationInfo(
 func (b *BtcWallet) ScriptForOutput(output *wire.TxOut) (
 	waddrmgr.ManagedPubKeyAddress, []byte, []byte, error) {
 
-	return b.wallet.ScriptForOutput(output)
+	return b.wallet.ScriptForOutputDeprecated(output)
 }
 
 // deriveKeyByBIP32Path derives a key described by a BIP32 path. We expect the

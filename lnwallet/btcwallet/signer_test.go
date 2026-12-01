@@ -407,11 +407,14 @@ func hardenedKey(part uint32) uint32 {
 	return part + hdkeychain.HardenedKeyStart
 }
 
-// TestMaybeTweakPrivKey tests the maybeTweakPrivKey function to ensure it
-// correctly applies single tweaks, double tweaks, both tweaks combined, and
-// handles the case where no tweaks are applied.
-func TestMaybeTweakPrivKey(t *testing.T) {
-	// Create a test private key.
+// TestBuildKeyTweakSuccess verifies that buildKeyTweak constructs declarative
+// wallet.KeyTweak values matching single tweaks, revocation double tweaks, both
+// tweaks combined, and untweaked identity keys.
+func TestBuildKeyTweakSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Pre-compute deterministic base and expected tweaked keys for
+	// each tweak combination.
 	privKeyBytes, err := hex.DecodeString(
 		"e68abc8e2a7a5b9f0e4a3c7d8b9e6f5" +
 			"a4b3c2d1e0f9e8d7c6b5a4938271605",
@@ -419,7 +422,6 @@ func TestMaybeTweakPrivKey(t *testing.T) {
 	require.NoError(t, err)
 	privKey, pubKey := btcec.PrivKeyFromBytes(privKeyBytes)
 
-	// Create test tweak values.
 	singleTweakBytes, err := hex.DecodeString(
 		"1234567890abcdef1234567890abcdef" +
 			"1234567890abcdef1234567890abcdef",
@@ -433,154 +435,85 @@ func TestMaybeTweakPrivKey(t *testing.T) {
 	require.NoError(t, err)
 	doubleTweak, _ := btcec.PrivKeyFromBytes(doubleTweakBytes)
 
+	singleExpected := input.TweakPrivKey(privKey, singleTweakBytes)
+	doubleExpected := input.DeriveRevocationPrivKey(privKey, doubleTweak)
+	combinedExpected := input.TweakPrivKey(doubleExpected, singleTweakBytes)
+
+	msgHash := sha256.Sum256([]byte("test message for signing"))
+
 	testCases := []struct {
-		name        string
-		singleTweak []byte
-		doubleTweak *btcec.PrivateKey
-		validate    func(*testing.T, *btcec.PrivateKey,
-			*btcec.PublicKey)
+		name              string
+		singleTweak       []byte
+		doubleTweak       *btcec.PrivateKey
+		expectedPrivBytes []byte
+		expectedPubBytes  []byte
 	}{
 		{
-			name:        "no tweaks applied",
-			singleTweak: nil,
-			doubleTweak: nil,
-			validate: func(t *testing.T, result *btcec.PrivateKey,
-				_ *btcec.PublicKey) {
-
-				// Should return the original private key
-				// unchanged.
-				require.Equal(
-					t, privKey.Serialize(),
-					result.Serialize(),
-					"expected private key to be unchanged",
-				)
-			},
+			name:              "no tweaks applied",
+			singleTweak:       nil,
+			doubleTweak:       nil,
+			expectedPrivBytes: privKey.Serialize(),
+			expectedPubBytes:  pubKey.SerializeCompressed(),
 		},
 		{
-			name:        "single tweak only",
-			singleTweak: singleTweakBytes,
-			doubleTweak: nil,
-			validate: func(t *testing.T, result *btcec.PrivateKey,
-				_ *btcec.PublicKey) {
-
-				// Manually apply single tweak to verify.
-				expected := input.TweakPrivKey(
-					privKey, singleTweakBytes,
-				)
-				require.Equal(
-					t, expected.Serialize(),
-					result.Serialize(),
-					"single tweak not applied correctly",
-				)
-				// Ensure it's different from the original.
-				require.NotEqual(
-					t, privKey.Serialize(),
-					result.Serialize(),
-					"tweaked key should differ from "+
-						"original",
-				)
-			},
+			name:              "single tweak only",
+			singleTweak:       singleTweakBytes,
+			doubleTweak:       nil,
+			expectedPrivBytes: singleExpected.Serialize(),
+			expectedPubBytes: singleExpected.PubKey().
+				SerializeCompressed(),
 		},
 		{
-			name:        "double tweak only",
-			singleTweak: nil,
-			doubleTweak: doubleTweak,
-			validate: func(t *testing.T, result *btcec.PrivateKey,
-				_ *btcec.PublicKey) {
-
-				// Manually apply double tweak to verify.
-				expected := input.DeriveRevocationPrivKey(
-					privKey, doubleTweak,
-				)
-				require.Equal(
-					t, expected.Serialize(),
-					result.Serialize(),
-					"double tweak not applied correctly",
-				)
-				// Ensure it's different from the original.
-				require.NotEqual(
-					t, privKey.Serialize(),
-					result.Serialize(),
-					"tweaked key should differ from "+
-						"original",
-				)
-			},
+			name:              "double tweak only",
+			singleTweak:       nil,
+			doubleTweak:       doubleTweak,
+			expectedPrivBytes: doubleExpected.Serialize(),
+			expectedPubBytes: doubleExpected.PubKey().
+				SerializeCompressed(),
 		},
 		{
-			name:        "both tweaks combined",
-			singleTweak: singleTweakBytes,
-			doubleTweak: doubleTweak,
-			validate: func(t *testing.T, result *btcec.PrivateKey,
-				origPubKey *btcec.PublicKey) {
-
-				// Manually apply both tweaks in order: double
-				// first, then single.
-				afterDouble := input.DeriveRevocationPrivKey(
-					privKey, doubleTweak,
-				)
-				expected := input.TweakPrivKey(
-					afterDouble, singleTweakBytes,
-				)
-				require.Equal(
-					t, expected.Serialize(),
-					result.Serialize(),
-					"combined tweaks not applied correctly",
-				)
-				// Ensure it's different from single tweak only.
-				singleOnly := input.TweakPrivKey(
-					privKey, singleTweakBytes,
-				)
-				require.NotEqual(
-					t, singleOnly.Serialize(),
-					result.Serialize(),
-					"combined tweak should differ from "+
-						"single tweak only",
-				)
-
-				// Calculate the expected tweaked public key by
-				// applying the same tweaks to the original
-				// public key.
-				doubleTweakPub := doubleTweak.PubKey()
-				afterDoublePub := input.DeriveRevocationPubkey(
-					origPubKey, doubleTweakPub,
-				)
-				finalPK := input.TweakPubKeyWithTweak(
-					afterDoublePub, singleTweakBytes,
-				)
-
-				// Verify that the tweaked private key can sign
-				// for the expected tweaked public key.
-				testMsg := []byte("test message for signing")
-				msgHash := sha256.Sum256(testMsg)
-				signature := ecdsa.Sign(result, msgHash[:])
-
-				// Verify the signature with the tweaked public
-				// key.
-				require.True(
-					t,
-					signature.Verify(msgHash[:], finalPK),
-					"signature verification failed for "+
-						"combined tweaked key",
-				)
-			},
+			name:              "both tweaks combined",
+			singleTweak:       singleTweakBytes,
+			doubleTweak:       doubleTweak,
+			expectedPrivBytes: combinedExpected.Serialize(),
+			expectedPubBytes: combinedExpected.PubKey().
+				SerializeCompressed(),
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Create a sign descriptor with the test tweaks.
-			signDesc := &input.SignDescriptor{
-				SingleTweak: tc.singleTweak,
-				DoubleTweak: tc.doubleTweak,
-			}
+			t.Parallel()
 
-			// Call the function under test.
-			result, err := maybeTweakPrivKey(signDesc, privKey)
+			// Arrange: Copy the base private key so Apply mutates
+			// an isolated instance per case.
+			privCopy, _ := btcec.PrivKeyFromBytes(
+				privKey.Serialize(),
+			)
+
+			// Act: Build the declarative KeyTweak, apply it to the
+			// private and public keys, and sign msgHash.
+			tweak, err := buildKeyTweak(
+				pubKey, tc.singleTweak, tc.doubleTweak,
+			)
 			require.NoError(t, err)
-			require.NotNil(t, result)
+			require.NoError(t, tweak.Apply(privCopy))
 
-			// Validate the result.
-			tc.validate(t, result, pubKey)
+			derivedPub, err := tweak.PubKey(pubKey)
+			require.NoError(t, err)
+
+			sig := ecdsa.Sign(privCopy, msgHash[:])
+
+			// Assert: Verify derived private key, derived public
+			// key, and ECDSA signature validity.
+			require.Equal(
+				t, tc.expectedPrivBytes, privCopy.Serialize(),
+			)
+			require.Equal(
+				t, tc.expectedPubBytes,
+				derivedPub.SerializeCompressed(),
+			)
+			require.True(t, sig.Verify(msgHash[:], derivedPub))
 		})
 	}
 }

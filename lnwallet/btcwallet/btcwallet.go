@@ -2066,52 +2066,6 @@ func (b *BtcWallet) LabelTransaction(hash chainhash.Hash, label string,
 	return err
 }
 
-// extractBalanceDelta extracts the net balance delta from the PoV of the
-// wallet given a TransactionSummary.
-func extractBalanceDelta(
-	txSummary base.TransactionSummary,
-	tx *wire.MsgTx,
-) (btcutil.Amount, error) {
-	// For each input we debit the wallet's outflow for this transaction,
-	// and for each output we credit the wallet's inflow for this
-	// transaction.
-	var balanceDelta btcutil.Amount
-	for _, input := range txSummary.MyInputs {
-		balanceDelta -= input.PreviousAmount
-	}
-	for _, output := range txSummary.MyOutputs {
-		balanceDelta += btcutil.Amount(tx.TxOut[output.Index].Value)
-	}
-
-	return balanceDelta, nil
-}
-
-// getPreviousOutpoints is a helper function which gets the previous
-// outpoints of a transaction.
-func getPreviousOutpoints(wireTx *wire.MsgTx,
-	myInputs []base.TransactionSummaryInput) []lnwallet.PreviousOutPoint {
-
-	// isOurOutput is a map containing the output indices
-	// controlled by the wallet.
-	// Note: We make use of the information in `myInputs` provided
-	// by the `wallet.TransactionSummary` structure that holds
-	// information only if the input/previous_output is controlled by the wallet.
-	isOurOutput := make(map[uint32]bool, len(myInputs))
-	for _, myInput := range myInputs {
-		isOurOutput[myInput.Index] = true
-	}
-
-	previousOutpoints := make([]lnwallet.PreviousOutPoint, len(wireTx.TxIn))
-	for idx, txIn := range wireTx.TxIn {
-		previousOutpoints[idx] = lnwallet.PreviousOutPoint{
-			OutPoint:    txIn.PreviousOutPoint.String(),
-			IsOurOutput: isOurOutput[uint32(idx)],
-		}
-	}
-
-	return previousOutpoints
-}
-
 // walletTxDetailToLnwallet converts a managed wallet.TxDetail into an
 // lnwallet.TransactionDetail.
 func walletTxDetailToLnwallet(
@@ -2174,147 +2128,6 @@ func (b *BtcWallet) GetTransactionDetails(
 	}
 
 	return walletTxDetailToLnwallet(detail), nil
-}
-
-// minedTransactionsToDetails is a helper function which converts a summary
-// information about mined transactions to a TransactionDetail.
-func minedTransactionsToDetails(
-	currentHeight int32,
-	block base.Block,
-	chainParams *chaincfg.Params,
-) ([]*lnwallet.TransactionDetail, error) {
-
-	details := make([]*lnwallet.TransactionDetail, 0, len(block.Transactions))
-	for _, tx := range block.Transactions {
-		wireTx := &wire.MsgTx{}
-		txReader := bytes.NewReader(tx.Transaction)
-
-		if err := wireTx.Deserialize(txReader); err != nil {
-			return nil, err
-		}
-
-		// isOurAddress is a map containing the output indices
-		// controlled by the wallet.
-		// Note: We make use of the information in `MyOutputs` provided
-		// by the `wallet.TransactionSummary` structure that holds
-		// information only if the output is controlled by the wallet.
-		isOurAddress := make(map[int]bool, len(tx.MyOutputs))
-		for _, o := range tx.MyOutputs {
-			isOurAddress[int(o.Index)] = true
-		}
-
-		var outputDetails []lnwallet.OutputDetail
-		for i, txOut := range wireTx.TxOut {
-			var addresses []address.Address
-			sc, outAddresses, _, err := txscript.ExtractPkScriptAddrs(
-				txOut.PkScript, chainParams,
-			)
-			if err == nil {
-				// Add supported addresses.
-				addresses = outAddresses
-			}
-
-			outputDetails = append(outputDetails, lnwallet.OutputDetail{
-				OutputType:   sc,
-				Addresses:    addresses,
-				PkScript:     txOut.PkScript,
-				OutputIndex:  i,
-				Value:        btcutil.Amount(txOut.Value),
-				IsOurAddress: isOurAddress[i],
-			})
-		}
-
-		previousOutpoints := getPreviousOutpoints(wireTx, tx.MyInputs)
-
-		txDetail := &lnwallet.TransactionDetail{
-			Hash:              *tx.Hash,
-			NumConfirmations:  currentHeight - block.Height + 1,
-			BlockHash:         block.Hash,
-			BlockHeight:       block.Height,
-			Timestamp:         block.Timestamp,
-			TotalFees:         int64(tx.Fee),
-			OutputDetails:     outputDetails,
-			RawTx:             tx.Transaction,
-			Label:             tx.Label,
-			PreviousOutpoints: previousOutpoints,
-		}
-
-		balanceDelta, err := extractBalanceDelta(tx, wireTx)
-		if err != nil {
-			return nil, err
-		}
-		txDetail.Value = balanceDelta
-
-		details = append(details, txDetail)
-	}
-
-	return details, nil
-}
-
-// unminedTransactionsToDetail is a helper function which converts a summary
-// for an unconfirmed transaction to a transaction detail.
-func unminedTransactionsToDetail(
-	summary base.TransactionSummary,
-	chainParams *chaincfg.Params,
-) (*lnwallet.TransactionDetail, error) {
-
-	wireTx := &wire.MsgTx{}
-	txReader := bytes.NewReader(summary.Transaction)
-
-	if err := wireTx.Deserialize(txReader); err != nil {
-		return nil, err
-	}
-
-	// isOurAddress is a map containing the output indices controlled by
-	// the wallet.
-	// Note: We make use of the information in `MyOutputs` provided
-	// by the `wallet.TransactionSummary` structure that holds information
-	// only if the output is controlled by the wallet.
-	isOurAddress := make(map[int]bool, len(summary.MyOutputs))
-	for _, o := range summary.MyOutputs {
-		isOurAddress[int(o.Index)] = true
-	}
-
-	var outputDetails []lnwallet.OutputDetail
-	for i, txOut := range wireTx.TxOut {
-		var addresses []address.Address
-		sc, outAddresses, _, err := txscript.ExtractPkScriptAddrs(
-			txOut.PkScript, chainParams,
-		)
-		if err == nil {
-			// Add supported addresses.
-			addresses = outAddresses
-		}
-
-		outputDetails = append(outputDetails, lnwallet.OutputDetail{
-			OutputType:   sc,
-			Addresses:    addresses,
-			PkScript:     txOut.PkScript,
-			OutputIndex:  i,
-			Value:        btcutil.Amount(txOut.Value),
-			IsOurAddress: isOurAddress[i],
-		})
-	}
-
-	previousOutpoints := getPreviousOutpoints(wireTx, summary.MyInputs)
-
-	txDetail := &lnwallet.TransactionDetail{
-		Hash:              *summary.Hash,
-		TotalFees:         int64(summary.Fee),
-		Timestamp:         summary.Timestamp,
-		OutputDetails:     outputDetails,
-		RawTx:             summary.Transaction,
-		Label:             summary.Label,
-		PreviousOutpoints: previousOutpoints,
-	}
-
-	balanceDelta, err := extractBalanceDelta(summary, wireTx)
-	if err != nil {
-		return nil, err
-	}
-	txDetail.Value = balanceDelta
-
-	return txDetail, nil
 }
 
 // transactionDetailsPage applies the requested offset and limit to a set of
@@ -2383,103 +2196,118 @@ func (b *BtcWallet) ListTransactionDetails(startHeight, endHeight int32,
 	return page, firstIndex, lastIndex, nil
 }
 
-// txSubscriptionClient encapsulates the transaction notification client from
-// the base wallet. Notifications received from the client will be proxied over
-// two distinct channels.
+// txSubscriptionClient adapts Wallet.SubscribeTxns events to the two-channel
+// lnwallet.TransactionSubscription interface.
 type txSubscriptionClient struct {
-	txClient base.TransactionNotificationsClient
+	events       <-chan *base.TxEvent
+	cancelStream func()
 
 	confirmed   chan *lnwallet.TransactionDetail
 	unconfirmed chan *lnwallet.TransactionDetail
 
-	w base.Interface
-
 	wg   sync.WaitGroup
 	quit chan struct{}
+	once sync.Once
 }
 
 // ConfirmedTransactions returns a channel which will be sent on as new
 // relevant transactions are confirmed.
-//
-// This is part of the TransactionSubscription interface.
-func (t *txSubscriptionClient) ConfirmedTransactions() chan *lnwallet.TransactionDetail {
+func (t *txSubscriptionClient) ConfirmedTransactions() chan *lnwallet.
+	TransactionDetail {
+
 	return t.confirmed
 }
 
 // UnconfirmedTransactions returns a channel which will be sent on as
 // new relevant transactions are seen within the network.
-//
-// This is part of the TransactionSubscription interface.
-func (t *txSubscriptionClient) UnconfirmedTransactions() chan *lnwallet.TransactionDetail {
+func (t *txSubscriptionClient) UnconfirmedTransactions() chan *lnwallet.
+	TransactionDetail {
+
 	return t.unconfirmed
 }
 
 // Cancel finalizes the subscription, cleaning up any resources allocated.
-//
-// This is part of the TransactionSubscription interface.
 func (t *txSubscriptionClient) Cancel() {
-	close(t.quit)
-	t.wg.Wait()
-
-	t.txClient.Done()
+	t.once.Do(func() {
+		close(t.quit)
+		t.cancelStream()
+		t.wg.Wait()
+	})
 }
 
-// notificationProxier proxies the notifications received by the underlying
-// wallet's notification client to a higher-level TransactionSubscription
-// client.
+// forwardTxDetail deduplicates repeated Wallet.SubscribeTxns observations for
+// the same unconfirmed or block-confirmed state and forwards state transitions
+// onto the subscription channels. It returns false when t.quit closes.
+func (t *txSubscriptionClient) forwardTxDetail(
+	detail *lnwallet.TransactionDetail,
+	seenUnconfirmed map[chainhash.Hash]struct{},
+	seenConfirmed map[chainhash.Hash]chainhash.Hash) bool {
+
+	if detail.BlockHash != nil {
+		// Defer confirmed delivery if a block-attached observation was
+		// recorded above the wallet's current synced checkpoint; it has
+		// zero confirmations until the checkpoint catches up.
+		if detail.NumConfirmations <= 0 {
+			return true
+		}
+
+		prevBlock, seen := seenConfirmed[detail.Hash]
+		if seen && prevBlock == *detail.BlockHash {
+			return true
+		}
+
+		delete(seenUnconfirmed, detail.Hash)
+		seenConfirmed[detail.Hash] = *detail.BlockHash
+
+		select {
+		case t.confirmed <- detail:
+			return true
+		case <-t.quit:
+			return false
+		}
+	}
+
+	if _, seen := seenUnconfirmed[detail.Hash]; seen {
+		return true
+	}
+
+	delete(seenConfirmed, detail.Hash)
+	seenUnconfirmed[detail.Hash] = struct{}{}
+
+	select {
+	case t.unconfirmed <- detail:
+		return true
+	case <-t.quit:
+		return false
+	}
+}
+
+// notificationProxier forwards Wallet.SubscribeTxns events onto the confirmed
+// and unconfirmed notification channels while deduplicating repeated
+// observations of the same tx state.
 func (t *txSubscriptionClient) notificationProxier() {
 	defer t.wg.Done()
 
-out:
+	seenUnconfirmed := make(map[chainhash.Hash]struct{})
+	seenConfirmed := make(map[chainhash.Hash]chainhash.Hash)
+
 	for {
 		select {
-		case txNtfn := <-t.txClient.C:
-			// TODO(roasbeef): handle detached blocks
-			currentHeight := t.w.SyncedTo().Height
+		case txEvent, ok := <-t.events:
+			if !ok {
+				return
+			}
 
-			// Launch a goroutine to re-package and send
-			// notifications for any newly confirmed transactions.
-			//nolint:ll
-			go func(txNtfn *base.TransactionNotifications) {
-				for _, block := range txNtfn.AttachedBlocks {
-					details, err := minedTransactionsToDetails(
-						currentHeight, block,
-						t.w.ChainParams(),
-					)
-					if err != nil {
-						continue
-					}
+			detail := walletTxDetailToLnwallet(txEvent.Detail)
+			if !t.forwardTxDetail(
+				detail, seenUnconfirmed, seenConfirmed,
+			) {
 
-					for _, d := range details {
-						select {
-						case t.confirmed <- d:
-						case <-t.quit:
-							return
-						}
-					}
-				}
-			}(txNtfn)
+				return
+			}
 
-			// Launch a goroutine to re-package and send
-			// notifications for any newly unconfirmed transactions.
-			go func(txNtfn *base.TransactionNotifications) {
-				for _, tx := range txNtfn.UnminedTransactions {
-					detail, err := unminedTransactionsToDetail(
-						tx, t.w.ChainParams(),
-					)
-					if err != nil {
-						continue
-					}
-
-					select {
-					case t.unconfirmed <- detail:
-					case <-t.quit:
-						return
-					}
-				}
-			}(txNtfn)
 		case <-t.quit:
-			break out
+			return
 		}
 	}
 }
@@ -2490,15 +2318,20 @@ out:
 // blocks.
 //
 // This is a part of the WalletController interface.
-func (b *BtcWallet) SubscribeTransactions() (lnwallet.TransactionSubscription, error) {
-	walletClient := b.wallet.NotificationServer().TransactionNotifications()
+func (b *BtcWallet) SubscribeTransactions() (lnwallet.TransactionSubscription,
+	error) {
+
+	events, cancel, err := b.wallet.SubscribeTxns(context.Background())
+	if err != nil {
+		return nil, err
+	}
 
 	txClient := &txSubscriptionClient{
-		txClient:    walletClient,
-		confirmed:   make(chan *lnwallet.TransactionDetail),
-		unconfirmed: make(chan *lnwallet.TransactionDetail),
-		w:           b.wallet,
-		quit:        make(chan struct{}),
+		events:       events,
+		cancelStream: cancel,
+		confirmed:    make(chan *lnwallet.TransactionDetail, 64),
+		unconfirmed:  make(chan *lnwallet.TransactionDetail, 64),
+		quit:         make(chan struct{}),
 	}
 	txClient.wg.Add(1)
 	go txClient.notificationProxier()

@@ -1424,13 +1424,8 @@ func testListTransactionDetailsOffset(miner *rpctest.Harness,
 func testTransactionSubscriptions(miner *rpctest.Harness,
 	alice, _ *lnwallet.LightningWallet, t *testing.T) {
 
-	// First, check to see if this wallet meets the TransactionNotifier
-	// interface, if not then we'll skip this test for this particular
-	// implementation of the WalletController.
 	txClient, err := alice.SubscribeTransactions()
-	if err != nil {
-		t.Skipf("unable to generate tx subscription: %v", err)
-	}
+	require.NoError(t, err)
 	defer txClient.Cancel()
 
 	const (

@@ -110,6 +110,12 @@ func (c *readWriteCursor) Seek(seek []byte) (key, value []byte) {
 		return getKeyVal(kv)
 	}
 
+	// Retain the missed seek position using a value-encoded key so a
+	// subsequent Prev call steps back to the greatest predecessor key
+	// visible in the transaction while Next returns nil and Delete stays a
+	// safe no-op.
+	c.currKey = string(makeValueKey(c.bucket.id, seek))
+
 	return nil, nil
 }
 

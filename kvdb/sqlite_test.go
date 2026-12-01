@@ -31,6 +31,10 @@ func TestSqlite(t *testing.T) {
 			test: testReadWriteCursorWithBucketAndValue,
 		},
 		{
+			name: "read write cursor prev after missed seek",
+			test: testReadWriteCursorPrevAfterMissedSeek,
+		},
+		{
 			name: "bucket creation",
 			test: testBucketCreation,
 		},

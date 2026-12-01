@@ -170,6 +170,12 @@ func (c *readWriteCursor) Seek(seek []byte) ([]byte, []byte) {
 
 	switch {
 	case err == sql.ErrNoRows:
+		// Retain a copy of the missed seek position so a subsequent
+		// Prev call steps back to the greatest predecessor key visible
+		// in the transaction while Next continues to return nil.
+		c.currKey = make([]byte, len(seek))
+		copy(c.currKey, seek)
+
 		return nil, nil
 
 	case err != nil:

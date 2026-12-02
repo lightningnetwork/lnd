@@ -212,6 +212,10 @@ replace github.com/gogo/protobuf => github.com/gogo/protobuf v1.3.2
 // allows us to specify that as an option.
 replace google.golang.org/protobuf => github.com/lightninglabs/protobuf-go-hex-display v1.33.0-hex-display
 
+// Use the in-repo clock module so the backported TickAt method is part of
+// the build; master consumes all in-repo submodules via local replaces.
+replace github.com/lightningnetwork/lnd/clock => ./clock
+
 // If you change this please also update docs/INSTALL.md and all other go.mod
 // files. The release build toolchain version is tracked separately by
 // GO_VERSION in Makefile.

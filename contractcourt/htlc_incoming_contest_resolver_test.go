@@ -222,8 +222,9 @@ func TestHtlcIncomingResolverExitRejectExpired(t *testing.T) {
 	data := <-ctx.registry.notifyChan
 	require.Equal(t, int32(testInitialBlockHeight), data.currentHeight)
 	require.EqualValues(t, 1, ctx.registry.notifyCalls.Load())
+	htlcAmt := lnwire.MilliSatoshi(testHtlcAmount).ToSatoshis()
 	assertResolverReport(t, reportChan, &channeldb.ResolverReport{
-		Amount:          lnwire.MilliSatoshi(testHtlcAmount).ToSatoshis(),
+		Amount:          htlcAmt,
 		ResolverType:    channeldb.ResolverTypeIncomingHtlc,
 		ResolverOutcome: channeldb.ResolverOutcomeAbandoned,
 	})

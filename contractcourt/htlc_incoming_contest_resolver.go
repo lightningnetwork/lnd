@@ -388,6 +388,7 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 			nil, channeldb.ResolverTypeIncomingHtlc,
 			channeldb.ResolverOutcomeTimeout,
 		)
+
 		return nil, h.Checkpoint(h, report)
 	}
 
@@ -782,8 +783,8 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 	}
 
 	// AMP child preimages aren't stored in the preimage beacon, so use the
-	// registry's side-effect-free lookup to check whether it already settled
-	// this HTLC as part of its set.
+	// registry's side-effect-free lookup to check whether it already
+	// settled this HTLC as part of its set.
 	applied, err := h.applyAMPPreimage(payload)
 	if err != nil || applied {
 		return applied, err

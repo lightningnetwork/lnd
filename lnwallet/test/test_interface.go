@@ -3236,6 +3236,12 @@ func testSingleFunderExternalFundingTx(miner *rpctest.Harness,
 func TestLightningWallet(t *testing.T, targetBackEnd string) {
 	t.Parallel()
 
+	// The dependency loggers are process-wide. Limit capture to the single
+	// neutrino suite so the parallel bitcoind suites never replace them.
+	if targetBackEnd == "neutrino" {
+		captureWalletLogs(t)
+	}
+
 	// Initialize the harness around a btcd node which will serve as our
 	// dedicated miner to generate blocks, cause re-orgs, etc. We'll set
 	// up this node with a chain length of 125, so we have plenty of BTC
@@ -3247,9 +3253,8 @@ func TestLightningWallet(t *testing.T, targetBackEnd string) {
 	// Next mine enough blocks in order for segwit and the CSV package
 	// soft-fork to activate on RegNet.
 	numBlocks := netParams.MinerConfirmationWindow * 2
-	if _, err := miningNode.Client.Generate(numBlocks); err != nil {
-		t.Fatalf("unable to generate blocks: %v", err)
-	}
+	_, err := miningNode.Client.Generate(numBlocks)
+	require.NoError(t, err, "unable to generate blocks")
 
 	rpcConfig := miningNode.RPCConfig()
 
@@ -3264,9 +3269,7 @@ func TestLightningWallet(t *testing.T, targetBackEnd string) {
 		&rpcConfig, netParams, hintCache, hintCache, blockCache,
 	)
 	require.NoError(t, err, "unable to create notifier")
-	if err := chainNotifier.Start(); err != nil {
-		t.Fatalf("unable to start notifier: %v", err)
-	}
+	require.NoError(t, chainNotifier.Start(), "unable to start notifier")
 
 	for _, walletDriver := range lnwallet.RegisteredWallets() {
 		for _, backEnd := range walletDriver.BackEnds() {

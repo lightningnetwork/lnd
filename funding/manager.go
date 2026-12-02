@@ -1666,14 +1666,22 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		return
 	}
 
-	// Ensure that the pendingChansLimit is respected.
+	// Ensure that the pendingChansLimit is respected. Reservations that
+	// aren't in the database yet count towards it too.
 	pendingChans, err := f.cfg.ChannelDB.FetchPendingChannels()
 	if err != nil {
 		f.failFundingFlow(peer, cid, err)
 		return
 	}
 
-	if len(pendingChans) > pendingChansLimit {
+	totalPending := len(pendingChans)
+	f.resMtx.RLock()
+	for _, peerReservations := range f.activeReservations {
+		totalPending += len(peerReservations)
+	}
+	f.resMtx.RUnlock()
+
+	if totalPending >= pendingChansLimit {
 		f.failFundingFlow(peer, cid, lnwire.ErrMaxPendingChannels)
 		return
 	}

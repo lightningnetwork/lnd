@@ -389,6 +389,123 @@ func TestNeedWalletInput(t *testing.T) {
 	}
 }
 
+// TestNeedWalletInputSelfFundedAnchor checks that a normal-only 330-sat anchor
+// whose own value covers its budget does not pull in wallet UTXOs solely for
+// the change-output dust floor, while CPFP/underfunded anchors, sets with
+// required outputs, and sets already borrowing wallet funds still require
+// wallet inputs until both budget and change reserve are satisfied.
+func TestNeedWalletInputSelfFundedAnchor(t *testing.T) {
+	t.Parallel()
+
+	const anchorValue = btcutil.Amount(330)
+
+	t.Run("self-funded normal anchor does not need wallet input", func(
+		t *testing.T) {
+
+		anchor := createTestInput(
+			int64(anchorValue), input.CommitmentAnchor,
+		)
+		set, err := NewBudgetInputSet(
+			[]SweeperInput{{
+				Input:  &anchor,
+				params: Params{Budget: anchorValue},
+			}},
+			0, fn.None[AuxSweeper](),
+		)
+		require.NoError(t, err)
+		require.False(t, set.NeedWalletInput())
+	})
+
+	t.Run("underfunded normal anchor still needs wallet input", func(
+		t *testing.T) {
+
+		anchor := createTestInput(
+			int64(anchorValue), input.CommitmentAnchor,
+		)
+		set, err := NewBudgetInputSet(
+			[]SweeperInput{{
+				Input:  &anchor,
+				params: Params{Budget: anchorValue + 1},
+			}},
+			0, fn.None[AuxSweeper](),
+		)
+		require.NoError(t, err)
+		require.True(t, set.NeedWalletInput())
+	})
+
+	t.Run("required output with dust-trapped change needs wallet input",
+		func(t *testing.T) {
+			anchor := createTestInput(
+				int64(anchorValue), input.CommitmentAnchor,
+			)
+			reqInp := &input.MockInput{}
+			defer reqInp.AssertExpectations(t)
+			reqInp.On("RequiredTxOut").Return(&wire.TxOut{
+				Value:    1_000,
+				PkScript: dummyChangePkScript,
+			})
+			reqInp.On("SignDesc").Return(&input.SignDescriptor{
+				Output: &wire.TxOut{Value: 1_000},
+			})
+			reqInp.On("OutPoint").Return(
+				wire.OutPoint{Hash: chainhash.Hash{9}},
+			)
+
+			// feeCapacity is 330 and budget is 300, leaving 30 sats
+			// of change below the dust floor. Because a required
+			// output is present, NeedWalletInput must remain true.
+			set, err := NewBudgetInputSet(
+				[]SweeperInput{
+					{
+						Input: &anchor,
+						params: Params{
+							Budget: 300,
+						},
+					},
+					{
+						Input: reqInp,
+						params: Params{
+							Budget: 0,
+						},
+					},
+				},
+				0, fn.None[AuxSweeper](),
+			)
+			require.NoError(t, err)
+			require.True(t, set.NeedWalletInput())
+		})
+
+	t.Run("wallet-funded normal set still reserves change dust", func(
+		t *testing.T) {
+
+		anchor := createTestInput(
+			int64(anchorValue), input.CommitmentAnchor,
+		)
+		walletInp := createTestInput(200, input.WitnessKeyHash)
+		set, err := NewBudgetInputSet(
+			[]SweeperInput{{
+				Input:  &anchor,
+				params: Params{Budget: 500},
+			}},
+			0, fn.None[AuxSweeper](),
+		)
+		require.NoError(t, err)
+		require.True(t, set.NeedWalletInput())
+
+		// Adding a 200-sat wallet input raises feeCapacity to 530,
+		// which exceeds the 500-sat budget, but leaves only 30 sats of
+		// change below the dust floor. Because external wallet funding
+		// is already in use, NeedWalletInput must remain true.
+		set.inputs = append(set.inputs, &SweeperInput{
+			Input: &walletInp,
+		})
+		set.walletInputs = append(
+			set.walletInputs, walletInp.OutPoint(),
+		)
+		require.True(t, set.NeedWalletInput())
+	})
+}
+
 // TestAddWalletInputsReturnErr tests the three possible errors returned from
 // AddWalletInputs:
 // - error from ListUnspentWitnessFromDefaultAccount.

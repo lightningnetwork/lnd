@@ -480,6 +480,17 @@ func (b *BudgetInputSet) NeedWalletInput() bool {
 	budget := b.Budget()
 	feeCapacity, hasRequired := b.feeCapacity()
 
+	// A normal-only sweep whose own swept inputs already cover its
+	// configured budget is not asking to borrow external wallet funds (for
+	// example, a non-CPFP anchor whose budget equals its 330-sat value).
+	// Do not pull in wallet UTXOs solely to satisfy the change-output dust
+	// floor, which would turn an uneconomical output into a wallet-funded
+	// sweep. Once a set genuinely needs external funding, continue adding
+	// wallet inputs until both the budget and change reserve are covered.
+	if !hasRequired && len(b.walletInputs) == 0 && feeCapacity >= budget {
+		return false
+	}
+
 	funded, constructible := effectiveBudgetForCapacity(
 		budget, feeCapacity, hasRequired, dummyChangePkScript,
 	)

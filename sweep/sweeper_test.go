@@ -278,7 +278,7 @@ func TestMarkInputsPublishFailed(t *testing.T) {
 	// inputInit to be skipped, and the final input to be marked as
 	// published.
 	// Act by marking the published members for another attempt.
-	s.markInputsPublishFailed(set, fn.Some(fn.Some(feeRate)))
+	s.markInputsPublishFailed(set, fn.Some(fn.Some(feeRate)), false)
 
 	// We expect unchanged number of pending inputs.
 	// Assert only eligible states change and membership remains intact.
@@ -3617,6 +3617,425 @@ func TestNoInputBatchFatalIsolation(t *testing.T) {
 	require.Equal(t, Init, s.inputs[unrelated.OutPoint()].state)
 }
 
+// TestRaiseAnchorParams checks that a StrengthenOnly update only strengthens
+// limits, preserves grouping and manual settings, is a no-op when unchanged,
+// and reports unknown inputs as ErrNotMine.
+func TestRaiseAnchorParams(t *testing.T) {
+	t.Parallel()
+
+	s := New(&UtxoSweeperConfig{})
+	inp := createMockInput(t, s, PublishFailed)
+	sibling := createMockInput(t, s, Init)
+	op := inp.OutPoint()
+	group := uint64(1)
+	s.inputs[op].params = Params{
+		Budget:          10_000,
+		DeadlineHeight:  fn.Some[int32](110),
+		StartingFeeRate: fn.Some[chainfee.SatPerKWeight](1000),
+		ExclusiveGroup:  &group,
+		NoInputBatch:    true,
+		ParentConfirmed: true,
+	}
+	s.inputs[op].DeadlineHeight = 110
+	s.inputs[sibling.OutPoint()].params.ExclusiveGroup = &group
+
+	// A weaker or equal update is a complete no-op (no state reset, no
+	// listener appended).
+	_, _, err := s.handleUpdateReq(&updateReq{
+		input: op,
+		params: Params{
+			StrengthenOnly: true,
+			Budget:         10_000,
+			DeadlineHeight: fn.Some[int32](120),
+		},
+	})
+	require.NoError(t, err)
+	pending := s.inputs[op]
+	require.Equal(t, PublishFailed, pending.state)
+	require.Empty(t, pending.listeners)
+
+	// A higher budget with a later deadline raises only the budget and
+	// resets state to Init while keeping all grouping and manual settings.
+	_, _, err = s.handleUpdateReq(&updateReq{
+		input: op,
+		params: Params{
+			StrengthenOnly: true,
+			Budget:         25_330,
+			DeadlineHeight: fn.Some[int32](120),
+		},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 25_330, pending.params.Budget)
+	require.Equal(t, fn.Some[int32](110), pending.params.DeadlineHeight)
+	require.EqualValues(t, 110, pending.DeadlineHeight)
+	require.Equal(t, Init, pending.state)
+	require.Equal(t, Init, s.inputs[sibling.OutPoint()].state)
+	require.Equal(t, &group, pending.params.ExclusiveGroup)
+	require.True(t, pending.params.NoInputBatch)
+	require.True(t, pending.params.ParentConfirmed)
+	require.Equal(t, fn.Some[chainfee.SatPerKWeight](1000),
+		pending.params.StartingFeeRate)
+	require.Empty(t, pending.listeners)
+
+	// A lower budget with an earlier deadline advances only the deadline.
+	_, _, err = s.handleUpdateReq(&updateReq{
+		input: op,
+		params: Params{
+			StrengthenOnly: true,
+			Budget:         1_000,
+			DeadlineHeight: fn.Some[int32](105),
+		},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 25_330, pending.params.Budget)
+	require.Equal(t, fn.Some[int32](105), pending.params.DeadlineHeight)
+	require.EqualValues(t, 105, pending.DeadlineHeight)
+
+	// An input registered without a deadline keeps its default deadline
+	// unless the refresh deadline is earlier.
+	defaultOp := createMockInput(t, s, Init).OutPoint()
+	noDeadline := s.inputs[defaultOp]
+	noDeadline.DeadlineHeight = 110
+	_, _, err = s.handleUpdateReq(&updateReq{
+		input: defaultOp,
+		params: Params{
+			StrengthenOnly: true,
+			DeadlineHeight: fn.Some[int32](120),
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, noDeadline.params.DeadlineHeight.IsNone())
+	require.EqualValues(t, 110, noDeadline.DeadlineHeight)
+	_, _, err = s.handleUpdateReq(&updateReq{
+		input: defaultOp,
+		params: Params{
+			StrengthenOnly: true,
+			DeadlineHeight: fn.Some[int32](100),
+		},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 100, noDeadline.DeadlineHeight)
+
+	// Unknown inputs are reported as not ours.
+	_, _, err = s.handleUpdateReq(&updateReq{
+		input:  wire.OutPoint{Index: 9},
+		params: Params{StrengthenOnly: true},
+	})
+	require.ErrorIs(t, err, lnwallet.ErrNotMine)
+}
+
+func TestStrengthenOnlyRejectsTerminalInputs(t *testing.T) {
+	t.Parallel()
+
+	for _, state := range []SweepState{Swept, Excluded, Fatal} {
+		t.Run(state.String(), func(t *testing.T) {
+			s := New(&UtxoSweeperConfig{})
+			op := createMockInput(t, s, state).OutPoint()
+			pi := s.inputs[op]
+			pi.params.Budget = 330
+
+			listener, sweepNow, err := s.handleUpdateReq(&updateReq{
+				input: op,
+				params: Params{
+					Budget:         25_330,
+					StrengthenOnly: true,
+					Immediate:      true,
+				},
+			})
+			require.ErrorIs(t, err, lnwallet.ErrNotMine)
+			require.Nil(t, listener)
+			require.False(t, sweepNow)
+			require.Equal(t, state, pi.state)
+			require.EqualValues(t, 330, pi.params.Budget)
+			require.NotContains(t, s.updateSweeperInputs(), op)
+			require.NotContains(t, s.inputs, op)
+		})
+	}
+}
+
+func TestStrengthenOnlyWaitsForPendingPublish(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		event     BumpEvent
+		immediate bool
+		wantState SweepState
+	}{
+		{
+			name: "published", event: TxPublished, immediate: true,
+			wantState: Init,
+		},
+		{name: "failed", event: TxFailed, wantState: PublishFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &MockSweeperStore{}
+			defer store.AssertExpectations(t)
+			set := &MockInputSet{}
+			defer set.AssertExpectations(t)
+			aggregator := &mockUtxoAggregator{}
+			defer aggregator.AssertExpectations(t)
+
+			s := New(&UtxoSweeperConfig{
+				Store:      store,
+				Aggregator: aggregator,
+			})
+			inp := createTestInput(330, input.CommitmentAnchor)
+			op := inp.OutPoint()
+			pi := &SweeperInput{
+				Input:          &inp,
+				state:          PendingPublish,
+				params:         Params{Budget: 330},
+				DeadlineHeight: 110,
+			}
+			s.inputs[op] = pi
+			s.currentHeight = 100
+			set.On("Inputs").Return([]input.Input{&inp})
+
+			listener, sweepNow, err := s.handleUpdateReq(&updateReq{
+				input: op,
+				params: Params{
+					Budget:         25_330,
+					StrengthenOnly: true,
+					Immediate:      tc.immediate,
+				},
+			})
+			require.NoError(t, err)
+			require.Nil(t, listener)
+			require.False(t, sweepNow)
+			require.Equal(t, PendingPublish, pi.state)
+			require.NotContains(t, s.updateSweeperInputs(), op)
+
+			// A second update merges into the same follow-up.
+			_, sweepNow, err = s.handleUpdateReq(&updateReq{
+				input: op,
+				params: Params{
+					StrengthenOnly: true,
+					DeadlineHeight: fn.Some[int32](105),
+				},
+			})
+			require.NoError(t, err)
+			require.False(t, sweepNow)
+			require.Equal(t, PendingPublish, pi.state)
+
+			result := &BumpResult{Event: tc.event}
+			if tc.event == TxPublished {
+				result.Tx = &wire.MsgTx{
+					TxIn: []*wire.TxIn{
+						{PreviousOutPoint: op},
+					},
+				}
+				store.On("StoreTx", &TxRecord{
+					Txid:      result.Tx.TxHash(),
+					Published: true,
+					Inputs:    []wire.OutPoint{op},
+				}).Return(nil).Once()
+			} else {
+				result.Err = errSpendCheckFailed
+			}
+			if tc.immediate {
+				aggregator.On(
+					"ClusterInputs", InputsMap{op: pi},
+				).Return([]InputSet(nil)).Once()
+			}
+
+			require.NoError(t, s.handleBumpEvent(&bumpResp{
+				result: result,
+				set:    set,
+			}))
+			require.Equal(t, tc.wantState, pi.state)
+			require.EqualValues(t, 25_330, pi.params.Budget)
+			require.EqualValues(t, 105, pi.DeadlineHeight)
+			require.False(t, pi.refreshAfterPublish)
+			require.False(t, pi.refreshImmediately)
+			require.Contains(t, s.updateSweeperInputs(), op)
+		})
+	}
+}
+
+// TestRaiseAnchorParamsRetriesPublishedSweep checks that
+// StrengthenOnly makes a published input eligible for another sweep when its
+// limits strengthen, while leaving a published input untouched on a no-op.
+func TestRaiseAnchorParamsRetriesPublishedSweep(t *testing.T) {
+	t.Parallel()
+
+	s := New(&UtxoSweeperConfig{})
+	s.currentHeight = 450
+	published := createTestInput(330, input.CommitmentAnchor)
+	unchanged := createTestInput(330, input.CommitmentAnchor)
+
+	s.inputs[published.OutPoint()] = &SweeperInput{
+		Input:          &published,
+		state:          Published,
+		DeadlineHeight: 1_458,
+		params:         Params{Budget: 330},
+	}
+	s.inputs[unchanged.OutPoint()] = &SweeperInput{
+		Input:          &unchanged,
+		state:          Published,
+		DeadlineHeight: 500,
+		params:         Params{Budget: 25_330},
+	}
+
+	raised := Params{
+		StrengthenOnly: true,
+		Budget:         25_330,
+		DeadlineHeight: fn.Some[int32](500),
+	}
+	_, _, err := s.handleUpdateReq(&updateReq{
+		input:  published.OutPoint(),
+		params: raised,
+	})
+	require.NoError(t, err)
+	_, _, err = s.handleUpdateReq(&updateReq{
+		input:  unchanged.OutPoint(),
+		params: raised,
+	})
+	require.NoError(t, err)
+
+	inputs := s.updateSweeperInputs()
+	require.Len(t, inputs, 1)
+	require.Contains(t, inputs, published.OutPoint())
+	require.NotContains(t, inputs, unchanged.OutPoint())
+	require.Equal(t, Published, s.inputs[unchanged.OutPoint()].state)
+
+	retry := inputs[published.OutPoint()]
+	require.Equal(t, raised.Budget, retry.params.Budget)
+	require.Equal(t, raised.DeadlineHeight, retry.params.DeadlineHeight)
+	require.EqualValues(t, 500, retry.DeadlineHeight)
+}
+
+// TestRaiseAnchorParamsDoesNotSweep checks that a non-immediate StrengthenOnly
+// update only updates limits so the regular blockbeat sweeps siblings together.
+func TestRaiseAnchorParamsDoesNotSweep(t *testing.T) {
+	t.Parallel()
+
+	local := createTestInput(330, input.CommitmentAnchor)
+	remote := createTestInput(330, input.CommitmentAnchor)
+	aggregator := &mockUtxoAggregator{}
+	estimator := &chainfee.MockEstimator{}
+	estimator.On("RelayFeePerKW").Return(chainfee.FeePerKwFloor).Maybe()
+
+	s := New(&UtxoSweeperConfig{
+		Notifier:     NewMockNotifier(t),
+		FeeEstimator: estimator,
+		Aggregator:   aggregator,
+	})
+	require.NoError(t, s.Start(chainio.NewBeat(chainntnfs.BlockEpoch{
+		Height: mockChainHeight,
+	})))
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+	})
+
+	group := uint64(42)
+	for _, inp := range []*input.BaseInput{&local, &remote} {
+		_, err := s.SweepInput(inp, Params{
+			Budget:         330,
+			ExclusiveGroup: &group,
+		})
+		require.NoError(t, err)
+	}
+
+	raised := Params{
+		Budget:         25_330,
+		DeadlineHeight: fn.Some[int32](mockChainHeight + 10),
+		StrengthenOnly: true,
+	}
+	_, err := s.UpdateParams(local.OutPoint(), raised)
+	require.NoError(t, err)
+	_, err = s.UpdateParams(remote.OutPoint(), raised)
+	require.NoError(t, err)
+
+	_, err = s.PendingInputs()
+	require.NoError(t, err)
+	aggregator.AssertNotCalled(t, "ClusterInputs", mock.Anything)
+}
+
+// TestStrengthenOnlyImmediateSweepsOnlyTargetInput verifies that an immediate
+// StrengthenOnly update (from a live preimage notification between blocks)
+// sweeps only the strengthened anchor without sweeping sibling anchors before
+// their own updates arrive, and is a no-op when limits do not strengthen.
+func TestStrengthenOnlyImmediateSweepsOnlyTargetInput(t *testing.T) {
+	t.Parallel()
+
+	local := createTestInput(330, input.CommitmentAnchor)
+	remote := createTestInput(330, input.CommitmentAnchor)
+
+	var clustered []InputsMap
+	aggregator := &mockUtxoAggregator{}
+	aggregator.On("ClusterInputs", mock.Anything).Run(
+		func(args mock.Arguments) {
+			inps, ok := args.Get(0).(InputsMap)
+			require.True(t, ok)
+			clustered = append(clustered, inps)
+		},
+	).Return([]InputSet(nil)).Once()
+	defer aggregator.AssertExpectations(t)
+
+	estimator := &chainfee.MockEstimator{}
+	estimator.On("RelayFeePerKW").Return(chainfee.FeePerKwFloor).Maybe()
+
+	s := New(&UtxoSweeperConfig{
+		Notifier:     NewMockNotifier(t),
+		FeeEstimator: estimator,
+		Aggregator:   aggregator,
+	})
+
+	group := uint64(42)
+	s.inputs[local.OutPoint()] = &SweeperInput{
+		Input:          &local,
+		state:          PublishFailed,
+		DeadlineHeight: mockChainHeight + 100,
+		params: Params{
+			Budget:         330,
+			ExclusiveGroup: &group,
+		},
+	}
+	s.inputs[remote.OutPoint()] = &SweeperInput{
+		Input:          &remote,
+		state:          Init,
+		DeadlineHeight: mockChainHeight + 100,
+		params: Params{
+			Budget:         330,
+			ExclusiveGroup: &group,
+		},
+	}
+
+	require.NoError(t, s.Start(chainio.NewBeat(
+		chainntnfs.BlockEpoch{Height: mockChainHeight},
+	)))
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+	})
+
+	// A non-strengthening immediate update must be a complete no-op.
+	_, err := s.UpdateParams(local.OutPoint(), Params{
+		Budget:         330,
+		StrengthenOnly: true,
+		Immediate:      true,
+	})
+	require.NoError(t, err)
+	_, err = s.PendingInputs()
+	require.NoError(t, err)
+	require.Empty(t, clustered)
+
+	// Strengthening local immediately sweeps only local (not remote).
+	_, err = s.UpdateParams(local.OutPoint(), Params{
+		Budget:         25_330,
+		DeadlineHeight: fn.Some[int32](mockChainHeight + 10),
+		StrengthenOnly: true,
+		Immediate:      true,
+	})
+	require.NoError(t, err)
+	pending, err := s.PendingInputs()
+	require.NoError(t, err)
+	require.Len(t, clustered, 1)
+	require.Contains(t, clustered[0], local.OutPoint())
+	require.NotContains(t, clustered[0], remote.OutPoint())
+	require.True(t, pending[local.OutPoint()].Params.Immediate)
+}
+
 // TestHandleUpdateReqPreservesNoInputBatch checks that fee-bump parameter
 // updates cannot remove an input's batching policy.
 func TestHandleUpdateReqPreservesNoInputBatch(t *testing.T) {
@@ -3627,7 +4046,7 @@ func TestHandleUpdateReqPreservesNoInputBatch(t *testing.T) {
 	op := inp.OutPoint()
 	s.inputs[op].params.NoInputBatch = true
 
-	_, err := s.handleUpdateReq(&updateReq{
+	_, _, err := s.handleUpdateReq(&updateReq{
 		input: op,
 		params: Params{
 			Budget:         1000,

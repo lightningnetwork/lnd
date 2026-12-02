@@ -2415,7 +2415,7 @@ func TestReplacementRejectionKeepsOldTx(t *testing.T) {
 
 				// Act through the existing fee update and the
 				// real initial diagnosis and consumer.
-				_, err := s.handleUpdateReq(&updateReq{
+				_, _, err := s.handleUpdateReq(&updateReq{
 					input: op,
 					params: Params{
 						Budget:    req.Budget,

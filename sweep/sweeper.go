@@ -47,6 +47,10 @@ var (
 
 // Params contains the parameters that control the sweeping process.
 type Params struct {
+	// StrengthenOnly merges strictly higher budgets and earlier deadlines
+	// without adding a result listener or weakening existing settings.
+	StrengthenOnly bool
+
 	// ExclusiveGroup identifies mutually exclusive inputs. Each member is
 	// swept in a transaction by itself. Spending one member, or offering it
 	// to the sweeper again, excludes all other members from the sweeper.
@@ -195,6 +199,13 @@ type SweeperInput struct {
 
 	// state tracks the current state of the input.
 	state SweepState
+
+	// refreshAfterPublish records limits that changed after the current
+	// publication request was sent.
+	refreshAfterPublish bool
+
+	// refreshImmediately schedules that follow-up between blockbeats.
+	refreshImmediately bool
 
 	// listeners is a list of channels over which the final outcome of the
 	// sweep needs to be broadcasted.
@@ -736,16 +747,28 @@ func (s *UtxoSweeper) collector() {
 		// A new external request has been received to bump the fee rate
 		// of a given input.
 		case req := <-s.updateReqs:
-			resultChan, err := s.handleUpdateReq(req)
+			resultChan, sweepNow, err := s.handleUpdateReq(req)
 			req.responseChan <- &updateResp{
 				resultChan: resultChan,
 				err:        err,
 			}
 
-			// Perform an sweep immediately if asked.
-			if req.params.Immediate {
+			// Perform a sweep immediately if asked and the update
+			// scheduled a fresh attempt.
+			if err == nil && sweepNow {
 				inputs := s.updateSweeperInputs()
-				s.sweepPendingInputs(inputs, nil)
+				if req.params.StrengthenOnly {
+					ready, ok := inputs[req.input]
+					if ok {
+						single := InputsMap{}
+						single[req.input] = ready
+						s.sweepPendingInputs(
+							single, nil,
+						)
+					}
+				} else {
+					s.sweepPendingInputs(inputs, nil)
+				}
 			}
 
 		case resp := <-s.bumpRespChan:
@@ -1057,6 +1080,8 @@ func (s *UtxoSweeper) markInputsPendingPublish(set InputSet) {
 
 		// Update the input's state.
 		pi.state = PendingPublish
+		pi.refreshAfterPublish = false
+		pi.refreshImmediately = false
 
 		// Record another publish attempt.
 		pi.publishAttempts++
@@ -1143,12 +1168,14 @@ func (s *UtxoSweeper) markInputStatesPublished(tr *TxRecord, set InputSet) {
 
 		// Update the input's latest fee rate.
 		pi.lastFeeRate = chainfee.SatPerKWeight(tr.FeeRate)
+		s.retryStrengthenedInput(pi, true)
 	}
 }
 
 // markInputsPublishFailed marks the list of inputs as failed to be published.
 func (s *UtxoSweeper) markInputsPublishFailed(set InputSet,
-	feeRate fn.Option[fn.Option[chainfee.SatPerKWeight]]) {
+	feeRate fn.Option[fn.Option[chainfee.SatPerKWeight]],
+	allowImmediate bool) {
 
 	// Reschedule sweep.
 	for _, inp := range set.Inputs() {
@@ -1186,6 +1213,7 @@ func (s *UtxoSweeper) markInputsPublishFailed(set InputSet,
 				pi.params.StartingFeeRate, rate)
 			pi.params.StartingFeeRate = rate
 		})
+		s.retryStrengthenedInput(pi, allowImmediate)
 	}
 }
 
@@ -1301,6 +1329,10 @@ func (s *UtxoSweeper) handlePendingSweepsReq(
 // transaction, if any. The input grouping policy (`ExclusiveGroup` and
 // `NoInputBatch`) is left unchanged.
 //
+// A successful StrengthenOnly update returns a nil result channel, even if
+// it strengthens the limits. Other successful updates return a buffered
+// listener channel for the sweep result.
+//
 // NOTE: This currently doesn't do any fee rate validation to ensure that a bump
 // is actually successful. The responsibility of doing so should be handled by
 // the caller.
@@ -1327,8 +1359,9 @@ func (s *UtxoSweeper) UpdateParams(input wire.OutPoint,
 }
 
 // handleUpdateReq handles an update request by simply updating the sweep
-// parameters of the pending input. Currently, no validation is done on the new
-// fee preference to ensure it will properly create a replacement transaction.
+// parameters of the pending input and reports whether to sweep immediately.
+// Currently, no validation is done on the new fee preference to ensure it will
+// properly create a replacement transaction.
 //
 // TODO(wilmer):
 //   - Validate fee preference to ensure we'll create a valid replacement
@@ -1338,7 +1371,7 @@ func (s *UtxoSweeper) UpdateParams(input wire.OutPoint,
 //     did not exist in the original sweep transaction, resulting in an invalid
 //     replacement transaction.
 func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
-	chan Result, error) {
+	chan Result, bool, error) {
 
 	// If the UtxoSweeper is already trying to sweep this input, then we can
 	// simply just increase its fee rate. This will allow the input to be
@@ -1347,7 +1380,57 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 	// sweeping transaction.
 	sweeperInput, ok := s.inputs[req.input]
 	if !ok {
-		return nil, lnwallet.ErrNotMine
+		return nil, false, lnwallet.ErrNotMine
+	}
+
+	if req.params.StrengthenOnly {
+		if sweeperInput.terminated() {
+			return nil, false, lnwallet.ErrNotMine
+		}
+
+		budget := max(sweeperInput.params.Budget, req.params.Budget)
+		currentDeadline := sweeperInput.DeadlineHeight
+		deadline := min(
+			currentDeadline,
+			req.params.DeadlineHeight.UnwrapOr(currentDeadline),
+		)
+		if budget == sweeperInput.params.Budget &&
+			deadline == sweeperInput.DeadlineHeight {
+
+			return nil, false, nil
+		}
+
+		sweeperInput.params.Budget = budget
+		if deadline < sweeperInput.DeadlineHeight {
+			sweeperInput.params.DeadlineHeight = fn.Some(deadline)
+			sweeperInput.DeadlineHeight = deadline
+		}
+		if req.params.Immediate {
+			sweeperInput.params.Immediate = true
+		}
+
+		// The publisher already has a snapshot of the previous limits.
+		// Wait for its result before submitting another request.
+		if sweeperInput.state == PendingPublish {
+			sweeperInput.refreshAfterPublish = true
+			if req.params.Immediate {
+				sweeperInput.refreshImmediately = true
+			}
+
+			return nil, false, nil
+		}
+
+		// Reset state so the next sweep attempt (either the immediate
+		// single-input sweep or the regular blockbeat) retries this
+		// input with the stronger limits.
+		//
+		// NOTE: If an anchor child is already published in the mempool,
+		// this relies on another confirmed wallet UTXO being available
+		// for replacement and will temporarily lock both wallet UTXOs
+		// until confirmation.
+		sweeperInput.state = Init
+
+		return nil, req.params.Immediate, nil
 	}
 
 	// Create the updated parameters struct. Leave the input grouping policy
@@ -1366,6 +1449,8 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 		req.input, sweeperInput.state, sweeperInput.params, newParams)
 
 	sweeperInput.params = newParams
+	sweeperInput.refreshAfterPublish = false
+	sweeperInput.refreshImmediately = false
 
 	// We need to reset the state so this input will be attempted again by
 	// our sweeper.
@@ -1381,7 +1466,7 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 	resultChan := make(chan Result, 1)
 	sweeperInput.listeners = append(sweeperInput.listeners, resultChan)
 
-	return resultChan, nil
+	return resultChan, req.params.Immediate, nil
 }
 
 // ListSweeps returns a list of the sweeps recorded by the sweep store.
@@ -2088,7 +2173,7 @@ func (s *UtxoSweeper) handleBumpEventTxFailed(resp *bumpResp) {
 
 		feeRate = fn.Some(fn.None[chainfee.SatPerKWeight]())
 	}
-	s.markInputsPublishFailed(resp.set, feeRate)
+	s.markInputsPublishFailed(resp.set, feeRate, true)
 }
 
 // handleBumpEventBadInputs handles a failed tx after the fee bumper diagnosed a
@@ -2105,7 +2190,7 @@ func (s *UtxoSweeper) handleBumpEventBadInputs(resp *bumpResp) {
 	// Keep each input's preference while discarding the failed aggregate
 	// curve. The next set recalculates its own budget and fee trajectory.
 	s.markInputsPublishFailed(
-		resp.set, fn.None[fn.Option[chainfee.SatPerKWeight]](),
+		resp.set, fn.None[fn.Option[chainfee.SatPerKWeight]](), false,
 	)
 
 	// An unconfirmed spend is reversible. Keep its subscription and state
@@ -3090,6 +3175,32 @@ func (s *UtxoSweeper) handleBumpEvent(r *bumpResp) error {
 	return nil
 }
 
+// retryStrengthenedInput makes a published input eligible for one more
+// attempt if its limits changed while publication was pending. Failed inputs
+// are already eligible. Failure handlers that choose their own retry set can
+// suppress immediate scheduling here.
+func (s *UtxoSweeper) retryStrengthenedInput(pi *SweeperInput,
+	allowImmediate bool) {
+
+	if !pi.refreshAfterPublish {
+		return
+	}
+
+	immediate := allowImmediate && pi.refreshImmediately
+	pi.refreshAfterPublish = false
+	pi.refreshImmediately = false
+	if pi.state == Published {
+		pi.state = Init
+	}
+
+	if immediate {
+		mature, _ := pi.isMature(uint32(s.currentHeight))
+		if mature {
+			s.sweepPendingInputs(InputsMap{pi.OutPoint(): pi}, nil)
+		}
+	}
+}
+
 // IsSweeperOutpoint determines whether the outpoint was created by the sweeper.
 //
 // NOTE: It is enough to check the txid because the sweeper will create
@@ -3168,7 +3279,9 @@ func (s *UtxoSweeper) handleUnknownSpendTx(inp *SweeperInput, tx *wire.MsgTx) {
 func (s *UtxoSweeper) handleBumpEventTxUnknownSpend(r *bumpResp) {
 	// Mark the inputs as publish failed, which means they will be retried
 	// later.
-	s.markInputsPublishFailed(r.set, fn.Some(fn.Some(r.result.FeeRate)))
+	s.markInputsPublishFailed(
+		r.set, fn.Some(fn.Some(r.result.FeeRate)), false,
+	)
 
 	// Get all the inputs that are not spent in the current sweeping tx.
 	spentInputs := r.result.SpentInputs

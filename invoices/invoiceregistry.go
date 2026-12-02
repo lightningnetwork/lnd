@@ -776,6 +776,13 @@ func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 	)
 
 	updateInvoice := func(invoice *Invoice) (*InvoiceUpdateDesc, error) {
+		// Reset closure outputs on each attempt in case the underlying
+		// SQL transaction retries after a serialization conflict.
+		preimage = lntypes.Preimage{}
+		preimageFound = false
+		canceledKeys = nil
+		invoiceCanceled = false
+
 		// AMP child preimages are scoped to the set and hash. A regular
 		// invoice releases its invoice-level preimage for the exact HTLC
 		// once that HTLC enters a preimage-released state.

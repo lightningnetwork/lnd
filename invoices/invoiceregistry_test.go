@@ -32,10 +32,11 @@ import (
 type invoiceDBFaultInjector struct {
 	invpkg.InvoiceDB
 
-	lookupErr   error
-	updateErr   error
-	lookupCalls int
-	updateCalls int
+	lookupErr     error
+	updateErr     error
+	lookupCalls   int
+	updateCalls   int
+	retrySnapshot *invpkg.Invoice
 
 	// settledSinceHook, if set, runs before InvoicesSettledSince queries
 	// the wrapped database.
@@ -77,6 +78,13 @@ func (f *invoiceDBFaultInjector) UpdateInvoice(ctx context.Context,
 	f.updateCalls++
 	if f.updateErr != nil {
 		return nil, f.updateErr
+	}
+	if f.retrySnapshot != nil {
+		snapshotCopy, err := invpkg.CopyInvoice(f.retrySnapshot)
+		if err != nil {
+			return nil, err
+		}
+		_, _ = callback(snapshotCopy)
 	}
 
 	return f.InvoiceDB.UpdateInvoice(ctx, ref, setIDHint, callback)
@@ -1530,6 +1538,76 @@ func testResolveExitHopHtlcAtExpiry(t *testing.T,
 
 		default:
 			require.NoError(t, settleErr)
+		}
+	})
+
+	t.Run("tx retry resets closure state", func(t *testing.T) {
+		var faultDB *invoiceDBFaultInjector
+		wrapDB := func(t *testing.T) (invpkg.InvoiceDB,
+			*clock.TestClock) {
+
+			idb, testClock := makeDB(t)
+			faultDB = &invoiceDBFaultInjector{InvoiceDB: idb}
+
+			return faultDB, testClock
+		}
+
+		ctx := newTestContext(t, nil, wrapDB)
+		_, err := ctx.registry.AddInvoice(
+			t.Context(), newInvoice(t, true, false),
+			testInvoicePaymentHash,
+		)
+		require.NoError(t, err)
+
+		key := getCircuitKey(21)
+		hodlChan := make(chan interface{}, 2)
+		res, err := ctx.registry.NotifyExitHopHtlc(
+			testInvoicePaymentHash, testInvoiceAmount,
+			testHtlcExpiry, testCurrentHeight, key, hodlChan, nil,
+			testPayload,
+		)
+		require.NoError(t, err)
+		require.Nil(t, res)
+
+		// Capture the accepted hold invoice snapshot before canceling,
+		// then simulate a rolled-back first attempt seeing the accepted
+		// state followed by a retry seeing the canceled invoice.
+		acceptedSnapshot, err := ctx.registry.LookupInvoice(
+			t.Context(), testInvoicePaymentHash,
+		)
+		require.NoError(t, err)
+
+		singleSub, err := ctx.registry.SubscribeSingleInvoice(
+			t.Context(), testInvoicePaymentHash,
+		)
+		require.NoError(t, err)
+		defer singleSub.Cancel()
+		<-singleSub.Updates
+
+		require.NoError(t, ctx.registry.CancelInvoice(
+			t.Context(), testInvoicePaymentHash,
+		))
+		<-hodlChan
+		<-singleSub.Updates
+
+		faultDB.retrySnapshot = &acceptedSnapshot
+		_, ok, err := ctx.registry.ResolveExitHopHtlcAtExpiry(
+			t.Context(), testInvoicePaymentHash, nil, key,
+		)
+		require.NoError(t, err)
+		require.False(t, ok)
+
+		// Neither a duplicate hodl notification nor a duplicate client
+		// cancel update should fire from the rolled-back first attempt.
+		select {
+		case extra := <-hodlChan:
+			t.Fatalf("unexpected hodl notification: %v", extra)
+		default:
+		}
+		select {
+		case extra := <-singleSub.Updates:
+			t.Fatalf("unexpected invoice update: %v", extra)
+		case <-time.After(50 * time.Millisecond):
 		}
 	})
 }

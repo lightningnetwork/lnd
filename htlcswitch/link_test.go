@@ -8850,6 +8850,7 @@ func testResolutionSettlePersistsPreimage(t *testing.T, cacheErr error,
 		cachedPreimage, ok := pCache.LookupPreimage(preimage.Hash())
 		require.True(t, ok, "preimage not persisted after replay")
 		require.Equal(t, preimage, cachedPreimage)
+
 		return
 	}
 

@@ -5275,6 +5275,7 @@ func (l *channelLink) processLocalUpdateFailHTLC(ctx context.Context,
 				l.log.Errorf(
 					"unable to obfuscate error: %v", err,
 				)
+
 				return
 			}
 		}

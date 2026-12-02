@@ -486,23 +486,22 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 	// an unexpired one was replayed through the invoice registry with the
 	// actual current height. A recorded settlement takes precedence over
 	// expiry in either case.
-	if expired {
-		// For a forwarded HTLC, do a final non-blocking lookup in the
-		// preimage cache in case the preimage arrived after Launch.
-		if !payload.FwdInfo.IsExit() {
-			if preimage, ok := h.PreimageDB.LookupPreimage(
-				h.htlc.RHash,
-			); ok {
-				applied, err := h.applyPreimage(preimage)
-				if err != nil {
-					return nil, err
-				}
-				if applied {
-					return h.htlcSuccessResolver, nil
-				}
+	// For an expired forwarded HTLC, check the cache once more in case
+	// the preimage arrived after Launch.
+	if expired && !payload.FwdInfo.IsExit() {
+		preimage, ok := h.PreimageDB.LookupPreimage(h.htlc.RHash)
+		if ok {
+			applied, err := h.applyPreimage(preimage)
+			switch {
+			case err != nil:
+				return nil, err
+			case applied:
+				return h.htlcSuccessResolver, nil
 			}
 		}
+	}
 
+	if expired {
 		// TODO(roasbeef): should also somehow check if outgoing is
 		// resolved or not
 		//  * may need to hook into the circuit map
@@ -711,6 +710,7 @@ func (h *htlcIncomingContestResolver) applyPreimage(
 		h.htlcResolution.SignedSuccessTx.TxIn[0].Witness[idx],
 		preimage[:],
 	) {
+
 		h.htlcResolution.SignedSuccessTx.TxIn[0].Witness[idx] =
 			preimage[:]
 	}

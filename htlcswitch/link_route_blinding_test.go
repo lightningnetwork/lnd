@@ -829,7 +829,8 @@ func TestProcessLocalUpdateFailHTLCBlinded(t *testing.T) {
 				t, btcutil.SatoshiPerBitcoin*5, 0,
 			)
 			require.NoError(t, err)
-			link := harness.aliceLink.(*channelLink)
+			require.IsType(t, &channelLink{}, harness.aliceLink)
+			link, _ := harness.aliceLink.(*channelLink)
 			link.cfg.HodlMask = hodl.MaskFromFlags(hodl.ExitSettle)
 			require.NoError(t, harness.start())
 			t.Cleanup(link.Stop)
@@ -931,7 +932,8 @@ func testExitHopDBError(t *testing.T, released bool) {
 		t, btcutil.SatoshiPerBitcoin*5, 0,
 	)
 	require.NoError(t, err)
-	link := harness.aliceLink.(*channelLink)
+	require.IsType(t, &channelLink{}, harness.aliceLink)
+	link, _ := harness.aliceLink.(*channelLink)
 	link.cfg.DisallowRouteBlinding = true
 	link.cfg.Registry = failingLookupRegistry{link.cfg.Registry}
 	failures := make(chan LinkFailureError, 1)
@@ -955,6 +957,7 @@ func testExitHopDBError(t *testing.T, released bool) {
 				ForwardAmount: uint64(add.Amount),
 				OutgoingCltv:  add.Expiry,
 			})
+
 			return []hop.DecodeHopIteratorResponse{{
 				HopIterator: newMockHopIterator(payload),
 				FailCode:    lnwire.CodeInvalidOnionVersion,
@@ -1003,7 +1006,8 @@ func testMalformedFailureMask(t *testing.T, stage string, blinded bool) {
 		t, btcutil.SatoshiPerBitcoin*5, 0,
 	)
 	require.NoError(t, err)
-	link := harness.aliceLink.(*channelLink)
+	require.IsType(t, &channelLink{}, harness.aliceLink)
+	link, _ := harness.aliceLink.(*channelLink)
 	role := hop.RouteRoleCleartext
 	if blinded {
 		role = hop.RouteRoleRelaying
@@ -1060,8 +1064,10 @@ func TestChannelLinkBlindedHoldInvoiceCanceled(t *testing.T) {
 		t, btcutil.SatoshiPerBitcoin*5, 0,
 	)
 	require.NoError(t, err)
-	link := harness.aliceLink.(*channelLink)
-	registry := link.cfg.Registry.(*mockInvoiceRegistry)
+	require.IsType(t, &channelLink{}, harness.aliceLink)
+	link, _ := harness.aliceLink.(*channelLink)
+	require.IsType(t, &mockInvoiceRegistry{}, link.cfg.Registry)
+	registry, _ := link.cfg.Registry.(*mockInvoiceRegistry)
 	registry.settleChan = make(chan lntypes.Hash, 1)
 
 	add, invoice := generateHtlcAndInvoice(t, 0)
@@ -1129,7 +1135,9 @@ func lockInBlindingTestAdd(t *testing.T, harness singleLinkTestHarness,
 
 	t.Helper()
 
-	msgs := link.cfg.Peer.(*mockPeer).sentMsgs
+	require.IsType(t, &mockPeer{}, link.cfg.Peer)
+	peer, _ := link.cfg.Peer.(*mockPeer)
+	msgs := peer.sentMsgs
 	ctx := linkTestContext{
 		t:           t,
 		aliceSwitch: harness.aliceSwitch,

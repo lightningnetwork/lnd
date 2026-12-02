@@ -7151,14 +7151,11 @@ func (lc *LightningChannel) FailHTLC(htlcIndex uint64, reason []byte,
 // commitment update. This method is intended to be called in order to cancel
 // in _incoming_ HTLC.
 //
-// The additional sourceRef specifies the location of the Add HTLC within a
-// forwarding package that this HTLC is failing. This value should never be
-// empty.
-//
-// NOTE: It is okay for sourceRef to be nil when unit testing the wallet.
+// The sourceRef, destRef, and closeKey have the same meaning as in FailHTLC.
 func (lc *LightningChannel) MalformedFailHTLC(htlcIndex uint64,
 	failCode lnwire.FailCode, shaOnionBlob [sha256.Size]byte,
-	sourceRef *channeldb.AddRef) error {
+	sourceRef *channeldb.AddRef, destRef *channeldb.SettleFailRef,
+	closeKey *models.CircuitKey) error {
 
 	lc.Lock()
 	defer lc.Unlock()
@@ -7175,15 +7172,17 @@ func (lc *LightningChannel) MalformedFailHTLC(htlcIndex uint64,
 	}
 
 	pd := &paymentDescriptor{
-		ChanID:       lc.ChannelID(),
-		Amount:       htlc.Amount,
-		RHash:        htlc.RHash,
-		ParentIndex:  htlcIndex,
-		LogIndex:     lc.updateLogs.Local.logIndex,
-		EntryType:    MalformedFail,
-		FailCode:     failCode,
-		ShaOnionBlob: shaOnionBlob,
-		SourceRef:    sourceRef,
+		ChanID:           lc.ChannelID(),
+		Amount:           htlc.Amount,
+		RHash:            htlc.RHash,
+		ParentIndex:      htlcIndex,
+		LogIndex:         lc.updateLogs.Local.logIndex,
+		EntryType:        MalformedFail,
+		FailCode:         failCode,
+		ShaOnionBlob:     shaOnionBlob,
+		SourceRef:        sourceRef,
+		DestRef:          destRef,
+		ClosedCircuitKey: closeKey,
 	}
 
 	lc.updateLogs.Local.appendUpdate(pd)

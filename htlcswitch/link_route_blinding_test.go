@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/channeldb"
 	cstate "github.com/lightningnetwork/lnd/chanstate"
@@ -18,6 +20,7 @@ import (
 	"github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
@@ -27,11 +30,21 @@ import (
 type routeRoleIterator struct {
 	hop.Iterator
 
-	role hop.RouteRole
+	role       hop.RouteRole
+	payload    *hop.Payload
+	payloadErr error
 }
 
 // HopPayload returns the wrapped payload with the role arranged by the test.
 func (r *routeRoleIterator) HopPayload() (*hop.Payload, hop.RouteRole, error) {
+	if r.payloadErr != nil {
+		return nil, r.role, r.payloadErr
+	}
+
+	if r.payload != nil {
+		return r.payload, r.role, nil
+	}
+
 	payload, _, err := r.Iterator.HopPayload()
 
 	return payload, r.role, err
@@ -448,6 +461,17 @@ func assertMalformedFailurePersisted(t *testing.T, coreLink *channelLink,
 
 	t.Helper()
 
+	assertMalformedCodePersisted(
+		t, coreLink, aliceMsgs, htlc, lnwire.CodeInvalidBlinding,
+	)
+}
+
+func assertMalformedCodePersisted(t *testing.T, coreLink *channelLink,
+	aliceMsgs <-chan lnwire.Message, htlc *lnwire.UpdateAddHTLC,
+	code lnwire.FailCode) {
+
+	t.Helper()
+
 	var msg lnwire.Message
 	select {
 	case msg = <-aliceMsgs:
@@ -457,7 +481,7 @@ func assertMalformedFailurePersisted(t *testing.T, coreLink *channelLink,
 
 	malformed, ok := msg.(*lnwire.UpdateFailMalformedHTLC)
 	require.Truef(t, ok, "expected UpdateFailMalformedHTLC, got %T", msg)
-	require.Equal(t, lnwire.CodeInvalidBlinding, malformed.FailureCode)
+	require.Equal(t, code, malformed.FailureCode)
 	require.Equal(t, sha256.Sum256(htlc.OnionBlob[:]), malformed.ShaOnionBlob)
 
 	select {
@@ -751,4 +775,362 @@ func TestChannelLinkLegacyBlindedExitReplay(t *testing.T) {
 	harness.aliceLink.Stop()
 	_, ok := coreLink.hodlMap[circuitKey]
 	require.True(t, ok, "recorded hold resolution was not restored")
+}
+
+// typedTestObfuscator uses the mock encoding with the requested route type.
+type typedTestObfuscator struct {
+	hop.ErrorEncrypter
+	encType hop.EncrypterType
+}
+
+func (o typedTestObfuscator) Type() hop.EncrypterType {
+	return o.encType
+}
+
+// TestProcessLocalUpdateFailHTLCBlinded checks the pending commitment against
+// the masked wire message for both blinded switch-returned failure forms.
+func TestProcessLocalUpdateFailHTLCBlinded(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		encType hop.EncrypterType
+	}{
+		{"introduction", hop.EncrypterTypeIntroduction},
+		{"relaying", hop.EncrypterTypeRelaying},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			harness, err := newSingleLinkTestHarness(
+				t, btcutil.SatoshiPerBitcoin*5, 0,
+			)
+			require.NoError(t, err)
+			link := harness.aliceLink.(*channelLink)
+			link.cfg.HodlMask = hodl.MaskFromFlags(hodl.ExitSettle)
+			require.NoError(t, harness.start())
+			t.Cleanup(link.Stop)
+
+			add, _ := generateHtlcAndInvoice(t, 0)
+			if test.encType == hop.EncrypterTypeRelaying {
+				setTestBlindingPoint(add)
+			}
+			msgs := lockInBlindingTestAdd(t, harness, link, add)
+
+			pkt := &htlcPacket{
+				incomingChanID: link.ShortChanID(),
+				incomingHTLCID: add.ID,
+				htlc: &lnwire.UpdateFailHTLC{
+					Reason: []byte("downstream failure"),
+				},
+				obfuscator: typedTestObfuscator{
+					ErrorEncrypter: NewMockObfuscator(),
+					encType:        test.encType,
+				},
+			}
+			require.NoError(t, link.handleSwitchPacket(pkt))
+
+			msg := readBlindingTestMessage(t, msgs)
+			switch test.encType {
+			case hop.EncrypterTypeIntroduction:
+				fail, ok := msg.(*lnwire.UpdateFailHTLC)
+				require.Truef(t, ok, "unexpected type: %T", msg)
+				deobfuscator := newMockDeobfuscator()
+				decoded, err := deobfuscator.DecryptError(
+					fail.Reason,
+				)
+				require.NoError(t, err)
+				require.Equal(t, lnwire.CodeInvalidBlinding,
+					decoded.WireMessage().Code())
+
+			case hop.EncrypterTypeRelaying:
+				want := &lnwire.UpdateFailMalformedHTLC{
+					ChanID:      link.ChanID(),
+					ID:          add.ID,
+					FailureCode: lnwire.CodeInvalidBlinding,
+				}
+				require.Equal(t, want, msg)
+			}
+			require.IsType(t, &lnwire.CommitSig{},
+				readBlindingTestMessage(t, msgs))
+
+			tip, err := link.channel.State().RemoteCommitChainTip()
+			require.NoError(t, err)
+			require.Len(t, tip.LogUpdates, 1)
+			var sent, stored bytes.Buffer
+			_, err = lnwire.WriteMessage(&sent, msg, 0)
+			require.NoError(t, err)
+			_, err = lnwire.WriteMessage(
+				&stored, tip.LogUpdates[0].UpdateMsg, 0,
+			)
+			require.NoError(t, err)
+			require.Equal(t, sent.Bytes(), stored.Bytes())
+			require.Equal(t, []models.CircuitKey{pkt.inKey()},
+				tip.ClosedCircuitKeys)
+			require.False(t, link.mailBox.HasPacket(pkt.inKey()))
+		})
+	}
+}
+
+type failingLookupRegistry struct {
+	InvoiceDatabase
+}
+
+func (failingLookupRegistry) LookupInvoice(context.Context, lntypes.Hash) (
+	invoices.Invoice, error) {
+
+	return invoices.Invoice{}, errors.New("invoice database unavailable")
+}
+
+func (failingLookupRegistry) LookupInvoiceByRef(context.Context,
+	invoices.InvoiceRef) (invoices.Invoice, error) {
+
+	return invoices.Invoice{}, errors.New("invoice database unavailable")
+}
+
+// TestProcessRemoteAddsExitHopDBError checks that reconciliation failures
+// during replay trigger a warning and a disconnect rather than a force close.
+func TestProcessRemoteAddsExitHopDBError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("recorded", func(t *testing.T) {
+		testExitHopDBError(t, false)
+	})
+	t.Run("released", func(t *testing.T) {
+		testExitHopDBError(t, true)
+	})
+}
+
+func testExitHopDBError(t *testing.T, released bool) {
+	t.Helper()
+
+	harness, err := newSingleLinkTestHarness(
+		t, btcutil.SatoshiPerBitcoin*5, 0,
+	)
+	require.NoError(t, err)
+	link := harness.aliceLink.(*channelLink)
+	link.cfg.DisallowRouteBlinding = true
+	link.cfg.Registry = failingLookupRegistry{link.cfg.Registry}
+	failures := make(chan LinkFailureError, 1)
+	link.cfg.OnChannelFailure = func(_ lnwire.ChannelID,
+		_ lnwire.ShortChannelID, failure LinkFailureError) {
+
+		failures <- failure
+	}
+	add, _ := generateHtlcAndInvoice(t, 0)
+	setTestBlindingPoint(add)
+	pkg := channeldb.NewFwdPkg(
+		link.ShortChanID(), 42, []channeldb.LogUpdate{{UpdateMsg: add}},
+		nil,
+	)
+	if released {
+		link.cfg.DecodeHopIterators = func(_ []byte,
+			_ []hop.DecodeHopIteratorRequest, _ bool) (
+			[]hop.DecodeHopIteratorResponse, error) {
+
+			payload := hop.NewLegacyPayload(&sphinx.HopData{
+				ForwardAmount: uint64(add.Amount),
+				OutgoingCltv:  add.Expiry,
+			})
+			return []hop.DecodeHopIteratorResponse{{
+				HopIterator: newMockHopIterator(payload),
+				FailCode:    lnwire.CodeInvalidOnionVersion,
+			}}, nil
+		}
+	} else {
+		pkg.State = channeldb.FwdStateProcessed
+	}
+	state := link.channel.State()
+	state.Db = &replayFwdPkgStore{
+		Store: state.Db,
+		pkgs:  []*cstate.FwdPkg{pkg},
+	}
+	require.NoError(t, harness.start())
+	t.Cleanup(link.Stop)
+
+	select {
+	case failure := <-failures:
+		require.Equal(t, ErrInternalError, failure.code)
+		require.True(t, failure.Warning)
+		require.Equal(t, LinkFailureDisconnect, failure.FailureAction)
+	case <-time.After(15 * time.Second):
+		t.Fatal("expected a link failure")
+	}
+}
+
+// TestProcessRemoteAddsMalformedFailure checks that malformed failures are
+// masked on a blinded relay but retain their actual code on a cleartext hop.
+func TestProcessRemoteAddsMalformedFailure(t *testing.T) {
+	t.Parallel()
+
+	for _, stage := range []string{"decode", "encrypter", "payload"} {
+		t.Run("blinded/"+stage, func(t *testing.T) {
+			testMalformedFailureMask(t, stage, true)
+		})
+	}
+	t.Run("cleartext/payload", func(t *testing.T) {
+		testMalformedFailureMask(t, "payload", false)
+	})
+}
+
+func testMalformedFailureMask(t *testing.T, stage string, blinded bool) {
+	t.Helper()
+
+	harness, err := newSingleLinkTestHarness(
+		t, btcutil.SatoshiPerBitcoin*5, 0,
+	)
+	require.NoError(t, err)
+	link := harness.aliceLink.(*channelLink)
+	role := hop.RouteRoleCleartext
+	if blinded {
+		role = hop.RouteRoleRelaying
+	}
+	decoder := link.cfg.DecodeHopIterators
+	link.cfg.DecodeHopIterators = func(id []byte,
+		reqs []hop.DecodeHopIteratorRequest, replay bool) (
+		[]hop.DecodeHopIteratorResponse, error) {
+
+		resps, err := decoder(id, reqs, replay)
+		if err != nil {
+			return nil, err
+		}
+
+		for i := range resps {
+			switch stage {
+			case "decode":
+				resps[i].FailCode = lnwire.CodeInvalidOnionHmac
+			case "payload":
+				resps[i].HopIterator = &routeRoleIterator{
+					Iterator:   resps[i].HopIterator,
+					role:       role,
+					payloadErr: errors.New("bad payload"),
+				}
+			}
+		}
+
+		return resps, nil
+	}
+	link.cfg.ExtractErrorEncrypter = func(*btcec.PublicKey) (
+		hop.ErrorEncrypter, lnwire.FailCode) {
+
+		return nil, lnwire.CodeInvalidOnionKey
+	}
+	require.NoError(t, harness.start())
+	t.Cleanup(link.Stop)
+
+	add, _ := generateHtlcAndInvoice(t, 0)
+	wantCode := lnwire.CodeInvalidOnionKey
+	if blinded {
+		setTestBlindingPoint(add)
+		wantCode = lnwire.CodeInvalidBlinding
+	}
+	msgs := lockInBlindingTestAdd(t, harness, link, add)
+	assertMalformedCodePersisted(t, link, msgs, add, wantCode)
+}
+
+// TestChannelLinkBlindedHoldInvoiceCanceled checks delayed cancellation on an
+// introduction hop, where the stored blinded bit is needed for masking.
+func TestChannelLinkBlindedHoldInvoiceCanceled(t *testing.T) {
+	t.Parallel()
+
+	harness, err := newSingleLinkTestHarness(
+		t, btcutil.SatoshiPerBitcoin*5, 0,
+	)
+	require.NoError(t, err)
+	link := harness.aliceLink.(*channelLink)
+	registry := link.cfg.Registry.(*mockInvoiceRegistry)
+	registry.settleChan = make(chan lntypes.Hash, 1)
+
+	add, invoice := generateHtlcAndInvoice(t, 0)
+	invoice.Terms.PaymentPreimage = nil
+	invoice.HodlInvoice = true
+	invoice.Terms.PaymentAddr = [32]byte{1}
+	pathID := chainhash.Hash(invoice.Terms.PaymentAddr)
+	amt := uint64(add.Amount)
+	stream, err := tlv.NewStream(record.NewTotalAmtMsatBlinded(&amt))
+	require.NoError(t, err)
+	var encoded bytes.Buffer
+	require.NoError(t, stream.Encode(&encoded))
+	payload, _, err := hop.ParseTLVPayload(&encoded)
+	require.NoError(t, err)
+	payload.FwdInfo.PathID = &pathID
+	require.NoError(t, registry.AddInvoice(
+		t.Context(), *invoice, add.PaymentHash,
+	))
+
+	decoder := link.cfg.DecodeHopIterators
+	link.cfg.DecodeHopIterators = func(id []byte,
+		reqs []hop.DecodeHopIteratorRequest, replay bool) (
+		[]hop.DecodeHopIteratorResponse, error) {
+
+		resps, err := decoder(id, reqs, replay)
+		if err != nil {
+			return nil, err
+		}
+		for i := range resps {
+			resps[i].HopIterator = &routeRoleIterator{
+				Iterator: resps[i].HopIterator,
+				role:     hop.RouteRoleIntroduction,
+				payload:  payload,
+			}
+		}
+
+		return resps, nil
+	}
+	require.NoError(t, harness.start())
+	t.Cleanup(link.Stop)
+	msgs := lockInBlindingTestAdd(t, harness, link, add)
+
+	select {
+	case hash := <-registry.settleChan:
+		require.Equal(t, lntypes.Hash(add.PaymentHash), hash)
+	case <-time.After(15 * time.Second):
+		t.Fatal("exit hop was not processed")
+	}
+	stored, err := registry.LookupInvoice(t.Context(), add.PaymentHash)
+	require.NoError(t, err)
+	require.Equal(t, invoices.ContractAccepted, stored.State)
+	require.NoError(t, registry.CancelInvoice(t.Context(), add.PaymentHash))
+	assertStandardFailurePersisted(t, link, msgs)
+}
+
+func setTestBlindingPoint(add *lnwire.UpdateAddHTLC) {
+	_, blinding := btcec.PrivKeyFromBytes([]byte("blinding point"))
+	add.BlindingPoint = tlv.SomeRecordT(
+		tlv.NewPrimitiveRecord[lnwire.BlindingPointTlvType](blinding),
+	)
+}
+
+func lockInBlindingTestAdd(t *testing.T, harness singleLinkTestHarness,
+	link *channelLink, add *lnwire.UpdateAddHTLC) <-chan lnwire.Message {
+
+	t.Helper()
+
+	msgs := link.cfg.Peer.(*mockPeer).sentMsgs
+	ctx := linkTestContext{
+		t:           t,
+		aliceSwitch: harness.aliceSwitch,
+		aliceLink:   link,
+		aliceMsgs:   msgs,
+		bobChannel:  harness.bobChannel,
+	}
+	ctx.sendHtlcBobToAlice(add)
+	ctx.sendCommitSigBobToAlice(1)
+	ctx.receiveRevAndAckAliceToBob()
+	ctx.receiveCommitSigAliceToBob(1)
+	ctx.sendRevAndAckBobToAlice()
+
+	return msgs
+}
+
+func readBlindingTestMessage(t *testing.T,
+	msgs <-chan lnwire.Message) lnwire.Message {
+
+	t.Helper()
+
+	select {
+	case msg := <-msgs:
+		return msg
+	case <-time.After(15 * time.Second):
+		t.Fatal("did not receive new link message")
+		return nil
+	}
 }

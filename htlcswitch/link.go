@@ -3233,6 +3233,12 @@ func (l *channelLink) releasedExitHopPreimage(add lnwire.UpdateAddHTLC,
 //
 //nolint:funlen
 func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
+	dbFailure := LinkFailureError{
+		code:          ErrInternalError,
+		Warning:       true,
+		FailureAction: LinkFailureDisconnect,
+	}
+
 	// Exit early if the fwdPkg is already processed.
 	if fwdPkg.State == channeldb.FwdStateCompleted {
 		l.log.Debugf("skipped processing completed fwdPkg %v", fwdPkg)
@@ -3349,9 +3355,7 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 						l.releasedExitHopPreimage(add, payload)
 					if err != nil {
 						l.failf(
-							LinkFailureError{
-								code: ErrInternalError,
-							},
+							dbFailure,
 							"unable to recover released exit "+
 								"hop: %v", err,
 						)
@@ -3381,7 +3385,7 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 			// should send the malformed htlc error to payment
 			// sender.
 			l.sendMalformedHTLCError(
-				add.ID, failureCode, add.OnionBlob, &sourceRef,
+				add, failureCode, &sourceRef,
 			)
 
 			l.log.Errorf("unable to decode onion hop iterator "+
@@ -3425,13 +3429,12 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 			)
 			if failCode != lnwire.CodeNone {
 				l.log.Errorf("could not extract error "+
-					"encrypter: %v", pldErr)
+					"encrypter: %v", failCode)
 
 				// We can't process this htlc, send back
 				// malformed.
 				l.sendMalformedHTLCError(
-					add.ID, failureCode, add.OnionBlob,
-					&sourceRef,
+					add, failCode, &sourceRef,
 				)
 
 				continue
@@ -3467,8 +3470,7 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 			// should send the malformed htlc error to payment
 			// sender.
 			l.sendMalformedHTLCError(
-				add.ID, failureCode, add.OnionBlob,
-				&sourceRef,
+				add, failureCode, &sourceRef,
 			)
 
 			l.log.Errorf("unable to decode onion "+
@@ -3496,7 +3498,7 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 			recordedDecision, err = l.hasRecordedExitHop(add)
 			if err != nil {
 				l.failf(
-					LinkFailureError{code: ErrInternalError},
+					dbFailure,
 					"unable to look up recorded exit hop: %v",
 					err,
 				)
@@ -4019,8 +4021,7 @@ func (l *channelLink) sendReplaySafeHTLCError(add lnwire.UpdateAddHTLC,
 
 	if add.BlindingPoint.IsSome() {
 		stored := l.sendMalformedHTLCError(
-			add.ID, lnwire.CodeInvalidBlinding, add.OnionBlob,
-			&sourceRef,
+			add, lnwire.CodeInvalidBlinding, &sourceRef,
 		)
 		if stored {
 			l.notifyHTLCError(add, failure, isReceive)
@@ -4093,102 +4094,20 @@ func (l *channelLink) notifyHTLCError(add lnwire.UpdateAddHTLC,
 	)
 }
 
-// sendPeerHTLCFailure handles sending a HTLC failure message back to the
-// peer from which the HTLC was received. This function is primarily used to
-// handle the special requirements of route blinding, specifically:
-// - Forwarding nodes must switch out any errors with MalformedFailHTLC
-// - Introduction nodes should return regular HTLC failure messages.
-//
-// It accepts the original opaque failure, which will be used in the case
-// that we're not part of a blinded route and an error encrypter that'll be
-// used if we are the introduction node and need to present an error as if
-// we're the failing party.
-func (l *channelLink) sendIncomingHTLCFailureMsg(htlcIndex uint64,
-	e hop.ErrorEncrypter,
-	originalFailure lnwire.OpaqueReason) error {
-
-	var msg lnwire.Message
-	switch {
-	// Our circuit's error encrypter will be nil if this was a locally
-	// initiated payment. We can only hit a blinded error for a locally
-	// initiated payment if we allow ourselves to be picked as the
-	// introduction node for our own payments and in that case we
-	// shouldn't reach this code. To prevent the HTLC getting stuck,
-	// we fail it back and log an error.
-	// code.
-	case e == nil:
-		msg = &lnwire.UpdateFailHTLC{
-			ChanID: l.ChanID(),
-			ID:     htlcIndex,
-			Reason: originalFailure,
-		}
-
-		l.log.Errorf("Unexpected blinded failure when "+
-			"we are the sending node, incoming htlc: %v(%v)",
-			l.ShortChanID(), htlcIndex)
-
-	// For cleartext hops (ie, non-blinded/normal) we don't need any
-	// transformation on the error message and can just send the original.
-	case !e.Type().IsBlinded():
-		msg = &lnwire.UpdateFailHTLC{
-			ChanID: l.ChanID(),
-			ID:     htlcIndex,
-			Reason: originalFailure,
-		}
-
-	// When we're the introduction node, we need to convert the error to
-	// a UpdateFailHTLC.
-	case e.Type() == hop.EncrypterTypeIntroduction:
-		l.log.Debugf("Introduction blinded node switching out failure "+
-			"error: %v", htlcIndex)
-
-		// The specification does not require that we set the onion
-		// blob.
-		failureMsg := lnwire.NewInvalidBlinding(
-			fn.None[[lnwire.OnionPacketSize]byte](),
-		)
-		reason, err := e.EncryptFirstHop(failureMsg)
-		if err != nil {
-			return err
-		}
-
-		msg = &lnwire.UpdateFailHTLC{
-			ChanID: l.ChanID(),
-			ID:     htlcIndex,
-			Reason: reason,
-		}
-
-	// If we are a relaying node, we need to switch out any error that
-	// we've received to a malformed HTLC error.
-	case e.Type() == hop.EncrypterTypeRelaying:
-		l.log.Debugf("Relaying blinded node switching out malformed "+
-			"error: %v", htlcIndex)
-
-		msg = &lnwire.UpdateFailMalformedHTLC{
-			ChanID:      l.ChanID(),
-			ID:          htlcIndex,
-			FailureCode: lnwire.CodeInvalidBlinding,
-		}
-
-	default:
-		return fmt.Errorf("unexpected encrypter: %d", e)
-	}
-
-	if err := l.cfg.Peer.SendMessage(false, msg); err != nil {
-		l.log.Warnf("Send update fail failed: %v", err)
-	}
-
-	return nil
-}
-
 // sendMalformedHTLCError helper function which sends the malformed HTLC update
 // to the payment sender.
-func (l *channelLink) sendMalformedHTLCError(htlcIndex uint64,
-	code lnwire.FailCode, onionBlob [lnwire.OnionPacketSize]byte,
-	sourceRef *channeldb.AddRef) bool {
+func (l *channelLink) sendMalformedHTLCError(add lnwire.UpdateAddHTLC,
+	code lnwire.FailCode, sourceRef *channeldb.AddRef) bool {
 
-	shaOnionBlob := sha256.Sum256(onionBlob[:])
-	err := l.channel.MalformedFailHTLC(htlcIndex, code, shaOnionBlob, sourceRef)
+	// A blinded relay must not expose the original failure code.
+	if add.BlindingPoint.IsSome() {
+		code = lnwire.CodeInvalidBlinding
+	}
+
+	shaOnionBlob := sha256.Sum256(add.OnionBlob[:])
+	err := l.channel.MalformedFailHTLC(
+		add.ID, code, shaOnionBlob, sourceRef, nil, nil,
+	)
 	if err != nil {
 		l.log.Errorf("unable cancel htlc: %v", err)
 		return false
@@ -4196,7 +4115,7 @@ func (l *channelLink) sendMalformedHTLCError(htlcIndex uint64,
 
 	err = l.cfg.Peer.SendMessage(false, &lnwire.UpdateFailMalformedHTLC{
 		ChanID:       l.ChanID(),
-		ID:           htlcIndex,
+		ID:           add.ID,
 		ShaOnionBlob: shaOnionBlob,
 		FailureCode:  code,
 	})
@@ -5210,13 +5129,57 @@ func (l *channelLink) processLocalUpdateFailHTLC(ctx context.Context,
 		return
 	}
 
-	// An HTLC cancellation has been triggered somewhere upstream, we'll
-	// remove the HTLC from our local state machine.
+	// Choose the failure form before updating the commitment so a
+	// retransmission sends the same failure as the original update.
+	var encrypterType hop.EncrypterType
+	if pkt.obfuscator != nil {
+		encrypterType = pkt.obfuscator.Type()
+	} else {
+		l.log.Errorf("Unexpected nil error encrypter for incoming "+
+			"htlc: %v", pkt.inKey())
+	}
+
 	inKey := pkt.inKey()
-	err := l.channel.FailHTLC(
-		pkt.incomingHTLCID, htlc.Reason, pkt.sourceRef, pkt.destRef,
-		&inKey,
+	var (
+		msg lnwire.Message
+		err error
 	)
+	if encrypterType == hop.EncrypterTypeRelaying {
+		failure := &lnwire.UpdateFailMalformedHTLC{
+			ChanID:      l.ChanID(),
+			ID:          pkt.incomingHTLCID,
+			FailureCode: lnwire.CodeInvalidBlinding,
+		}
+		err = l.channel.MalformedFailHTLC(
+			failure.ID, failure.FailureCode, failure.ShaOnionBlob,
+			pkt.sourceRef, pkt.destRef, &inKey,
+		)
+		msg = failure
+	} else {
+		reason := htlc.Reason
+		if encrypterType == hop.EncrypterTypeIntroduction {
+			failure := lnwire.NewInvalidBlinding(
+				fn.None[[lnwire.OnionPacketSize]byte](),
+			)
+			reason, err = pkt.obfuscator.EncryptFirstHop(failure)
+			if err != nil {
+				l.log.Errorf(
+					"unable to obfuscate error: %v", err,
+				)
+				return
+			}
+		}
+
+		err = l.channel.FailHTLC(
+			pkt.incomingHTLCID, reason, pkt.sourceRef, pkt.destRef,
+			&inKey,
+		)
+		msg = &lnwire.UpdateFailHTLC{
+			ChanID: l.ChanID(),
+			ID:     pkt.incomingHTLCID,
+			Reason: reason,
+		}
+	}
 	if err != nil {
 		l.log.Errorf("unable to cancel incoming HTLC for "+
 			"circuit-key=%v: %v", inKey, err)
@@ -5241,21 +5204,8 @@ func (l *channelLink) processLocalUpdateFailHTLC(ctx context.Context,
 
 	l.closedCircuits = append(l.closedCircuits, pkt.inKey())
 
-	// With the HTLC removed, we'll need to populate the wire message to
-	// target the specific channel and HTLC to be canceled. The "Reason"
-	// field will have already been set within the switch.
-	htlc.ChanID = l.ChanID()
-	htlc.ID = pkt.incomingHTLCID
-
-	// We send the HTLC message to the peer which initially created the
-	// HTLC. If the incoming blinding point is non-nil, we know that we are
-	// a relaying node in a blinded path. Otherwise, we're either an
-	// introduction node or not part of a blinded path at all.
-	err = l.sendIncomingHTLCFailureMsg(htlc.ID, pkt.obfuscator, htlc.Reason)
-	if err != nil {
-		l.log.Errorf("unable to send HTLC failure: %v", err)
-
-		return
+	if err := l.cfg.Peer.SendMessage(false, msg); err != nil {
+		l.log.Warnf("Send update fail failed: %v", err)
 	}
 
 	// If the packet does not have a link failure set, it failed further

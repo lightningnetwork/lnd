@@ -7395,6 +7395,179 @@ func TestChannelLinkLegacyReleasedExitReplay(t *testing.T) {
 	ctx.receiveCommitSigAliceToBob(0)
 }
 
+// TestChannelLinkLegacyAcceptedHoldExitReplay checks that a hold-invoice HTLC
+// accepted by an older binary before persisting the package's processed marker
+// is re-attached on replay instead of being failed off-chain while the invoice
+// remains accepted.
+func TestChannelLinkLegacyAcceptedHoldExitReplay(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		settle bool
+	}{
+		{name: "settle", settle: true},
+		{name: "cancel", settle: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			harness, err := newSingleLinkTestHarness(
+				t, btcutil.SatoshiPerBitcoin*5, 0,
+			)
+			require.NoError(t, err)
+			link, ok := harness.aliceLink.(*channelLink)
+			require.True(t, ok)
+			registry, ok := link.cfg.Registry.(*mockInvoiceRegistry)
+			require.True(t, ok)
+			peer, ok := link.cfg.Peer.(*mockPeer)
+			require.True(t, ok)
+
+			htlc, invoice := generateHtlcAndInvoice(t, 0)
+			preimage := *invoice.Terms.PaymentPreimage
+			invoice.Terms.PaymentPreimage = nil
+			invoice.HodlInvoice = true
+			require.NoError(t, registry.AddInvoice(
+				t.Context(), *invoice, htlc.PaymentHash,
+			))
+
+			// Record the hold HTLC as accepted without writing
+			// the forwarding package processed marker.
+			payload := hop.NewLegacyPayload(&sphinx.HopData{
+				Realm:         [1]byte{},
+				NextAddress:   [8]byte{},
+				ForwardAmount: uint64(htlc.Amount),
+				OutgoingCltv:  htlc.Expiry,
+			})
+			circuitKey := models.CircuitKey{
+				ChanID: link.ShortChanID(),
+				HtlcID: htlc.ID,
+			}
+			res, err := registry.NotifyExitHopHtlc(
+				lntypes.Hash(htlc.PaymentHash), htlc.Amount,
+				htlc.Expiry, testStartingHeight, circuitKey,
+				nil, htlc.CustomRecords, payload,
+			)
+			require.NoError(t, err)
+			require.Nil(t, res)
+
+			stored, err := registry.LookupInvoice(
+				t.Context(), lntypes.Hash(htlc.PaymentHash),
+			)
+			require.NoError(t, err)
+			require.Equal(t, invpkg.ContractAccepted, stored.State)
+			require.Equal(
+				t, invpkg.HtlcStateAccepted,
+				stored.Htlcs[circuitKey].State,
+			)
+
+			registry.settleChan = make(chan lntypes.Hash, 1)
+
+			// Simulate the production decoder classifying the
+			// legacy locked-in package as a replay while
+			// retaining the hop iterator.
+			link.cfg.DecodeHopIterators = func(_ []byte,
+				_ []hop.DecodeHopIteratorRequest, _ bool) (
+				[]hop.DecodeHopIteratorResponse, error) {
+
+				iter := newMockHopIterator(payload)
+				code := lnwire.CodeInvalidOnionVersion
+				resp := hop.DecodeHopIteratorResponse{
+					HopIterator: iter,
+					FailCode:    code,
+				}
+
+				return []hop.DecodeHopIteratorResponse{
+					resp,
+				}, nil
+			}
+
+			require.NoError(t, harness.start())
+			t.Cleanup(harness.aliceLink.Stop)
+			ctx := linkTestContext{
+				t:           t,
+				aliceSwitch: harness.aliceSwitch,
+				aliceLink:   harness.aliceLink,
+				aliceMsgs:   peer.sentMsgs,
+				bobChannel:  harness.bobChannel,
+			}
+
+			ctx.sendHtlcBobToAlice(htlc)
+			ctx.sendCommitSigBobToAlice(1)
+			ctx.receiveRevAndAckAliceToBob()
+			ctx.receiveCommitSigAliceToBob(1)
+			ctx.sendRevAndAckBobToAlice()
+
+			select {
+			case hash := <-registry.settleChan:
+				require.Equal(
+					t, lntypes.Hash(htlc.PaymentHash),
+					hash,
+				)
+			case <-time.After(wait.DefaultTimeout):
+				t.Fatal("expected hold replay notification")
+			}
+
+			// The HTLC must stay held (not failed back) and the
+			// package must be durably marked processed.
+			ctx.assertNoMsgFromAlice(100 * time.Millisecond)
+
+			pkgs, err := link.channel.LoadFwdPkgs()
+			require.NoError(t, err)
+			require.Len(t, pkgs, 1)
+			require.Equal(
+				t, channeldb.FwdStateProcessed, pkgs[0].State,
+			)
+			require.True(t, pkgs[0].FwdFilter.Contains(0))
+
+			if tc.settle {
+				require.NoError(t, registry.SettleHodlInvoice(
+					t.Context(), preimage,
+				))
+				ctx.receiveSettleAliceToBob()
+				ctx.receiveCommitSigAliceToBob(0)
+				ctx.sendRevAndAckBobToAlice()
+				ctx.sendCommitSigBobToAlice(0)
+				ctx.receiveRevAndAckAliceToBob()
+
+				payHash := lntypes.Hash(htlc.PaymentHash)
+				require.Eventually(t, func() bool {
+					inv, err := registry.LookupInvoice(
+						t.Context(), payHash,
+					)
+					if err != nil {
+						return false
+					}
+
+					settled := inv.State ==
+						invpkg.ContractSettled
+
+					return settled &&
+						inv.AmtPaid == htlc.Amount
+				}, wait.DefaultTimeout, 10*time.Millisecond)
+			} else {
+				require.NoError(t, registry.CancelInvoice(
+					t.Context(),
+					lntypes.Hash(htlc.PaymentHash),
+				))
+				ctx.receiveFailAliceToBob()
+				ctx.receiveCommitSigAliceToBob(0)
+
+				inv, err := registry.LookupInvoice(
+					t.Context(),
+					lntypes.Hash(htlc.PaymentHash),
+				)
+				require.NoError(t, err)
+				require.Equal(
+					t, invpkg.ContractCanceled, inv.State,
+				)
+			}
+		})
+	}
+}
+
 // TestChannelLinkRevocationWindowRegular asserts that htlcs paying to a regular
 // invoice are settled even if the revocation window gets exhausted.
 func TestChannelLinkRevocationWindowRegular(t *testing.T) {

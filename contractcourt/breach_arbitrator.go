@@ -810,14 +810,12 @@ justiceTxBroadcast:
 
 		if err := b.publishJusticeTx(finalTx, label); err != nil {
 			brarLog.Errorf(
-				"Unable to broadcast justice tx: %v",
-				err,
+				"Unable to broadcast justice tx: %v", err,
 			)
 		}
 	}
 	if lockedTx != nil && leaseMaturity.ready(
-		lockedTx.justiceTx.LockTime,
-		currentHeight,
+		lockedTx.justiceTx.LockTime, currentHeight,
 	) {
 
 		brarLog.Debugf("Broadcasting mature lease justice tx: %v",
@@ -2465,8 +2463,7 @@ func (b *BreachArbitrator) sweepSpendableOutputsTxn(
 			brarLog.Infof(
 				"Deferring justice inputs with dust sweep "+
 					"output: amount=%v, dust_limit=%v",
-				totalAmt-txFee,
-				dustLimit,
+				totalAmt-txFee, dustLimit,
 			)
 
 			return nil, nil
@@ -2589,8 +2586,7 @@ func (b *BreachArbitrator) sweepSpendableOutputsTxn(
 		brarLog.Infof(
 			"Deferring justice inputs with dust sweep output: "+
 				"amount=%v, dust_limit=%v",
-			sweepAmt,
-			dustLimit,
+			sweepAmt, dustLimit,
 		)
 
 		return nil, nil

@@ -2309,8 +2309,7 @@ func walletFunderSpenders(
 			return nil, fmt.Errorf(
 				"wallet transaction hash mismatch: "+
 					"record=%v, transaction=%v",
-				detail.Hash,
-				txid,
+				detail.Hash, txid,
 			)
 		}
 		for _, txIn := range tx.TxIn {
@@ -2633,8 +2632,7 @@ func (s *UtxoSweeper) publishedTimeoutRecoveries(current InputsMap,
 				!uniqueOutpoints(record.Inputs) ||
 				!uniqueOutpoints(record.WalletInputs) ||
 				!outpointSubset(
-					record.Inputs,
-					candidate.tip.Inputs,
+					record.Inputs, candidate.tip.Inputs,
 				) ||
 				!outpointSubset(
 					record.WalletInputs,
@@ -2690,10 +2688,7 @@ func timeoutRecoverySurvivors(watcher chainntnfs.MempoolWatcherWithError,
 		}
 		spender, ok := spends[outpoint]
 		if ok && !recovery.allowed.Contains(spender.TxHash()) &&
-			incompatibleTimeoutSpend(
-				pending.Input,
-				&spender,
-			) {
+			incompatibleTimeoutSpend(pending.Input, &spender) {
 
 			disputed.Add(outpoint)
 		}
@@ -2757,8 +2752,7 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 		set, ok := sets[0].(*BudgetInputSet)
 		if !ok {
 			return fmt.Errorf(
-				"unexpected survivor set type %T",
-				sets[0],
+				"unexpected survivor set type %T", sets[0],
 			)
 		}
 		set.maxFeeRate = s.cfg.MaxFeeRate.FeePerKWeight()
@@ -2791,9 +2785,7 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 		}
 
 		preserved := make(
-			[]input.Input,
-			0,
-			len(recovery.tip.WalletInputs),
+			[]input.Input, 0, len(recovery.tip.WalletInputs),
 		)
 		for _, funder := range recovery.tip.WalletInputs {
 			spender, spent := spends[funder]
@@ -2826,8 +2818,7 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 			utxo, err := fetcher.FetchOutpointInfo(&funder)
 			if err != nil {
 				return fmt.Errorf(
-					"fetch wallet funder %v: %w",
-					funder,
+					"fetch wallet funder %v: %w", funder,
 					err,
 				)
 			}
@@ -2894,9 +2885,7 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 
 		if disputed.IsEmpty() {
 			return s.sweepRequest(
-				set,
-				walletConflicts,
-				recovery.tip.Replaces,
+				set, walletConflicts, recovery.tip.Replaces,
 				true,
 				&acceptedSweep{
 					tx:        tipTx,

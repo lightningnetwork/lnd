@@ -1542,8 +1542,7 @@ func TestTimeoutMempoolConflict(t *testing.T) {
 					Return(false, ErrMaxPosition).Once()
 			}
 			tp.handleInitialTxError(record, fmt.Errorf(
-				"%w: %w",
-				ErrMaxPosition,
+				"%w: %w", ErrMaxPosition,
 				chain.ErrInsufficientFee,
 			))
 
@@ -1759,8 +1758,7 @@ func TestIsMempoolConflictCandidate(t *testing.T) {
 
 			inp := createTestInput(10_000, testCase.witness)
 			require.Equal(
-				t,
-				testCase.expected,
+				t, testCase.expected,
 				isMempoolConflictCandidate(&inp),
 			)
 		})
@@ -1857,16 +1855,14 @@ func TestPublishedTimeoutConflictAtFeeCeiling(t *testing.T) {
 			PreviousOutPoint: timeoutOp,
 		})
 		watcher.On(
-			"LookupMempoolSpendsErr",
-			[]wire.OutPoint{timeoutOp},
+			"LookupMempoolSpendsErr", []wire.OutPoint{timeoutOp},
 		).Return(map[wire.OutPoint]wire.MsgTx{
 			timeoutOp: competitor,
 		}, nil).Once()
 
 		feeFunc.On(
 			"IncreaseFeeRate", uint32(1),
-		).Return(testCase.increased,
-			testCase.err).Once()
+		).Return(testCase.increased, testCase.err).Once()
 		feeFunc.On("FeeRate").Return(
 			chainfee.SatPerKWeight(1000),
 		).Once()
@@ -1882,10 +1878,7 @@ func TestPublishedTimeoutConflictAtFeeCeiling(t *testing.T) {
 				requiredOutput,
 			)
 		}
-		sibling := createTestInput(
-			20_000,
-			input.WitnessKeyHash,
-		)
+		sibling := createTestInput(20_000, input.WitnessKeyHash)
 		record := &monitorRecord{
 			requestID: 8,
 			tx:        accepted,
@@ -1899,34 +1892,18 @@ func TestPublishedTimeoutConflictAtFeeCeiling(t *testing.T) {
 			feeFunction: feeFunc,
 		}
 		results := make(chan *BumpResult, 1)
-		tp.records.Store(
-			record.requestID,
-			record,
-		)
-		tp.subscriberChans.Store(
-			record.requestID,
-			results,
-		)
+		tp.records.Store(record.requestID, record)
+		tp.subscriberChans.Store(record.requestID, results)
 
 		tp.wg.Add(1)
 		tp.handleFeeBumpTx(record, 99)
 
 		select {
 		case result := <-results:
-			require.Equal(
-				t,
-				TxFailed,
-				result.Event,
-			)
-			require.Equal(
-				t,
-				timeoutOp,
-				*result.BadInput,
-			)
+			require.Equal(t, TxFailed, result.Event)
+			require.Equal(t, timeoutOp, *result.BadInput)
 			require.ErrorIs(
-				t,
-				result.Err,
-				chain.ErrMempoolConflict,
+				t, result.Err, chain.ErrMempoolConflict,
 			)
 		case <-time.After(time.Second):
 			t.Fatal(
@@ -2837,9 +2814,7 @@ func TestResumeAcceptedTxAtDeadlineRetriesRejectedReplacement(t *testing.T) {
 			initial := <-results
 			require.Equal(t, TxPublished, initial.Event)
 			require.Equal(
-				t,
-				req.resumeTx.TxHash(),
-				initial.Tx.TxHash(),
+				t, req.resumeTx.TxHash(), initial.Tx.TxHash(),
 			)
 
 			var record *monitorRecord
@@ -2854,8 +2829,7 @@ func TestResumeAcceptedTxAtDeadlineRetriesRejectedReplacement(t *testing.T) {
 				record.feeFunction.FeeRate())
 
 			mocks.signer.On(
-				"ComputeInputScript",
-				mock.Anything,
+				"ComputeInputScript", mock.Anything,
 				mock.Anything,
 			).Return(&input.Script{}, nil).Twice()
 			mocks.wallet.On(
@@ -2865,8 +2839,7 @@ func TestResumeAcceptedTxAtDeadlineRetriesRejectedReplacement(t *testing.T) {
 				"CheckMempoolAcceptance", mock.Anything,
 			).Return(nil).Once()
 			mocks.wallet.On(
-				"PublishTransaction",
-				mock.Anything,
+				"PublishTransaction", mock.Anything,
 				mock.Anything,
 			).Return(nil).Once()
 
@@ -2876,9 +2849,7 @@ func TestResumeAcceptedTxAtDeadlineRetriesRejectedReplacement(t *testing.T) {
 			tp.wg.Add(1)
 			tp.handleFeeBumpTx(record, 100)
 			require.Equal(
-				t,
-				req.resumeTx.TxHash(),
-				record.tx.TxHash(),
+				t, req.resumeTx.TxHash(), record.tx.TxHash(),
 			)
 			require.Greater(t, record.attemptedFeeRate.Load(),
 				record.acceptedFeeRate.Load())

@@ -93,12 +93,10 @@ func rbfCloseHarness(t *testing.T) (*Brontide, *lnwallet.LightningChannel,
 	// script is derived rather than taken from the channel.
 	rbfBits := lnwire.NewRawFeatureVector(lnwire.RbfCoopCloseOptional)
 	alicePeer.cfg.Features = lnwire.NewFeatureVector(
-		rbfBits,
-		lnwire.Features,
+		rbfBits, lnwire.Features,
 	)
 	alicePeer.remoteFeatures = lnwire.NewFeatureVector(
-		rbfBits,
-		lnwire.Features,
+		rbfBits, lnwire.Features,
 	)
 	require.True(t, alicePeer.rbfCoopCloseAllowed(lnChan.ChanType()))
 

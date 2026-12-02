@@ -547,9 +547,7 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 				cfg := defaultRegistryConfig()
 				cfg.AcceptKeySend = true
 				ctx, faultDB := newFaultTestContext(
-					t,
-					&cfg,
-					makeDB,
+					t, &cfg, makeDB,
 				)
 				preimage := invpkg.UnknownPreimage
 				payload := &mockPayload{
@@ -611,9 +609,7 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 				)
 				require.NoError(t, err)
 				checkFailResolution(
-					t,
-					resolution,
-					invpkg.ResultAmpError,
+					t, resolution, invpkg.ResultAmpError,
 				)
 
 				invoices, err := faultDB.QueryInvoices(
@@ -667,9 +663,7 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 				cfg.AcceptKeySend = !test.amp
 				cfg.AcceptAMP = test.amp
 				ctx, faultDB := newFaultTestContext(
-					t,
-					&cfg,
-					makeDB,
+					t, &cfg, makeDB,
 				)
 				updateErr := errors.New(
 					"temporary update failure",
@@ -680,11 +674,8 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 					err := ctx.registry.NotifyExitHopHtlc(
 					test.hash, 1000,
 					uint32(testCurrentHeight+20),
-					testCurrentHeight,
-					getCircuitKey(21),
-					nil,
-					nil,
-					test.payload,
+					testCurrentHeight, getCircuitKey(21),
+					nil, nil, test.payload,
 				)
 				require.ErrorIs(t, err, updateErr)
 				require.Nil(t, resolution)

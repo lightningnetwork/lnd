@@ -150,13 +150,11 @@ func TestProcessRemoteAddRepricesExistingDust(t *testing.T) {
 	existingAmount := max(
 		chanState.LocalChanCfg.DustLimit+
 			lnwallet.HtlcSuccessFee(
-				chanState.ChanType,
-				signedFeeRate,
+				chanState.ChanType, signedFeeRate,
 			),
 		chanState.RemoteChanCfg.DustLimit+
 			lnwallet.HtlcTimeoutFee(
-				chanState.ChanType,
-				signedFeeRate,
+				chanState.ChanType, signedFeeRate,
 			),
 	)
 
@@ -172,9 +170,7 @@ func TestProcessRemoteAddRepricesExistingDust(t *testing.T) {
 	require.NoError(t, err)
 
 	bobLink := newFeeExposureTestLink(
-		t,
-		bobChannel,
-		btcutil.SatoshiPerBitcoin,
+		t, bobChannel, btcutil.SatoshiPerBitcoin,
 	)
 	bobLink.mailBox = newMemoryMailBox(&mailBoxConfig{})
 

@@ -839,9 +839,7 @@ func TestRbfCloserWithoutLink(t *testing.T) {
 			closer, err := p.initRbfChanCloser(channel)
 			if dirty {
 				require.ErrorContains(
-					t,
-					err,
-					"dirty channel without a link",
+					t, err, "dirty channel without a link",
 				)
 				require.Nil(t, closer)
 				_, found := p.activeChanCloses.Load(chanID)
@@ -854,9 +852,7 @@ func TestRbfCloserWithoutLink(t *testing.T) {
 					),
 				})
 				require.ErrorIs(
-					t,
-					err,
-					msgmux.ErrUnableToRouteMsg,
+					t, err, msgmux.ErrUnableToRouteMsg,
 				)
 
 				return

@@ -27,8 +27,7 @@ func (invoice *Invoice) Encode(signer MessageSigner) (string, error) {
 	_, err = Decode(encoded, invoice.Net)
 	if err != nil {
 		return "", fmt.Errorf(
-			"encoded invoice failed validation: %w",
-			err,
+			"encoded invoice failed validation: %w", err,
 		)
 	}
 

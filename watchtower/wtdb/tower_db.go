@@ -382,8 +382,7 @@ func (t *TowerDB) InsertSessionInfo(session *SessionInfo) error {
 			if delta > reserved {
 				return fmt.Errorf(
 					"%w: release %d exceeds total %d",
-					ErrInvalidSessionReservation,
-					delta,
+					ErrInvalidSessionReservation, delta,
 					reserved,
 				)
 			}
@@ -594,8 +593,7 @@ func (t *TowerDB) DeleteSession(target SessionID) error {
 			return fmt.Errorf(
 				"%w: release %d exceeds total %d",
 				ErrInvalidSessionReservation,
-				sessionReservation,
-				reserved,
+				sessionReservation, reserved,
 			)
 		}
 

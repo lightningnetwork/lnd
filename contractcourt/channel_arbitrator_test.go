@@ -1781,20 +1781,16 @@ func TestChannelArbitratorRestartContractClosedResolvers(t *testing.T) {
 			outgoingResolver, ok :=
 				resolvers[0].(*htlcOutgoingContestResolver)
 			require.Truef(
-				t,
-				ok,
+				t, ok,
 				"expected outgoing contest resolver, got %T",
 				resolvers[0],
 			)
 			require.Equal(
-				t,
-				htlc.HtlcIndex,
+				t, htlc.HtlcIndex,
 				outgoingResolver.htlc.HtlcIndex,
 			)
 			require.Equal(
-				t,
-				shortChanID,
-				outgoingResolver.ShortChanID,
+				t, shortChanID, outgoingResolver.ShortChanID,
 			)
 			require.NotZero(t, outgoingResolver.report().Amount)
 
@@ -1895,8 +1891,7 @@ func TestChannelArbitratorLegacyResolverReports(t *testing.T) {
 		},
 	}
 	completed, err := ctx.chanArb.hasDurableResolverOutcome(
-		incoming,
-		reports,
+		incoming, reports,
 	)
 	require.NoError(t, err)
 	require.True(t, completed)
@@ -2267,8 +2262,7 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 		)
 		resolver.outputIncubating = true
 		require.NoError(
-			t,
-			backing.InsertUnresolvedContracts(nil, resolver),
+			t, backing.InsertUnresolvedContracts(nil, resolver),
 		)
 
 		return restartFixture{
@@ -4484,9 +4478,7 @@ func TestChannelArbitratorAnchors(t *testing.T) {
 	select {
 	case swept := <-chanArbCtx.sweeper.sweptInputs:
 		require.Equal(
-			t,
-			anchorResolution.CommitAnchor,
-			swept.OutPoint(),
+			t, anchorResolution.CommitAnchor, swept.OutPoint(),
 		)
 	case <-time.After(defaultTimeout):
 		require.FailNow(t, "anchor resolver was not launched")

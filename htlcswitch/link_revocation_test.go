@@ -236,20 +236,16 @@ func TestRemoteRevocationNotifications(t *testing.T) {
 				add, ok := pkts[0].htlc.(*lnwire.UpdateAddHTLC)
 				require.True(t, ok)
 				require.Equal(
-					t,
-					wantSet[0].RHash,
-					add.PaymentHash,
+					t, wantSet[0].RHash, add.PaymentHash,
 				)
 				require.Equal(
-					t,
-					lnwire.NewMSatFromSatoshis(10000),
+					t, lnwire.NewMSatFromSatoshis(10000),
 					add.Amount,
 				)
 				require.Equal(t, uint32(testStartingHeight+20),
 					add.Expiry)
 				require.Equal(
-					t,
-					lnwire.NewShortChanIDFromInt(42),
+					t, lnwire.NewShortChanIDFromInt(42),
 					pkts[0].outgoingChanID,
 				)
 
@@ -260,8 +256,7 @@ func TestRemoteRevocationNotifications(t *testing.T) {
 			require.ErrorIs(t, err, tc.wantErr)
 			if tc.courtErr != nil {
 				require.EqualError(
-					t,
-					err,
+					t, err,
 					"unable to notify contract update: "+
 						courtErr.Error(),
 				)

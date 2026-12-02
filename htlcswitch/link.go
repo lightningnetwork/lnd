@@ -3360,8 +3360,7 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 
 					preimage, released, err :=
 						l.releasedExitHopPreimage(
-							add,
-							payload,
+							add, payload,
 						)
 					if err != nil {
 						l.failf(dbFailure, "unable to "+

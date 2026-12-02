@@ -982,8 +982,7 @@ func testIndexedTaprootSpend(t *testing.T, miner *rpctest.Harness,
 	spend.AddTxIn(wire.NewTxIn(outpoint, nil, nil))
 	spend.AddTxOut(wire.NewTxOut(output.Value-10_000, pkScript))
 	prevOutput := txscript.NewCannedPrevOutputFetcher(
-		pkScript,
-		output.Value,
+		pkScript, output.Value,
 	)
 	hashes := txscript.NewTxSigHashes(spend, prevOutput)
 	witness, err := txscript.TaprootWitnessSignature(
@@ -1023,9 +1022,7 @@ func testIndexedTaprootSpend(t *testing.T, miner *rpctest.Harness,
 	}
 
 	event, err := notifier.RegisterSpendNtfn(
-		outpoint,
-		pkScript,
-		uint32(hint),
+		outpoint, pkScript, uint32(hint),
 	)
 	require.NoError(t, err)
 	defer event.Cancel()
@@ -2124,9 +2121,7 @@ func TestInterfaces(t *testing.T, targetBackEnd string) {
 				"strict mempool spender lookup",
 				func(t *testing.T) {
 					testStrictMempoolSpendLookup(
-						t,
-						miner,
-						notifier,
+						t, miner, notifier,
 					)
 				},
 			)
@@ -2134,9 +2129,7 @@ func TestInterfaces(t *testing.T, targetBackEnd string) {
 			t.Run("indexed Taproot spend", func(t *testing.T) {
 				if notifierType != "btcd" {
 					testIndexedTaprootSpend(
-						t,
-						miner,
-						notifier,
+						t, miner, notifier,
 					)
 
 					return
@@ -2158,8 +2151,7 @@ func TestInterfaces(t *testing.T, targetBackEnd string) {
 				require.NoError(t, indexedNotifier.Start())
 				t.Cleanup(func() {
 					require.NoError(
-						t,
-						indexedNotifier.Stop(),
+						t, indexedNotifier.Stop(),
 					)
 				})
 				testIndexedTaprootSpend(

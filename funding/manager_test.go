@@ -585,20 +585,16 @@ func createTestFundingManager(t *testing.T, privKey *btcec.PrivateKey,
 
 	chainNotifier := &mockNotifier{
 		oneConfChannel: make(
-			chan *chainntnfs.TxConfirmation,
-			1,
+			chan *chainntnfs.TxConfirmation, 1,
 		),
 		sixConfChannel: make(
-			chan *chainntnfs.TxConfirmation,
-			1,
+			chan *chainntnfs.TxConfirmation, 1,
 		),
 		epochChan: make(
-			chan *chainntnfs.BlockEpoch,
-			2,
+			chan *chainntnfs.BlockEpoch, 2,
 		),
 		oneUpdateChannel: make(
-			chan chainntnfs.TxUpdateInfo,
-			1,
+			chan chainntnfs.TxUpdateInfo, 1,
 		),
 		reOrgChan:                   make(chan int32, 1),
 		historicalConfRegistrations: make(chan chan struct{}, 1),
@@ -7474,9 +7470,7 @@ func TestFundingManagerZeroConfMissingPeerAliasWaits(t *testing.T) {
 		require.Equal(t, iterations*checkPeerChannelReadyInterval,
 			time.Since(start))
 		require.EqualValues(
-			t,
-			iterations,
-			aliasMgr.peerAliasReads.Load(),
+			t, iterations, aliasMgr.peerAliasReads.Load(),
 		)
 
 		start = time.Now()

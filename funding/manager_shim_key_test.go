@@ -121,8 +121,7 @@ func TestFundingManagerShimRemoteKeyMismatch(t *testing.T) {
 	select {
 	case err := <-errChan:
 		require.ErrorContains(
-			t,
-			err,
+			t, err,
 			"remote funding key does not match funding shim",
 		)
 	case <-time.After(time.Second * 5):

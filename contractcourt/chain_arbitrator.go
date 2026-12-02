@@ -1338,9 +1338,7 @@ func (c *ChainArbitrator) FindOutgoingHTLCDeadline(scid lnwire.ShortChannelID,
 			log.Debugf(
 				"ChannelArbitrator(%v): found incoming HTLC "+
 					"in channel=%v for rHash=%x",
-				scid,
-				cp,
-				rHash,
+				scid, cp, rHash,
 			)
 
 			return deadline

@@ -1209,8 +1209,7 @@ func (b *BtcdNotifier) LookupMempoolSpendsErr(
 			result.Vout != outpoint.Index {
 
 			return nil, fmt.Errorf(
-				"unexpected spender result for %v",
-				outpoint,
+				"unexpected spender result for %v", outpoint,
 			)
 		}
 		if result.SpendingTxid == "" {
@@ -1253,8 +1252,7 @@ func (b *BtcdNotifier) LookupMempoolSpendsErr(
 		}
 		if !found {
 			return nil, fmt.Errorf(
-				"transaction %v does not spend %v",
-				spendHash,
+				"transaction %v does not spend %v", spendHash,
 				outpoint,
 			)
 		}

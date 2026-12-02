@@ -1941,8 +1941,7 @@ func TestPublishHealthyHTLCSubset(t *testing.T) {
 			func(outpoints []wire.OutPoint) bool {
 				return fn.NewSet(outpoints...).Equal(fn.NewSet(
 					funder, badOne.OutPoint(),
-					badTwo.OutPoint(),
-					survivor.OutPoint(),
+					badTwo.OutPoint(), survivor.OutPoint(),
 				))
 			},
 		),

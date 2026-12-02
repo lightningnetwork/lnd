@@ -172,8 +172,7 @@ func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
 			defer timeout()()
 
 			ctx := newIncomingResolverTestContext(
-				t,
-				testCase.isExit,
+				t, testCase.isExit,
 			)
 			epochRegistered := make(chan struct{}, 1)
 			ctx.resolver.Notifier = &epochRegistrationNotifier{
@@ -243,8 +242,7 @@ func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
 			nextResolver := result.next
 			require.NotNil(t, nextResolver)
 			require.Same(
-				t,
-				ctx.resolver.htlcSuccessResolver,
+				t, ctx.resolver.htlcSuccessResolver,
 				nextResolver,
 			)
 			require.True(

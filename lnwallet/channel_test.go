@@ -3449,8 +3449,7 @@ func TestHistoricalCustomRecordsCommitRetransmissionRejected(t *testing.T) {
 	_, err = bobChannel.ReceiveHTLC(replayedAdd)
 	require.ErrorContains(t, err, "too many custom records")
 	require.Equal(
-		t,
-		remoteBefore,
+		t, remoteBefore,
 		customRecordState(bobChannel.updateLogs.Remote),
 	)
 
@@ -7902,23 +7901,17 @@ func TestHTLCExpiryIsBlockHeight(t *testing.T) {
 				require.NoError(t, addErr)
 				require.NoError(t, receiveErr)
 				require.Equal(
-					t,
-					localLogIndex+1,
-					localLog.logIndex,
+					t, localLogIndex+1, localLog.logIndex,
 				)
 				require.Equal(
-					t,
-					localHtlcCounter+1,
+					t, localHtlcCounter+1,
 					localLog.htlcCounter,
 				)
 				require.Equal(
-					t,
-					remoteLogIndex+1,
-					remoteLog.logIndex,
+					t, remoteLogIndex+1, remoteLog.logIndex,
 				)
 				require.Equal(
-					t,
-					remoteHtlcCounter+1,
+					t, remoteHtlcCounter+1,
 					remoteLog.htlcCounter,
 				)
 
@@ -7926,9 +7919,7 @@ func TestHTLCExpiryIsBlockHeight(t *testing.T) {
 			}
 
 			require.ErrorContains(
-				t,
-				addErr,
-				"is not a block height",
+				t, addErr, "is not a block height",
 			)
 			require.ErrorContains(
 				t, receiveErr, "is not a block height",
@@ -7937,9 +7928,7 @@ func TestHTLCExpiryIsBlockHeight(t *testing.T) {
 			require.Equal(t, localHtlcCounter, localLog.htlcCounter)
 			require.Equal(t, remoteLogIndex, remoteLog.logIndex)
 			require.Equal(
-				t,
-				remoteHtlcCounter,
-				remoteLog.htlcCounter,
+				t, remoteHtlcCounter, remoteLog.htlcCounter,
 			)
 			require.Zero(t, localLog.Len())
 			require.Zero(t, remoteLog.Len())

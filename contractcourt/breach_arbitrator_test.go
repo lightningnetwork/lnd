@@ -516,8 +516,7 @@ func TestRetributionSerializationLegacyDelay(t *testing.T) {
 
 	var restored retributionInfo
 	require.NoError(
-		t,
-		restored.Decode(bytes.NewReader(encoded[:len(encoded)-4])),
+		t, restored.Decode(bytes.NewReader(encoded[:len(encoded)-4])),
 	)
 	require.Zero(t, restored.remoteDelay)
 
@@ -1390,8 +1389,7 @@ func TestSelectJusticeInputsEconomicHTLCs(t *testing.T) {
 			)
 			trialEstimate := baseEstimate
 			require.NoError(
-				t,
-				addJusticeInputWeight(&trialEstimate, &htlc),
+				t, addJusticeInputWeight(&trialEstimate, &htlc),
 			)
 			marginalWeight := trialEstimate.Weight() -
 				baseEstimate.Weight()
@@ -2966,9 +2964,7 @@ func testBreachSpends(t *testing.T, test breachTest) {
 
 		if len(spentBy) > 0 {
 			justiceTx = test.whenNonZeroInputs(
-				t,
-				inputsToSweep,
-				publTx,
+				t, inputsToSweep, publTx,
 				htlc2ndLevlTx.TxHash(),
 			)
 		} else {
@@ -3285,9 +3281,7 @@ func TestJusticeFeeRate(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Greater(
-		t,
-		replacement.FeeForWeight(weight),
-		btcutil.Amount(2_000),
+		t, replacement.FeeForWeight(weight), btcutil.Amount(2_000),
 	)
 
 	nextScheduled, err := arbiter.justiceFeeRate(

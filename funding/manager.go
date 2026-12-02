@@ -3381,8 +3381,7 @@ func (f *Manager) waitForFundingConfirmation(
 				log.Errorf(
 					"failed to update confirmed state for "+
 						"ChannelPoint(%v): %v",
-					completeChan.FundingOutpoint,
-					err,
+					completeChan.FundingOutpoint, err,
 				)
 
 				return
@@ -3554,8 +3553,7 @@ func (f *Manager) waitForFundingConfirmation(
 				log.Errorf(
 					"failed to update confirmed state for "+
 						"ChannelPoint(%v): %v",
-					completeChan.FundingOutpoint,
-					err,
+					completeChan.FundingOutpoint, err,
 				)
 
 				return

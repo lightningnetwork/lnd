@@ -496,9 +496,7 @@ func assertMalformedCodePersisted(t *testing.T, coreLink *channelLink,
 	require.Truef(t, ok, "expected UpdateFailMalformedHTLC, got %T", msg)
 	require.Equal(t, code, malformed.FailureCode)
 	require.Equal(
-		t,
-		sha256.Sum256(htlc.OnionBlob[:]),
-		malformed.ShaOnionBlob,
+		t, sha256.Sum256(htlc.OnionBlob[:]), malformed.ShaOnionBlob,
 	)
 
 	select {
@@ -546,9 +544,7 @@ func assertStandardFailurePersisted(t *testing.T, coreLink *channelLink,
 	failure, err := newMockDeobfuscator().DecryptError(fail.Reason)
 	require.NoError(t, err)
 	require.Equal(
-		t,
-		lnwire.CodeInvalidBlinding,
-		failure.WireMessage().Code(),
+		t, lnwire.CodeInvalidBlinding, failure.WireMessage().Code(),
 	)
 
 	select {

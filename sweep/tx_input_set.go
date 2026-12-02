@@ -390,9 +390,7 @@ func (b *BudgetInputSet) addPreservedWalletInputs(
 	if rateFilter {
 		feeCapacity, hasRequired = b.feeCapacity()
 		currentFee, currentWeight, constructible = b.childFeeRateState(
-			estimator,
-			dummyChangePkScript,
-			feeCapacity,
+			estimator, dummyChangePkScript, feeCapacity,
 			hasRequired,
 		)
 	}
@@ -408,8 +406,7 @@ func (b *BudgetInputSet) addPreservedWalletInputs(
 			&trial,
 		); err != nil {
 			return added, fmt.Errorf(
-				"estimate wallet input weight: %w",
-				err,
+				"estimate wallet input weight: %w", err,
 			)
 		}
 
@@ -435,10 +432,8 @@ func (b *BudgetInputSet) addPreservedWalletInputs(
 		if rateFilter {
 			trialFee, trialWeight, trialConstructible =
 				b.childFeeRateState(
-					trial,
-					dummyChangePkScript,
-					trialCapacity,
-					hasRequired,
+					trial, dummyChangePkScript,
+					trialCapacity, hasRequired,
 				)
 		}
 		if rateFilter && constructible && !trialConstructible {
@@ -460,10 +455,8 @@ func (b *BudgetInputSet) addPreservedWalletInputs(
 		if rateFilter {
 			currentFee, currentWeight, constructible =
 				b.childFeeRateState(
-					estimator,
-					dummyChangePkScript,
-					feeCapacity,
-					hasRequired,
+					estimator, dummyChangePkScript,
+					feeCapacity, hasRequired,
 				)
 		}
 		added++
@@ -769,9 +762,7 @@ func (b *BudgetInputSet) AddWalletInputs(wallet Wallet,
 	if rateFilter {
 		feeCapacity, hasRequired = b.feeCapacity()
 		currentFee, currentWeight, constructible = b.childFeeRateState(
-			estimator,
-			dummyChangePkScript,
-			feeCapacity,
+			estimator, dummyChangePkScript, feeCapacity,
 			hasRequired,
 		)
 	}
@@ -784,8 +775,7 @@ func (b *BudgetInputSet) AddWalletInputs(wallet Wallet,
 		)
 		if err != nil {
 			return fmt.Errorf(
-				"estimate wallet input weight: %w",
-				err,
+				"estimate wallet input weight: %w", err,
 			)
 		}
 		marginalWeight := trialEstimator.Weight() - estimator.Weight()

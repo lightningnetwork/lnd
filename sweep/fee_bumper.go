@@ -851,9 +851,7 @@ func (t *TxPublisher) createRBFCompliantTx(
 				increased, feeErr = f.Increment()
 				if feeErr != nil {
 					return nil, fmt.Errorf(
-						"%w: %w",
-						feeErr,
-						err,
+						"%w: %w", feeErr, err,
 					)
 				}
 			}
@@ -1478,9 +1476,7 @@ func (t *TxPublisher) broadcast(record *monitorRecord) (*BumpResult, error) {
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
-				"persist sweep tx %v: %w",
-				txid,
-				err,
+				"persist sweep tx %v: %w", txid, err,
 			)
 		}
 	}

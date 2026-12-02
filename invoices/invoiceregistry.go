@@ -838,8 +838,7 @@ func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 		}
 		if htlc.State != HtlcStateAccepted {
 			return nil, fmt.Errorf(
-				"cannot expire htlc %v in state %v",
-				key,
+				"cannot expire htlc %v in state %v", key,
 				htlc.State,
 			)
 		}
@@ -1076,8 +1075,7 @@ func (i *InvoiceRegistry) processKeySend(ctx invoiceUpdateCtx) (*Invoice,
 	}
 	if preimage.Hash() != ctx.hash {
 		return nil, fmt.Errorf(
-			"invalid keysend preimage %v for hash %v",
-			preimage,
+			"invalid keysend preimage %v for hash %v", preimage,
 			ctx.hash,
 		)
 	}
@@ -1644,8 +1642,7 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 				)
 				if err != nil {
 					if errors.Is(
-						err,
-						ErrDuplicateInvoice,
+						err, ErrDuplicateInvoice,
 					) ||
 						errors.Is(
 							err,
@@ -1903,8 +1900,7 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 		invoiceExpiry := makeInvoiceExpiry(ctx.hash, addedInvoice)
 		if invoiceExpiry != nil {
 			invoicesToExpire = append(
-				invoicesToExpire,
-				invoiceExpiry,
+				invoicesToExpire, invoiceExpiry,
 			)
 		}
 	}

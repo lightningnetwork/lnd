@@ -1545,8 +1545,7 @@ func TestEffectiveBudgetIncludesRequiredOutputFee(t *testing.T) {
 	req := &BumpRequest{
 		Inputs: set.Inputs(),
 		Budget: feeBudget(
-			&set,
-			changePkScript.DeliveryAddress,
+			&set, changePkScript.DeliveryAddress,
 		),
 		DeliveryAddress: changePkScript,
 		MaxFeeRate:      chainfee.SatPerKWeight(math.MaxInt64),

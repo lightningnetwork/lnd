@@ -1153,8 +1153,7 @@ func (b *BitcoindNotifier) LookupMempoolSpendsErr(
 		)
 		if !found {
 			return nil, fmt.Errorf(
-				"spender lookup inconclusive for %v",
-				outpoint,
+				"spender lookup inconclusive for %v", outpoint,
 			)
 		}
 
@@ -1177,8 +1176,7 @@ func (b *BitcoindNotifier) LookupMempoolSpendsErr(
 		}
 		if !found {
 			return nil, fmt.Errorf(
-				"transaction %v does not spend %v",
-				spendHash,
+				"transaction %v does not spend %v", spendHash,
 				outpoint,
 			)
 		}

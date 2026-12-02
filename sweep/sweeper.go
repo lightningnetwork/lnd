@@ -1771,6 +1771,76 @@ func (s *UtxoSweeper) updateSweeperInputs() InputsMap {
 	return inputs
 }
 
+// roundWalletReservations tracks wallet inputs selected by earlier sets within
+// a single sweep round. Mutually exclusive sets belonging to the same exclusive
+// group (such as local and remote commitment anchors for the same channel)
+// cannot co-confirm, so they may share wallet funders with each other while
+// remaining isolated from non-exclusive sets and other exclusive groups.
+type roundWalletReservations struct {
+	nonExclusive fn.Set[wire.OutPoint]
+	byGroup      map[uint64]fn.Set[wire.OutPoint]
+}
+
+// newRoundWalletReservations returns an empty per-round wallet reservation
+// tracker.
+func newRoundWalletReservations() *roundWalletReservations {
+	return &roundWalletReservations{
+		nonExclusive: fn.NewSet[wire.OutPoint](),
+		byGroup:      make(map[uint64]fn.Set[wire.OutPoint]),
+	}
+}
+
+// excluded returns base unioned with every wallet input reserved this round
+// that cannot be shared with set.
+func (r *roundWalletReservations) excluded(base fn.Set[wire.OutPoint],
+	set InputSet) fn.Set[wire.OutPoint] {
+
+	excluded := base.Union(r.nonExclusive)
+
+	var ownGroup fn.Option[uint64]
+	if budgetSet, ok := set.(*BudgetInputSet); ok {
+		ownGroup = budgetSet.exclusiveGroup()
+	}
+
+	for group, outpoints := range r.byGroup {
+		if ownGroup.IsSome() && ownGroup.UnwrapOr(0) == group {
+			continue
+		}
+		excluded = excluded.Union(outpoints)
+	}
+
+	return excluded
+}
+
+// reserve records wallet outpoints selected for set so later incompatible sets
+// in the same round will exclude them.
+func (r *roundWalletReservations) reserve(set InputSet,
+	outpoints []wire.OutPoint) {
+
+	if len(outpoints) == 0 {
+		return
+	}
+
+	if budgetSet, ok := set.(*BudgetInputSet); ok {
+		ownGroup := budgetSet.exclusiveGroup()
+		if ownGroup.IsSome() {
+			group := ownGroup.UnwrapOr(0)
+			if r.byGroup[group] == nil {
+				r.byGroup[group] = fn.NewSet[wire.OutPoint]()
+			}
+			for _, op := range outpoints {
+				r.byGroup[group].Add(op)
+			}
+
+			return
+		}
+	}
+
+	for _, op := range outpoints {
+		r.nonExclusive.Add(op)
+	}
+}
+
 // sweepPendingInputs clusters inputs and attempts to publish their sweeps.
 // walletConflicts excludes transient funders within an immediate retry chain;
 // normal block retries supply nil so those funders can be considered again.
@@ -1785,7 +1855,7 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 	// Reserve wallet inputs selected by earlier sets for the rest of this
 	// round. Publication is asynchronous, so the wallet may still report a
 	// selected input as unspent while the next set is being funded.
-	usedThisRound := fn.NewSet[wire.OutPoint]()
+	reservations := newRoundWalletReservations()
 
 	// sweepWithLock is a helper closure that executes the sweep within a
 	// coin select lock to prevent the coins being selected for other
@@ -1801,12 +1871,13 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 		return s.cfg.Wallet.WithCoinSelectLock(func() error {
 			// Combine permanent quarantine with this retry chain's
 			// temporary conflicts and this round's reservations
-			// without
-			// changing any source set.
+			// without changing any source set.
+			baseExcluded := s.excludedWalletInputs.Union(
+				walletConflicts,
+			)
 			err := set.AddWalletInputs(
 				s.cfg.Wallet, relayFeeRate,
-				s.excludedWalletInputs.Union(walletConflicts).
-					Union(usedThisRound),
+				reservations.excluded(baseExcluded, set),
 			)
 			if err != nil {
 				return err
@@ -1815,11 +1886,8 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 			if walletSet, ok := set.(interface {
 				WalletInputOutpoints() []wire.OutPoint
 			}); ok {
-				walletOutpoints :=
-					walletSet.WalletInputOutpoints()
-				for _, outpoint := range walletOutpoints {
-					usedThisRound.Add(outpoint)
-				}
+				outpoints := walletSet.WalletInputOutpoints()
+				reservations.reserve(set, outpoints)
 			}
 
 			// Create sweeping transaction for each set.

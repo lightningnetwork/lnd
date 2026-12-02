@@ -479,6 +479,7 @@ func (b *BudgetInputSet) NeedWalletInput() bool {
 
 	budget := b.Budget()
 	feeCapacity, hasRequired := b.feeCapacity()
+
 	funded, constructible := effectiveBudgetForCapacity(
 		budget, feeCapacity, hasRequired, dummyChangePkScript,
 	)
@@ -487,6 +488,33 @@ func (b *BudgetInputSet) NeedWalletInput() bool {
 		budget, funded, constructible)
 
 	return !constructible || funded < budget
+}
+
+// exclusiveGroup returns the shared exclusive group ID if every non-wallet
+// input in the set belongs to the same exclusive group.
+func (b *BudgetInputSet) exclusiveGroup() fn.Option[uint64] {
+	if len(b.inputs) == 0 {
+		return fn.None[uint64]()
+	}
+
+	walletOutpoints := fn.NewSet(b.walletInputs...)
+	var group fn.Option[uint64]
+	for _, inp := range b.inputs {
+		if walletOutpoints.Contains(inp.OutPoint()) {
+			continue
+		}
+		if inp.params.ExclusiveGroup == nil {
+			return fn.None[uint64]()
+		}
+
+		eg := *inp.params.ExclusiveGroup
+		if group.IsSome() && group.UnwrapOr(0) != eg {
+			return fn.None[uint64]()
+		}
+		group = fn.Some(eg)
+	}
+
+	return group
 }
 
 // legacyNeedWalletInput preserves the auxiliary-sweeper selection model. The

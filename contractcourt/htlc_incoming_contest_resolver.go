@@ -790,8 +790,60 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 		return applied, err
 	}
 
-	// Launch is called repeatedly and doesn't know the current chain
-	// height. Leave all mutating invoice processing to Resolve, which
-	// registers for block epochs before notifying the registry.
-	return false, nil
+	// Non-AMP invoices store their preimage on the invoice itself, so check
+	// whether this specific HTLC already has a released settlement
+	// recorded. This pure read lets Launch offer already-settled HTLC
+	// claims to the sweeper before its block pass, while leaving all
+	// mutating invoice processing to Resolve.
+	return h.applyRecordedInvoicePreimage()
+}
+
+// applyRecordedInvoicePreimage checks whether the invoice registry has already
+// released the preimage for this specific incoming HTLC (settled or pending
+// settlement). Unlike NotifyExitHopHtlc, this is a pure read without any side
+// effects on invoice state.
+func (h *htlcIncomingContestResolver) applyRecordedInvoicePreimage() (bool,
+	error) {
+
+	invoice, err := h.Registry.LookupInvoice(
+		context.Background(), h.htlc.RHash,
+	)
+	switch {
+	case errors.Is(err, invoices.ErrInvoiceNotFound) ||
+		errors.Is(err, invoices.ErrNoInvoicesCreated):
+
+		return false, nil
+
+	case err != nil:
+		return false, err
+	}
+
+	// AMP child preimages are handled separately by applyAMPPreimage.
+	if invoice.IsAMP() {
+		return false, nil
+	}
+
+	// Only apply the preimage when this exact HTLC already has a released
+	// settlement recorded on the invoice. This mirrors resolveReplayedHtlc
+	// without settling open invoices or claiming canceled or fresh
+	// duplicate HTLCs that Resolve would reject.
+	circuitKey := models.CircuitKey{
+		ChanID: h.ShortChanID,
+		HtlcID: h.htlc.HtlcIndex,
+	}
+	invHTLC, ok := invoice.Htlcs[circuitKey]
+	if !ok || !invHTLC.State.PreimageReleased() {
+		return false, nil
+	}
+
+	preimage := invoice.Terms.PaymentPreimage
+	if preimage == nil {
+		return false, nil
+	}
+
+	if err := h.applyPreimage(*preimage); err != nil {
+		return false, err
+	}
+
+	return true, nil
 }

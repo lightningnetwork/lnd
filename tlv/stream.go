@@ -294,8 +294,9 @@ func (s *Stream) decode(r io.Reader, parsedTypes TypeMap, p2p bool) (TypeMap,
 					r, &unknownValues, length,
 				)
 
-				// Cap the slice at the record's length so appends
-				// cannot overwrite a neighboring record.
+				// Cap the slice at the record's length so
+				// appends cannot overwrite a neighboring
+				// record.
 				end := len(unknownValues)
 				value = unknownValues[offset:end:end]
 			} else {

@@ -98,7 +98,8 @@ type WitnessBeacon interface {
 type PreimageStream interface {
 	// SubscribePreimages returns a coalesced wake-up channel signaled when
 	// any preimage matching hashes is added (or any preimage if hashes is
-	// empty), together with a cancel function.
+	// empty), together with a cancel function. The notification channel
+	// remains open after cancellation.
 	SubscribePreimages(hashes ...lntypes.Hash) (<-chan struct{}, func())
 }
 
@@ -114,7 +115,8 @@ type ArbChannel interface {
 	ForceCloseChan() (*wire.MsgTx, error)
 
 	// NewAnchorResolutions returns the anchor resolutions for currently
-	// valid commitment transactions.
+	// valid commitment transactions. On success it returns a non-nil
+	// result, even when none of the commitments has an anchor.
 	NewAnchorResolutions() (*lnwallet.AnchorResolutions, error)
 }
 
@@ -1524,9 +1526,78 @@ func (c *ChannelArbitrator) sweepAnchors(anchors *lnwallet.AnchorResolutions,
 		if err != nil {
 			return err
 		}
+
+		log.Infof("ChannelArbitrator(%v): offering anchor %v to "+
+			"sweeper with %v", c.cfg.ChanPoint,
+			req.input.OutPoint(), req.params)
 	}
 
 	return nil
+}
+
+// refreshAnchorSweeps recomputes the anchor sweep limits at the given height
+// and hands them to the sweeper, which keeps only stronger values. This lets
+// an HTLC that became claimable after the anchors were offered, for example
+// through a late preimage, raise the budget and advance the deadline. The
+// anchors are not offered again, since that would replace their parameters
+// and exclude the other commitment versions' anchors.
+//
+// NOTE: a deadline recomputed at a later height is the midpoint between that
+// height and the HTLC expiry, so it moves later on every block. The sweeper
+// ignores such later deadlines.
+func (c *ChannelArbitrator) refreshAnchorSweeps(height uint32,
+	immediate bool) error {
+
+	anchors, err := c.cfg.Channel.NewAnchorResolutions()
+	if err != nil {
+		return err
+	}
+
+	c.updateActiveHTLCs()
+
+	requests, err := c.prepareAnchorSweeps(height, anchors)
+	if err != nil {
+		return err
+	}
+
+	for _, req := range requests {
+		outpoint := req.input.OutPoint()
+		req.params.StrengthenOnly = true
+		req.params.Immediate = immediate
+		_, err := c.cfg.Sweeper.UpdateParams(outpoint, req.params)
+
+		// The anchor was already swept or excluded.
+		if errors.Is(err, lnwallet.ErrNotMine) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// incomingHTLCHashes returns the unique payment hashes of all incoming HTLCs
+// across the arbitrator's tracked commitment sets.
+func (c *ChannelArbitrator) incomingHTLCHashes() []lntypes.Hash {
+	seen := fn.NewSet[lntypes.Hash]()
+
+	c.unmergedMtx.RLock()
+	for _, set := range c.unmergedSet {
+		for _, htlc := range set.incomingHTLCs {
+			seen.Add(htlc.RHash)
+		}
+	}
+	c.unmergedMtx.RUnlock()
+
+	for _, set := range c.activeHTLCs {
+		for _, htlc := range set.incomingHTLCs {
+			seen.Add(htlc.RHash)
+		}
+	}
+
+	return seen.ToSlice()
 }
 
 // findCommitmentDeadlineAndValue finds the deadline (relative block height)
@@ -1644,7 +1715,7 @@ func (c *ChannelArbitrator) findCommitmentDeadlineAndValue(heightHint uint32,
 	// When the deadline is passed, we will fall back to the smallest conf
 	// target (1 block).
 	case deadlineMinHeight <= heightHint:
-		log.Warnf("ChannelArbitrator(%v): deadline is passed with "+
+		log.Debugf("ChannelArbitrator(%v): deadline is passed with "+
 			"deadlineMinHeight=%d, heightHint=%d",
 			c.cfg.ChanPoint, deadlineMinHeight, heightHint)
 		deadline = 1
@@ -3088,8 +3159,75 @@ func (c *ChannelArbitrator) channelAttendant(bestHeight int32,
 			"restart: %v", err)
 	}
 
+	var (
+		preimageNotify <-chan struct{}
+		preimageCancel func()
+	)
+	cancelPreimageSub := func() {
+		if preimageCancel != nil {
+			preimageCancel()
+			preimageCancel = nil
+			preimageNotify = nil
+		}
+	}
+	defer cancelPreimageSub()
+
+	syncPreimageSub := func() {
+		if c.state != StateCommitmentBroadcasted {
+			cancelPreimageSub()
+
+			return
+		}
+		if preimageCancel != nil {
+			return
+		}
+
+		stream, ok := c.cfg.PreimageDB.(PreimageStream)
+		if !ok {
+			return
+		}
+
+		hashes := c.incomingHTLCHashes()
+		if len(hashes) == 0 {
+			return
+		}
+
+		preimageNotify, preimageCancel = stream.SubscribePreimages(
+			hashes...,
+		)
+
+		// Re-check once after subscribing so a preimage added right
+		// before subscription registration is not delayed until the
+		// next block.
+		err = c.refreshAnchorSweeps(uint32(bestHeight), true)
+		if err != nil {
+			log.Errorf("ChannelArbitrator(%v): could not refresh "+
+				"anchor sweeps after subscribing: %v",
+				c.cfg.ChanPoint, err)
+		}
+	}
+
 	for {
+		syncPreimageSub()
+
 		select {
+
+		// A newly discovered preimage matching one of our incoming
+		// HTLCs can make it claimable between blocks, so immediately
+		// strengthen and trigger the unconfirmed commitment's anchor
+		// sweep.
+		case <-preimageNotify:
+
+			log.Infof("ChannelArbitrator(%v): received preimage "+
+				"signal while commitment unconfirmed, "+
+				"refreshing anchor sweeps", c.cfg.ChanPoint)
+
+			err := c.refreshAnchorSweeps(uint32(bestHeight), true)
+			if err != nil {
+				log.Errorf("ChannelArbitrator(%v): could not "+
+					"refresh anchor sweeps on preimage: %v",
+					c.cfg.ChanPoint, err)
+			}
 
 		// A new block has arrived, we'll examine all the active HTLC's
 		// to see if any of them have expired, and also update our
@@ -3302,6 +3440,16 @@ func (c *ChannelArbitrator) handleBlockbeat(beat chainio.Blockbeat) error {
 		}
 	}
 
+	// Raise the anchor limits before the sweeper processes this block, so
+	// it sweeps the anchors with them.
+	if c.state == StateCommitmentBroadcasted {
+		err := c.refreshAnchorSweeps(uint32(beat.Height()), false)
+		if err != nil {
+			log.Errorf("ChannelArbitrator(%v): could not refresh "+
+				"anchor sweeps: %v", c.cfg.ChanPoint, err)
+		}
+	}
+
 	// Launch all active resolvers when a new blockbeat is received.
 	c.launchResolvers()
 
@@ -3424,7 +3572,7 @@ func (c *ChannelArbitrator) createSweepRequest(
 	// register the anchor output with the sweeper so we are later able to
 	// bump the close fee.
 	if deadline.IsNone() {
-		log.Infof("ChannelArbitrator(%v): no HTLCs at stake, "+
+		log.Debugf("ChannelArbitrator(%v): no HTLCs at stake, "+
 			"sweeping anchor with default deadline",
 			c.cfg.ChanPoint)
 	}
@@ -3468,7 +3616,7 @@ func (c *ChannelArbitrator) createSweepRequest(
 		value, c.cfg.Budget.AnchorCPFPRatio, c.cfg.Budget.AnchorCPFP,
 	) + AnchorOutputValue
 
-	log.Infof("ChannelArbitrator(%v): offering anchor from %s commitment "+
+	log.Tracef("ChannelArbitrator(%v): prepared anchor from %s commitment "+
 		"%v to sweeper with deadline=%v, budget=%v", c.cfg.ChanPoint,
 		anchorPath, anchor.CommitAnchor, deadlineDesc, budget)
 
@@ -3562,7 +3710,7 @@ func (c *ChannelArbitrator) prepareAnchorSweeps(heightHint uint32,
 				return
 			}
 
-			log.Infof("ChannelArbitrator(%v): merged local "+
+			log.Debugf("ChannelArbitrator(%v): merged local "+
 				"anchor(%v) sweep params with pending remote "+
 				"anchor sweep params, \nold:[%v], \nnew:[%v]",
 				c.cfg.ChanPoint, anchors.Local.CommitAnchor,

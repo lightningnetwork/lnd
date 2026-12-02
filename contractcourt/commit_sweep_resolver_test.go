@@ -1,6 +1,7 @@
 package contractcourt
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -129,6 +130,12 @@ type mockSweeper struct {
 	// preSignedErr, if set, is returned synchronously by
 	// PublishPreSignedTx.
 	preSignedErr error
+
+	raiseMu         sync.Mutex
+	raisedOutpoints []wire.OutPoint
+	raisedParams    []sweep.Params
+	raiseAnchorErr  map[wire.OutPoint]error
+	raisedChan      chan sweep.Params
 }
 
 func newMockSweeper() *mockSweeper {
@@ -140,6 +147,7 @@ func newMockSweeper() *mockSweeper {
 		preSignedReqs:     make(chan sweep.PreSignedTxRequest, 3),
 		deadlines:         []int{},
 		budgets:           []btcutil.Amount{},
+		raisedChan:        make(chan sweep.Params, 8),
 	}
 }
 
@@ -188,6 +196,21 @@ func (s *mockSweeper) RelayFeePerKW() chainfee.SatPerKWeight {
 
 func (s *mockSweeper) UpdateParams(input wire.OutPoint,
 	params sweep.Params) (chan sweep.Result, error) {
+
+	if params.StrengthenOnly {
+		s.raiseMu.Lock()
+		s.raisedOutpoints = append(s.raisedOutpoints, input)
+		s.raisedParams = append(s.raisedParams, params)
+		err := s.raiseAnchorErr[input]
+		s.raiseMu.Unlock()
+
+		select {
+		case s.raisedChan <- params:
+		default:
+		}
+
+		return nil, err
+	}
 
 	s.updatedInputs <- input
 

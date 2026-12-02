@@ -3644,6 +3644,229 @@ func TestFindCommitmentDeadlineAndValue(t *testing.T) {
 	}
 }
 
+// newRefreshTestArbitrator returns an arbitrator with one incoming HTLC whose
+// preimage is not yet known, and the anchors it offered at height 100.
+func newRefreshTestArbitrator(t *testing.T) (*chanArbTestCtx,
+	*mockWitnessBeacon, lntypes.Preimage) {
+
+	ctx, err := createTestChannelArbitrator(t, &mockArbitratorLog{})
+	require.NoError(t, err)
+
+	arb := ctx.chanArb
+	beacon := newMockWitnessBeacon()
+	arb.cfg.PreimageDB = beacon
+	preimage := lntypes.Preimage{1}
+	hash := preimage.Hash()
+	arb.unmergedSet[LocalHtlcSet] = htlcSet{
+		incomingHTLCs: map[uint64]channeldb.HTLC{
+			0: {
+				RHash:         hash,
+				RefundTimeout: 120,
+				Amt:           100_000_000,
+			},
+		},
+	}
+
+	anchors := &lnwallet.AnchorResolutions{
+		Local: &lnwallet.AnchorResolution{
+			CommitAnchor: wire.OutPoint{Hash: chainhash.Hash{1}},
+			AnchorSignDescriptor: input.SignDescriptor{
+				Output: &wire.TxOut{
+					Value: int64(AnchorOutputValue),
+				},
+			},
+		},
+	}
+	channel, ok := arb.cfg.Channel.(*mockChannel)
+	require.True(t, ok)
+	channel.anchorResolutions = anchors
+	require.NoError(t, arb.sweepAnchors(anchors, 100))
+	require.Equal(t, []btcutil.Amount{AnchorOutputValue},
+		ctx.sweeper.budgets)
+	require.Empty(t, ctx.sweeper.deadlines)
+
+	return ctx, beacon, preimage
+}
+
+// TestRefreshAnchorSweeps checks that a late preimage raises the offered
+// anchor's budget and deadline without offering the anchor again.
+func TestRefreshAnchorSweeps(t *testing.T) {
+	ctx, beacon, preimage := newRefreshTestArbitrator(t)
+	arb := ctx.chanArb
+
+	// Without the preimage the limits are unchanged; the sweeper ignores
+	// them.
+	require.NoError(t, arb.refreshAnchorSweeps(101, false))
+	require.Len(t, ctx.sweeper.raisedParams, 1)
+	require.Equal(t, AnchorOutputValue, ctx.sweeper.raisedParams[0].Budget)
+	require.True(t, ctx.sweeper.raisedParams[0].DeadlineHeight.IsNone())
+
+	// The preimage puts the HTLC at stake: the deadline is half of the
+	// remaining 18 blocks.
+	beacon.lookupPreimage[preimage.Hash()] = preimage
+	require.NoError(t, arb.refreshAnchorSweeps(102, false))
+	require.Len(t, ctx.sweeper.raisedParams, 2)
+	raised := ctx.sweeper.raisedParams[1]
+	htlcValue := btcutil.Amount(100_000)
+	htlcBudget := calculateBudget(
+		htlcValue, arb.cfg.Budget.DeadlineHTLCRatio,
+		arb.cfg.Budget.DeadlineHTLC,
+	)
+	expectedBudget := calculateBudget(
+		htlcValue-htlcBudget, arb.cfg.Budget.AnchorCPFPRatio,
+		arb.cfg.Budget.AnchorCPFP,
+	) + AnchorOutputValue
+	require.Equal(t, expectedBudget, raised.Budget)
+	require.Equal(t, fn.Some[int32](111), raised.DeadlineHeight)
+
+	// The anchor was offered once.
+	require.Len(t, ctx.sweeper.sweptInputs, 1)
+	require.Equal(t, []wire.OutPoint{{Hash: chainhash.Hash{1}},
+		{Hash: chainhash.Hash{1}}}, ctx.sweeper.raisedOutpoints)
+}
+
+// TestRefreshAnchorSweepsSkipsUnknown checks that an anchor the sweeper no
+// longer tracks does not stop the other commitment versions from refreshing.
+func TestRefreshAnchorSweepsSkipsUnknown(t *testing.T) {
+	ctx, err := createTestChannelArbitrator(t, &mockArbitratorLog{})
+	require.NoError(t, err)
+
+	arb := ctx.chanArb
+	arb.cfg.PreimageDB = newMockWitnessBeacon()
+
+	newAnchor := func(op wire.OutPoint) *lnwallet.AnchorResolution {
+		return &lnwallet.AnchorResolution{
+			CommitAnchor: op,
+			AnchorSignDescriptor: input.SignDescriptor{
+				Output: &wire.TxOut{
+					Value: int64(AnchorOutputValue),
+				},
+			},
+		}
+	}
+	localOp := wire.OutPoint{Hash: chainhash.Hash{1}}
+	remoteOp := wire.OutPoint{Hash: chainhash.Hash{2}}
+	remotePendingOp := wire.OutPoint{Hash: chainhash.Hash{3}}
+	for _, key := range []HtlcSetKey{
+		LocalHtlcSet, RemoteHtlcSet, RemotePendingHtlcSet,
+	} {
+		arb.unmergedSet[key] = htlcSet{}
+	}
+	anchors := &lnwallet.AnchorResolutions{
+		Local:         newAnchor(localOp),
+		Remote:        newAnchor(remoteOp),
+		RemotePending: newAnchor(remotePendingOp),
+	}
+	channel, ok := arb.cfg.Channel.(*mockChannel)
+	require.True(t, ok)
+	channel.anchorResolutions = anchors
+	require.NoError(t, arb.sweepAnchors(anchors, 100))
+
+	ctx.sweeper.raiseAnchorErr = map[wire.OutPoint]error{
+		remotePendingOp: lnwallet.ErrNotMine,
+	}
+	require.NoError(t, arb.refreshAnchorSweeps(101, false))
+	require.ElementsMatch(t, []wire.OutPoint{
+		localOp, remoteOp, remotePendingOp,
+	}, ctx.sweeper.raisedOutpoints)
+
+	// Any other error is returned.
+	ctx.sweeper.raiseAnchorErr[localOp] = sweep.ErrSweeperShuttingDown
+	require.ErrorIs(t, arb.refreshAnchorSweeps(102, false),
+		sweep.ErrSweeperShuttingDown)
+}
+
+// TestHandleBlockbeatRefreshesAnchors checks that blocks refresh the anchors
+// only while the arbitrator waits for a broadcast commitment to confirm.
+func TestHandleBlockbeatRefreshesAnchors(t *testing.T) {
+	ctx, _, _ := newRefreshTestArbitrator(t)
+	process := func(height int32) {
+		t.Helper()
+		result := make(chan error, 1)
+		go func() {
+			beat := newBeatFromHeight(height)
+			result <- ctx.chanArb.ProcessBlock(beat)
+		}()
+		require.NoError(t, ctx.chanArb.handleBlockbeat(
+			<-ctx.chanArb.BlockbeatChan,
+		))
+		require.NoError(t, <-result)
+	}
+	ctx.chanArb.state = StateCommitmentBroadcasted
+	process(101)
+	require.Len(t, ctx.sweeper.raisedParams, 1)
+	require.False(t, ctx.sweeper.raisedParams[0].Immediate)
+
+	ctx.chanArb.state = StateContractClosed
+	process(102)
+	require.Len(t, ctx.sweeper.raisedParams, 1)
+}
+
+// TestChannelAttendantPreimageStreamRefreshesAnchors checks that while waiting
+// in StateCommitmentBroadcasted, the arbitrator subscribes to passive preimage
+// notifications for incoming HTLCs, immediately refreshes anchor sweeps
+// when notified between blocks, and cancels the subscription on shutdown.
+func TestChannelAttendantPreimageStreamRefreshesAnchors(t *testing.T) {
+	t.Parallel()
+
+	ctx, beacon, preimage := newRefreshTestArbitrator(t)
+	arb := ctx.chanArb
+	arb.log = &mockArbitratorLog{
+		state: StateCommitmentBroadcasted,
+	}
+
+	require.NoError(t, arb.Start(nil, newBeatFromHeight(100)))
+	t.Cleanup(func() {
+		require.NoError(t, arb.Stop())
+	})
+
+	// Wait for the passive preimage subscription and its initial
+	// post-subscribe re-check.
+	select {
+	case <-beacon.streamSubCh:
+	case <-time.After(time.Second):
+		require.FailNow(t, "expected preimage stream subscription")
+	}
+	beacon.mu.RLock()
+	hashes := beacon.streamHashes
+	beacon.mu.RUnlock()
+	require.True(t, hashes.Contains(preimage.Hash()))
+	require.EqualValues(t, 1, hashes.Size())
+
+	select {
+	case initial := <-ctx.sweeper.raisedChan:
+		require.True(t, initial.StrengthenOnly)
+		require.True(t, initial.Immediate)
+		require.Equal(t, AnchorOutputValue, initial.Budget)
+	case <-time.After(time.Second):
+		require.FailNow(t, "expected post-subscribe anchor check")
+	}
+
+	// Delivering the matching incoming HTLC preimage between blocks must
+	// immediately raise the anchor budget and deadline without waiting for
+	// the next blockbeat.
+	beacon.setPreimage(preimage)
+	beacon.streamNotify <- struct{}{}
+
+	select {
+	case raised := <-ctx.sweeper.raisedChan:
+		require.True(t, raised.StrengthenOnly)
+		require.True(t, raised.Immediate)
+		require.Greater(t, raised.Budget, AnchorOutputValue)
+		require.Equal(t, fn.Some[int32](110), raised.DeadlineHeight)
+	case <-time.After(time.Second):
+		require.FailNow(t, "expected immediate anchor refresh")
+	}
+
+	// Stopping the arbitrator cancels the preimage subscription cleanly.
+	require.NoError(t, arb.Stop())
+	select {
+	case <-beacon.streamCancelCh:
+	case <-time.After(time.Second):
+		require.FailNow(t, "expected preimage stream cancellation")
+	}
+}
+
 // TestSweepAnchors checks the sweep transactions are created using the
 // expected deadlines for different anchor resolutions.
 func TestSweepAnchors(t *testing.T) {

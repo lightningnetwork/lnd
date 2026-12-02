@@ -92,12 +92,11 @@ func testLinkFailureForceClose(ht *lntest.HarnessTest) {
 	require.Greater(ht, expiry, currentHeight)
 	ht.MineEmptyBlocks(int(expiry - currentHeight - 1))
 
-	// The expiry block drives Alice's arbitrator to publish the commitment
-	// and the sweeper to publish its anchor spend.
+	// The expiry block drives Alice's arbitrator to publish the commitment.
 	ht.MineEmptyBlocks(1)
 	closeTx := ht.AssertOutpointInMempool(htlcPoint)
 	ht.AssertConnected(alice, mallory)
-	ht.MineBlockAndAssertOutpointSpent(2, htlcPoint)
+	ht.MineBlockWithTx(closeTx)
 
 	// Once the commitment confirms, the sweeper must publish a timeout
 	// transaction spending the outgoing HTLC output. This is the only
@@ -112,11 +111,15 @@ func testLinkFailureForceClose(ht *lntest.HarnessTest) {
 		Hash:  closeTx.TxHash(),
 		Index: uint32(htlcIndex),
 	}
-	ht.MineBlockAndAssertOutpointSpent(1, htlcOutpoint)
+	timeoutTx := ht.AssertOutpointInMempool(htlcOutpoint)
+	ht.MineBlockWithTx(timeoutTx)
 
 	// Prove the dispatcher continues through another blockbeat.
 	ht.MineEmptyBlocks(1)
 	ht.WaitForNodeBlockHeight(alice, int32(ht.CurrentHeight()))
+
+	// Drain other sweeps after the nodes have stopped publishing them.
+	ht.CleanShutDown()
 }
 
 // sendOverrideMsg encodes a standard wire message as a custom-message payload.

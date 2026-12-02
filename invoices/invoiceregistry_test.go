@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -1618,7 +1619,23 @@ func testResolveExitHopHtlcAtExpiry(t *testing.T,
 			t.Context(), testInvoicePaymentHash,
 		))
 		<-hodlChan
-		<-singleSub.Updates
+
+		// Drain updates until the cancel notification is observed. A
+		// delayed async ContractAccepted event from NotifyExitHopHtlc
+		// may arrive after SubscribeSingleInvoice registers, so a
+		// single receive could leave the cancel update queued.
+		deadline := time.After(5 * time.Second)
+		for canceled := false; !canceled; {
+			select {
+			case update := <-singleSub.Updates:
+				require.NotNil(t, update)
+				canceled = update.State ==
+					invpkg.ContractCanceled
+
+			case <-deadline:
+				t.Fatal("timed out waiting for cancel update")
+			}
+		}
 
 		faultDB.retrySnapshot = &acceptedSnapshot
 		_, ok, err := ctx.registry.ResolveExitHopHtlcAtExpiry(
@@ -3029,33 +3046,50 @@ func testMppPaymentWithOverpayment(t *testing.T,
 
 	t.Parallel()
 
+	// Reuse one registry and DB across quick.Check iterations so cleanup
+	// does not keep 100 DB pools and registries open concurrently until the
+	// subtest exits.
+	ctx := newTestContext(t, nil, makeDB)
 	ctxb := t.Context()
-	f := func(overpaymentRand uint64) bool {
-		// Arrange a fresh invoice for each generated overpayment so
-		// samples cannot share payment state.
-		ctx := newTestContext(t, nil, makeDB)
 
-		// Add the invoice.
-		testInvoice := newInvoice(t, false, false)
-		_, err := ctx.registry.AddInvoice(
-			ctxb, testInvoice, testInvoicePaymentHash,
+	var iter uint64
+	f := func(overpaymentRand uint64) bool {
+		iter++
+
+		// Arrange a fresh invoice, payment address, and circuit keys
+		// for each generated overpayment so samples cannot share
+		// payment state.
+		var (
+			preimage lntypes.Preimage
+			payAddr  [32]byte
 		)
+		binary.BigEndian.PutUint64(preimage[:], iter)
+		binary.BigEndian.PutUint64(payAddr[:], iter)
+		payHash := preimage.Hash()
+
+		testInvoice := newInvoice(t, false, false)
+		testInvoice.Terms.PaymentPreimage = &preimage
+		testInvoice.Terms.PaymentAddr = payAddr
+		_, err := ctx.registry.AddInvoice(ctxb, testInvoice, payHash)
 		require.NoError(t, err)
 
 		mppPayload := &mockPayload{
-			mpp: record.NewMPP(testInvoiceAmount, [32]byte{}),
+			mpp: record.NewMPP(testInvoiceAmount, payAddr),
 		}
 
 		// We constrain overpayment amount to be [1,1000].
 		overpayment := lnwire.MilliSatoshi((overpaymentRand % 999) + 1)
+
+		key1 := getCircuitKey(2 * iter)
+		key2 := getCircuitKey(2*iter + 1)
 
 		// Send htlc 1.
 		hodlChan1 := make(chan interface{}, 1)
 		// Act: Complete the set through the registry and provide final
 		// outcomes after the preimages are released.
 		resolution, err := ctx.registry.NotifyExitHopHtlc(
-			testInvoicePaymentHash, testInvoice.Terms.Value/2,
-			testHtlcExpiry, testCurrentHeight, getCircuitKey(11),
+			payHash, testInvoice.Terms.Value/2,
+			testHtlcExpiry, testCurrentHeight, key1,
 			hodlChan1, nil, mppPayload,
 		)
 		if err != nil {
@@ -3068,9 +3102,9 @@ func testMppPaymentWithOverpayment(t *testing.T,
 		// Send htlc 2.
 		hodlChan2 := make(chan interface{}, 1)
 		resolution, err = ctx.registry.NotifyExitHopHtlc(
-			testInvoicePaymentHash,
+			payHash,
 			testInvoice.Terms.Value/2+overpayment, testHtlcExpiry,
-			testCurrentHeight, getCircuitKey(12), hodlChan2,
+			testCurrentHeight, key2, hodlChan2,
 			nil, mppPayload,
 		)
 		if err != nil {
@@ -3089,9 +3123,7 @@ func testMppPaymentWithOverpayment(t *testing.T,
 
 		// Both htlcs count towards the amount paid while the invoice
 		// waits for them to be final.
-		inv, err := ctx.registry.LookupInvoice(
-			ctxb, testInvoicePaymentHash,
-		)
+		inv, err := ctx.registry.LookupInvoice(ctxb, payHash)
 		require.NoError(t, err)
 		require.Equal(t, invpkg.ContractPendingSettle, inv.State)
 		require.Equal(
@@ -3100,15 +3132,13 @@ func testMppPaymentWithOverpayment(t *testing.T,
 
 		// Finalize both shards to preserve the overpayment property
 		// without multiplying the separately tested failed-shard path.
-		ref := invpkg.InvoiceRefByHash(testInvoicePaymentHash)
-		ctx.finalizeHtlc(ref, getCircuitKey(11), true)
-		ctx.finalizeHtlc(ref, getCircuitKey(12), true)
+		ref := invpkg.InvoiceRefByHash(payHash)
+		ctx.finalizeHtlc(ref, key1, true)
+		ctx.finalizeHtlc(ref, key2, true)
 
 		// Assert the complete overpayment survives finalization of both
 		// shards, independently of their initially provisional credit.
-		inv, err = ctx.registry.LookupInvoice(
-			ctxb, testInvoicePaymentHash,
-		)
+		inv, err = ctx.registry.LookupInvoice(ctxb, payHash)
 		require.NoError(t, err)
 		if inv.State != invpkg.ContractSettled {
 			t.Fatal("expected invoice to be settled")

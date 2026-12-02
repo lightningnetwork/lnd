@@ -66,11 +66,10 @@ func (r *logRing) String() string {
 	return buf.String()
 }
 
-// captureWalletLogs routes the neutrino and btcwallet logs into memory for the
-// duration of the test and prints the most recent lines if the test fails.
-// Unit tests are built with the nolog tag, so without this a wallet that stops
-// syncing leaves no trace of which component stalled.
-func captureWalletLogs(t *testing.T) {
+// walletLogRing installs the dependency loggers once in the neutrino test
+// process. Replacing them during cleanup can race with shutdown goroutines
+// that still read the package-wide loggers.
+var walletLogRing = sync.OnceValue(func() *logRing {
 	ring := newLogRing(numDebugLogLines)
 	backend := btclog.NewBackend(ring)
 
@@ -88,11 +87,16 @@ func captureWalletLogs(t *testing.T) {
 	walletLog.SetLevel(btclog.LevelInfo)
 	wallet.UseLogger(walletLog)
 
-	t.Cleanup(func() {
-		neutrino.UseLogger(btclog.Disabled)
-		chain.UseLogger(btclog.Disabled)
-		wallet.UseLogger(btclog.Disabled)
+	return ring
+})
 
+// captureWalletLogs prints recent wallet logs if the neutrino suite fails.
+func captureWalletLogs(t *testing.T) {
+	t.Helper()
+
+	ring := walletLogRing()
+
+	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("Last %d neutrino/btcwallet log lines:\n%s",
 				numDebugLogLines, ring.String())

@@ -77,6 +77,19 @@ message CreateOfferRequest {
     // Zero means unlimited. If not set, quantity selection is not
     // supported.
     optional uint64 quantity_max = 4;
+
+    // When true, the offer names the node's identity in offer_issuer_id and
+    // has no offer_paths. By default, the offer reaches the node over blinded
+    // message paths in offer_paths, so a payer does not learn the node's
+    // identity from it.
+    bool public_node_id = 5;
+
+    // Overrides the routing.blinding defaults for the blinded message paths
+    // of the offer. A path is padded with dummy hops up to num_hops. A path has
+    // at least one real hop, also when the default is 0, because a path that
+    // starts at the node names it. The incoming_channel_list is not supported.
+    // Must be unset when public_node_id is set.
+    lnrpc.BlindedPathConfig blinded_path_config = 6;
 }
 
 message CreateOfferResponse {

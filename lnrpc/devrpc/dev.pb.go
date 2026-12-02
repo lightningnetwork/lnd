@@ -163,9 +163,20 @@ type CreateOfferRequest struct {
 	// Maximum number of items that can be requested in a single invoice.
 	// Zero means unlimited. If not set, quantity selection is not
 	// supported.
-	QuantityMax   *uint64 `protobuf:"varint,4,opt,name=quantity_max,json=quantityMax,proto3,oneof" json:"quantity_max,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	QuantityMax *uint64 `protobuf:"varint,4,opt,name=quantity_max,json=quantityMax,proto3,oneof" json:"quantity_max,omitempty"`
+	// When true, the offer names the node's identity in offer_issuer_id and
+	// has no offer_paths. By default, the offer reaches the node over blinded
+	// message paths in offer_paths, so a payer does not learn the node's
+	// identity from it.
+	PublicNodeId bool `protobuf:"varint,5,opt,name=public_node_id,json=publicNodeId,proto3" json:"public_node_id,omitempty"`
+	// Overrides the routing.blinding defaults for the blinded message paths
+	// of the offer. A path is padded with dummy hops up to num_hops. A path has
+	// at least one real hop, also when the default is 0, because a path that
+	// starts at the node names it. The incoming_channel_list is not supported.
+	// Must be unset when public_node_id is set.
+	BlindedPathConfig *lnrpc.BlindedPathConfig `protobuf:"bytes,6,opt,name=blinded_path_config,json=blindedPathConfig,proto3" json:"blinded_path_config,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CreateOfferRequest) Reset() {
@@ -224,6 +235,20 @@ func (x *CreateOfferRequest) GetQuantityMax() uint64 {
 		return *x.QuantityMax
 	}
 	return 0
+}
+
+func (x *CreateOfferRequest) GetPublicNodeId() bool {
+	if x != nil {
+		return x.PublicNodeId
+	}
+	return false
+}
+
+func (x *CreateOfferRequest) GetBlindedPathConfig() *lnrpc.BlindedPathConfig {
+	if x != nil {
+		return x.BlindedPathConfig
+	}
+	return nil
 }
 
 type CreateOfferResponse struct {
@@ -289,13 +314,15 @@ const file_devrpc_dev_proto_rawDesc = "" +
 	"\x11QuiescenceRequest\x12,\n" +
 	"\achan_id\x18\x01 \x01(\v2\x13.lnrpc.ChannelPointR\x06chanId\"2\n" +
 	"\x12QuiescenceResponse\x12\x1c\n" +
-	"\tinitiator\x18\x01 \x01(\bR\tinitiator\"\xb9\x01\n" +
+	"\tinitiator\x18\x01 \x01(\bR\tinitiator\"\xa9\x02\n" +
 	"\x12CreateOfferRequest\x12 \n" +
 	"\vdescription\x18\x01 \x01(\tR\vdescription\x12\x1f\n" +
 	"\vamount_msat\x18\x02 \x01(\x04R\n" +
 	"amountMsat\x12'\n" +
 	"\x0fabsolute_expiry\x18\x03 \x01(\x04R\x0eabsoluteExpiry\x12&\n" +
-	"\fquantity_max\x18\x04 \x01(\x04H\x00R\vquantityMax\x88\x01\x01B\x0f\n" +
+	"\fquantity_max\x18\x04 \x01(\x04H\x00R\vquantityMax\x88\x01\x01\x12$\n" +
+	"\x0epublic_node_id\x18\x05 \x01(\bR\fpublicNodeId\x12H\n" +
+	"\x13blinded_path_config\x18\x06 \x01(\v2\x18.lnrpc.BlindedPathConfigR\x11blindedPathConfigB\x0f\n" +
 	"\r_quantity_max\"J\n" +
 	"\x13CreateOfferResponse\x12\x14\n" +
 	"\x05offer\x18\x01 \x01(\tR\x05offer\x12\x1d\n" +
@@ -320,27 +347,29 @@ func file_devrpc_dev_proto_rawDescGZIP() []byte {
 
 var file_devrpc_dev_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_devrpc_dev_proto_goTypes = []any{
-	(*ImportGraphResponse)(nil), // 0: devrpc.ImportGraphResponse
-	(*QuiescenceRequest)(nil),   // 1: devrpc.QuiescenceRequest
-	(*QuiescenceResponse)(nil),  // 2: devrpc.QuiescenceResponse
-	(*CreateOfferRequest)(nil),  // 3: devrpc.CreateOfferRequest
-	(*CreateOfferResponse)(nil), // 4: devrpc.CreateOfferResponse
-	(*lnrpc.ChannelPoint)(nil),  // 5: lnrpc.ChannelPoint
-	(*lnrpc.ChannelGraph)(nil),  // 6: lnrpc.ChannelGraph
+	(*ImportGraphResponse)(nil),     // 0: devrpc.ImportGraphResponse
+	(*QuiescenceRequest)(nil),       // 1: devrpc.QuiescenceRequest
+	(*QuiescenceResponse)(nil),      // 2: devrpc.QuiescenceResponse
+	(*CreateOfferRequest)(nil),      // 3: devrpc.CreateOfferRequest
+	(*CreateOfferResponse)(nil),     // 4: devrpc.CreateOfferResponse
+	(*lnrpc.ChannelPoint)(nil),      // 5: lnrpc.ChannelPoint
+	(*lnrpc.BlindedPathConfig)(nil), // 6: lnrpc.BlindedPathConfig
+	(*lnrpc.ChannelGraph)(nil),      // 7: lnrpc.ChannelGraph
 }
 var file_devrpc_dev_proto_depIdxs = []int32{
 	5, // 0: devrpc.QuiescenceRequest.chan_id:type_name -> lnrpc.ChannelPoint
-	6, // 1: devrpc.Dev.ImportGraph:input_type -> lnrpc.ChannelGraph
-	1, // 2: devrpc.Dev.Quiesce:input_type -> devrpc.QuiescenceRequest
-	3, // 3: devrpc.Dev.CreateOffer:input_type -> devrpc.CreateOfferRequest
-	0, // 4: devrpc.Dev.ImportGraph:output_type -> devrpc.ImportGraphResponse
-	2, // 5: devrpc.Dev.Quiesce:output_type -> devrpc.QuiescenceResponse
-	4, // 6: devrpc.Dev.CreateOffer:output_type -> devrpc.CreateOfferResponse
-	4, // [4:7] is the sub-list for method output_type
-	1, // [1:4] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	6, // 1: devrpc.CreateOfferRequest.blinded_path_config:type_name -> lnrpc.BlindedPathConfig
+	7, // 2: devrpc.Dev.ImportGraph:input_type -> lnrpc.ChannelGraph
+	1, // 3: devrpc.Dev.Quiesce:input_type -> devrpc.QuiescenceRequest
+	3, // 4: devrpc.Dev.CreateOffer:input_type -> devrpc.CreateOfferRequest
+	0, // 5: devrpc.Dev.ImportGraph:output_type -> devrpc.ImportGraphResponse
+	2, // 6: devrpc.Dev.Quiesce:output_type -> devrpc.QuiescenceResponse
+	4, // 7: devrpc.Dev.CreateOffer:output_type -> devrpc.CreateOfferResponse
+	5, // [5:8] is the sub-list for method output_type
+	2, // [2:5] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_devrpc_dev_proto_init() }

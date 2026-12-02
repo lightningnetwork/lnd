@@ -72,6 +72,35 @@ func BuildBlindedMessagePaths(cfg *BuildBlindedMessagePathCfg) (
 	return paths, nil
 }
 
+// BuildOfferPaths builds blinded message paths to this node as lnwire paths for
+// offer_paths. findRoutes gives the routes to this node, and a route with fewer
+// than numHops hops after its introduction node is padded with dummy hops. The
+// final hop of each path carries pathID, if it is set.
+func BuildOfferPaths(findRoutes func() ([]*route.Route, error), pathID []byte,
+	numHops uint8) ([]lnwire.BlindedPath, error) {
+
+	paths, err := BuildBlindedMessagePaths(&BuildBlindedMessagePathCfg{
+		FindRoutes: findRoutes,
+		PathID:     pathID,
+		MinNumHops: numHops,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build message paths: %w", err)
+	}
+
+	lnwirePaths := make([]lnwire.BlindedPath, len(paths))
+	for i, p := range paths {
+		path, err := lnwire.NewBlindedPathFromSphinx(p.Path)
+		if err != nil {
+			return nil, err
+		}
+
+		lnwirePaths[i] = *path
+	}
+
+	return lnwirePaths, nil
+}
+
 // padWithDummyHops returns a copy of the route with dummy hops added after its
 // last hop until the route has at least minNumHops hops. A dummy hop is a hop
 // to the route's destination, which is our own node.

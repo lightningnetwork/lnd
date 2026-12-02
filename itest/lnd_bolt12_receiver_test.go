@@ -57,8 +57,9 @@ func testBolt12ReceiveMultiHop(ht *lntest.HarnessTest) {
 	const amtMsat = 50_000
 
 	offerResp := alice.RPC.CreateOffer(&devrpc.CreateOfferRequest{
-		Description: "multi-hop test",
-		AmountMsat:  amtMsat,
+		Description:  "multi-hop test",
+		AmountMsat:   amtMsat,
+		PublicNodeId: true,
 	})
 
 	carolMessages := subscribeOnionMessages(ht, carol)

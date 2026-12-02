@@ -1,9 +1,11 @@
 package blindedpath
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/stretchr/testify/require"
@@ -261,4 +263,59 @@ func TestBuildBlindedMessagePathsDummyHops(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBuildOfferPaths verifies that BuildOfferPaths gives lnwire paths with the
+// introduction node, the padding and the path id of the sphinx paths, and that
+// it reports the error of the route finder.
+func TestBuildOfferPaths(t *testing.T) {
+	t.Parallel()
+
+	introKey := testKey(t, 1)
+	selfKey := testKey(t, 2)
+	pathID := []byte("path-id")
+
+	findRoutes := func() ([]*route.Route, error) {
+		return []*route.Route{{
+			SourcePubKey: testVertex(introKey),
+			Hops: []*route.Hop{
+				{PubKeyBytes: testVertex(selfKey)},
+			},
+		}}, nil
+	}
+
+	// The route has one hop after the introduction node, so one dummy hop
+	// is added to reach two.
+	paths, err := BuildOfferPaths(findRoutes, pathID, 2)
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	require.Len(t, paths[0].Hops, 3)
+
+	introNode, err := lnwire.NewPubkeyIntro(introKey.PubKey())
+	require.NoError(t, err)
+	require.Equal(t, introNode, paths[0].IntroductionNode)
+
+	// Each hop names the next one, and the final hop holds the path id.
+	keys := []*btcec.PrivateKey{introKey, selfKey, selfKey}
+	ephem := paths[0].BlindingPoint
+	for i, hop := range paths[0].Hops {
+		var data *record.BlindedRouteData
+		data, ephem = decryptAndDecodeHopData(
+			t, keys[i], ephem, hop.EncryptedData,
+		)
+
+		if i == len(keys)-1 {
+			require.Equal(
+				t, pathID, data.PathID.UnwrapOrFail(t).Val,
+			)
+		}
+	}
+
+	// The error of the route finder comes back wrapped.
+	findErr := errors.New("no routes")
+	_, err = BuildOfferPaths(func() ([]*route.Route, error) {
+		return nil, findErr
+	}, pathID, 2)
+	require.ErrorIs(t, err, findErr)
+	require.ErrorContains(t, err, "build message paths")
 }

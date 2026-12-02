@@ -4,9 +4,11 @@
 package commands
 
 import (
+	"encoding/hex"
 	"errors"
 	"time"
 
+	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
 	"github.com/urfave/cli"
 )
@@ -26,7 +28,13 @@ var CreateOfferCommand = cli.Command{
 	amount they wish to pay.
 
 	The expiry can be set as a duration from now with --expiry, for
-	example 1h or 168h, or as a timestamp with --absolute_expiry.`,
+	example 1h or 168h, or as a timestamp with --absolute_expiry.
+
+	The offer reaches the node over blinded paths, so a payer does not
+	learn the node's identity from it. The routing.blinding options
+	set the defaults for these paths, and the blinded path flags
+	override them. With --public_node_id, the offer names the node's
+	identity instead.`,
 	Flags: []cli.Flag{
 		cli.StringFlag{
 			Name: "description",
@@ -57,6 +65,32 @@ var CreateOfferCommand = cli.Command{
 				"(0 = unlimited, omit to disable " +
 				"quantity selection)",
 		},
+		cli.BoolFlag{
+			Name: "public_node_id",
+			Usage: "name the node's identity in the offer " +
+				"instead of reaching it through blinded " +
+				"paths",
+		},
+		cli.UintFlag{
+			Name: "min_real_blinded_hops",
+			Usage: "the minimum number of real hops in a " +
+				"blinded path, at least 1",
+		},
+		cli.UintFlag{
+			Name: "num_blinded_hops",
+			Usage: "the number of hops in each blinded path, " +
+				"padded with dummy hops",
+		},
+		cli.UintFlag{
+			Name:  "max_blinded_paths",
+			Usage: "the maximum number of blinded paths",
+		},
+		cli.StringSliceFlag{
+			Name: "blinded_path_omit_node",
+			Usage: "the pub key (in hex) of a node not to " +
+				"use on a blinded path; can be set " +
+				"multiple times",
+		},
 	},
 	Action: actionDecorator(createOffer),
 }
@@ -71,10 +105,17 @@ func createOffer(ctx *cli.Context) error {
 		return err
 	}
 
+	pathCfg, err := parseOfferPathCfg(ctx)
+	if err != nil {
+		return err
+	}
+
 	req := &devrpc.CreateOfferRequest{
-		Description:    ctx.String("description"),
-		AmountMsat:     ctx.Uint64("amt_msat"),
-		AbsoluteExpiry: absoluteExpiry,
+		Description:       ctx.String("description"),
+		AmountMsat:        ctx.Uint64("amt_msat"),
+		AbsoluteExpiry:    absoluteExpiry,
+		PublicNodeId:      ctx.Bool("public_node_id"),
+		BlindedPathConfig: pathCfg,
 	}
 
 	if ctx.IsSet("quantity_max") {
@@ -90,6 +131,54 @@ func createOffer(ctx *cli.Context) error {
 	printRespJSON(resp)
 
 	return nil
+}
+
+// parseOfferPathCfg returns the blinded path config that the flags set, or nil
+// if they set none.
+func parseOfferPathCfg(ctx *cli.Context) (*lnrpc.BlindedPathConfig, error) {
+	var (
+		cfg lnrpc.BlindedPathConfig
+		set bool
+	)
+
+	if ctx.IsSet("min_real_blinded_hops") {
+		minNumRealHops := uint32(ctx.Uint("min_real_blinded_hops"))
+		cfg.MinNumRealHops = &minNumRealHops
+		set = true
+	}
+
+	if ctx.IsSet("num_blinded_hops") {
+		numHops := uint32(ctx.Uint("num_blinded_hops"))
+		cfg.NumHops = &numHops
+		set = true
+	}
+
+	if ctx.IsSet("max_blinded_paths") {
+		maxPaths := uint32(ctx.Uint("max_blinded_paths"))
+		cfg.MaxNumPaths = &maxPaths
+		set = true
+	}
+
+	for _, pubKey := range ctx.StringSlice("blinded_path_omit_node") {
+		pubKeyBytes, err := hex.DecodeString(pubKey)
+		if err != nil {
+			return nil, err
+		}
+
+		cfg.NodeOmissionList = append(cfg.NodeOmissionList, pubKeyBytes)
+		set = true
+	}
+
+	switch {
+	case !set:
+		return nil, nil
+
+	case ctx.Bool("public_node_id"):
+		return nil, errors.New("the blinded path flags cannot be " +
+			"used with --public_node_id")
+	}
+
+	return &cfg, nil
 }
 
 // offerExpiry returns the absolute expiry of the offer in seconds since

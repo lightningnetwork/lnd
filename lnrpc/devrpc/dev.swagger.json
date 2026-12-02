@@ -139,6 +139,14 @@
           "type": "string",
           "format": "uint64",
           "description": "Maximum number of items that can be requested in a single invoice.\nZero means unlimited. If not set, quantity selection is not\nsupported."
+        },
+        "public_node_id": {
+          "type": "boolean",
+          "description": "When true, the offer names the node's identity in offer_issuer_id and\nhas no offer_paths. By default, the offer reaches the node over blinded\nmessage paths in offer_paths, so a payer does not learn the node's\nidentity from it."
+        },
+        "blinded_path_config": {
+          "$ref": "#/definitions/lnrpcBlindedPathConfig",
+          "description": "Overrides the routing.blinding defaults for the blinded message paths\nof the offer. A path is padded with dummy hops up to num_hops. A path has\nat least one real hop, also when the default is 0, because a path that\nstarts at the node names it. The incoming_channel_list is not supported.\nMust be unset when public_node_id is set."
         }
       }
     },
@@ -174,6 +182,42 @@
         "initiator": {
           "type": "boolean",
           "title": "Indicates whether or not we hold the initiator role or not once the\nnegotiation completes"
+        }
+      }
+    },
+    "lnrpcBlindedPathConfig": {
+      "type": "object",
+      "properties": {
+        "min_num_real_hops": {
+          "type": "integer",
+          "format": "int64",
+          "description": "The minimum number of real hops to include in a blinded path. This doesn't\ninclude our node, so if the minimum is 1, then the path will contain at\nminimum our node along with an introduction node hop. If it is zero then\nthe shortest path will use our node as an introduction node."
+        },
+        "num_hops": {
+          "type": "integer",
+          "format": "int64",
+          "description": "The number of hops to include in a blinded path. This doesn't include our\nnode, so if it is 1, then the path will contain our node along with an\nintroduction node or dummy node hop. If paths shorter than NumHops is\nfound, then they will be padded using dummy hops."
+        },
+        "max_num_paths": {
+          "type": "integer",
+          "format": "int64",
+          "description": "The maximum number of blinded paths to select and add to an invoice."
+        },
+        "node_omission_list": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "byte"
+          },
+          "description": "A list of node IDs of nodes that should not be used in any of our generated\nblinded paths."
+        },
+        "incoming_channel_list": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uint64"
+          },
+          "description": "The chained channels list specified via channel id (separated by commas),\nstarting from a channel owned by the receiver node."
         }
       }
     },

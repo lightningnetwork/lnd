@@ -26,7 +26,8 @@ type mockRegistry struct {
 
 	// invoices holds the invoices returned by LookupInvoice. Hashes that
 	// are not present report ErrInvoiceNotFound.
-	invoices map[lntypes.Hash]invoices.Invoice
+	invoices  map[lntypes.Hash]invoices.Invoice
+	lookupErr error
 
 	// ampPreimages holds the settled AMP child preimages per set ID.
 	ampPreimages map[[32]byte][]lntypes.Preimage
@@ -61,6 +62,10 @@ func (r *mockRegistry) HodlUnsubscribeAll(subscriber chan<- interface{}) {}
 
 func (r *mockRegistry) LookupInvoice(_ context.Context,
 	payHash lntypes.Hash) (invoices.Invoice, error) {
+
+	if r.lookupErr != nil {
+		return invoices.Invoice{}, r.lookupErr
+	}
 
 	invoice, ok := r.invoices[payHash]
 	if !ok {

@@ -3543,6 +3543,8 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 				t.Skip("skipping spend unconfirmed tests for neutrino")
 			}
 
+
+
 			walletTest.test(miningNode, alice, bob, t)
 		})
 		if !success {

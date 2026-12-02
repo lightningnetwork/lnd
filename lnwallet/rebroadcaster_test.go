@@ -112,6 +112,11 @@ func assertBroadcasterSend(t *testing.T, wallet *LightningWallet,
 // or lack of existence of the rebroadcaster, and also properly marks the
 // transaction as confirmed.
 func TestWalletRebroadcaster(t *testing.T) {
+	// Quarantined pending #11689: the in-test 1s timeout waiting for
+	// the rebroadcast channel is missed under -race on loaded CI
+	// runners (2 CI occurrences, 0 failures in 400 local repro runs).
+	t.Skip("skipping flaky test pending #11689")
+
 	t.Parallel()
 
 	rebroadcaster := newMockRebroadcaster(false)

@@ -5129,10 +5129,16 @@ func (l *channelLink) processLocalUpdateFulfillHTLC(ctx context.Context,
 		err := l.persistPreimage(htlc.PaymentPreimage)
 		if err != nil {
 			// Don't ack the packet, so the settle is retried once
-			// the link restarts and resets its mailbox.
-			l.failf(LinkFailureError{code: ErrInternalError},
-				"unable to persist preimage for "+
-					"circuit-key=%v: %v", inKey, err)
+			// the link restarts and resets its mailbox. Emit a
+			// warning and disconnect rather than sending a channel
+			// error so the peer keeps the channel open and
+			// reestablishment replays the settle.
+			l.failf(LinkFailureError{
+				code:          ErrInternalError,
+				Warning:       true,
+				FailureAction: LinkFailureDisconnect,
+			}, "unable to persist preimage for "+
+				"circuit-key=%v: %v", inKey, err)
 
 			return
 		}

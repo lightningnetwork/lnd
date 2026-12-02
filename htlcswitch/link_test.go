@@ -8609,10 +8609,15 @@ func testResolutionSettlePersistsPreimage(t *testing.T, cacheErr error,
 
 	if !expSettle {
 		// Wait for the queued settlement to reach the persistence
-		// failure.
+		// failure. It should warn and disconnect rather than sending a
+		// channel error so the peer keeps the channel open.
 		select {
 		case linkErr := <-linkErrors:
 			require.Equal(t, ErrInternalError, linkErr.code)
+			require.True(t, linkErr.Warning)
+			require.Equal(
+				t, LinkFailureDisconnect, linkErr.FailureAction,
+			)
 		case <-time.After(15 * time.Second):
 			t.Fatal("expected persistence failure")
 		}
@@ -8623,6 +8628,7 @@ func testResolutionSettlePersistsPreimage(t *testing.T, cacheErr error,
 		require.False(t, cached)
 
 		// The failed link must not have revealed the preimage.
+	drain:
 		for {
 			select {
 			case msg := <-aliceMsgs:
@@ -8630,9 +8636,47 @@ func testResolutionSettlePersistsPreimage(t *testing.T, cacheErr error,
 				require.False(t, isSettle, "settle sent "+
 					"without persisted preimage")
 			default:
-				return
+				break drain
 			}
 		}
+
+		// Once the preimage cache recovers and the link restarts, the
+		// switch resets the mailbox and replays the unacked settle.
+		pCache.Lock()
+		pCache.addErr = nil
+		pCache.Unlock()
+
+		harness.aliceSwitch.RemoveLink(coreLink.ChanID())
+		restoredChan, err := harness.aliceRestore()
+		require.NoError(t, err)
+
+		restartCfg := coreLink.cfg
+		decoder := newMockIteratorDecoder()
+		restartCfg.DecodeHopIterators = decoder.DecodeHopIterators
+		restartCfg.BatchTicker = ticker.NewForce(time.Hour)
+		restartCfg.FwdPkgGCTicker = ticker.NewForce(15 * time.Second)
+		restartCfg.PendingCommitTicker = ticker.New(time.Minute)
+		restartedLink := NewChannelLink(restartCfg, restoredChan)
+		require.NoError(t, harness.aliceSwitch.AddLink(restartedLink))
+		t.Cleanup(restartedLink.Stop)
+
+		var msg lnwire.Message
+		select {
+		case msg = <-aliceMsgs:
+		case <-time.After(15 * time.Second):
+			t.Fatal("expected replayed settle after link restart")
+		}
+		settleMsg, ok := msg.(*lnwire.UpdateFulfillHTLC)
+		require.True(
+			t, ok, "expected UpdateFulfillHTLC, got %T", msg,
+		)
+		gotPreimage := lntypes.Preimage(settleMsg.PaymentPreimage)
+		require.Equal(t, preimage, gotPreimage)
+
+		cachedPreimage, ok := pCache.LookupPreimage(preimage.Hash())
+		require.True(t, ok, "preimage not persisted after replay")
+		require.Equal(t, preimage, cachedPreimage)
+		return
 	}
 
 	var msg lnwire.Message

@@ -2146,11 +2146,8 @@ func TestInterfaces(t *testing.T, targetBackEnd string) {
 				// backend so it still covers spend hint
 				// fallback.
 				indexedMiner := unittest.NewMiner(
-					t,
-					unittest.NetParams,
-					[]string{"--txindex"},
-					true,
-					25,
+					t, unittest.NetParams,
+					[]string{"--txindex"}, true, 25,
 				)
 				rpcConfig := indexedMiner.RPCConfig()
 				indexedNotifier, err := btcdnotify.New(

@@ -4448,7 +4448,16 @@ func (s *server) InboundPeerConnected(conn net.Conn) {
 		return
 	}
 
-	nodePub := conn.(*brontide.Conn).RemotePub()
+	brontideConn, ok := conn.(*brontide.Conn)
+	if !ok {
+		srvrLog.Errorf("Expected brontide connection, got %T, "+
+			"closing connection", conn)
+		conn.Close()
+
+		return
+	}
+
+	nodePub := brontideConn.RemotePub()
 	pubSer := nodePub.SerializeCompressed()
 	pubStr := string(pubSer)
 
@@ -4544,7 +4553,16 @@ func (s *server) OutboundPeerConnected(connReq *connmgr.ConnReq, conn net.Conn) 
 		return
 	}
 
-	nodePub := conn.(*brontide.Conn).RemotePub()
+	brontideConn, ok := conn.(*brontide.Conn)
+	if !ok {
+		srvrLog.Errorf("Expected brontide connection, got %T, "+
+			"closing connection", conn)
+		conn.Close()
+
+		return
+	}
+
+	nodePub := brontideConn.RemotePub()
 	pubSer := nodePub.SerializeCompressed()
 	pubStr := string(pubSer)
 
@@ -4843,7 +4861,15 @@ func (s *server) notifyFundingTimeoutPeerEvent(op wire.OutPoint,
 func (s *server) peerConnected(conn net.Conn, connReq *connmgr.ConnReq,
 	inbound bool) {
 
-	brontideConn := conn.(*brontide.Conn)
+	brontideConn, ok := conn.(*brontide.Conn)
+	if !ok {
+		srvrLog.Errorf("Expected brontide connection, got %T, "+
+			"closing connection", conn)
+		conn.Close()
+
+		return
+	}
+
 	addr := conn.RemoteAddr()
 	pubKey := brontideConn.RemotePub()
 

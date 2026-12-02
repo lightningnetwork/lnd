@@ -2805,7 +2805,7 @@ func (f *Manager) fundeeProcessFundingCreated(peer lnpeer.Peer,
 	if err := peer.AddPendingChannel(channelID, f.quit); err != nil {
 		pubKey := peer.IdentityKey().SerializeCompressed()
 		log.Errorf("Unable to add pending channel %v with peer %x: %v",
-			cid.chanID, pubKey, err)
+			channelID, pubKey, err)
 	}
 
 	// Once Brontide is aware of this channel, we need to set it in
@@ -3225,7 +3225,7 @@ func (f *Manager) waitForFundingWithTimeout(
 
 	case confirmedChannel, ok := <-confChan:
 		if !ok {
-			return nil, fmt.Errorf("waiting for funding" +
+			return nil, fmt.Errorf("waiting for funding " +
 				"confirmation failed")
 		}
 		return confirmedChannel, nil
@@ -3785,7 +3785,8 @@ func (f *Manager) sendChannelReady(completeChan *chanstate.OpenChannel,
 		log.Infof("Peer(%x) is online, sending ChannelReady "+
 			"for ChannelID(%v)", peerKey, chanID)
 
-		if err := peer.SendMessage(true, channelReadyMsg); err == nil {
+		err = peer.SendMessage(true, channelReadyMsg)
+		if err == nil {
 			// Sending succeeded, we can break out and continue the
 			// funding flow.
 			break

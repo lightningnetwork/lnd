@@ -2938,62 +2938,50 @@ func TestGossipSyncerDoesNotReuseQueuedRangeReply(t *testing.T) {
 	select {
 	case msgs := <-msgChan:
 		require.Len(t, msgs, 1)
-		var ok bool
-		query, ok = msgs[0].(*lnwire.QueryChannelRange)
-		require.True(t, ok)
+		require.IsType(t, &lnwire.QueryChannelRange{}, msgs[0])
+		query, _ = msgs[0].(*lnwire.QueryChannelRange)
 
 	case <-time.After(time.Second):
-		t.Fatal("expected channel range query")
+		require.FailNow(t, "expected channel range query")
 	}
 
 	require.Eventually(t, func() bool {
 		return syncer.syncState() == waitingQueryRangeReply
 	}, time.Second, 10*time.Millisecond)
 
-	// Queue two replies while the syncer's goroutine has not yet read
-	// either: an invalid one that fails the current attempt, and a
-	// second one that must not be interpreted as a response to the
-	// attempt that follows.
-	// The replies below are crafted to not be considered legacy, so
-	// that the range validation applies to them. The invalid reply
-	// starts one block below the queried range, which is rejected.
+	// This reply starts one block below the queried range, so it
+	// fails the current attempt.
 	invalidReply := &lnwire.ReplyChannelRange{
 		ChainHash:        query.ChainHash,
 		FirstBlockHeight: query.FirstBlockHeight - 1,
 		NumBlocks:        query.NumBlocks,
 		EncodingType:     lnwire.EncodingSortedPlain,
 	}
-	// The second reply is crafted to be invalid for both attempts: the
-	// retry queries from the genesis block, so the first attempt's
-	// starting height would be accepted there. Instead, start one
-	// block past the first query's last covered height, which neither
-	// attempt's range contains. If it were wrongly consumed as the
-	// response to the new attempt below it would fail that attempt,
-	// which the test detects through the failure callback.
-	secondReply := &lnwire.ReplyChannelRange{
-		ChainHash:        query.ChainHash,
-		FirstBlockHeight: query.LastBlockHeight() + 1,
-		NumBlocks:        query.NumBlocks,
-		EncodingType:     lnwire.EncodingSortedPlain,
-	}
+	firstQueryGen := syncer.chanRangeQueryGen.Load()
 	require.NoError(t, syncer.ProcessQueryMsg(invalidReply, nil))
-	require.NoError(t, syncer.ProcessQueryMsg(secondReply, nil))
 
 	select {
 	case err := <-failureErr:
 		require.ErrorIs(t, err, errInvalidChanRangeReply)
 
 	case <-time.After(time.Second):
-		t.Fatal("expected historical sync failure")
+		require.FailNow(t, "expected historical sync failure")
 	}
 
 	require.Eventually(t, func() bool {
 		return syncer.syncState() == chansSynced
 	}, time.Second, 10*time.Millisecond)
 
-	// The failed attempt consumed the first reply, so the second one
-	// must still be queued while no attempt is reading from it.
-	require.Len(t, syncer.gossipMsgs, 1)
+	// Stage a reply that was accepted for the first attempt but left
+	// unread when it failed. Queue the envelope directly so the test
+	// does not depend on which goroutine runs after the invalid reply.
+	staleReply := &lnwire.ReplyChannelRange{
+		ChainHash:        query.ChainHash,
+		FirstBlockHeight: query.LastBlockHeight() + 1,
+		NumBlocks:        query.NumBlocks,
+		EncodingType:     lnwire.EncodingSortedPlain,
+	}
+	syncer.gossipMsgs <- replyEnvelope{gen: firstQueryGen, msg: staleReply}
 
 	// Start a new attempt. Its query generation differs from the one
 	// the queued reply was accepted for, so the reply must be discarded
@@ -3005,21 +2993,20 @@ func TestGossipSyncerDoesNotReuseQueuedRangeReply(t *testing.T) {
 	// horizon, so drain that before awaiting the new query.
 	select {
 	case msgs := <-msgChan:
-		_, ok := msgs[0].(*lnwire.GossipTimestampRange)
-		require.True(t, ok)
+		require.Len(t, msgs, 1)
+		require.IsType(t, &lnwire.GossipTimestampRange{}, msgs[0])
 
 	case <-time.After(time.Second):
-		t.Fatal("expected update horizon")
+		require.FailNow(t, "expected update horizon")
 	}
 
 	select {
 	case msgs := <-msgChan:
 		require.Len(t, msgs, 1)
-		_, ok := msgs[0].(*lnwire.QueryChannelRange)
-		require.True(t, ok)
+		require.IsType(t, &lnwire.QueryChannelRange{}, msgs[0])
 
 	case <-time.After(time.Second):
-		t.Fatal("expected new channel range query")
+		require.FailNow(t, "expected new channel range query")
 	}
 
 	require.Eventually(t, func() bool {
@@ -3036,7 +3023,8 @@ func TestGossipSyncerDoesNotReuseQueuedRangeReply(t *testing.T) {
 
 	select {
 	case err := <-failureErr:
-		t.Fatalf("new attempt failed from stale reply: %v", err)
+		require.FailNowf(t, "unexpected sync failure",
+			"new attempt failed from stale reply: %v", err)
 
 	case <-time.After(200 * time.Millisecond):
 	}

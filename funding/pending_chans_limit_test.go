@@ -2,46 +2,53 @@ package funding
 
 import (
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/lightningnetwork/lnd/chanstate"
+	"github.com/lightningnetwork/lnd/lnpeer"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
-// pendingStore reports numPending pending channels.
-type pendingStore struct {
+// mockPendingStore overrides the global pending-channel lookup while
+// delegating the other store operations to the funding test database.
+type mockPendingStore struct {
 	chanstate.Store
-
-	numPending int
+	mock.Mock
 }
 
-func (s *pendingStore) FetchPendingChannels() ([]*chanstate.OpenChannel,
+func (s *mockPendingStore) FetchPendingChannels() ([]*chanstate.OpenChannel,
 	error) {
 
-	pending := make([]*chanstate.OpenChannel, s.numPending)
+	args := s.Called()
+	pending, _ := args.Get(0).([]*chanstate.OpenChannel)
+	return pending, args.Error(1)
+}
+
+func mockPendingChannels(t *testing.T, count, lookups int) cfgOption {
+	t.Helper()
+
+	pending := make([]*chanstate.OpenChannel, count)
 	for i := range pending {
 		pending[i] = &chanstate.OpenChannel{IsPending: true}
 	}
 
-	return pending, nil
-}
+	return func(cfg *Config) {
+		if !cfg.IDKey.IsEqual(bobPrivKey.PubKey()) {
+			return
+		}
 
-// otherPeer is a second peer with its own identity. Bob's replies to it go to
-// bob.msgChan, like his replies to alice.
-type otherPeer struct {
-	*testNode
-
-	key *btcec.PublicKey
-}
-
-func (p *otherPeer) IdentityKey() *btcec.PublicKey {
-	return p.key
-}
-
-func (p *otherPeer) PubKey() [33]byte {
-	return newSerializedKey(p.key)
+		store := &mockPendingStore{Store: cfg.ChannelDB}
+		store.On("FetchPendingChannels").Return(pending, nil).
+			Times(lookups)
+		t.Cleanup(func() {
+			require.True(t, store.AssertExpectations(t))
+		})
+		cfg.ChannelDB = store
+	}
 }
 
 // TestFundingManagerGlobalPendingLimit checks that bob rejects an
@@ -53,14 +60,12 @@ func TestFundingManagerGlobalPendingLimit(t *testing.T) {
 	t.Run("limit reached", func(t *testing.T) {
 		t.Parallel()
 
-		alice, bob := setupFundingManagers(t)
+		alice, bob := setupFundingManagers(
+			t, mockPendingChannels(t, pendingChansLimit, 1),
+		)
 		t.Cleanup(func() {
 			tearDownFundingManagers(t, alice, bob)
 		})
-		bob.fundingMgr.cfg.ChannelDB = &pendingStore{
-			Store:      bob.fundingMgr.cfg.ChannelDB,
-			numPending: pendingChansLimit,
-		}
 
 		openChannel := aliceOpenChannel(t, alice, bob)
 		bob.fundingMgr.ProcessFundingMsg(openChannel, alice)
@@ -74,14 +79,12 @@ func TestFundingManagerGlobalPendingLimit(t *testing.T) {
 	t.Run("reservation in flight", func(t *testing.T) {
 		t.Parallel()
 
-		alice, bob := setupFundingManagers(t)
+		alice, bob := setupFundingManagers(
+			t, mockPendingChannels(t, pendingChansLimit-1, 2),
+		)
 		t.Cleanup(func() {
 			tearDownFundingManagers(t, alice, bob)
 		})
-		bob.fundingMgr.cfg.ChannelDB = &pendingStore{
-			Store:      bob.fundingMgr.cfg.ChannelDB,
-			numPending: pendingChansLimit - 1,
-		}
 
 		openChannel := aliceOpenChannel(t, alice, bob)
 		bob.fundingMgr.ProcessFundingMsg(openChannel, alice)
@@ -89,12 +92,28 @@ func TestFundingManagerGlobalPendingLimit(t *testing.T) {
 
 		carolKey, err := btcec.NewPrivateKey()
 		require.NoError(t, err)
-		carol := &otherPeer{testNode: alice, key: carolKey.PubKey()}
+		carol := &lnpeer.MockPeer{}
+		carol.On("IdentityKey").Return(carolKey.PubKey())
 
 		carolOpen := *openChannel
 		carolOpen.PendingChannelID[0] ^= 1
+		rejected := make(chan struct{})
+		wantError := lnwire.ErrMaxPendingChannels.Error()
+		carol.On("SendMessage", false, []lnwire.Message{&lnwire.Error{
+			ChanID: carolOpen.PendingChannelID,
+			Data:   lnwire.ErrorData(wantError),
+		}}).Run(func(mock.Arguments) {
+			close(rejected)
+		}).Return(nil).Once()
+
 		bob.fundingMgr.ProcessFundingMsg(&carolOpen, carol)
-		assertFundingMsgSent(t, bob.msgChan, "Error")
+		select {
+		case <-rejected:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "missing funding error for Carol")
+		}
+
+		require.True(t, carol.AssertExpectations(t))
 	})
 }
 
@@ -115,7 +134,5 @@ func aliceOpenChannel(t *testing.T, alice,
 		Err:             make(chan error, 1),
 	})
 
-	return assertFundingMsgSent(
-		t, alice.msgChan, "OpenChannel",
-	).(*lnwire.OpenChannel)
+	return expectOpenChannelMsg(t, alice.msgChan)
 }

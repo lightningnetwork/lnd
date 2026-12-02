@@ -4965,19 +4965,33 @@ func (l *channelLink) processRemoteRevokeAndAck(ctx context.Context,
 	}
 
 	if courtErr != nil {
+		if backupErr != nil {
+			l.log.Errorf("unable to queue breach backup for "+
+				"height %d: %v", fwdPkg.Height-1, backupErr)
+		}
+
 		return fmt.Errorf("unable to notify contract update: %w",
 			courtErr)
 	}
 
 	select {
 	case <-l.cg.Done():
+		if backupErr != nil {
+			l.log.Errorf("unable to queue breach backup for "+
+				"height %d during shutdown: %v",
+				fwdPkg.Height-1, backupErr)
+		}
+
 		return nil
 	default:
 	}
 
 	if backupErr != nil {
-		l.failf(LinkFailureError{code: ErrInternalError},
-			"unable to queue breach backup: %v", backupErr)
+		l.failf(LinkFailureError{
+			code:          ErrInternalError,
+			Warning:       true,
+			FailureAction: LinkFailureDisconnect,
+		}, "unable to queue breach backup: %v", backupErr)
 
 		return backupErr
 	}

@@ -74,7 +74,11 @@ func TestRemoteRevocationNotifications(t *testing.T) {
 
 	courtErr := errors.New("court unavailable")
 	backupErr := errors.New("backup unavailable")
-	towerFailure := LinkFailureError{code: ErrInternalError}
+	towerFailure := LinkFailureError{
+		code:          ErrInternalError,
+		Warning:       true,
+		FailureAction: LinkFailureDisconnect,
+	}
 	revokeFailure := LinkFailureError{
 		code:          ErrInvalidRevocation,
 		FailureAction: LinkFailureDisconnect,

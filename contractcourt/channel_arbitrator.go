@@ -92,6 +92,16 @@ type WitnessBeacon interface {
 	AddPreimages(preimages ...lntypes.Preimage) error
 }
 
+// PreimageStream is an optional WitnessBeacon capability that signals when
+// newly discovered preimages match a caller's payment hashes without
+// triggering the HTLC interceptor.
+type PreimageStream interface {
+	// SubscribePreimages returns a coalesced wake-up channel signaled when
+	// any preimage matching hashes is added (or any preimage if hashes is
+	// empty), together with a cancel function.
+	SubscribePreimages(hashes ...lntypes.Hash) (<-chan struct{}, func())
+}
+
 // ArbChannel is an abstraction that allows the channel arbitrator to interact
 // with an open channel.
 type ArbChannel interface {

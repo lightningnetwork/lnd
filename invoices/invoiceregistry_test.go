@@ -28,13 +28,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// invoiceDBFaultInjector wraps an InvoiceDB to inject lookup failures and
-// count attempted invoice updates.
+// invoiceDBFaultInjector wraps an InvoiceDB to inject lookup, update, and
+// delete failures and count attempted invoice updates.
 type invoiceDBFaultInjector struct {
 	invpkg.InvoiceDB
 
-	lookupErr     error
-	updateErr     error
+	lookupErr error
+	updateErr error
+	deleteErr error
+	updateFn  func(context.Context, invpkg.InvoiceRef, *invpkg.SetID,
+		invpkg.InvoiceUpdateCallback) (*invpkg.Invoice, error)
 	lookupCalls   int
 	updateCalls   int
 	retrySnapshot *invpkg.Invoice
@@ -77,6 +80,9 @@ func (f *invoiceDBFaultInjector) UpdateInvoice(ctx context.Context,
 	callback invpkg.InvoiceUpdateCallback) (*invpkg.Invoice, error) {
 
 	f.updateCalls++
+	if f.updateFn != nil {
+		return f.updateFn(ctx, ref, setIDHint, callback)
+	}
 	if f.updateErr != nil {
 		return nil, f.updateErr
 	}
@@ -89,6 +95,18 @@ func (f *invoiceDBFaultInjector) UpdateInvoice(ctx context.Context,
 	}
 
 	return f.InvoiceDB.UpdateInvoice(ctx, ref, setIDHint, callback)
+}
+
+// DeleteInvoice returns the configured delete error, if any, or delegates to
+// the wrapped invoice database.
+func (f *invoiceDBFaultInjector) DeleteInvoice(ctx context.Context,
+	invoicesToDelete []invpkg.InvoiceDeleteRef) error {
+
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+
+	return f.InvoiceDB.DeleteInvoice(ctx, invoicesToDelete)
 }
 
 // invoiceInterceptorFaultInjector fails a configured interceptor call.
@@ -859,6 +877,267 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 		)
 		require.Equal(t, 1, interceptor.calls)
 		require.Equal(t, updateCalls, faultDB.updateCalls)
+	})
+
+	t.Run("spontaneous update fail resolution removes invoice", func(
+		t *testing.T) {
+
+		preimage := lntypes.Preimage{10, 11, 12}
+		keysendRecords := map[uint64][]byte{
+			record.KeySendType: preimage[:],
+		}
+		ampSharer, err := amp.NewSeedSharer()
+		require.NoError(t, err)
+		ampChild := ampSharer.Child(0)
+
+		tests := []struct {
+			name     string
+			amp      bool
+			payload  *mockPayload
+			hash     lntypes.Hash
+			expected invpkg.FailResolutionResult
+		}{
+			{
+				name: "keysend",
+				payload: &mockPayload{
+					customRecords: keysendRecords,
+				},
+				hash:     preimage.Hash(),
+				expected: invpkg.ResultInvoiceAlreadyCanceled,
+			},
+			{
+				name: "amp",
+				amp:  true,
+				payload: &mockPayload{
+					mpp: record.NewMPP(1000, [32]byte{11}),
+					amp: record.NewAMP(
+						ampChild.Share, [32]byte{12}, 0,
+					),
+				},
+				hash:     ampChild.Hash,
+				expected: invpkg.ResultInvoiceNotOpen,
+			},
+		}
+
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				cfg := defaultRegistryConfig()
+				cfg.AcceptKeySend = !test.amp
+				cfg.AcceptAMP = test.amp
+				ctx, faultDB := newFaultTestContext(
+					t, &cfg, makeDB,
+				)
+
+				sub, err := ctx.registry.SubscribeNotifications(
+					t.Context(), 0, 0,
+				)
+				require.NoError(t, err)
+				defer sub.Cancel()
+
+				canceled := invpkg.ContractCanceled
+				forceCanceled := func(
+					cb invpkg.InvoiceUpdateCallback,
+				) invpkg.InvoiceUpdateCallback {
+
+					return func(inv *invpkg.Invoice) (
+						*invpkg.InvoiceUpdateDesc,
+						error) {
+
+						inv.State = canceled
+						return cb(inv)
+					}
+				}
+				faultDB.updateFn = func(cbCtx context.Context,
+					ref invpkg.InvoiceRef,
+					setIDHint *invpkg.SetID,
+					callback invpkg.InvoiceUpdateCallback) (
+					*invpkg.Invoice, error) {
+
+					return faultDB.InvoiceDB.UpdateInvoice(
+						cbCtx, ref, setIDHint,
+						forceCanceled(callback),
+					)
+				}
+
+				reg := ctx.registry
+				resolution, err := reg.NotifyExitHopHtlc(
+					test.hash, 1000,
+					uint32(testCurrentHeight+20),
+					testCurrentHeight, getCircuitKey(27),
+					nil, nil, test.payload,
+				)
+				require.NoError(t, err)
+				checkFailResolution(
+					t, resolution, test.expected,
+				)
+
+				invoices, err := faultDB.QueryInvoices(
+					t.Context(), invpkg.InvoiceQuery{
+						NumMaxInvoices: math.MaxUint64,
+					},
+				)
+				require.NoError(t, err)
+				require.Empty(t, invoices.Invoices)
+
+				select {
+				case inv := <-sub.NewInvoices:
+					t.Fatalf("unexpected open event: %v",
+						inv.AddIndex)
+				case <-time.After(100 * time.Millisecond):
+				}
+			})
+		}
+	})
+
+	t.Run("spontaneous cleanup error joins with update error", func(
+		t *testing.T) {
+
+		cfg := defaultRegistryConfig()
+		cfg.AcceptKeySend = true
+		ctx, faultDB := newFaultTestContext(t, &cfg, makeDB)
+
+		updateErr := errors.New("update failed")
+		deleteErr := errors.New("cleanup delete failed")
+		faultDB.updateErr = updateErr
+		faultDB.deleteErr = deleteErr
+
+		preimage := lntypes.Preimage{13, 14, 15}
+		payload := &mockPayload{
+			customRecords: map[uint64][]byte{
+				record.KeySendType: preimage[:],
+			},
+		}
+
+		resolution, err := ctx.registry.NotifyExitHopHtlc(
+			preimage.Hash(), 1000, uint32(testCurrentHeight+20),
+			testCurrentHeight, getCircuitKey(28), nil, nil, payload,
+		)
+		require.ErrorIs(t, err, updateErr)
+		require.ErrorIs(t, err, deleteErr)
+		require.Nil(t, resolution)
+	})
+
+	t.Run("update callback retry resets subscriber notification", func(
+		t *testing.T) {
+
+		cfg := defaultRegistryConfig()
+		ctx, faultDB := newFaultTestContext(t, &cfg, makeDB)
+
+		singleSub, err := ctx.registry.SubscribeSingleInvoice(
+			t.Context(), testInvoicePaymentHash,
+		)
+		require.NoError(t, err)
+		defer singleSub.Cancel()
+
+		invoice := newInvoice(t, false, false)
+		_, err = ctx.registry.AddInvoice(
+			t.Context(), invoice, testInvoicePaymentHash,
+		)
+		require.NoError(t, err)
+
+		// Consume the open event emitted by AddInvoice.
+		select {
+		case inv := <-singleSub.Updates:
+			require.Equal(t, invpkg.ContractOpen, inv.State)
+		case <-time.After(testTimeout):
+			t.Fatal("did not receive initial open invoice event")
+		}
+
+		circuitKey := getCircuitKey(29)
+		retryCallback := func(
+			cb invpkg.InvoiceUpdateCallback,
+		) invpkg.InvoiceUpdateCallback {
+
+			return func(inv *invpkg.Invoice) (
+				*invpkg.InvoiceUpdateDesc, error) {
+
+				// Simulate an initial transaction attempt that
+				// would change invoice state, followed by a
+				// retry that observes a replay.
+				firstCopy, copyErr := invpkg.CopyInvoice(inv)
+				if copyErr != nil {
+					return nil, copyErr
+				}
+				_, cbErr := cb(firstCopy)
+				if cbErr != nil {
+					return nil, cbErr
+				}
+
+				inv.Htlcs[circuitKey] = &invpkg.InvoiceHTLC{
+					State: invpkg.HtlcStateCanceled,
+				}
+
+				return cb(inv)
+			}
+		}
+		faultDB.updateFn = func(cbCtx context.Context,
+			ref invpkg.InvoiceRef, setIDHint *invpkg.SetID,
+			callback invpkg.InvoiceUpdateCallback) (
+			*invpkg.Invoice, error) {
+
+			return faultDB.InvoiceDB.UpdateInvoice(
+				cbCtx, ref, setIDHint, retryCallback(callback),
+			)
+		}
+
+		resolution, err := ctx.registry.NotifyExitHopHtlc(
+			testInvoicePaymentHash, testInvoiceAmount,
+			testHtlcExpiry, testCurrentHeight, circuitKey,
+			nil, nil, testPayload,
+		)
+		require.NoError(t, err)
+		checkFailResolution(
+			t, resolution, invpkg.ResultReplayToCanceled,
+		)
+
+		select {
+		case inv := <-singleSub.Updates:
+			t.Fatalf("unexpected subscriber update after retry: %v",
+				inv.State)
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+
+	t.Run("existing invoice equivocation fails htlc", func(t *testing.T) {
+		interceptor := &invoiceInterceptorFaultInjector{
+			err:        errors.New("should not intercept"),
+			failOnCall: 1,
+		}
+		cfg := defaultRegistryConfig()
+		cfg.HtlcInterceptor = interceptor
+		ctx, faultDB := newFaultTestContext(t, &cfg, makeDB)
+
+		inv1 := newInvoice(t, false, false)
+		inv1.Terms.PaymentAddr = [32]byte{31}
+		preimage1 := lntypes.Preimage{31}
+		inv1.Terms.PaymentPreimage = &preimage1
+		_, err := ctx.registry.AddInvoice(
+			t.Context(), inv1, preimage1.Hash(),
+		)
+		require.NoError(t, err)
+
+		inv2 := newInvoice(t, false, false)
+		inv2.Terms.PaymentAddr = [32]byte{32}
+		preimage2 := lntypes.Preimage{32}
+		inv2.Terms.PaymentPreimage = &preimage2
+		_, err = ctx.registry.AddInvoice(
+			t.Context(), inv2, preimage2.Hash(),
+		)
+		require.NoError(t, err)
+
+		payload := &mockPayload{
+			mpp: record.NewMPP(
+				testInvoiceAmount, inv2.Terms.PaymentAddr,
+			),
+		}
+		resolution, err := ctx.registry.NotifyExitHopHtlc(
+			preimage1.Hash(), testInvoiceAmount, testHtlcExpiry,
+			testCurrentHeight, getCircuitKey(30), nil, nil, payload,
+		)
+		require.NoError(t, err)
+		checkFailResolution(t, resolution, invpkg.ResultInvoiceNotFound)
+		require.Zero(t, interceptor.calls)
+		require.Zero(t, faultDB.updateCalls)
 	})
 }
 

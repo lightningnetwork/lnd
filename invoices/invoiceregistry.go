@@ -1472,41 +1472,20 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 		var cancelSet bool
 
 		// An AMP invoice is looked up by payment address, while its
-		// child
-		// hash and set ID are independently unique. Check both indexes
-		// before inserting a new address so a collision remains an HTLC
-		// failure and never creates a placeholder row.
+		// child hash and set ID are independently unique. Check both
+		// indexes before inserting a new address so a collision remains
+		// an HTLC failure and never creates a placeholder row.
 		if isNewInvoice && ctx.amp != nil {
-			refs := []InvoiceRef{InvoiceRefByHash(ctx.hash)}
-			if setID != nil {
-				refs = append(
-					refs, InvoiceRefBySetIDFiltered(*setID),
-				)
+			collision, err := i.hasSpontaneousAMPCollision(
+				ctx, setID,
+			)
+			if err != nil {
+				return nil, nil, err
 			}
-
-			for _, ref := range refs {
-				_, lookupErr := i.idb.LookupInvoice(
-					context.Background(), ref,
-				)
-				switch {
-				case lookupErr == nil,
-					errors.Is(
-						lookupErr,
-						ErrInvRefEquivocation,
-					):
-
-					return ctx.failRes(
-						ResultInvoiceNotFound,
-					), nil, nil
-
-				case errors.Is(lookupErr, ErrInvoiceNotFound),
-					errors.Is(
-						lookupErr, ErrNoInvoicesCreated,
-					):
-
-				default:
-					return nil, nil, lookupErr
-				}
+			if collision {
+				return ctx.failRes(
+					ResultInvoiceNotFound,
+				), nil, nil
 			}
 		}
 
@@ -1539,201 +1518,46 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 			), nil, nil
 		}
 
-		callback := func(inv *Invoice) (*InvoiceUpdateDesc, error) {
-			// Recheck for a replay inside the atomic update. We
-			// cannot change an already-processed HTLC's outcome.
-			isReplayed, res, err := resolveReplayedHtlc(ctx, inv)
-			if err != nil {
-				return nil, err
-			}
-			if isReplayed {
-				resolution = res
-				return nil, nil
-			}
-
-			// The interceptor can cancel the HTLC set while leaving
-			// the invoice open.
-			if cancelSet {
-				// If the invoice is not open, fail this HTLC.
-				if inv.State != ContractOpen {
-					log.Errorf("Invoice state (%v) is not "+
-						"OPEN, cancelling HTLC set "+
-						"not allowed by external "+
-						"source", inv.State)
-
-					resolution = NewFailResolution(
-						ctx.circuitKey,
-						ctx.currentHeight,
-						ResultInvoiceNotOpen,
-					)
-
-					return nil, nil
-				}
-
-				// Pack `ExternalValidationFailed` in
-				// `FailIncorrectDetails`. BOLT 04 defines the
-				// codes but allows arbitrary text. Return a
-				// custom message.
-				resolution = NewFailResolution(
-					ctx.circuitKey, ctx.currentHeight,
-					ExternalValidationFailed,
-				)
-
-				// Cancel all accepted HTLCs.
-				//
-				// NOTE: The current HTLC is excluded because it
-				// was never accepted.
-				htlcs := inv.HTLCSet(
-					ctx.setID(), HtlcStateAccepted,
-				)
-				htlcKeys := fn.KeySet[CircuitKey](htlcs)
-
-				// Cancel the set, but keep the invoice open.
-				//
-				// NOTE: The invoice event loop will still call
-				// `cancelSingleHTLC` for MPP payments. They are
-				// already canceled, so it will be a NOOP.
-				update := &InvoiceUpdateDesc{
-					UpdateType:  CancelHTLCsUpdate,
-					CancelHtlcs: htlcKeys,
-					SetID:       setID,
-				}
-
-				return update, nil
-			}
-
-			updateDesc, res, err := updateInvoice(ctx, inv)
-			if err != nil {
-				return nil, err
-			}
-
-			// Set the outer resolution after a successful update.
-			resolution = res
-
-			// Only send an update if the invoice state was changed.
-			updateSubscribers = updateDesc != nil &&
-				updateDesc.State != nil
-
-			return updateDesc, nil
-		}
-
-		updateNewInvoice := true
 		if isNewInvoice {
-			updateDesc, updateErr := callback(&existingInvoice)
-			if updateErr != nil {
-				return nil, nil, updateErr
+			invoice, addedInvoice, resolution, updateSubscribers,
+				err = i.addAndUpdateSpontaneousInvoice(
+				ctx, invoiceRef, setID, &existingInvoice,
+				cancelSet,
+			)
+			if err != nil {
+				return nil, nil, err
 			}
+		} else {
+			callback := func(inv *Invoice) (*InvoiceUpdateDesc,
+				error) {
 
-			_, failed := resolution.(*HtlcFailResolution)
-			if failed {
-				updateNewInvoice = false
-			} else if updateDesc == nil {
-				return nil, nil, errors.New("accepted " +
-					"spontaneous " +
-					"invoice has no update")
-			}
-		}
-
-		if updateNewInvoice {
-			if isNewInvoice {
-				_, err = i.idb.AddInvoice(
-					context.Background(), &existingInvoice,
-					ctx.hash,
+				desc, res, notify, cbErr := evaluateHtlcUpdate(
+					ctx, inv, setID, cancelSet,
 				)
-				if err != nil {
-					if errors.Is(
-						err, ErrDuplicateInvoice,
-					) ||
-						errors.Is(
-							err,
-							ErrDuplicatePayAddr,
-						) {
-
-						return ctx.failRes(
-							ResultInvoiceNotFound,
-						), nil, nil
-					}
-
-					return nil, nil, err
+				if cbErr != nil {
+					return nil, cbErr
 				}
 
-				addedInvoice = &existingInvoice
-				resolution = nil
-				updateSubscribers = false
+				resolution = res
+				updateSubscribers = notify
+
+				return desc, nil
 			}
 
 			invoice, err = i.updateInvoice(
 				context.Background(), invoiceRef, setID, rebuilt,
 				callback,
 			)
-		}
-
-		cleanupAddedInvoice := func() error {
-			if addedInvoice == nil {
-				return nil
-			}
-
-			deleteRef := InvoiceDeleteRef{
-				PayHash:  ctx.hash,
-				AddIndex: addedInvoice.AddIndex,
-			}
-			if addedInvoice.Terms.PaymentAddr != BlankPayAddr {
-				deleteRef.PayAddr =
-					&addedInvoice.Terms.PaymentAddr
-			}
-
-			return i.idb.DeleteInvoice(
-				context.Background(),
-				[]InvoiceDeleteRef{deleteRef},
-			)
-		}
-
-		if err != nil && addedInvoice != nil {
-			cleanupErr := cleanupAddedInvoice()
-			if cleanupErr != nil {
-				return nil, nil, errors.Join(err, fmt.Errorf(
-					"unable to remove rejected "+
-						"spontaneous "+
-						"invoice: %w", cleanupErr,
-				))
-			}
-			addedInvoice = nil
-		}
-
-		var duplicateSetIDErr ErrDuplicateSetID
-		if errors.As(err, &duplicateSetIDErr) {
-			return ctx.failRes(ResultInvoiceNotFound), nil, nil
-		}
-
-		switch {
-		case errors.Is(err, ErrInvoiceNotFound):
-			return ctx.failRes(ResultInvoiceNotFound), nil, nil
-
-		case errors.Is(err, ErrInvRefEquivocation):
-			return ctx.failRes(ResultInvoiceNotFound), nil, nil
-
-		case err == nil:
-
-		default:
-			ctx.log(err.Error())
-			return nil, nil, err
-		}
-
-		if addedInvoice != nil {
-			_, failed := resolution.(*HtlcFailResolution)
-			if failed {
-				if err := cleanupAddedInvoice(); err != nil {
-					return nil, nil, fmt.Errorf(
-						"unable to remove "+
-							"rejected "+
-							"spontaneous "+
-							"invoice: %w",
-						err,
-					)
+			if err != nil {
+				if isInvoiceUpdateNotFoundErr(err) {
+					return ctx.failRes(
+						ResultInvoiceNotFound,
+					), nil, nil
 				}
 
-				addedInvoice = nil
-				invoice = &existingInvoice
+				ctx.log(err.Error())
+
+				return nil, nil, err
 			}
 		}
 	}
@@ -1917,6 +1741,225 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	}
 
 	return resolution, invoicesToExpire, nil
+}
+
+// hasSpontaneousAMPCollision checks whether a spontaneous AMP candidate's child
+// hash or set ID is already owned by an existing invoice.
+func (i *InvoiceRegistry) hasSpontaneousAMPCollision(ctx *invoiceUpdateCtx,
+	setID *SetID) (bool, error) {
+
+	refs := []InvoiceRef{InvoiceRefByHash(ctx.hash)}
+	if setID != nil {
+		refs = append(refs, InvoiceRefBySetIDFiltered(*setID))
+	}
+
+	for _, ref := range refs {
+		_, err := i.idb.LookupInvoice(context.Background(), ref)
+		switch {
+		case err == nil, errors.Is(err, ErrInvRefEquivocation):
+			return true, nil
+
+		case errors.Is(err, ErrInvoiceNotFound),
+			errors.Is(err, ErrNoInvoicesCreated):
+
+		default:
+			return false, err
+		}
+	}
+
+	return false, nil
+}
+
+// evaluateHtlcUpdate computes the invoice update descriptor, HTLC resolution,
+// and whether subscribers should be notified for an HTLC against inv without
+// mutating outer state.
+func evaluateHtlcUpdate(ctx *invoiceUpdateCtx, inv *Invoice, setID *SetID,
+	cancelSet bool) (*InvoiceUpdateDesc, HtlcResolution, bool, error) {
+
+	// Recheck for a replay inside the atomic update. We cannot change an
+	// already-processed HTLC's outcome.
+	isReplayed, res, err := resolveReplayedHtlc(ctx, inv)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if isReplayed {
+		return nil, res, false, nil
+	}
+
+	// The interceptor can cancel the HTLC set while leaving the invoice
+	// open.
+	if cancelSet {
+		// If the invoice is not open, fail this HTLC.
+		if inv.State != ContractOpen {
+			log.Errorf("Invoice state (%v) is not OPEN, "+
+				"cancelling HTLC set not allowed by external "+
+				"source", inv.State)
+
+			return nil, ctx.failRes(ResultInvoiceNotOpen), false,
+				nil
+		}
+
+		// Pack `ExternalValidationFailed` in `FailIncorrectDetails`.
+		// BOLT 04 defines the codes but allows arbitrary text. Return
+		// a custom message.
+		failRes := ctx.failRes(ExternalValidationFailed)
+
+		// Cancel all accepted HTLCs.
+		//
+		// NOTE: The current HTLC is excluded because it was never
+		// accepted.
+		htlcs := inv.HTLCSet(ctx.setID(), HtlcStateAccepted)
+		htlcKeys := fn.KeySet[CircuitKey](htlcs)
+
+		// Cancel the set, but keep the invoice open.
+		//
+		// NOTE: The invoice event loop will still call
+		// `cancelSingleHTLC` for MPP payments. They are already
+		// canceled, so it will be a NOOP.
+		update := &InvoiceUpdateDesc{
+			UpdateType:  CancelHTLCsUpdate,
+			CancelHtlcs: htlcKeys,
+			SetID:       setID,
+		}
+
+		return update, failRes, false, nil
+	}
+
+	updateDesc, res, err := updateInvoice(ctx, inv)
+	if err != nil {
+		return nil, nil, false, err
+	}
+
+	// Only send an update if the invoice state was changed.
+	updateSubscribers := updateDesc != nil && updateDesc.State != nil
+
+	return updateDesc, res, updateSubscribers, nil
+}
+
+// isInvoiceUpdateNotFoundErr reports whether an UpdateInvoice error maps to
+// ResultInvoiceNotFound.
+func isInvoiceUpdateNotFoundErr(err error) bool {
+	var duplicateSetIDErr ErrDuplicateSetID
+	return errors.As(err, &duplicateSetIDErr) ||
+		errors.Is(err, ErrInvoiceNotFound) ||
+		errors.Is(err, ErrInvRefEquivocation)
+}
+
+// deleteSpontaneousInvoice removes an invoice that was just added for a
+// spontaneous HTLC using its exact payment hash, add index, and optional
+// payment address.
+func (i *InvoiceRegistry) deleteSpontaneousInvoice(payHash lntypes.Hash,
+	invoice *Invoice) error {
+
+	deleteRef := InvoiceDeleteRef{
+		PayHash:  payHash,
+		AddIndex: invoice.AddIndex,
+	}
+	if invoice.Terms.PaymentAddr != BlankPayAddr {
+		payAddr := invoice.Terms.PaymentAddr
+		deleteRef.PayAddr = &payAddr
+	}
+
+	return i.idb.DeleteInvoice(
+		context.Background(), []InvoiceDeleteRef{deleteRef},
+	)
+}
+
+// addAndUpdateSpontaneousInvoice validates a spontaneous invoice candidate in
+// memory, inserts it only if the first HTLC is accepted or settled, and
+// removes the inserted row if the following update fails or turns into a
+// failure resolution.
+func (i *InvoiceRegistry) addAndUpdateSpontaneousInvoice(
+	ctx *invoiceUpdateCtx, invoiceRef InvoiceRef, setID *SetID,
+	candidate *Invoice, cancelSet bool) (
+	*Invoice, *Invoice, HtlcResolution, bool, error) {
+
+	updateDesc, dryRes, _, err := evaluateHtlcUpdate(
+		ctx, candidate, setID, cancelSet,
+	)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	if _, failed := dryRes.(*HtlcFailResolution); failed {
+		return candidate, nil, dryRes, false, nil
+	}
+	if updateDesc == nil {
+		return nil, nil, nil, false, errors.New(
+			"accepted spontaneous invoice has no update",
+		)
+	}
+
+	added := *candidate
+	addIndex, err := i.idb.AddInvoice(
+		context.Background(), &added, ctx.hash,
+	)
+	if err != nil {
+		if errors.Is(err, ErrDuplicateInvoice) ||
+			errors.Is(err, ErrDuplicatePayAddr) {
+
+			return candidate, nil,
+				ctx.failRes(ResultInvoiceNotFound), false, nil
+		}
+
+		return nil, nil, nil, false, err
+	}
+	if added.AddIndex == 0 {
+		added.AddIndex = addIndex
+	}
+
+	var (
+		resolution        HtlcResolution
+		updateSubscribers bool
+	)
+	callback := func(inv *Invoice) (*InvoiceUpdateDesc, error) {
+		desc, res, notify, cbErr := evaluateHtlcUpdate(
+			ctx, inv, setID, cancelSet,
+		)
+		if cbErr != nil {
+			return nil, cbErr
+		}
+
+		resolution = res
+		updateSubscribers = notify
+
+		return desc, nil
+	}
+
+	updated, err := i.idb.UpdateInvoice(
+		context.Background(), invoiceRef, setID, callback,
+	)
+	if err != nil {
+		cleanupErr := i.deleteSpontaneousInvoice(ctx.hash, &added)
+		if cleanupErr != nil {
+			return nil, nil, nil, false, errors.Join(
+				err, fmt.Errorf("unable to remove rejected "+
+					"spontaneous invoice: %w", cleanupErr),
+			)
+		}
+
+		if isInvoiceUpdateNotFoundErr(err) {
+			return candidate, nil,
+				ctx.failRes(ResultInvoiceNotFound), false, nil
+		}
+
+		ctx.log(err.Error())
+
+		return nil, nil, nil, false, err
+	}
+
+	if _, failed := resolution.(*HtlcFailResolution); failed {
+		cleanupErr := i.deleteSpontaneousInvoice(ctx.hash, &added)
+		if cleanupErr != nil {
+			return nil, nil, nil, false, fmt.Errorf(
+				"unable to remove rejected spontaneous "+
+					"invoice: %w", cleanupErr,
+			)
+		}
+
+		return candidate, nil, resolution, false, nil
+	}
+
+	return updated, &added, resolution, updateSubscribers, nil
 }
 
 // SettleHodlInvoice sets the preimage of a hodl invoice.

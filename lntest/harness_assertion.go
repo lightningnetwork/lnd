@@ -362,6 +362,36 @@ func (h *HarnessTest) AssertNumEdges(hn *node.HarnessNode,
 	return edges
 }
 
+// AssertNumNodesWithAddresses checks that the given node's channel graph
+// contains the expected number of nodes that have at least one announced
+// network address. Edges can be persisted before the node announcements that
+// carry the addresses, so a non-zero edge count alone does not mean the graph
+// is usable for peer bootstrapping.
+func (h *HarnessTest) AssertNumNodesWithAddresses(hn *node.HarnessNode,
+	expected int) {
+
+	err := wait.NoError(func() error {
+		req := &lnrpc.ChannelGraphRequest{}
+		resp := hn.RPC.DescribeGraph(req)
+
+		total := 0
+		for _, node := range resp.Nodes {
+			if len(node.Addresses) > 0 {
+				total++
+			}
+		}
+
+		if total == expected {
+			return nil
+		}
+
+		return errNumNotMatched(hn.Name(), "num of nodes with addresses",
+			expected, total, total, 0)
+	}, DefaultTimeout)
+
+	require.NoError(h, err, "timeout while checking for graph node addresses")
+}
+
 // ReceiveOpenChannelUpdate waits until a message is received on the stream or
 // the timeout is reached.
 func (h *HarnessTest) ReceiveOpenChannelUpdate(

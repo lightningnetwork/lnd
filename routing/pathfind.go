@@ -240,11 +240,13 @@ func newRoute(sourceVertex route.Vertex,
 		// edge.
 		isBlindedEdge := pathEdges[i].blindedPayment != nil
 		if isBlindedEdge {
-			// All blinded edges in the route must belong to the same
-			// blinded payment. The path finding graph doesn't distinguish
-			// between the blinded paths of the payment's path set, so a
+			// All blinded edges in the route must belong to the
+			// same blinded payment. The path finding graph doesn't
+			// distinguish between the blinded paths of the
+			// payment's path set, so a
 			// route that stitches together edges from two different
-			// paths can be selected. We reject such a route here, since
+			// paths can be selected. We reject such a route here,
+			// since
 			// the encrypted data of one path cannot be used for the
 			// hops of another.
 			if blindedPayment != nil &&
@@ -422,15 +424,17 @@ func newRoute(sourceVertex route.Vertex,
 				continue
 			}
 
-			// This should never happen, because the blind portion of the
-			// route cannot be longer than the hops of the blinded path
-			// itself. It can if a route mixes edges from multiple blinded
-			// paths, which the route construction above rejects. We still
-			// guard the index here so that an unexpected route fails the
+			// This should never happen, because the blind portion
+			// of the route cannot be longer than the hops of the
+			// blinded path itself. It can if a route mixes edges
+			// from multiple blinded paths, which the route
+			// construction above rejects. We still guard the index
+			// here so that an unexpected route fails the
 			// payment attempt instead of panicking the daemon.
 			if dataIndex >= len(blindedPath.BlindedHops) {
 				return nil, fmt.Errorf(
-					"route has more hops (%v) than the blinded path",
+					"route has more hops (%v) than the "+
+						"blinded path",
 					dataIndex,
 				)
 			}

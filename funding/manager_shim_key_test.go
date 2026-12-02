@@ -42,7 +42,8 @@ func TestFundingManagerShimRemoteKeyMismatch(t *testing.T) {
 
 	const chanSize = btcutil.Amount(1_000_000)
 
-	aliceKeyDesc, err := alice.fundingMgr.cfg.Wallet.SecretKeyRing.DeriveKey(
+	keyRing := alice.fundingMgr.cfg.Wallet.SecretKeyRing
+	aliceKeyDesc, err := keyRing.DeriveKey(
 		shimTestKeyLoc,
 	)
 	require.NoError(t, err)
@@ -120,11 +121,14 @@ func TestFundingManagerShimRemoteKeyMismatch(t *testing.T) {
 	select {
 	case err := <-errChan:
 		require.ErrorContains(
-			t, err, "remote funding key does not match funding shim",
+			t,
+			err,
+			"remote funding key does not match funding shim",
 		)
 	case <-time.After(time.Second * 5):
-		t.Fatalf("alice did not fail the funding flow for a " +
-			"mismatched funding key")
+		require.FailNowf(t, "unexpected test result",
+			"alice did not fail the funding flow for a "+
+				"mismatched funding key")
 	}
 
 	errMsg, ok := assertFundingMsgSent(
@@ -141,8 +145,9 @@ func TestFundingManagerShimRemoteKeyMismatch(t *testing.T) {
 	// commitment.
 	select {
 	case msg := <-alice.msgChan:
-		t.Fatalf("expected no message after failing the funding "+
-			"flow, instead got %T", msg)
+		require.FailNowf(t, "unexpected test result",
+			"expected no message after failing the funding "+
+				"flow, instead got %T", msg)
 	case <-time.After(100 * time.Millisecond):
 	}
 

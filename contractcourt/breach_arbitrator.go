@@ -48,7 +48,8 @@ const (
 	justiceDeadlineMargin = 1
 
 	// leaseMaturityBlockCount is the number of consecutive block timestamps
-	// above a timestamp locktime that proves the 11-block median time past is
+	// above a timestamp locktime that proves the 11-block median time past
+	// is
 	// also above it.
 	leaseMaturityBlockCount = 6
 )
@@ -766,14 +767,17 @@ func (b *BreachArbitrator) exactRetribution(
 	var (
 		totalFunds, revokedFunds btcutil.Amount
 		sweepAddr                = fn.None[lnwallet.AddrWithKey]()
-		feeRecords               = make(map[wire.OutPoint]justiceFeeRecord)
+		feeRecords               = make(
+			map[wire.OutPoint]justiceFeeRecord,
+		)
 	)
 	legacyDelay := uint32(blocksPassedSplitPublish + justiceDeadlineMargin)
 	remoteDelay := breachInfo.remoteDelay
 	if remoteDelay == 0 {
 		remoteDelay = legacyDelay
 		brarLog.Warnf("Retribution for ChannelPoint(%v) predates the "+
-			"persisted remote delay; retaining the four-block split "+
+			"persisted remote delay; retaining the four-block "+
+			"split "+
 			"deadline", breachInfo.chanPoint)
 	}
 
@@ -794,27 +798,38 @@ justiceTxBroadcast:
 	label := labels.MakeLabel(labels.LabelTypeJusticeTransaction, nil)
 
 	if finalTx == nil && lockedTx == nil {
-		brarLog.Infof("No economical justice inputs for ChannelPoint(%v); "+
-			"keeping spend and block watches active", breachInfo.chanPoint)
+		brarLog.Infof(
+			"No economical justice inputs for ChannelPoint(%v); "+
+				"keeping spend and block watches active",
+			breachInfo.chanPoint,
+		)
 	}
 	if finalTx != nil {
 		brarLog.Debugf("Broadcasting justice tx: %v",
 			lnutils.SpewLogClosure(finalTx))
 
 		if err := b.publishJusticeTx(finalTx, label); err != nil {
-			brarLog.Errorf("Unable to broadcast justice tx: %v", err)
+			brarLog.Errorf(
+				"Unable to broadcast justice tx: %v",
+				err,
+			)
 		}
 	}
 	if lockedTx != nil && leaseMaturity.ready(
-		lockedTx.justiceTx.LockTime, currentHeight,
+		lockedTx.justiceTx.LockTime,
+		currentHeight,
 	) {
 
 		brarLog.Debugf("Broadcasting mature lease justice tx: %v",
 			lnutils.SpewLogClosure(lockedTx))
 
-		if err := b.publishJusticeTx(lockedTx, label); err != nil {
-			brarLog.Errorf("Unable to broadcast mature lease justice tx: "+
-				"%v", err)
+		err := b.publishJusticeTx(lockedTx, label)
+		if err != nil {
+			brarLog.Errorf(
+				"Unable to broadcast mature lease justice tx: "+
+					"%v",
+				err,
+			)
 		}
 	}
 
@@ -902,47 +917,56 @@ Loop:
 			}
 			currentHeight = uint32(epoch.Height)
 
-			// Deferred immediate and lease-locked groups stay owned by the
-			// breach worker. Reconsider either group on every block so a
-			// lower fee estimate can make it economical.
+			// Retry deferred groups when an updated fee estimate
+			// can make their inputs economical.
+			outputs := breachInfo.breachedOutputs
 			needImmediate := finalTx == nil &&
-				hasImmediateBreachOutput(breachInfo.breachedOutputs)
+				hasImmediateBreachOutput(outputs)
 			needLocked := lockedTx == nil &&
-				hasLockedBreachOutput(breachInfo.breachedOutputs)
+				hasLockedBreachOutput(outputs)
 			if needImmediate || needLocked {
-				retryTxs, retryErr := b.createJusticeTxWithSweepAddr(
-					breachInfo.breachedOutputs, &sweepAddr,
+				retry, err := b.createJusticeTxWithSweepAddr(
+					outputs, &sweepAddr,
 				)
-				if retryErr != nil {
-					brarLog.Errorf("Unable to reconsider deferred "+
-						"justice inputs: %v", retryErr)
-				} else if needImmediate && retryTxs.spendAll != nil {
-					finalTx = retryTxs.spendAll
-					seedJusticeFeeRecords(finalTx, feeRecords)
-					justiceTxs.spendAll = retryTxs.spendAll
-					justiceTxs.spendCommitOuts =
-						retryTxs.spendCommitOuts
-					justiceTxs.spendHTLCs = retryTxs.spendHTLCs
-					justiceTxs.spendSecondLevelHTLCs =
-						retryTxs.spendSecondLevelHTLCs
+				if err != nil {
+					brarLog.Errorf("Unable to reconsider "+
+						"deferred justice inputs: %v",
+						err)
+				} else if needImmediate &&
+					retry.spendAll != nil {
 
-					brarLog.Infof("Deferred justice inputs for "+
-						"ChannelPoint(%v) became economical at "+
-						"height %v", breachInfo.chanPoint,
+					finalTx = retry.spendAll
+					seedJusticeFeeRecords(
+						finalTx, feeRecords,
+					)
+					justiceTxs.spendAll = retry.spendAll
+					justiceTxs.spendCommitOuts =
+						retry.spendCommitOuts
+					justiceTxs.spendHTLCs =
+						retry.spendHTLCs
+					justiceTxs.spendSecondLevelHTLCs =
+						retry.spendSecondLevelHTLCs
+
+					brarLog.Infof("Deferred justice "+
+						"inputs for %v became "+
+						"economical at %v",
+						breachInfo.chanPoint,
 						epoch.Height)
 
-					if err := b.publishJusticeTx(
+					publishErr := b.publishJusticeTx(
 						finalTx, label,
-					); err != nil {
-						brarLog.Errorf("Unable to broadcast "+
-							"reconsidered justice tx: %v", err)
+					)
+					if publishErr != nil {
+						brarLog.Errorf("Unable to "+
+							"publish justice tx: "+
+							"%v", publishErr)
 					}
 				}
-				if retryErr == nil && needLocked &&
-					retryTxs.spendLocked != nil {
+				if err == nil && needLocked &&
+					retry.spendLocked != nil {
 
-					lockedTx = retryTxs.spendLocked
-					justiceTxs.spendLocked = retryTxs.spendLocked
+					lockedTx = retry.spendLocked
+					justiceTxs.spendLocked = lockedTx
 				}
 			}
 
@@ -956,18 +980,23 @@ Loop:
 				)
 			}
 
-			// A lease justice transaction is non-final before its absolute
-			// locktime. Submit it only once the chain reaches maturity.
+			// A lease justice transaction is non-final before its
+			// absolute locktime. Submit it only once the chain
+			// reaches maturity.
 			if lockedTx != nil &&
 				leaseMaturity.ready(
-					lockedTx.justiceTx.LockTime, currentHeight,
+					lockedTx.justiceTx.LockTime,
+					currentHeight,
 				) {
 
-				brarLog.Debugf("Broadcasting mature lease justice tx: %v",
+				brarLog.Debugf("Broadcasting mature lease "+
+					"justice tx: %v",
 					lnutils.SpewLogClosure(lockedTx))
 
-				if err := b.publishJusticeTx(lockedTx, label); err != nil {
-					brarLog.Warnf("Unable to broadcast mature lease "+
+				err := b.publishJusticeTx(lockedTx, label)
+				if err != nil {
+					brarLog.Warnf("Unable to broadcast "+
+						"mature lease "+
 						"justice tx: %v", err)
 				}
 			}
@@ -976,8 +1005,9 @@ Loop:
 			// breach confirmed, we'll continue waiting. It was
 			// published with a 2-block fee estimate, so it's not
 			// unexpected that four blocks without confirmation can
-			// pass. A shorter remote CSV delay takes precedence so the
-			// revoked commitment output reaches its fee ceiling before
+			// pass. A shorter remote CSV delay takes precedence so
+			// the revoked commitment output reaches its fee ceiling
+			// before
 			// the peer can spend it.
 			splitHeight := breachInfo.breachHeight +
 				blocksPassedSplitPublish
@@ -997,8 +1027,8 @@ Loop:
 				epoch.Height, breachInfo.breachHeight)
 
 			deadlineTxs := b.createDeadlineJusticeTxs(
-				breachInfo, &sweepAddr, currentHeight, remoteDelay,
-				feeRecords,
+				breachInfo, &sweepAddr, currentHeight,
+				remoteDelay, feeRecords,
 			)
 			if deadlineTxs.spendCommitOuts != nil {
 				if justiceTxs.spendCommitOuts == nil ||
@@ -1010,11 +1040,10 @@ Loop:
 				}
 			}
 			if len(deadlineTxs.spendSecondLevelHTLCs) > 0 {
+				prior := justiceTxs.spendSecondLevelHTLCs
+				next := deadlineTxs.spendSecondLevelHTLCs
 				justiceTxs.spendSecondLevelHTLCs =
-					mergeSecondLevelJusticeTxs(
-						justiceTxs.spendSecondLevelHTLCs,
-						deadlineTxs.spendSecondLevelHTLCs,
-					)
+					mergeSecondLevelJusticeTxs(prior, next)
 			}
 
 			// Otherwise we'll attempt to publish the two separate
@@ -1742,7 +1771,8 @@ func (b *BreachArbitrator) createJusticeTx(
 // every block.
 func (b *BreachArbitrator) createJusticeTxWithSweepAddr(
 	breachedOutputs []breachedOutput,
-	sweepAddr *fn.Option[lnwallet.AddrWithKey]) (*justiceTxVariants, error) {
+	sweepAddr *fn.Option[lnwallet.AddrWithKey],
+) (*justiceTxVariants, error) {
 
 	// Use one fee rate for input selection and every justice variant. A
 	// second estimate during construction could make an input uneconomical
@@ -2011,7 +2041,9 @@ func (b *BreachArbitrator) createBudgetedJusticeTx(
 	}
 	bounds := func(tx *justiceTxCtx) (btcutil.Amount, btcutil.Amount) {
 		actualWeight := lntypes.WeightUnit(
-			blockchain.GetTransactionWeight(btcutil.NewTx(tx.justiceTx)),
+			blockchain.GetTransactionWeight(
+				btcutil.NewTx(tx.justiceTx),
+			),
 		)
 		maxRate := b.cfg.MaxFeeRate
 		if maxRate == 0 {
@@ -2155,7 +2187,8 @@ func (b *BreachArbitrator) createDeadlineJusticeTxs(
 			)
 			txs.spendCommitOuts = tx
 			if err != nil {
-				brarLog.Warnf("Unable to create commitment justice "+
+				brarLog.Warnf("Unable to create commitment "+
+					"justice "+
 					"replacement: %v", err)
 			} else if replaces {
 				record.conflict = txs.spendCommitOuts.fee
@@ -2305,7 +2338,8 @@ func selectJusticeInputs(feePerKw chainfee.SatPerKWeight,
 		// Build a trial estimator so the marginal weight includes the
 		// input's non-witness bytes and any CompactSize transition.
 		trialEstimate := weightEstimate
-		if err := addJusticeInputWeight(&trialEstimate, inp); err != nil {
+		err := addJusticeInputWeight(&trialEstimate, inp)
+		if err != nil {
 			brarLog.Warnf("could not determine input weight for "+
 				"breached output in retribution info: %v", err)
 
@@ -2314,8 +2348,9 @@ func selectJusticeInputs(feePerKw chainfee.SatPerKWeight,
 
 		// Only sweep an ordinary revoked HTLC if it recovers more than
 		// the fee for its full marginal weight. This applies to direct
-		// and converted second-level claims. Custom outputs are retained
-		// because their Bitcoin amount does not express the value carried
+		// and converted second-level claims. Custom outputs are
+		// retained because their Bitcoin amount does not express the
+		// value carried
 		// by their resolution blob.
 		switch inp.WitnessType() {
 		case input.HtlcAcceptedRevoke, input.HtlcOfferedRevoke,
@@ -2328,8 +2363,9 @@ func selectJusticeInputs(feePerKw chainfee.SatPerKWeight,
 				weightEstimate.Weight()
 
 			// The SegWit marker and flag are a fixed transaction
-			// cost. Do not charge them to every candidate tried from
-			// an empty set; the final affordability check includes them
+			// cost. Do not charge them to every candidate tried
+			// from an empty set; the final affordability check
+			// includes them
 			// once if any input is selected.
 			if selectedInputCount == 0 {
 				marginalWeight -= input.WitnessHeaderSize
@@ -2337,11 +2373,19 @@ func selectJusticeInputs(feePerKw chainfee.SatPerKWeight,
 
 			marginalFee := feePerKw.FeeForWeight(marginalWeight)
 			value := btcutil.Amount(inp.SignDesc().Output.Value)
-			if inp.ResolutionBlob().IsNone() && value <= marginalFee {
-				brarLog.Infof("Deferring uneconomical breached "+
-					"HTLC output %v: value=%v, marginal_fee=%v, "+
-					"marginal_weight=%v", inp.OutPoint(), value,
-					marginalFee, marginalWeight)
+			if inp.ResolutionBlob().IsNone() &&
+				value <= marginalFee {
+
+				brarLog.Infof(
+					"Deferring uneconomical breached "+
+						"HTLC output %v: value=%v, "+
+						"marginal_fee=%v, "+
+						"marginal_weight=%v",
+					inp.OutPoint(),
+					value,
+					marginalFee,
+					marginalWeight,
+				)
 
 				continue
 			}
@@ -2418,17 +2462,21 @@ func (b *BreachArbitrator) sweepSpendableOutputsTxn(
 	if b.cfg.AuxSweeper.IsNone() {
 		dustLimit := lnwallet.DustLimitForSize(input.P2TRSize)
 		if totalAmt-txFee < dustLimit {
-			brarLog.Infof("Deferring justice inputs with dust sweep "+
-				"output: amount=%v, dust_limit=%v",
-				totalAmt-txFee, dustLimit)
+			brarLog.Infof(
+				"Deferring justice inputs with dust sweep "+
+					"output: amount=%v, dust_limit=%v",
+				totalAmt-txFee,
+				dustLimit,
+			)
 
 			return nil, nil
 		}
 	}
 
 	// Obtain a new public key script from the wallet once the transaction
-	// can create an output. Custom-channel inputs need the address even when
-	// their regular Bitcoin remainder is dust, because the auxiliary sweeper
+	// can create an output. Custom-channel inputs need the address even
+	// when their regular Bitcoin remainder is dust, because the auxiliary
+	// sweeper
 	// derives its required output from it.
 	// TODO(roasbeef): possibly create many outputs to minimize change in
 	// the future?
@@ -2503,9 +2551,14 @@ func (b *BreachArbitrator) sweepSpendableOutputsTxn(
 		}
 
 		if sweepAmt < 0 {
-			brarLog.Infof("Deferring justice inputs with insufficient "+
-				"value: input_sum=%v, fee=%v, auxiliary_value=%v",
-				totalAmt, txFee, extraValue)
+			brarLog.Infof(
+				"Deferring justice inputs with insufficient "+
+					"value: input_sum=%v, fee=%v, "+
+					"auxiliary_value=%v",
+				totalAmt,
+				txFee,
+				extraValue,
+			)
 
 			return nil, nil
 		}
@@ -2533,8 +2586,12 @@ func (b *BreachArbitrator) sweepSpendableOutputsTxn(
 	dustLimit := lnwallet.DustLimitForSize(len(sweepOut.PkScript))
 	switch {
 	case btcutil.Amount(sweepAmt) < dustLimit && extraTxOut.IsNone():
-		brarLog.Infof("Deferring justice inputs with dust sweep output: "+
-			"amount=%v, dust_limit=%v", sweepAmt, dustLimit)
+		brarLog.Infof(
+			"Deferring justice inputs with dust sweep output: "+
+				"amount=%v, dust_limit=%v",
+			sweepAmt,
+			dustLimit,
+		)
 
 		return nil, nil
 
@@ -2967,7 +3024,8 @@ func (ret *retributionInfo) Encode(w io.Writer) error {
 	}
 
 	// The delay is a suffix so records written by older versions remain
-	// readable. Older versions also ignore this suffix when reading a record
+	// readable. Older versions also ignore this suffix when reading a
+	// record
 	// written by this version. Zero identifies a legacy record because a
 	// negotiated CSV delay cannot be zero.
 	binary.BigEndian.PutUint32(scratch[:], ret.remoteDelay)

@@ -486,7 +486,8 @@ func TestCanceledFundingSummarySCID(t *testing.T) {
 		CloseType: FundingCanceled,
 	}
 	require.NoError(t, ch.CloseChannel(summary))
-	closed, err := db.ChannelStateDB().FetchClosedChannel(&ch.FundingOutpoint)
+	closed, err := db.ChannelStateDB().
+		FetchClosedChannel(&ch.FundingOutpoint)
 	require.NoError(t, err)
 	require.True(t, closed.ShortChanID.IsDefault())
 }

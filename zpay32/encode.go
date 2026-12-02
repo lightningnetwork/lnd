@@ -26,7 +26,10 @@ func (invoice *Invoice) Encode(signer MessageSigner) (string, error) {
 	// the same side of the signature-boundary check.
 	_, err = Decode(encoded, invoice.Net)
 	if err != nil {
-		return "", fmt.Errorf("encoded invoice failed validation: %w", err)
+		return "", fmt.Errorf(
+			"encoded invoice failed validation: %w",
+			err,
+		)
 	}
 
 	return encoded, nil

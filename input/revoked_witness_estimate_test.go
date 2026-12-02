@@ -20,7 +20,9 @@ func TestRevokedHtlcWitnessSizeUpperBounds(t *testing.T) {
 		{
 			name:        "offered",
 			witnessType: input.HtlcOfferedRevoke,
-			witnessScript: func(t *testing.T, confirmed bool) []byte {
+			witnessScript: func(t *testing.T,
+				confirmed bool) []byte {
+
 				witScript, err := input.ReceiverHTLCScript(
 					testCLTVExpiry, testPubkey, testPubkey,
 					testPubkey, testHash160, confirmed,
@@ -33,7 +35,9 @@ func TestRevokedHtlcWitnessSizeUpperBounds(t *testing.T) {
 		{
 			name:        "accepted",
 			witnessType: input.HtlcAcceptedRevoke,
-			witnessScript: func(t *testing.T, confirmed bool) []byte {
+			witnessScript: func(t *testing.T,
+				confirmed bool) []byte {
+
 				witScript, err := input.SenderHTLCScript(
 					testPubkey, testPubkey, testPubkey,
 					testHash160, confirmed,
@@ -46,9 +50,7 @@ func TestRevokedHtlcWitnessSizeUpperBounds(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-
 		for _, confirmed := range []bool{false, true} {
-
 			name := testCase.name + "/legacy"
 			if confirmed {
 				name = testCase.name + "/anchors"
@@ -68,7 +70,8 @@ func TestRevokedHtlcWitnessSizeUpperBounds(t *testing.T) {
 					},
 					DoubleTweak: testPrivkey,
 				}
-				generator := testCase.witnessType.WitnessGenerator(
+				witness := testCase.witnessType
+				generator := witness.WitnessGenerator(
 					&dummySigner{}, signDesc,
 				)
 				script, err := generator(testTx, nil, 0)

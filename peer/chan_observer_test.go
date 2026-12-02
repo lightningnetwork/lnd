@@ -112,7 +112,10 @@ func TestFinalBalances(t *testing.T) {
 		{name: "missing clean", clean: true, final: true},
 		{
 			name: "link dirty flushed",
-			link: &finalBalancesLink{incoming: true, outgoing: true},
+			link: &finalBalancesLink{
+				incoming: true,
+				outgoing: true,
+			},
 		},
 		{
 			name: "link clean not flushing", clean: true,
@@ -128,7 +131,10 @@ func TestFinalBalances(t *testing.T) {
 		},
 		{
 			name: "link clean flushed", clean: true, final: true,
-			link: &finalBalancesLink{incoming: true, outgoing: true},
+			link: &finalBalancesLink{
+				incoming: true,
+				outgoing: true,
+			},
 		},
 	}
 

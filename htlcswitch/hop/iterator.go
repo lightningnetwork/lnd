@@ -964,7 +964,8 @@ func (p *OnionProcessor) DecodeHopIterators(id []byte,
 			continue
 		}
 
-		// Construct the iterator before classifying a replay. A retained
+		// Construct the iterator before classifying a replay. A
+		// retained
 		// forwarding package may need the decoded payload to locate an
 		// exact outcome recorded by an older version.
 		resp.HopIterator = makeSphinxHopIterator(

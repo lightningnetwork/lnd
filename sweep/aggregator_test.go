@@ -682,14 +682,18 @@ func TestBudgetInputSetClusterInputs(t *testing.T) {
 	for _, set := range result {
 		switch len(set.Inputs()) {
 		case 1:
-			separateOutpoints[set.Inputs()[0].OutPoint()] = struct{}{}
+			separateOutpoints[set.Inputs()[0].OutPoint()] =
+				struct{}{}
 
 		case 2:
 			require.Equal(t, budgetHigh*2, set.Budget())
 			deadlines[set.DeadlineHeight()] = struct{}{}
 
 		default:
-			t.Fatalf("unexpected input set size: %d", len(set.Inputs()))
+			require.FailNowf(t, "unexpected test result",
+				"unexpected input set size: %d",
+				len(set.Inputs()),
+			)
 		}
 	}
 
@@ -774,7 +778,8 @@ func TestBudgetAggregatorKeepsImmediateSuccessInFirstPartition(t *testing.T) {
 	var immediate wire.OutPoint
 	for i, budget := range []btcutil.Amount{3_000, 2_000, 1_000} {
 		baseInput := createTestInput(
-			10_000, input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
+			10_000,
+			input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
 		)
 		isImmediate := i == 2
 		if isImmediate {
@@ -827,7 +832,8 @@ func TestBudgetAggregatorOrdersScarceWalletSets(t *testing.T) {
 	witness.On("String").Return("ordering witness").Maybe()
 
 	makeInput := func(tag byte, requiredOutput *wire.TxOut,
-		lockTime uint32, lockTimeRequired bool) (wire.OutPoint, *input.MockInput) {
+		lockTime uint32, lockTimeRequired bool) (
+		wire.OutPoint, *input.MockInput) {
 
 		op := wire.OutPoint{Hash: chainhash.Hash{tag}}
 		inp := &input.MockInput{}

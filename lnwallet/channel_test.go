@@ -3449,7 +3449,9 @@ func TestHistoricalCustomRecordsCommitRetransmissionRejected(t *testing.T) {
 	_, err = bobChannel.ReceiveHTLC(replayedAdd)
 	require.ErrorContains(t, err, "too many custom records")
 	require.Equal(
-		t, remoteBefore, customRecordState(bobChannel.updateLogs.Remote),
+		t,
+		remoteBefore,
+		customRecordState(bobChannel.updateLogs.Remote),
 	)
 
 	replayedCommit, ok := aliceMsgs[1].(*lnwire.CommitSig)
@@ -7899,26 +7901,46 @@ func TestHTLCExpiryIsBlockHeight(t *testing.T) {
 			if testCase.valid {
 				require.NoError(t, addErr)
 				require.NoError(t, receiveErr)
-				require.Equal(t, localLogIndex+1, localLog.logIndex)
 				require.Equal(
-					t, localHtlcCounter+1, localLog.htlcCounter,
+					t,
+					localLogIndex+1,
+					localLog.logIndex,
 				)
-				require.Equal(t, remoteLogIndex+1, remoteLog.logIndex)
 				require.Equal(
-					t, remoteHtlcCounter+1, remoteLog.htlcCounter,
+					t,
+					localHtlcCounter+1,
+					localLog.htlcCounter,
+				)
+				require.Equal(
+					t,
+					remoteLogIndex+1,
+					remoteLog.logIndex,
+				)
+				require.Equal(
+					t,
+					remoteHtlcCounter+1,
+					remoteLog.htlcCounter,
 				)
 
 				return
 			}
 
-			require.ErrorContains(t, addErr, "is not a block height")
+			require.ErrorContains(
+				t,
+				addErr,
+				"is not a block height",
+			)
 			require.ErrorContains(
 				t, receiveErr, "is not a block height",
 			)
 			require.Equal(t, localLogIndex, localLog.logIndex)
 			require.Equal(t, localHtlcCounter, localLog.htlcCounter)
 			require.Equal(t, remoteLogIndex, remoteLog.logIndex)
-			require.Equal(t, remoteHtlcCounter, remoteLog.htlcCounter)
+			require.Equal(
+				t,
+				remoteHtlcCounter,
+				remoteLog.htlcCounter,
+			)
 			require.Zero(t, localLog.Len())
 			require.Zero(t, remoteLog.Len())
 		})
@@ -12792,9 +12814,10 @@ func testRestartAfterAckedFeeUpdate(t *testing.T,
 	bobSigs := bobNewCommit.CommitSigs
 
 	if chanType.IsTaproot() {
-		// Both sides restart, and the signature is retransmitted after the
-		// channel sync, as it would be over the wire. The link binds the
-		// verification nonces from the sync messages, which we do by hand.
+		// Both sides restart, and the signature is retransmitted after
+		// the channel sync, as it would be over the wire. The link
+		// binds the verification nonces from the sync messages, which
+		// we do by hand.
 		bobChannel, err = restartChannel(bobChannel)
 		require.NoError(t, err, "unable to restart bob")
 
@@ -12853,7 +12876,8 @@ func testRestartAfterAckedFeeUpdate(t *testing.T,
 	require.Equal(t, newRate, aliceChannel.CommitFeeRate())
 	require.Equal(t, newRate, bobChannel.CommitFeeRate())
 
-	// The update is now on both commitments, so nothing is left for the peer
+	// The update is now on both commitments, so nothing is left for the
+	// peer
 	// to sign.
 	unsigned, err := aliceChannel.channelState.RemoteUnsignedLocalUpdates()
 	require.NoError(t, err)

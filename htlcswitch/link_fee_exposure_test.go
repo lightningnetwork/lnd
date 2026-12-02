@@ -84,11 +84,16 @@ func TestProcessRemoteAddPendingFeeUpdate(t *testing.T) {
 				require.NoError(t, aliceChannel.UpdateFee(
 					pendingFeeRate,
 				))
-				require.NoError(t, bobLink.processRemoteUpdateFee(
-					&lnwire.UpdateFee{
-						FeePerKw: uint32(pendingFeeRate),
-					},
-				))
+				require.NoError(
+					t,
+					bobLink.processRemoteUpdateFee(
+						&lnwire.UpdateFee{
+							FeePerKw: uint32(
+								pendingFeeRate,
+							),
+						},
+					),
+				)
 
 				require.Equal(
 					t, pendingFeeRate,
@@ -144,9 +149,15 @@ func TestProcessRemoteAddRepricesExistingDust(t *testing.T) {
 	chanState := bobChannel.State()
 	existingAmount := max(
 		chanState.LocalChanCfg.DustLimit+
-			lnwallet.HtlcSuccessFee(chanState.ChanType, signedFeeRate),
+			lnwallet.HtlcSuccessFee(
+				chanState.ChanType,
+				signedFeeRate,
+			),
 		chanState.RemoteChanCfg.DustLimit+
-			lnwallet.HtlcTimeoutFee(chanState.ChanType, signedFeeRate),
+			lnwallet.HtlcTimeoutFee(
+				chanState.ChanType,
+				signedFeeRate,
+			),
 	)
 
 	// Add an HTLC that is non-dust at the signed rate but dust at the
@@ -160,7 +171,11 @@ func TestProcessRemoteAddRepricesExistingDust(t *testing.T) {
 	_, err = bobChannel.ReceiveHTLC(existingHTLC)
 	require.NoError(t, err)
 
-	bobLink := newFeeExposureTestLink(t, bobChannel, btcutil.SatoshiPerBitcoin)
+	bobLink := newFeeExposureTestLink(
+		t,
+		bobChannel,
+		btcutil.SatoshiPerBitcoin,
+	)
 	bobLink.mailBox = newMemoryMailBox(&mailBoxConfig{})
 
 	dustClosure := bobLink.getDustClosure()

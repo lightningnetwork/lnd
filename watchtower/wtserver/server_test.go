@@ -371,9 +371,11 @@ func TestServerCreateSessionReservationExhausted(t *testing.T) {
 		connect(t, s, peer, initMsg, timeoutDuration)
 		sendMsg(t, createMsg, peer, timeoutDuration)
 
-		reply := recvReply(
+		message := recvReply(
 			t, "MsgCreateSessionReply", peer, timeoutDuration,
-		).(*wtwire.CreateSessionReply)
+		)
+		require.IsType(t, &wtwire.CreateSessionReply{}, message)
+		reply, _ := message.(*wtwire.CreateSessionReply)
 		require.Equal(t, expected, reply.Code)
 		assertConnClosed(t, peer, 2*timeoutDuration)
 	}

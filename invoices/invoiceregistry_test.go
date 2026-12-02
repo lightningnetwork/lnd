@@ -367,7 +367,9 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 	t.Run("rejected keysend is not persisted", func(t *testing.T) {
 		t.Run("interceptor error", func(t *testing.T) {
 			interceptor := &invoiceInterceptorFaultInjector{
-				err:        errors.New("temporary interceptor failure"),
+				err: errors.New(
+					"temporary interceptor failure",
+				),
 				failOnCall: 1,
 			}
 			assertRejectedKeysendNotPersisted(
@@ -439,7 +441,8 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 		require.Empty(t, invoices.Invoices)
 	})
 
-	t.Run("spontaneous AMP index collisions fail the HTLC", func(t *testing.T) {
+	const ampCollision = "spontaneous AMP index collisions fail the HTLC"
+	t.Run(ampCollision, func(t *testing.T) {
 		t.Run("child hash", func(t *testing.T) {
 			cfg := defaultRegistryConfig()
 			cfg.AcceptAMP = true
@@ -537,66 +540,91 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 		})
 	})
 
-	t.Run("reserved spontaneous identifiers are rejected", func(t *testing.T) {
-		t.Run("keysend hash", func(t *testing.T) {
-			cfg := defaultRegistryConfig()
-			cfg.AcceptKeySend = true
-			ctx, faultDB := newFaultTestContext(t, &cfg, makeDB)
-			preimage := invpkg.UnknownPreimage
-			payload := &mockPayload{
-				customRecords: map[uint64][]byte{
-					record.KeySendType: preimage[:],
-				},
-			}
+	t.Run(
+		"reserved spontaneous identifiers are rejected",
+		func(t *testing.T) {
+			t.Run("keysend hash", func(t *testing.T) {
+				cfg := defaultRegistryConfig()
+				cfg.AcceptKeySend = true
+				ctx, faultDB := newFaultTestContext(
+					t,
+					&cfg,
+					makeDB,
+				)
+				preimage := invpkg.UnknownPreimage
+				payload := &mockPayload{
+					customRecords: map[uint64][]byte{
+						record.KeySendType: preimage[:],
+					},
+				}
 
-			resolution, err := ctx.registry.NotifyExitHopHtlc(
-				preimage.Hash(), 1000,
-				uint32(testCurrentHeight+20), testCurrentHeight,
-				getCircuitKey(25), nil, nil, payload,
-			)
-			require.NoError(t, err)
-			checkFailResolution(
-				t, resolution, invpkg.ResultKeySendError,
-			)
+				resolution,
+					err := ctx.registry.NotifyExitHopHtlc(
+					preimage.Hash(), 1000,
+					uint32(testCurrentHeight+20),
+					testCurrentHeight,
+					getCircuitKey(25), nil, nil, payload,
+				)
+				require.NoError(t, err)
+				checkFailResolution(
+					t, resolution,
+					invpkg.ResultKeySendError,
+				)
 
-			invoices, err := faultDB.QueryInvoices(
-				t.Context(), invpkg.InvoiceQuery{
-					NumMaxInvoices: math.MaxUint64,
-				},
-			)
-			require.NoError(t, err)
-			require.Empty(t, invoices.Invoices)
+				invoices, err := faultDB.QueryInvoices(
+					t.Context(), invpkg.InvoiceQuery{
+						NumMaxInvoices: math.MaxUint64,
+					},
+				)
+				require.NoError(t, err)
+				require.Empty(t, invoices.Invoices)
+			})
+
+			t.Run("AMP payment address", func(t *testing.T) {
+				cfg := defaultRegistryConfig()
+				cfg.AcceptAMP = true
+				ctx, faultDB := newFaultTestContext(
+					t, &cfg, makeDB,
+				)
+				sharer, err := amp.NewSeedSharer()
+				require.NoError(t, err)
+				child := sharer.Child(0)
+				payload := &mockPayload{
+					mpp: record.NewMPP(1000,
+						invpkg.BlankPayAddr),
+					amp: record.NewAMP(child.Share,
+						[32]byte{9}, 0),
+				}
+
+				resolution,
+					err := ctx.registry.NotifyExitHopHtlc(
+					child.Hash,
+					1000,
+					uint32(
+						testCurrentHeight+20,
+					),
+					testCurrentHeight,
+					getCircuitKey(26),
+					nil,
+					nil,
+					payload,
+				)
+				require.NoError(t, err)
+				checkFailResolution(
+					t,
+					resolution,
+					invpkg.ResultAmpError,
+				)
+
+				invoices, err := faultDB.QueryInvoices(
+					t.Context(), invpkg.InvoiceQuery{
+						NumMaxInvoices: math.MaxUint64,
+					},
+				)
+				require.NoError(t, err)
+				require.Empty(t, invoices.Invoices)
+			})
 		})
-
-		t.Run("AMP payment address", func(t *testing.T) {
-			cfg := defaultRegistryConfig()
-			cfg.AcceptAMP = true
-			ctx, faultDB := newFaultTestContext(t, &cfg, makeDB)
-			sharer, err := amp.NewSeedSharer()
-			require.NoError(t, err)
-			child := sharer.Child(0)
-			payload := &mockPayload{
-				mpp: record.NewMPP(1000, invpkg.BlankPayAddr),
-				amp: record.NewAMP(child.Share, [32]byte{9}, 0),
-			}
-
-			resolution, err := ctx.registry.NotifyExitHopHtlc(
-				child.Hash, 1000,
-				uint32(testCurrentHeight+20), testCurrentHeight,
-				getCircuitKey(26), nil, nil, payload,
-			)
-			require.NoError(t, err)
-			checkFailResolution(t, resolution, invpkg.ResultAmpError)
-
-			invoices, err := faultDB.QueryInvoices(
-				t.Context(), invpkg.InvoiceQuery{
-					NumMaxInvoices: math.MaxUint64,
-				},
-			)
-			require.NoError(t, err)
-			require.Empty(t, invoices.Invoices)
-		})
-	})
 
 	t.Run("spontaneous update error removes invoice", func(t *testing.T) {
 		keysendPreimage := lntypes.Preimage{6, 5, 4}
@@ -604,6 +632,9 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 		require.NoError(t, err)
 		ampChild := ampSharer.Child(0)
 
+		keysendRecords := map[uint64][]byte{
+			record.KeySendType: keysendPreimage[:],
+		}
 		tests := []struct {
 			name    string
 			amp     bool
@@ -613,9 +644,7 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 			{
 				name: "keysend",
 				payload: &mockPayload{
-					customRecords: map[uint64][]byte{
-						record.KeySendType: keysendPreimage[:],
-					},
+					customRecords: keysendRecords,
 				},
 				hash: keysendPreimage.Hash(),
 			},
@@ -637,15 +666,25 @@ func testInvoiceRegistryProcessingErrors(t *testing.T,
 				cfg := defaultRegistryConfig()
 				cfg.AcceptKeySend = !test.amp
 				cfg.AcceptAMP = test.amp
-				ctx, faultDB := newFaultTestContext(t, &cfg, makeDB)
-				updateErr := errors.New("temporary update failure")
+				ctx, faultDB := newFaultTestContext(
+					t,
+					&cfg,
+					makeDB,
+				)
+				updateErr := errors.New(
+					"temporary update failure",
+				)
 				faultDB.updateErr = updateErr
 
-				resolution, err := ctx.registry.NotifyExitHopHtlc(
+				resolution,
+					err := ctx.registry.NotifyExitHopHtlc(
 					test.hash, 1000,
 					uint32(testCurrentHeight+20),
-					testCurrentHeight, getCircuitKey(21), nil,
-					nil, test.payload,
+					testCurrentHeight,
+					getCircuitKey(21),
+					nil,
+					nil,
+					test.payload,
 				)
 				require.ErrorIs(t, err, updateErr)
 				require.Nil(t, resolution)
@@ -4202,8 +4241,9 @@ func testSpontaneousAmpPaymentImpl(
 		}
 
 		// Assert the behavior of the Open and Settle notifications. A
-		// rejected first shard must not create an invoice. Other enabled
-		// cases publish an open invoice, followed by a settle event for a
+		// rejected first shard must not create an invoice. Other
+		// enabled cases publish an open invoice, followed by a settle
+		// event for a
 		// valid complete set.
 		//
 		// NOTE: The cases are split in separate if conditions, rather
@@ -4218,7 +4258,10 @@ func testSpontaneousAmpPaymentImpl(
 			require.Error(t, err)
 			require.True(t,
 				errors.Is(err, invpkg.ErrInvoiceNotFound) ||
-					errors.Is(err, invpkg.ErrNoInvoicesCreated),
+					errors.Is(
+						err,
+						invpkg.ErrNoInvoicesCreated,
+					),
 			)
 
 			select {

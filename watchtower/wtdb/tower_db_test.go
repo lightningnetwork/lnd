@@ -272,13 +272,14 @@ func TestTowerDBRetransmissionProperty(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		db := wtmock.NewTowerDB()
 		sessionID := id(0)
+		policy := wtpolicy.TxPolicy{
+			BlobType:     blob.TypeAltruistAnchorCommit,
+			SweepFeeRate: wtpolicy.DefaultSweepFeeRate,
+		}
 		session := &wtdb.SessionInfo{
 			ID: *sessionID,
 			Policy: wtpolicy.Policy{
-				TxPolicy: wtpolicy.TxPolicy{
-					BlobType:     blob.TypeAltruistAnchorCommit,
-					SweepFeeRate: wtpolicy.DefaultSweepFeeRate,
-				},
+				TxPolicy:   policy,
 				MaxUpdates: 2,
 			},
 			RewardAddress: []byte{},
@@ -318,9 +319,11 @@ func TestTowerDBRetransmissionProperty(t *testing.T) {
 
 		var priorHintMatches []wtdb.Match
 		if !sameHint {
-			priorHintMatches, err = db.QueryMatches([]blob.BreachHint{
-				replay.Hint,
-			})
+			priorHintMatches, err = db.QueryMatches(
+				[]blob.BreachHint{
+					replay.Hint,
+				},
+			)
 			require.NoError(t, err)
 		}
 

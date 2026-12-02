@@ -1346,7 +1346,8 @@ func TestDecodeRejectsAmbiguousSignatureBoundary(t *testing.T) {
 
 	const amount = lnwire.MilliSatoshi(150_000)
 
-	// The first two timestamp groups encode five. After moving the five-byte
+	// The first two timestamp groups encode five. After moving the
+	// five-byte
 	// amount suffix into the data, that value becomes the length of an
 	// unknown field and skips the remaining five timestamp groups.
 	timestamp := time.Unix(5<<25, 0)

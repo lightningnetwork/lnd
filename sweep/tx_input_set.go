@@ -370,7 +370,8 @@ func (b *BudgetInputSet) addPreservedWalletInputs(
 
 	var estimator input.TxWeightEstimator
 	for _, inp := range b.inputs {
-		if err := inp.WitnessType().AddWeightEstimation(&estimator); err != nil {
+		err := inp.WitnessType().AddWeightEstimation(&estimator)
+		if err != nil {
 			return 0, fmt.Errorf("estimate input weight: %w", err)
 		}
 		if txOut := inp.RequiredTxOut(); txOut != nil {
@@ -389,7 +390,10 @@ func (b *BudgetInputSet) addPreservedWalletInputs(
 	if rateFilter {
 		feeCapacity, hasRequired = b.feeCapacity()
 		currentFee, currentWeight, constructible = b.childFeeRateState(
-			estimator, dummyChangePkScript, feeCapacity, hasRequired,
+			estimator,
+			dummyChangePkScript,
+			feeCapacity,
+			hasRequired,
 		)
 	}
 
@@ -403,8 +407,10 @@ func (b *BudgetInputSet) addPreservedWalletInputs(
 		if err := walletInput.WitnessType().AddWeightEstimation(
 			&trial,
 		); err != nil {
-			return added, fmt.Errorf("estimate wallet input weight: %w",
-				err)
+			return added, fmt.Errorf(
+				"estimate wallet input weight: %w",
+				err,
+			)
 		}
 
 		weight := trial.Weight() - estimator.Weight()
@@ -429,7 +435,9 @@ func (b *BudgetInputSet) addPreservedWalletInputs(
 		if rateFilter {
 			trialFee, trialWeight, trialConstructible =
 				b.childFeeRateState(
-					trial, dummyChangePkScript, trialCapacity,
+					trial,
+					dummyChangePkScript,
+					trialCapacity,
 					hasRequired,
 				)
 		}
@@ -452,7 +460,9 @@ func (b *BudgetInputSet) addPreservedWalletInputs(
 		if rateFilter {
 			currentFee, currentWeight, constructible =
 				b.childFeeRateState(
-					estimator, dummyChangePkScript, feeCapacity,
+					estimator,
+					dummyChangePkScript,
+					feeCapacity,
 					hasRequired,
 				)
 		}
@@ -759,7 +769,10 @@ func (b *BudgetInputSet) AddWalletInputs(wallet Wallet,
 	if rateFilter {
 		feeCapacity, hasRequired = b.feeCapacity()
 		currentFee, currentWeight, constructible = b.childFeeRateState(
-			estimator, dummyChangePkScript, feeCapacity, hasRequired,
+			estimator,
+			dummyChangePkScript,
+			feeCapacity,
+			hasRequired,
 		)
 	}
 	configuredBudget := b.Budget()
@@ -770,13 +783,17 @@ func (b *BudgetInputSet) AddWalletInputs(wallet Wallet,
 			&trialEstimator,
 		)
 		if err != nil {
-			return fmt.Errorf("estimate wallet input weight: %w", err)
+			return fmt.Errorf(
+				"estimate wallet input weight: %w",
+				err,
+			)
 		}
 		marginalWeight := trialEstimator.Weight() - estimator.Weight()
 
 		// A wallet input must contribute more value than the fee for
 		// its actual marginal weight at the minimum relay fee rate.
-		// Recalculate this weight after every accepted input because the
+		// Recalculate this weight after every accepted input because
+		// the
 		// serialized input count grows at CompactSize boundaries.
 		if c.utxo.Value <= relayFeeRate.FeeForWeight(marginalWeight) {
 			log.Debugf("Skipped wallet input: input %v "+
@@ -793,13 +810,15 @@ func (b *BudgetInputSet) AddWalletInputs(wallet Wallet,
 		trialWithChange.AddP2TROutput()
 		if trialWithChange.Weight() > maxWeight {
 			log.Warnf("Skipped wallet input: tx weight %v would "+
-				"exceed %v", trialWithChange.Weight(), maxWeight)
+				"exceed %v", trialWithChange.Weight(),
+				maxWeight)
 
 			continue
 		}
 
-		// A wallet input must not lower the fee rate of the child that the
-		// current funded value can actually publish. This comparison also
+		// A wallet input must not lower the fee rate of the child that
+		// the current funded value can actually publish. This
+		// comparison also
 		// accounts for a required-output sweep adding or dropping its
 		// optional change output at the fee ceiling.
 		trialCapacity := feeCapacity + c.utxo.Value

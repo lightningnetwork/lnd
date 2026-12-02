@@ -64,8 +64,106 @@ func TestCustomRecordAdmissionProperty(t *testing.T) {
 func TestCustomRecordAdmissionBoundaries(t *testing.T) {
 	t.Parallel()
 
-	for _, incoming := range []bool{false, true} {
+	run := func(t *testing.T, incoming bool, count int) {
+		t.Parallel()
 
+		channel, _, err := CreateTestChannels(
+			t, channeldb.SingleFunderTweaklessBit,
+		)
+		require.NoError(t, err)
+
+		localBefore := customRecordState(
+			channel.updateLogs.Local,
+		)
+		remoteBefore := customRecordState(
+			channel.updateLogs.Remote,
+		)
+
+		htlc := &lnwire.UpdateAddHTLC{
+			Amount: lnwire.NewMSatFromSatoshis(
+				20_000,
+			),
+			Expiry: 500,
+			CustomRecords: customRecordsForCount(
+				count,
+			),
+		}
+		if incoming {
+			_, err = channel.ReceiveHTLC(
+				htlc,
+			)
+		} else {
+			_, err = channel.AddHTLC(htlc, nil)
+		}
+
+		if count > maxHtlcCustomRecords {
+			require.ErrorContains(
+				t,
+				err,
+				"too many custom "+
+					"records",
+			)
+			require.Equal(
+				t,
+				localBefore,
+				customRecordState(
+					channel.updateLogs.Local,
+				),
+			)
+			require.Equal(
+				t,
+				remoteBefore,
+				customRecordState(
+					channel.updateLogs.Remote,
+				),
+			)
+
+			return
+		}
+
+		require.NoError(t, err)
+		if incoming {
+			remoteBefore.length++
+			remoteBefore.logIndex++
+			remoteBefore.htlcCounter++
+			require.Equal(
+				t,
+				remoteBefore,
+				customRecordState(
+					channel.updateLogs.Remote,
+				),
+			)
+			require.Equal(
+				t,
+				localBefore,
+				customRecordState(
+					channel.updateLogs.Local,
+				),
+			)
+
+			return
+		}
+
+		localBefore.length++
+		localBefore.logIndex++
+		localBefore.htlcCounter++
+		require.Equal(
+			t,
+			localBefore,
+			customRecordState(
+				channel.updateLogs.Local,
+			),
+		)
+		require.Equal(
+			t,
+			remoteBefore,
+			customRecordState(
+				channel.updateLogs.Remote,
+			),
+		)
+	}
+
+	for _, incoming := range []bool{false, true} {
 		direction := "local"
 		if incoming {
 			direction = "remote"
@@ -74,80 +172,10 @@ func TestCustomRecordAdmissionBoundaries(t *testing.T) {
 		for _, count := range []int{
 			maxHtlcCustomRecords, maxHtlcCustomRecords + 1,
 		} {
-
-			t.Run(direction+"/"+fmt.Sprint(count), func(t *testing.T) {
-				t.Parallel()
-
-				channel, _, err := CreateTestChannels(
-					t, channeldb.SingleFunderTweaklessBit,
-				)
-				require.NoError(t, err)
-
-				localBefore := customRecordState(
-					channel.updateLogs.Local,
-				)
-				remoteBefore := customRecordState(
-					channel.updateLogs.Remote,
-				)
-
-				htlc := &lnwire.UpdateAddHTLC{
-					Amount: lnwire.NewMSatFromSatoshis(20_000),
-					Expiry: 500,
-					CustomRecords: customRecordsForCount(
-						count,
-					),
-				}
-				if incoming {
-					_, err = channel.ReceiveHTLC(htlc)
-				} else {
-					_, err = channel.AddHTLC(htlc, nil)
-				}
-
-				if count > maxHtlcCustomRecords {
-					require.ErrorContains(
-						t, err, "too many custom records",
-					)
-					require.Equal(
-						t, localBefore,
-						customRecordState(channel.updateLogs.Local),
-					)
-					require.Equal(
-						t, remoteBefore,
-						customRecordState(channel.updateLogs.Remote),
-					)
-
-					return
-				}
-
-				require.NoError(t, err)
-				if incoming {
-					remoteBefore.length++
-					remoteBefore.logIndex++
-					remoteBefore.htlcCounter++
-					require.Equal(
-						t, remoteBefore,
-						customRecordState(channel.updateLogs.Remote),
-					)
-					require.Equal(
-						t, localBefore,
-						customRecordState(channel.updateLogs.Local),
-					)
-
-					return
-				}
-
-				localBefore.length++
-				localBefore.logIndex++
-				localBefore.htlcCounter++
-				require.Equal(
-					t, localBefore,
-					customRecordState(channel.updateLogs.Local),
-				)
-				require.Equal(
-					t, remoteBefore,
-					customRecordState(channel.updateLogs.Remote),
-				)
-			})
+			t.Run(
+				direction+"/"+fmt.Sprint(count),
+				func(t *testing.T) { run(t, incoming, count) },
+			)
 		}
 	}
 }

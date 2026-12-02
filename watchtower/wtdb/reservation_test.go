@@ -307,7 +307,8 @@ func TestTowerDBReservationMigration(t *testing.T) {
 		if err := putSession(sessions, first); err != nil {
 			return err
 		}
-		if err := touchSessionHintBkt(updateIndex, &first.ID); err != nil {
+		if err := touchSessionHintBkt(updateIndex,
+			&first.ID); err != nil {
 			return err
 		}
 

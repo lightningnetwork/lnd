@@ -42,7 +42,8 @@ type htlcIncomingContestResolver struct {
 	// must not be marked resolved by an abandonment path.
 	transitionMu sync.Mutex
 
-	// successOwned records that applying a preimage transferred ownership of
+	// successOwned records that applying a preimage transferred ownership
+	// of
 	// the HTLC to the embedded success resolver.
 	successOwned bool
 
@@ -255,7 +256,8 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		// will time it out and get their funds back. This situation
 		// can present itself when we crash before processRemoteAdds in
 		// the link has ran.
-		if nextResolver := h.abandon(); nextResolver != nil {
+		nextResolver := h.abandon()
+		if nextResolver != nil {
 			return nextResolver, nil
 		}
 
@@ -341,7 +343,8 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 			h.htlc.Amt, payload.FwdInfo.AmountToForward,
 			h.htlcExpiry, payload.FwdInfo.OutgoingCLTV,
 			currentHeight, invoices.MaxFinalCltvDelta)
-		if nextResolver := h.abandon(); nextResolver != nil {
+		nextResolver := h.abandon()
+		if nextResolver != nil {
 			return nextResolver, nil
 		}
 
@@ -386,7 +389,8 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 				h.htlcResolution.ClaimOutpoint,
 				h.htlcExpiry, currentHeight)
 
-			if nextResolver := h.abandon(); nextResolver != nil {
+			nextResolver := h.abandon()
+			if nextResolver != nil {
 				return nextResolver, nil
 			}
 
@@ -518,7 +522,8 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		log.Infof("%T(%v): HTLC has timed out (expiry=%v, height=%v), "+
 			"abandoning", h, h.htlcResolution.ClaimOutpoint,
 			h.htlcExpiry, currentHeight)
-		if nextResolver := h.abandon(); nextResolver != nil {
+		nextResolver := h.abandon()
+		if nextResolver != nil {
 			return nextResolver, nil
 		}
 
@@ -655,7 +660,8 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 					h.htlcResolution.ClaimOutpoint,
 					h.htlcExpiry, newHeight)
 
-				if nextResolver := h.abandon(); nextResolver != nil {
+				nextResolver := h.abandon()
+				if nextResolver != nil {
 					return nextResolver, nil
 				}
 
@@ -997,7 +1003,8 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 	// Query to see if we already know the preimage.
 	cachedPreimage, cached := h.PreimageDB.LookupPreimage(h.htlc.RHash)
 
-	// Without a valid payload, only the preimage cache can recover the HTLC.
+	// Without a valid payload, only the preimage cache can recover the
+	// HTLC.
 	if err != nil {
 		if cached {
 			return h.applyPreimage(cachedPreimage)
@@ -1045,7 +1052,8 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 	}
 
 	// Current policy still rejects new invalid final-hop HTLCs. The
-	// timestamp exception recovers settlements made by an older version before
+	// timestamp exception recovers settlements made by an older version
+	// before
 	// this admission rule existed.
 	if h.invalidFinalHtlc(payload, h.broadcastHeight) &&
 		!isTimestampExpiry(h.htlcExpiry) {

@@ -290,12 +290,12 @@ func (s *Stream) decode(r io.Reader, parsedTypes TypeMap, p2p bool) (TypeMap,
 			if parsedTypes != nil {
 				offset := len(unknownValues)
 
-				err = readUnknownValue(r, &unknownValues, length)
+				err = readUnknownValue(
+					r, &unknownValues, length,
+				)
 
-				// Hand out a sub-slice of the shared buffer with
-				// the capacity capped at the record's length, so
-				// that appending to the value can never overwrite
-				// a neighboring record's bytes.
+				// Cap the slice at the record's length so appends
+				// cannot overwrite a neighboring record.
 				end := len(unknownValues)
 				value = unknownValues[offset:end:end]
 			} else {

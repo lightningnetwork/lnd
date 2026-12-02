@@ -761,10 +761,10 @@ func TestSweepPendingInputs(t *testing.T) {
 		Publisher:    publisher,
 		FeeEstimator: estimator,
 		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
-			//nolint:ll
-			return fn.Ok(lnwallet.AddrWithKey{
-				DeliveryAddress: testPubKey.SerializeCompressed(),
-			})
+			address := testPubKey.SerializeCompressed()
+			desc := lnwallet.AddrWithKey{DeliveryAddress: address}
+
+			return fn.Ok(desc)
 		},
 		MaxFeeRate:           DefaultMaxFeeRate,
 		NoDeadlineConfTarget: uint32(DefaultDeadlineDelta),
@@ -869,9 +869,10 @@ func TestSweepPendingInputsReservesWalletInputs(t *testing.T) {
 		Publisher:    publisher,
 		FeeEstimator: estimator,
 		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
-			return fn.Ok(lnwallet.AddrWithKey{
-				DeliveryAddress: testPubKey.SerializeCompressed(),
-			})
+			address := testPubKey.SerializeCompressed()
+			desc := lnwallet.AddrWithKey{DeliveryAddress: address}
+
+			return fn.Ok(desc)
 		},
 		MaxFeeRate: DefaultMaxFeeRate,
 	})
@@ -880,7 +881,8 @@ func TestSweepPendingInputsReservesWalletInputs(t *testing.T) {
 	secondWalletInput := wire.OutPoint{Hash: chainhash.Hash{2}}
 	first := &MockInputSet{walletInputs: []wire.OutPoint{firstWalletInput}}
 	defer first.AssertExpectations(t)
-	second := &MockInputSet{walletInputs: []wire.OutPoint{secondWalletInput}}
+	second :=
+		&MockInputSet{walletInputs: []wire.OutPoint{secondWalletInput}}
 	defer second.AssertExpectations(t)
 
 	configureSet := func(set *MockInputSet) {
@@ -1015,7 +1017,8 @@ func TestPublishedTimeoutRecovery(t *testing.T) {
 	recovery := recoveries[0]
 	require.Equal(t, tipRecord, recovery.tip)
 	require.False(t, recovery.atCeiling)
-	require.Same(t, current[bad.OutPoint()], recovery.current[bad.OutPoint()])
+	require.Same(t, current[bad.OutPoint()],
+		recovery.current[bad.OutPoint()])
 	require.True(t, recovery.allowed.Equal(fn.NewSet(
 		rootTx.TxHash(), tipTx.TxHash(),
 	)))
@@ -1054,6 +1057,7 @@ func makeSecondLevelSuccessInput(t *testing.T,
 		require.FailNowf(
 			t, "unexpected success witness type", "%v", witness,
 		)
+
 		return nil
 	}
 }
@@ -1061,6 +1065,7 @@ func makeSecondLevelSuccessInput(t *testing.T,
 // TestPublishedSuccessRecovery checks that restart recovery reconstructs a
 // wallet-funded accepted lineage for both second-level success variants.
 func TestPublishedSuccessRecovery(t *testing.T) {
+	const legacySuccess = input.HtlcAcceptedSuccessSecondLevelInputConfirmed
 	t.Parallel()
 
 	testCases := []struct {
@@ -1069,7 +1074,7 @@ func TestPublishedSuccessRecovery(t *testing.T) {
 	}{
 		{
 			name:    "legacy",
-			witness: input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
+			witness: legacySuccess,
 		},
 		{
 			name:    "taproot",
@@ -1078,11 +1083,12 @@ func TestPublishedSuccessRecovery(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			success := makeSecondLevelSuccessInput(t, testCase.witness)
+			success := makeSecondLevelSuccessInput(
+				t, testCase.witness,
+			)
 			sibling := createTestInput(20_000, input.WitnessKeyHash)
 			funder := wire.OutPoint{
 				Hash: chainhash.Hash{35}, Index: 2,
@@ -1329,7 +1335,8 @@ func TestPublishedTimeoutRecoveryReconcilesIntent(t *testing.T) {
 			).Once()
 			timeoutSpends := make(map[wire.OutPoint]wire.MsgTx)
 			if testCase.spender != nil {
-				timeoutSpends[timeout.OutPoint()] = *testCase.spender
+				timeoutSpends[timeout.OutPoint()] =
+					*testCase.spender
 			}
 			watcher.On(
 				"LookupMempoolSpendsErr",
@@ -1352,7 +1359,8 @@ func TestPublishedTimeoutRecoveryReconcilesIntent(t *testing.T) {
 				current, chainhash.Hash{},
 			)
 			require.Len(t, recoveries, 1)
-			require.Equal(t, testCase.expected, recoveries[0].tip.Txid)
+			require.Equal(t, testCase.expected,
+				recoveries[0].tip.Txid)
 		})
 	}
 }
@@ -1510,12 +1518,14 @@ func TestPublishedTimeoutRecoveryResumesSurvivorLineage(t *testing.T) {
 	survivor := createTestInput(20_000, input.WitnessKeyHash)
 	funder := wire.OutPoint{Hash: chainhash.Hash{40}, Index: 1}
 	root := &TxRecord{
-		Txid:            chainhash.Hash{41},
-		FeeRate:         1_000,
-		Fee:             500,
-		Published:       true,
-		WalletInputs:    []wire.OutPoint{funder},
-		Inputs:          []wire.OutPoint{timeout.OutPoint(), survivor.OutPoint()},
+		Txid:         chainhash.Hash{41},
+		FeeRate:      1_000,
+		Fee:          500,
+		Published:    true,
+		WalletInputs: []wire.OutPoint{funder},
+		Inputs: []wire.OutPoint{
+			timeout.OutPoint(), survivor.OutPoint(),
+		},
 		DeliveryAddress: changePkScript.DeliveryAddress,
 	}
 	tip := &TxRecord{
@@ -1587,19 +1597,25 @@ func TestPublishedTimeoutRecoveryFailsClosed(t *testing.T) {
 			name: "ambiguous tips",
 			records: []*TxRecord{
 				{
-					Txid:         chainhash.Hash{2},
-					Published:    true,
-					WalletInputs: []wire.OutPoint{{Index: 1}},
+					Txid:      chainhash.Hash{2},
+					Published: true,
+					WalletInputs: []wire.OutPoint{
+						{Index: 1},
+					},
 					Inputs: []wire.OutPoint{
-						bad.OutPoint(), survivor.OutPoint(),
+						bad.OutPoint(),
+						survivor.OutPoint(),
 					},
 				},
 				{
-					Txid:         chainhash.Hash{3},
-					Published:    true,
-					WalletInputs: []wire.OutPoint{{Index: 2}},
+					Txid:      chainhash.Hash{3},
+					Published: true,
+					WalletInputs: []wire.OutPoint{
+						{Index: 2},
+					},
 					Inputs: []wire.OutPoint{
-						bad.OutPoint(), survivor.OutPoint(),
+						bad.OutPoint(),
+						survivor.OutPoint(),
 					},
 				},
 			},
@@ -1627,7 +1643,8 @@ func TestPublishedTimeoutRecoveryFailsClosed(t *testing.T) {
 				bad.OutPoint(): competitor,
 			}, nil).Once()
 
-			hashes := make([]chainhash.Hash, 0, len(testCase.records))
+			hashes := make([]chainhash.Hash,
+				0, len(testCase.records))
 			for _, record := range testCase.records {
 				hashes = append(hashes, record.Txid)
 				store.On("GetTx", record.Txid).Return(
@@ -1675,7 +1692,8 @@ func TestInputSetMatchesRecord(t *testing.T) {
 		{
 			name: "exact",
 			inputs: []*SweeperInput{
-				newPending(&trackedOne), newPending(&trackedTwo),
+				newPending(&trackedOne),
+				newPending(&trackedTwo),
 				newPending(&funder),
 			},
 			funders:  []wire.OutPoint{funder.OutPoint()},
@@ -1691,7 +1709,8 @@ func TestInputSetMatchesRecord(t *testing.T) {
 		{
 			name: "missing funder",
 			inputs: []*SweeperInput{
-				newPending(&trackedOne), newPending(&trackedTwo),
+				newPending(&trackedOne),
+				newPending(&trackedTwo),
 			},
 		},
 	}
@@ -1763,7 +1782,8 @@ func TestWalletFunderSpenders(t *testing.T) {
 			lineage: map[chainhash.Hash]*TxRecord{
 				parent.Txid: parent, child.Txid: child,
 			},
-			details:  []*lnwallet.TransactionDetail{detail(childTx)},
+			details: []*lnwallet.TransactionDetail{detail(
+				childTx)},
 			expected: fn.NewSet(child.Txid),
 		},
 		{
@@ -1795,7 +1815,8 @@ func TestWalletFunderSpenders(t *testing.T) {
 			t.Parallel()
 
 			recovery := &timeoutRecovery{
-				tip: testCase.tip, walletLineage: testCase.lineage,
+				tip:           testCase.tip,
+				walletLineage: testCase.lineage,
 			}
 			spenders, err := walletFunderSpenders(
 				testCase.details, recovery,
@@ -1805,7 +1826,9 @@ func TestWalletFunderSpenders(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.True(t, spenders[funder].Equal(testCase.expected))
+			require.True(t, spenders[funder].Equal(
+				testCase.expected),
+			)
 		})
 	}
 }
@@ -1869,14 +1892,17 @@ func TestPublishHealthyHTLCSubset(t *testing.T) {
 	}
 	survivors := InputsMap{survivor.OutPoint(): survivorPending}
 	set := &BudgetInputSet{
-		inputs:         []*SweeperInput{survivorPending},
+		inputs: []*SweeperInput{
+			survivorPending,
+		},
 		deadlineHeight: 200,
 	}
 	aggregator.On("ClusterInputs", survivors).Return([]InputSet{set}).Once()
 
 	tipTx := wire.NewMsgTx(2)
 	for _, outpoint := range []wire.OutPoint{
-		badOne.OutPoint(), badTwo.OutPoint(), survivor.OutPoint(), funder,
+		badOne.OutPoint(), badTwo.OutPoint(),
+		survivor.OutPoint(), funder,
 	} {
 		tipTx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
 	}
@@ -1887,7 +1913,8 @@ func TestPublishHealthyHTLCSubset(t *testing.T) {
 		Published:    true,
 		WalletInputs: []wire.OutPoint{funder},
 		Inputs: []wire.OutPoint{
-			badOne.OutPoint(), badTwo.OutPoint(), survivor.OutPoint(),
+			badOne.OutPoint(), badTwo.OutPoint(),
+			survivor.OutPoint(),
 		},
 	}
 	recovery := &timeoutRecovery{
@@ -1913,7 +1940,8 @@ func TestPublishHealthyHTLCSubset(t *testing.T) {
 		"LookupMempoolSpendsErr", mock.MatchedBy(
 			func(outpoints []wire.OutPoint) bool {
 				return fn.NewSet(outpoints...).Equal(fn.NewSet(
-					funder, badOne.OutPoint(), badTwo.OutPoint(),
+					funder, badOne.OutPoint(),
+					badTwo.OutPoint(),
 					survivor.OutPoint(),
 				))
 			},
@@ -2201,7 +2229,8 @@ func TestPublishTimeoutRecoveryRearmsAcceptedTip(t *testing.T) {
 		FeeEstimator: estimator,
 		Store:        store,
 		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
-			t.Fatal("accepted transaction resume derived a new script")
+			t.Fatal("accepted transaction resume derived a new " +
+				"script")
 			return fn.Err[lnwallet.AddrWithKey](errDummy)
 		},
 		MaxFeeRate: DefaultMaxFeeRate,
@@ -2253,7 +2282,7 @@ func TestPublishTimeoutRecoveryRearmsAcceptedTip(t *testing.T) {
 func TestPublishTimeoutRecoveryFailsClosed(t *testing.T) {
 	t.Parallel()
 
-	testCases := []struct {
+	type recoveryCase struct {
 		name            string
 		lookupErr       error
 		locked          bool
@@ -2261,178 +2290,187 @@ func TestPublishTimeoutRecoveryFailsClosed(t *testing.T) {
 		confirmations   int64
 		walletCoSpender bool
 		funderSpent     bool
-	}{
+	}
+	testCases := []recoveryCase{
 		{name: "strict lookup error", lookupErr: errDummy},
 		{name: "transient wallet lock", locked: true, confirmations: 6},
 		{name: "durable wallet lease", leased: true, confirmations: 6},
 		{name: "unconfirmed funder"},
-		{name: "wallet co-spender", confirmations: 6, walletCoSpender: true},
+		{name: "wallet co-spender", confirmations: 6,
+			walletCoSpender: true},
 		{name: "evicted funder still spent", funderSpent: true},
+	}
+
+	run := func(t *testing.T, testCase recoveryCase) {
+		t.Parallel()
+
+		walletMock := &MockWallet{}
+		wallet := &lockTrackingWallet{MockWallet: walletMock}
+		watcher := chainntnfs.NewMockMempoolWatcher()
+		aggregator := &mockUtxoAggregator{}
+		estimator := &chainfee.MockEstimator{}
+		t.Cleanup(func() {
+			walletMock.AssertExpectations(t)
+			watcher.AssertExpectations(t)
+			aggregator.AssertExpectations(t)
+			estimator.AssertExpectations(t)
+		})
+
+		badSeed := createTestInput(
+			10_000, input.HtlcOfferedRemoteTimeout,
+		)
+		badOutpoint := badSeed.OutPoint()
+		bad := input.NewCsvInputWithCltv(
+			&badOutpoint, input.HtlcOfferedRemoteTimeout,
+			badSeed.SignDesc(), 1, 0, 10,
+		)
+		survivor := createTestInput(10_000, input.WitnessKeyHash)
+		funder := wire.OutPoint{Hash: chainhash.Hash{55}, Index: 2}
+		badPending := &SweeperInput{Input: bad, state: PublishFailed}
+		survivorPending := &SweeperInput{
+			Input: &survivor,
+			state: PublishFailed,
+			params: Params{
+				Budget:         15_000,
+				DeadlineHeight: fn.Some(int32(200)),
+			},
+			DeadlineHeight: 200,
+		}
+		current := InputsMap{
+			bad.OutPoint():      badPending,
+			survivor.OutPoint(): survivorPending,
+		}
+
+		tipTx := wire.NewMsgTx(2)
+		for _, outpoint := range []wire.OutPoint{
+			bad.OutPoint(), survivor.OutPoint(), funder,
+		} {
+			tipTx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
+		}
+		recovery := &timeoutRecovery{
+			tip: &TxRecord{
+				Txid:         tipTx.TxHash(),
+				Published:    true,
+				WalletInputs: []wire.OutPoint{funder},
+				Inputs: []wire.OutPoint{
+					bad.OutPoint(), survivor.OutPoint(),
+				},
+			},
+			allowed: fn.NewSet(tipTx.TxHash()),
+			current: current,
+		}
+		recovery.walletLineage = map[chainhash.Hash]*TxRecord{
+			recovery.tip.Txid: recovery.tip,
+		}
+
+		competitor := wire.NewMsgTx(2)
+		competitor.LockTime = 1
+		competitor.AddTxIn(&wire.TxIn{
+			PreviousOutPoint: bad.OutPoint(),
+		})
+		spends := map[wire.OutPoint]wire.MsgTx{
+			bad.OutPoint(): *competitor,
+		}
+		if testCase.funderSpent {
+			spends[funder] = *tipTx
+		}
+		if testCase.lookupErr != nil {
+			spends = nil
+		}
+		watcher.On(
+			"LookupMempoolSpendsErr", mock.Anything,
+		).Return(spends, testCase.lookupErr).Once()
+		estimator.On("RelayFeePerKW").Return(
+			chainfee.FeePerKwFloor,
+		).Once()
+
+		if testCase.lookupErr == nil {
+			survivors := InputsMap{
+				survivor.OutPoint(): survivorPending,
+			}
+			set := &BudgetInputSet{
+				inputs: []*SweeperInput{
+					survivorPending,
+				},
+				deadlineHeight: 200,
+			}
+			aggregator.On("ClusterInputs", survivors).Return(
+				[]InputSet{set},
+			).Once()
+
+			var locked []*wire.OutPoint
+			if testCase.locked {
+				locked = []*wire.OutPoint{&funder}
+			}
+			walletMock.On("LockedOutpoints").Return(locked).Once()
+			var leases []*base.ListLeasedOutputResult
+			if testCase.leased {
+				leases = []*base.ListLeasedOutputResult{{
+					LockedOutput: &wtxmgr.LockedOutput{
+						Outpoint: funder,
+					},
+				}}
+			}
+			walletMock.On("ListLeasedOutputs").Return(
+				leases, nil,
+			).Once()
+
+			var tipRaw bytes.Buffer
+			require.NoError(t, tipTx.Serialize(&tipRaw))
+			details := []*lnwallet.TransactionDetail{{
+				Hash: tipTx.TxHash(), RawTx: tipRaw.Bytes(),
+			}}
+			if testCase.walletCoSpender {
+				extra := wire.NewMsgTx(2)
+				extra.AddTxIn(&wire.TxIn{
+					PreviousOutPoint: funder,
+				})
+				var extraRaw bytes.Buffer
+				require.NoError(t, extra.Serialize(&extraRaw))
+				details = append(details,
+					&lnwallet.TransactionDetail{
+						Hash:  extra.TxHash(),
+						RawTx: extraRaw.Bytes(),
+					},
+				)
+			}
+			walletMock.On(
+				"ListTransactionDetails", int32(-1), int32(-1),
+				"", uint32(0), uint32(0),
+			).Return(details, uint64(0), uint64(0), nil).Once()
+
+			if !testCase.locked && !testCase.leased &&
+				!testCase.walletCoSpender &&
+				!testCase.funderSpent {
+
+				walletMock.On(
+					"FetchOutpointInfo", mock.Anything,
+				).Return(&lnwallet.Utxo{
+					AddressType:   lnwallet.WitnessPubKey,
+					Value:         30_000,
+					Confirmations: testCase.confirmations,
+					OutPoint:      funder,
+				}, nil).Once()
+			}
+		}
+
+		s := New(&UtxoSweeperConfig{
+			Wallet:       wallet,
+			Mempool:      watcher,
+			Aggregator:   aggregator,
+			FeeEstimator: estimator,
+		})
+		err := s.publishTimeoutRecovery(
+			recovery, fn.NewSet[wire.OutPoint](),
+		)
+		require.Error(t, err)
+		require.False(t, wallet.locked)
+		require.Equal(t, PublishFailed, survivorPending.state)
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			walletMock := &MockWallet{}
-			wallet := &lockTrackingWallet{MockWallet: walletMock}
-			watcher := chainntnfs.NewMockMempoolWatcher()
-			aggregator := &mockUtxoAggregator{}
-			estimator := &chainfee.MockEstimator{}
-			t.Cleanup(func() {
-				walletMock.AssertExpectations(t)
-				watcher.AssertExpectations(t)
-				aggregator.AssertExpectations(t)
-				estimator.AssertExpectations(t)
-			})
-
-			badSeed := createTestInput(
-				10_000, input.HtlcOfferedRemoteTimeout,
-			)
-			badOutpoint := badSeed.OutPoint()
-			bad := input.NewCsvInputWithCltv(
-				&badOutpoint, input.HtlcOfferedRemoteTimeout,
-				badSeed.SignDesc(), 1, 0, 10,
-			)
-			survivor := createTestInput(10_000, input.WitnessKeyHash)
-			funder := wire.OutPoint{Hash: chainhash.Hash{55}, Index: 2}
-			badPending := &SweeperInput{Input: bad, state: PublishFailed}
-			survivorPending := &SweeperInput{
-				Input: &survivor,
-				state: PublishFailed,
-				params: Params{
-					Budget:         15_000,
-					DeadlineHeight: fn.Some(int32(200)),
-				},
-				DeadlineHeight: 200,
-			}
-			current := InputsMap{
-				bad.OutPoint():      badPending,
-				survivor.OutPoint(): survivorPending,
-			}
-
-			tipTx := wire.NewMsgTx(2)
-			for _, outpoint := range []wire.OutPoint{
-				bad.OutPoint(), survivor.OutPoint(), funder,
-			} {
-				tipTx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
-			}
-			recovery := &timeoutRecovery{
-				tip: &TxRecord{
-					Txid:         tipTx.TxHash(),
-					Published:    true,
-					WalletInputs: []wire.OutPoint{funder},
-					Inputs: []wire.OutPoint{
-						bad.OutPoint(), survivor.OutPoint(),
-					},
-				},
-				allowed: fn.NewSet(tipTx.TxHash()),
-				current: current,
-			}
-			recovery.walletLineage = map[chainhash.Hash]*TxRecord{
-				recovery.tip.Txid: recovery.tip,
-			}
-
-			competitor := wire.NewMsgTx(2)
-			competitor.LockTime = 1
-			competitor.AddTxIn(&wire.TxIn{
-				PreviousOutPoint: bad.OutPoint(),
-			})
-			spends := map[wire.OutPoint]wire.MsgTx{
-				bad.OutPoint(): *competitor,
-			}
-			if testCase.funderSpent {
-				spends[funder] = *tipTx
-			}
-			if testCase.lookupErr != nil {
-				spends = nil
-			}
-			watcher.On(
-				"LookupMempoolSpendsErr", mock.Anything,
-			).Return(spends, testCase.lookupErr).Once()
-			estimator.On("RelayFeePerKW").Return(
-				chainfee.FeePerKwFloor,
-			).Once()
-
-			if testCase.lookupErr == nil {
-				survivors := InputsMap{
-					survivor.OutPoint(): survivorPending,
-				}
-				set := &BudgetInputSet{
-					inputs:         []*SweeperInput{survivorPending},
-					deadlineHeight: 200,
-				}
-				aggregator.On("ClusterInputs", survivors).Return(
-					[]InputSet{set},
-				).Once()
-
-				var locked []*wire.OutPoint
-				if testCase.locked {
-					locked = []*wire.OutPoint{&funder}
-				}
-				walletMock.On("LockedOutpoints").Return(locked).Once()
-				var leases []*base.ListLeasedOutputResult
-				if testCase.leased {
-					leases = []*base.ListLeasedOutputResult{{
-						LockedOutput: &wtxmgr.LockedOutput{
-							Outpoint: funder,
-						},
-					}}
-				}
-				walletMock.On("ListLeasedOutputs").Return(
-					leases, nil,
-				).Once()
-
-				var tipRaw bytes.Buffer
-				require.NoError(t, tipTx.Serialize(&tipRaw))
-				details := []*lnwallet.TransactionDetail{{
-					Hash: tipTx.TxHash(), RawTx: tipRaw.Bytes(),
-				}}
-				if testCase.walletCoSpender {
-					extra := wire.NewMsgTx(2)
-					extra.AddTxIn(&wire.TxIn{
-						PreviousOutPoint: funder,
-					})
-					var extraRaw bytes.Buffer
-					require.NoError(t, extra.Serialize(&extraRaw))
-					details = append(details,
-						&lnwallet.TransactionDetail{
-							Hash:  extra.TxHash(),
-							RawTx: extraRaw.Bytes(),
-						},
-					)
-				}
-				walletMock.On(
-					"ListTransactionDetails", int32(-1), int32(-1),
-					"", uint32(0), uint32(0),
-				).Return(details, uint64(0), uint64(0), nil).Once()
-
-				if !testCase.locked && !testCase.leased &&
-					!testCase.walletCoSpender && !testCase.funderSpent {
-
-					walletMock.On(
-						"FetchOutpointInfo", mock.Anything,
-					).Return(&lnwallet.Utxo{
-						AddressType:   lnwallet.WitnessPubKey,
-						Value:         30_000,
-						Confirmations: testCase.confirmations,
-						OutPoint:      funder,
-					}, nil).Once()
-				}
-			}
-
-			s := New(&UtxoSweeperConfig{
-				Wallet:       wallet,
-				Mempool:      watcher,
-				Aggregator:   aggregator,
-				FeeEstimator: estimator,
-			})
-			err := s.publishTimeoutRecovery(
-				recovery, fn.NewSet[wire.OutPoint](),
-			)
-			require.Error(t, err)
-			require.False(t, wallet.locked)
-			require.Equal(t, PublishFailed, survivorPending.state)
+			run(t, testCase)
 		})
 	}
 }
@@ -3177,7 +3215,8 @@ func TestMonitorFeeBumpResult(t *testing.T) {
 			s.wg.Add(1)
 			go func() {
 				s.monitorFeeBumpResult(
-					set, resultChan, nil, chainhash.Hash{}, nil,
+					set, resultChan, nil,
+					chainhash.Hash{}, nil,
 				)
 				close(done)
 			}()
@@ -3588,10 +3627,10 @@ func TestHandleBumpEventTxUnknownSpendWithRetry(t *testing.T) {
 		Aggregator: aggregator,
 		Publisher:  publisher,
 		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
-			//nolint:ll
-			return fn.Ok(lnwallet.AddrWithKey{
-				DeliveryAddress: testPubKey.SerializeCompressed(),
-			})
+			address := testPubKey.SerializeCompressed()
+			desc := lnwallet.AddrWithKey{DeliveryAddress: address}
+
+			return fn.Ok(desc)
 		},
 		NoDeadlineConfTarget: uint32(DefaultDeadlineDelta),
 		Store:                store,

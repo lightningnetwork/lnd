@@ -159,7 +159,8 @@ func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
 			setup: func(ctx *incomingResolverTestContext) {
 				ctx.registry.notifyResolution =
 					invoices.NewFailResolution(
-						testResCircuitKey, testAcceptHeight,
+						testResCircuitKey,
+						testAcceptHeight,
 						invoices.ResultExpiryTooSoon,
 					)
 			},
@@ -167,11 +168,13 @@ func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-
 		t.Run(testCase.name, func(t *testing.T) {
 			defer timeout()()
 
-			ctx := newIncomingResolverTestContext(t, testCase.isExit)
+			ctx := newIncomingResolverTestContext(
+				t,
+				testCase.isExit,
+			)
 			epochRegistered := make(chan struct{}, 1)
 			ctx.resolver.Notifier = &epochRegistrationNotifier{
 				ChainNotifier: ctx.notifier,
@@ -179,7 +182,8 @@ func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
 			}
 			ctx.resolver.htlc.RHash = testCase.preimage.Hash()
 			hash := ctx.resolver.htlc.RHash
-			ctx.witnessBeacon.lookupPreimage[hash] = testCase.preimage
+			ctx.witnessBeacon.lookupPreimage[hash] =
+				testCase.preimage
 			testCase.setup(ctx)
 
 			successTx := &wire.MsgTx{
@@ -191,11 +195,12 @@ func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
 				TxOut: []*wire.TxOut{{Value: 100_000}},
 			}
 			ctx.resolver.htlcResolution.SignedSuccessTx = successTx
-			ctx.resolver.htlcResolution.SignDetails = &input.SignDetails{
+			signDetails := &input.SignDetails{
 				SignDesc: input.SignDescriptor{
 					Output: &wire.TxOut{Value: 100_000},
 				},
 			}
+			ctx.resolver.htlcResolution.SignDetails = signDetails
 			ctx.resolver.htlc.RefundTimeout = testHtlcExpiry
 
 			type resolveResult struct {
@@ -205,15 +210,20 @@ func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
 			resultChan := make(chan resolveResult, 1)
 			go func() {
 				next, err := ctx.resolver.Resolve()
-				resultChan <- resolveResult{next: next, err: err}
+				resultChan <- resolveResult{next: next,
+					err: err}
 			}()
 
-			// The epoch registration proves Resolve has passed its initial
+			// The epoch registration proves Resolve has passed its
+			// initial
 			// ownership check before Launch applies the preimage.
 			select {
 			case <-epochRegistered:
 			case <-time.After(time.Second):
-				t.Fatal("Resolve did not register for block epochs")
+				t.Fatal(
+					"Resolve did not register for block " +
+						"epochs",
+				)
 			}
 
 			require.NoError(t, ctx.resolver.Launch())
@@ -223,14 +233,19 @@ func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
 			select {
 			case result = <-resultChan:
 			case <-time.After(time.Second):
-				t.Fatal("Resolve did not return after the epoch")
+				t.Fatal(
+					"Resolve did not return after the " +
+						"epoch",
+				)
 			}
 
 			require.NoError(t, result.err)
 			nextResolver := result.next
 			require.NotNil(t, nextResolver)
 			require.Same(
-				t, ctx.resolver.htlcSuccessResolver, nextResolver,
+				t,
+				ctx.resolver.htlcSuccessResolver,
+				nextResolver,
 			)
 			require.True(
 				t, testCase.preimage ==
@@ -241,7 +256,10 @@ func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
 				successTx.TxIn[0].Witness[3],
 			)
 
-			sweeper := ctx.resolver.Sweeper.(*mockSweeper)
+			require.IsType(
+				t, (*mockSweeper)(nil), ctx.resolver.Sweeper,
+			)
+			sweeper, _ := ctx.resolver.Sweeper.(*mockSweeper)
 			require.Len(t, sweeper.sweptInputs, 1)
 			require.False(t, ctx.resolver.IsResolved())
 		})
@@ -477,7 +495,6 @@ func TestHtlcIncomingResolverInvoicePreimageRestart(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-
 		t.Run(testCase.name, func(t *testing.T) {
 			defer timeout()()
 
@@ -488,20 +505,23 @@ func TestHtlcIncomingResolverInvoicePreimageRestart(t *testing.T) {
 			ctx.resolver.htlc.RefundTimeout = testHtlcExpiry
 			ctx.onionProcessor.forwardAmount = testHtlcAmount + 1
 			ctx.onionProcessor.outgoingCltv = testHtlcExpiry
-			ctx.registry.invoices = map[lntypes.Hash]invoices.Invoice{
+			htlcs := map[models.CircuitKey]*invoices.InvoiceHTLC{
+				testResCircuitKey: {
+					State: invoices.HtlcStatePendingSettle,
+				},
+			}
+			records := map[lntypes.Hash]invoices.Invoice{
 				hash: {
 					Terms: invoices.ContractTerm{
 						PaymentPreimage: &preimage,
 					},
-					Htlcs: map[models.CircuitKey]*invoices.InvoiceHTLC{
-						testResCircuitKey: {
-							State: invoices.HtlcStatePendingSettle,
-						},
-					},
+					Htlcs: htlcs,
 				},
 			}
+			ctx.registry.invoices = records
 			if testCase.cachePreimage {
-				ctx.witnessBeacon.lookupPreimage[hash] = preimage
+				ctx.witnessBeacon.lookupPreimage[hash] =
+					preimage
 			}
 			_, cached := ctx.witnessBeacon.LookupPreimage(hash)
 			require.Equal(t, testCase.cachePreimage, cached)
@@ -533,7 +553,8 @@ func TestHtlcIncomingResolverInvoicePreimageRestart(t *testing.T) {
 			require.Zero(t, ctx.registry.notifyCalls.Load())
 			require.False(t, restored.IsResolved())
 
-			sweeper := restored.Sweeper.(*mockSweeper)
+			require.IsType(t, (*mockSweeper)(nil), restored.Sweeper)
+			sweeper, _ := restored.Sweeper.(*mockSweeper)
 			require.Len(t, sweeper.sweptInputs, 1)
 		})
 	}
@@ -936,7 +957,8 @@ func TestHtlcIncomingResolverExitRejectExpired(t *testing.T) {
 
 	ctx.resolve()
 	assertResolverReport(t, reportChan, &channeldb.ResolverReport{
-		Amount:          lnwire.MilliSatoshi(testHtlcAmount).ToSatoshis(),
+		Amount: lnwire.MilliSatoshi(testHtlcAmount).
+			ToSatoshis(),
 		ResolverType:    channeldb.ResolverTypeIncomingHtlc,
 		ResolverOutcome: channeldb.ResolverOutcomeTimeout,
 	})
@@ -1090,15 +1112,16 @@ func TestLookupInvoicePreimageRequiresRelease(t *testing.T) {
 	invoiceHtlc := &invoices.InvoiceHTLC{
 		State: invoices.HtlcStateAccepted,
 	}
+	htlcs := map[models.CircuitKey]*invoices.InvoiceHTLC{
+		testResCircuitKey: invoiceHtlc,
+	}
 	registry := &mockRegistry{
 		invoices: map[lntypes.Hash]invoices.Invoice{
 			testResHash: {
 				Terms: invoices.ContractTerm{
 					PaymentPreimage: &testResPreimage,
 				},
-				Htlcs: map[models.CircuitKey]*invoices.InvoiceHTLC{
-					testResCircuitKey: invoiceHtlc,
-				},
+				Htlcs: htlcs,
 			},
 		},
 	}
@@ -1769,8 +1792,9 @@ type incomingResolverTestContext struct {
 
 func newIncomingResolverTestContext(t *testing.T, isExit bool) *incomingResolverTestContext {
 	notifier := &mock.ChainNotifier{
-		// Resolve can return immediately after Launch applies a preimage.
-		// Queue the mock's initial tip so the test helper does not require
+		// Resolve can return immediately after Launch applies a
+		// preimage. Queue the mock's initial tip so the test helper
+		// does not require
 		// every resolver path to register an epoch subscription first.
 		EpochChan: make(chan *chainntnfs.BlockEpoch, 1),
 		SpendChan: make(chan *chainntnfs.SpendDetail),

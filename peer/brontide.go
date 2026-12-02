@@ -3863,7 +3863,9 @@ func (p *Brontide) rbfDeliveryScript(
 		})
 
 		if len(deliveryScript) == 0 {
-			return nil, fmt.Errorf("stored shutdown script is empty")
+			return nil, fmt.Errorf(
+				"stored shutdown script is empty",
+			)
 		}
 
 		return deliveryScript, nil
@@ -4408,7 +4410,10 @@ func (p *Brontide) restartCoopClose(lnChan *lnwallet.LightningChannel) (
 		if len(deliveryScript) == 0 {
 			deliveryScript, err = p.genDeliveryScript()
 			if err != nil {
-				p.log.Errorf("unable to gen delivery script: %v", err)
+				p.log.Errorf(
+					"unable to gen delivery script: %v",
+					err,
+				)
 
 				return nil, fmt.Errorf("close addr unavailable")
 			}
@@ -4996,9 +5001,11 @@ func (p *Brontide) initRbfChanCloser(
 	// Without a link, a dirty channel cannot report final balances or
 	// receive a flush event. Refuse to create a closer that would stall.
 	if link == nil && !channel.IsChannelClean() {
-		return nil, fmt.Errorf("ChannelPoint(%v): cannot initialize RBF "+
-			"closer for dirty channel without a link",
-			channel.ChannelPoint())
+		return nil, fmt.Errorf(
+			"ChannelPoint(%v): cannot initialize RBF "+
+				"closer for dirty channel without a link",
+			channel.ChannelPoint(),
+		)
 	}
 
 	_, startingHeight, err := p.cfg.ChainIO.GetBestBlock()

@@ -183,7 +183,8 @@ type ChannelArbitratorConfig struct {
 		uint64) (*chanstate.FinalHtlcInfo, error)
 
 	// fetchResolverReports retrieves durable resolver completion evidence
-	// for channels closed before on-chain final outcomes were always stored.
+	// for channels closed before on-chain final outcomes were always
+	// stored.
 	fetchResolverReports func() ([]*channeldb.ResolverReport, error)
 
 	ChainArbitratorConfig
@@ -536,7 +537,8 @@ func (c *ChannelArbitrator) progressStateMachineAfterRestart(bestHeight int32,
 		// A channel that was already marked closed resolved itself on
 		// restart into this state, so the commitment has confirmed and
 		// the HTLCs on it are ours to resolve. Replaying the step with
-		// the chain trigger would let checkCommitChainActions drop every
+		// the chain trigger would let checkCommitChainActions drop
+		// every
 		// HTLC that isn't yet within its broadcast delta at the closing
 		// height, and the channel would then be marked fully closed
 		// without a resolver watching a single HTLC output.
@@ -572,7 +574,8 @@ func (c *ChannelArbitrator) progressStateMachineAfterRestart(bestHeight int32,
 	// on-chain state, and our set of active contracts.
 	startingState := c.state
 	if startingState == StateWaitingFullResolution {
-		if err := c.relaunchResolvers(commitSet, triggerHeight); err != nil {
+		err := c.relaunchResolvers(commitSet, triggerHeight)
+		if err != nil {
 			return err
 		}
 	}
@@ -730,7 +733,8 @@ func (c *ChannelArbitrator) hasDurableResolverOutcome(resolver ContractResolver,
 		// report for this commitment or template claim output with no
 		// persisted row means that the resolver existed and its row was
 		// later removed. This also covers two-stage resolutions whose
-		// terminal report names a re-signed second-level output that cannot
+		// terminal report names a re-signed second-level output that
+		// cannot
 		// be reconstructed.
 		if report.OutPoint == outpoints[0] ||
 			report.OutPoint == outpoints[1] {
@@ -1489,8 +1493,9 @@ func (c *ChannelArbitrator) stateStep(
 			return StateError, closeTx, err
 		}
 
-		// Preserve checkpointed resolvers from an interrupted transition,
-		// and add only resolvers that were missing from an older partial
+		// Preserve checkpointed resolvers from an interrupted
+		// transition, and add only resolvers that were missing from an
+		// older partial
 		// replay.
 		persistedKeys := make(map[string]struct{}, len(persisted))
 		for _, resolver := range persisted {
@@ -1913,9 +1918,10 @@ func (c *ChannelArbitrator) advanceState(
 		c.state = nextState
 
 		// Resolvers are persisted in StateContractClosed, but are not
-		// started until StateWaitingFullResolution is durable. A restart
-		// before the commit safely repeats insertion, while a restart after
-		// it relaunches the persisted set through the normal recovery path.
+		// started until StateWaitingFullResolution is durable. A
+		// restart before the commit safely repeats insertion, while a
+		// restart after it relaunches the persisted set through the
+		// normal recovery path.
 		if priorState == StateContractClosed &&
 			nextState == StateWaitingFullResolution {
 
@@ -2045,7 +2051,8 @@ func (c *ChannelArbitrator) shouldGoOnChain(htlc channeldb.HTLC,
 	broadcastDelta, currentHeight uint32) bool {
 	// A timestamp-range timelock is not a block height. An incoming HTLC is
 	// urgent only when it has an enforceable output and its preimage is
-	// available, which the caller checks before deciding to close. Historical
+	// available, which the caller checks before deciding to close.
+	// Historical
 	// outgoing timestamp expiries are outside this recovery path.
 	if isTimestampExpiry(htlc.RefundTimeout) {
 		return htlc.Incoming && htlc.OutputIndex >= 0
@@ -2307,7 +2314,8 @@ func (c *ChannelArbitrator) incomingPreimageAvailable(
 			return preimageAvailable, err
 		}
 	} else {
-		// A normal block-height HTLC can still settle an open invoice on
+		// A normal block-height HTLC can still settle an open invoice
+		// on
 		// chain with its invoice-level preimage.
 		invoice, err := c.cfg.Registry.LookupInvoice(
 			context.Background(), htlc.RHash,
@@ -3636,7 +3644,8 @@ func (c *ChannelArbitrator) prepareAnchorSweeps(heightHint uint32,
 
 	// remotePendingReq holds the request for sweeping the anchor output on
 	// the remote pending commitment. It's only set when there's an actual
-	// pending remote commitment and is used to merge its budget and deadline
+	// pending remote commitment and is used to merge its budget and
+	// deadline
 	// into the local anchor request.
 	remotePendingReq := fn.None[sweepRequest]()
 

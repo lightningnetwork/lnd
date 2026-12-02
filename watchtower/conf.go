@@ -13,6 +13,7 @@ import (
 type Conf struct {
 	// MaxReservedUpdates is the maximum number of update slots that all
 	// sessions may reserve in the tower database.
+	//nolint:ll // Struct tag contains the CLI option and help text.
 	MaxReservedUpdates uint64 `long:"max-reserved-updates" description:"The maximum number of update slots that all watchtower sessions may reserve."`
 
 	// RawListeners configures the watchtower's listening ports/interfaces.

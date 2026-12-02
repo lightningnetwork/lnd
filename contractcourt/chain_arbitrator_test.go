@@ -311,13 +311,15 @@ func TestActiveArbitratorShortChanID(t *testing.T) {
 		{name: "live", signal: live, summary: watcher, want: live},
 		{name: "watcher", summary: watcher, want: watcher},
 		{name: "persisted alias", want: alias},
-		{name: "tombstone persisted alias", want: alias, tombstone: true},
+		{name: "tombstone persisted alias",
+			want: alias, tombstone: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			alice, _, err := lnwallet.CreateTestChannels(
 				t, channeldb.SingleFunderTweaklessBit|
 					channeldb.ZeroConfBit,
-				channeldb.OptionTombstoneClosedChannels(tc.tombstone),
+				channeldb.OptionTombstoneClosedChannels(
+					tc.tombstone),
 			)
 			require.NoError(t, err)
 			state := alice.State()
@@ -333,7 +335,10 @@ func TestActiveArbitratorShortChanID(t *testing.T) {
 			cfg := ChainArbitratorConfig{
 				Clock:               clock.NewDefaultClock(),
 				NotifyClosedChannel: func(wire.OutPoint) {},
-				QueryIncomingCircuit: func(out models.CircuitKey) *models.CircuitKey {
+				QueryIncomingCircuit: func(
+					out models.CircuitKey,
+				) *models.CircuitKey {
+
 					queried = out
 					if out.ChanID != live {
 						return nil
@@ -374,7 +379,9 @@ func TestActiveArbitratorShortChanID(t *testing.T) {
 						RefundTimeout: 144,
 					}},
 				})
-				deadline := arb.cfg.FindOutgoingHTLCDeadline(htlc)
+				deadline := arb.cfg.FindOutgoingHTLCDeadline(
+					htlc,
+				)
 				require.Equal(t, tc.signal, queried.ChanID)
 				require.Equal(t, fn.Some(int32(144)), deadline)
 			}
@@ -394,7 +401,8 @@ func TestActiveArbitratorShortChanID(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.want, closed.ShortChanID)
 			require.Equal(t, tc.want, arb.cfg.ShortChanID)
-			log := arb.log.(*boltArbitratorLog)
+			require.IsType(t, (*boltArbitratorLog)(nil), arb.log)
+			log, _ := arb.log.(*boltArbitratorLog)
 			require.Equal(t, tc.want, log.cfg.ShortChanID)
 			require.Equal(t, tc.summary, summary.ShortChanID)
 			require.Nil(t, summary.RemoteCurrentRevocation)
@@ -446,7 +454,10 @@ func TestPendingArbitratorShortChanID(t *testing.T) {
 			&value, &summary,
 		))
 		err := kvdb.Update(db, func(tx kvdb.RwTx) error {
-			b := tx.ReadWriteBucket(chanstate.ClosedChannelBucketKey())
+			b := tx.ReadWriteBucket(
+				chanstate.ClosedChannelBucketKey(),
+			)
+
 			return b.Put(key.Bytes(), value.Bytes())
 		}, func() {})
 		require.NoError(t, err)
@@ -454,7 +465,10 @@ func TestPendingArbitratorShortChanID(t *testing.T) {
 
 	var queried models.CircuitKey
 	chainArb := NewChainArbitrator(ChainArbitratorConfig{
-		QueryIncomingCircuit: func(out models.CircuitKey) *models.CircuitKey {
+		QueryIncomingCircuit: func(
+			out models.CircuitKey,
+		) *models.CircuitKey {
+
 			queried = out
 			return nil
 		},
@@ -476,17 +490,19 @@ func TestPendingArbitratorShortChanID(t *testing.T) {
 
 		// The log supplies the SCID when it decodes a resolver. The
 		// index is supplied separately from the commitment HTLC set.
-		err := arb.log.InsertUnresolvedContracts(nil, &htlcSuccessResolver{
+		success := &htlcSuccessResolver{
 			htlcResolution: lnwallet.IncomingHtlcResolution{
 				ClaimOutpoint: testChanPoint1,
 				SweepSignDesc: testSignDesc,
 			},
-		})
+		}
+		err := arb.log.InsertUnresolvedContracts(nil, success)
 		require.NoError(t, err)
 		resolvers, err := arb.log.FetchUnresolvedContracts()
 		require.NoError(t, err)
 		require.Len(t, resolvers, 1)
-		resolver := resolvers[0].(*htlcSuccessResolver)
+		require.IsType(t, (*htlcSuccessResolver)(nil), resolvers[0])
+		resolver, _ := resolvers[0].(*htlcSuccessResolver)
 		require.Equal(t, want, resolver.ShortChanID)
 		resolver.Supplement(htlc)
 		done, err := arb.hasDurableResolverOutcome(resolver, nil)

@@ -145,9 +145,11 @@ func (l *chanObserver) MarkShutdownSent(deliveryAddr []byte,
 		shutdownInfo, err := l.fetchShutdownInfo()
 		switch {
 		case err == nil:
-			shutdownInfo.WhenSome(func(info channeldb.ShutdownInfo) {
-				isInitiator = info.LocalInitiator.Val
-			})
+			shutdownInfo.WhenSome(
+				func(info channeldb.ShutdownInfo) {
+					isInitiator = info.LocalInitiator.Val
+				},
+			)
 
 		case !errors.Is(err, channeldb.ErrNoShutdownInfo):
 			return err

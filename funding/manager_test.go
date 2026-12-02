@@ -584,10 +584,22 @@ func createTestFundingManager(t *testing.T, privKey *btcec.PrivateKey,
 	).FeePerKWeight()
 
 	chainNotifier := &mockNotifier{
-		oneConfChannel:              make(chan *chainntnfs.TxConfirmation, 1),
-		sixConfChannel:              make(chan *chainntnfs.TxConfirmation, 1),
-		epochChan:                   make(chan *chainntnfs.BlockEpoch, 2),
-		oneUpdateChannel:            make(chan chainntnfs.TxUpdateInfo, 1),
+		oneConfChannel: make(
+			chan *chainntnfs.TxConfirmation,
+			1,
+		),
+		sixConfChannel: make(
+			chan *chainntnfs.TxConfirmation,
+			1,
+		),
+		epochChan: make(
+			chan *chainntnfs.BlockEpoch,
+			2,
+		),
+		oneUpdateChannel: make(
+			chan chainntnfs.TxUpdateInfo,
+			1,
+		),
 		reOrgChan:                   make(chan int32, 1),
 		historicalConfRegistrations: make(chan chan struct{}, 1),
 		epochRegistrations:          make(chan chan struct{}, 1),
@@ -776,9 +788,7 @@ func createTestFundingManager(t *testing.T, privKey *btcec.PrivateKey,
 
 	f, err := NewFundingManager(fundingCfg)
 	require.NoError(t, err, "failed creating fundingManager")
-	if err = f.Start(); err != nil {
-		t.Fatalf("failed starting fundingManager: %v", err)
-	}
+	require.NoError(t, f.Start(), "start funding manager")
 
 	testNode := &testNode{
 		privKey:         privKey,
@@ -3201,7 +3211,8 @@ func TestFundingManagerQueuedConfirmationBeatsTimeout(t *testing.T) {
 	})
 
 	// Hold the responder in block-epoch registration so both the producer's
-	// confirmation and its later epoch are queued before the event loop runs.
+	// confirmation and its later epoch are queued before the event loop
+	// runs.
 	bob.mockNotifier.holdEpochRegistration.Store(true)
 	updateChan := make(chan *lnrpc.OpenStatusUpdate)
 	fundingOutpoint, fundingTx := openChannel(
@@ -4145,7 +4156,8 @@ func TestFundingManagerPsbtRepeatedAcceptChannel(t *testing.T) {
 	// Process the legitimate response without consuming its PSBT update.
 	alice.fundingMgr.ProcessFundingMsg(acceptChannel, bob)
 
-	// Repeated responses exercise one-shot admission. The buffer holds every
+	// Repeated responses exercise one-shot admission. The buffer holds
+	// every
 	// possible update so duplication is observed without blocking a send.
 	for range 5 {
 		alice.fundingMgr.ProcessFundingMsg(acceptChannel, bob)
@@ -4961,11 +4973,13 @@ func addTestChannelRecord(t *testing.T, cdb chanstate.Store,
 			HtlcBasePoint:       keyDesc(),
 		},
 		RemoteCurrentRevocation: identity,
-		RevocationProducer:      shachain.NewRevocationProducer(revRoot),
-		RevocationStore:         shachain.NewRevocationStore(),
-		LocalCommitment:         commit,
-		RemoteCommitment:        commit,
-		Db:                      cdb,
+		RevocationProducer: shachain.NewRevocationProducer(
+			revRoot,
+		),
+		RevocationStore:  shachain.NewRevocationStore(),
+		LocalCommitment:  commit,
+		RemoteCommitment: commit,
+		Db:               cdb,
 	}
 
 	addr := &net.TCPAddr{
@@ -5195,7 +5209,8 @@ func TestFundingManagerPendingLimitAdmission(t *testing.T) {
 				return
 			}
 
-			errMsg := msg.(*lnwire.Error)
+			require.IsType(t, (*lnwire.Error)(nil), msg)
+			errMsg, _ := msg.(*lnwire.Error)
 			require.Equal(
 				t, lnwire.ErrMaxPendingChannels.String(),
 				string(errMsg.Data),
@@ -7458,7 +7473,11 @@ func TestFundingManagerZeroConfMissingPeerAliasWaits(t *testing.T) {
 		}
 		require.Equal(t, iterations*checkPeerChannelReadyInterval,
 			time.Since(start))
-		require.EqualValues(t, iterations, aliasMgr.peerAliasReads.Load())
+		require.EqualValues(
+			t,
+			iterations,
+			aliasMgr.peerAliasReads.Load(),
+		)
 
 		start = time.Now()
 		done := make(chan error, 1)

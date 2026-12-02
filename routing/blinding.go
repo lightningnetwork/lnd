@@ -220,7 +220,8 @@ func validateBlindedPathSet(paths []*BlindedPayment) error {
 			node := route.NewVertex(hop.BlindedNodePub)
 			if _, ok := introNodes[node]; ok {
 				return fmt.Errorf("%w: blinded node is an "+
-					"introduction node", errBlindedPathOverlap)
+					"introduction node",
+					errBlindedPathOverlap)
 			}
 			if _, ok := blindedNodes[node]; ok {
 				return fmt.Errorf("%w: duplicate blinded node",

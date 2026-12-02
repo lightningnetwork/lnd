@@ -53,8 +53,10 @@ var (
 
 	// ErrSessionReservationExhausted signals that accepting a session would
 	// exceed the tower's configured reservation budget.
-	ErrSessionReservationExhausted = errors.New("session reservation budget " +
-		"exhausted")
+	ErrSessionReservationExhausted = errors.New(
+		"session reservation budget " +
+			"exhausted",
+	)
 
 	// ErrNoSessionReservation signals that the persisted reservation
 	// aggregate is missing.
@@ -63,21 +65,27 @@ var (
 
 	// ErrInvalidSessionReservation signals that the persisted reservation
 	// aggregate is malformed or inconsistent with the stored sessions.
-	ErrInvalidSessionReservation = errors.New("invalid session reservation " +
-		"accounting")
+	ErrInvalidSessionReservation = errors.New(
+		"invalid session reservation " +
+			"accounting",
+	)
 
 	// ErrInvalidMaxReservedUpdates signals that the configured reservation
 	// budget is not positive.
-	ErrInvalidMaxReservedUpdates = errors.New("max reserved updates must be " +
-		"positive")
+	ErrInvalidMaxReservedUpdates = errors.New(
+		"max reserved updates must be " +
+			"positive",
+	)
 )
 
 const (
-	// DefaultMaxReservedUpdates is the default global number of update slots
+	// DefaultMaxReservedUpdates is the default global number of update
+	// slots
 	// that the tower permits sessions to reserve.
 	DefaultMaxReservedUpdates uint64 = 1 << 22
 
-	// MinSessionReservedUpdates is the minimum number of update slots charged
+	// MinSessionReservedUpdates is the minimum number of update slots
+	// charged
 	// to every admitted session.
 	MinSessionReservedUpdates uint64 = 1024
 )
@@ -131,7 +139,8 @@ func OpenTowerDB(db kvdb.Backend, opts ...TowerDBOption) (*TowerDB, error) {
 	}
 
 	if firstInit {
-		// Initialize the version, buckets, and reservation aggregate in one
+		// Initialize the version, buckets, and reservation aggregate in
+		// one
 		// transaction. A crash or write failure cannot expose a current
 		// version without its required accounting state.
 		err = kvdb.Update(towerDB.db, initTowerDB, func() {})
@@ -144,7 +153,8 @@ func OpenTowerDB(db kvdb.Backend, opts ...TowerDBOption) (*TowerDB, error) {
 	}
 
 	// Validate the persisted aggregate before exposing the database. A
-	// current-version database with missing or malformed accounting must not
+	// current-version database with missing or malformed accounting must
+	// not
 	// silently reset its reservation usage.
 	err = kvdb.View(towerDB.db, func(tx kvdb.RTx) error {
 		_, err := getReservedUpdates(tx)
@@ -345,7 +355,8 @@ func (t *TowerDB) InsertSessionInfo(session *SessionInfo) error {
 				dbSession.Policy.MaxUpdates,
 			)
 			if oldReservation > reserved {
-				return fmt.Errorf("%w: session reserves %d of total %d",
+				return fmt.Errorf(
+					"%w: session reserves %d of total %d",
 					ErrInvalidSessionReservation,
 					oldReservation, reserved)
 			}
@@ -369,9 +380,12 @@ func (t *TowerDB) InsertSessionInfo(session *SessionInfo) error {
 		case newReservation < oldReservation:
 			delta := oldReservation - newReservation
 			if delta > reserved {
-				return fmt.Errorf("%w: release %d exceeds total %d",
-					ErrInvalidSessionReservation, delta,
-					reserved)
+				return fmt.Errorf(
+					"%w: release %d exceeds total %d",
+					ErrInvalidSessionReservation,
+					delta,
+					reserved,
+				)
 			}
 
 			nextReserved -= delta
@@ -457,14 +471,17 @@ func (t *TowerDB) InsertStateUpdate(update *SessionStateUpdate) (uint16, error) 
 			return err
 		}
 
-		// A client may retransmit its latest update if the prior ACK was
-		// lost. Only acknowledge the retransmission when it names the same
-		// stored hint. The client may re-encrypt the justice kit between
-		// attempts, so preserve the first stored blob instead of comparing
-		// or replacing it. In particular, never let a retransmission add
+		// A client may retransmit its latest update if the prior ACK
+		// was lost. Only acknowledge the retransmission when it names
+		// the same stored hint. The client may re-encrypt the justice
+		// kit between attempts, so preserve the first stored blob
+		// instead of comparing or replacing it. In particular, never
+		// let a retransmission add
 		// another hint for an already consumed sequence number.
 		if isRetransmission {
-			updatesForHint := updates.NestedReadBucket(update.Hint[:])
+			updatesForHint := updates.NestedReadBucket(
+				update.Hint[:],
+			)
 			if updatesForHint == nil {
 				return ErrSeqNumAlreadyApplied
 			}
@@ -487,11 +504,13 @@ func (t *TowerDB) InsertStateUpdate(update *SessionStateUpdate) (uint16, error) 
 				return ErrSeqNumAlreadyApplied
 			}
 
-			// The client's acknowledgement watermark may advance on a
-			// valid retransmission. Persist that progress, but do not
+			// The client's acknowledgement watermark may advance on
+			// a valid retransmission. Persist that progress, but do
+			// not
 			// rewrite the state update or its hint index.
 			if session.ClientLastApplied != clientLastApplied {
-				if err := putSession(sessions, session); err != nil {
+				if err := putSession(sessions,
+					session); err != nil {
 					return err
 				}
 			}
@@ -572,9 +591,12 @@ func (t *TowerDB) DeleteSession(target SessionID) error {
 			session.Policy.MaxUpdates,
 		)
 		if sessionReservation > reserved {
-			return fmt.Errorf("%w: release %d exceeds total %d",
-				ErrInvalidSessionReservation, sessionReservation,
-				reserved)
+			return fmt.Errorf(
+				"%w: release %d exceeds total %d",
+				ErrInvalidSessionReservation,
+				sessionReservation,
+				reserved,
+			)
 		}
 
 		// Remove the target session.

@@ -1148,10 +1148,14 @@ func (b *BitcoindNotifier) LookupMempoolSpendsErr(
 			continue
 		}
 
-		spendHash, found := b.chainConn.LookupInputMempoolSpend(outpoint)
+		spendHash, found := b.chainConn.LookupInputMempoolSpend(
+			outpoint,
+		)
 		if !found {
-			return nil, fmt.Errorf("spender lookup inconclusive for %v",
-				outpoint)
+			return nil, fmt.Errorf(
+				"spender lookup inconclusive for %v",
+				outpoint,
+			)
 		}
 
 		spend, ok := transactions[spendHash]
@@ -1172,8 +1176,11 @@ func (b *BitcoindNotifier) LookupMempoolSpendsErr(
 			}
 		}
 		if !found {
-			return nil, fmt.Errorf("transaction %v does not spend %v",
-				spendHash, outpoint)
+			return nil, fmt.Errorf(
+				"transaction %v does not spend %v",
+				spendHash,
+				outpoint,
+			)
 		}
 		spends[outpoint] = spend
 	}

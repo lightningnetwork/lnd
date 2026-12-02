@@ -3704,15 +3704,22 @@ func (d *AuthenticatedGossiper) handleAnnSig(ctx context.Context,
 		err = findErr
 		if findErr == nil {
 			expectedScid := channel.ShortChanID()
-			if channel.IsZeroConf() && !channel.ZeroConfConfirmed() {
-				err = fmt.Errorf("zero-conf channel is not confirmed")
+			if channel.IsZeroConf() &&
+				!channel.ZeroConfConfirmed() {
+
+				err = fmt.Errorf(
+					"zero-conf channel is not confirmed",
+				)
 			} else if channel.IsZeroConf() {
 				expectedScid = channel.ZeroConfRealScid()
 			}
 
 			if err == nil && ann.ShortChannelID != expectedScid {
-				err = fmt.Errorf("short channel ID does not match "+
-					"channel: expected=%v", expectedScid)
+				err = fmt.Errorf(
+					"short channel ID does not match "+
+						"channel: expected=%v",
+					expectedScid,
+				)
 			}
 		}
 

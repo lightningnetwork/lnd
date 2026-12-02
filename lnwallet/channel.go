@@ -4236,8 +4236,10 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 		if add != nil &&
 			add.Timeout >= uint32(txscript.LockTimeThreshold) {
 
-			return fmt.Errorf("HTLC expiry %d is not a block height",
-				add.Timeout)
+			return fmt.Errorf(
+				"HTLC expiry %d is not a block height",
+				add.Timeout,
+			)
 		}
 	}
 
@@ -4385,7 +4387,8 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 				// An HTLC is being added, this will add to the
 				// number and amount in flight. Use an
 				// overflow-checked addition so a crafted set of
-				// HTLCs cannot wrap the accumulator or exceed the
+				// HTLCs cannot wrap the accumulator or exceed
+				// the
 				// effective max-in-flight limit.
 				remaining := maxInFlight - amtInFlight
 				if entry.Amount > remaining {

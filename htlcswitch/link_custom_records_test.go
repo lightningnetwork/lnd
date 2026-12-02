@@ -56,12 +56,14 @@ func TestLocalHtlcCustomRecordAdmission(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	link := NewChannelLink(ChannelLinkConfig{
+	candidate := NewChannelLink(ChannelLinkConfig{
 		DisallowQuiescence: true,
 		OnChannelFailure: func(lnwire.ChannelID,
 			lnwire.ShortChannelID, LinkFailureError) {
 		},
-	}, channel).(*channelLink)
+	}, channel)
+	require.IsType(t, &channelLink{}, candidate)
+	link, _ := candidate.(*channelLink)
 	link.mailBox = newMemoryMailBox(&mailBoxConfig{})
 
 	before := channel.NumPendingUpdates(lntypes.Local, lntypes.Remote)

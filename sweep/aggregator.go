@@ -72,7 +72,8 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 
 	// successInputs holds second-level HTLC success inputs. Their signed
 	// transactions all require locktime zero, so they can share a sweep
-	// across policy deadlines. The resulting set uses its earliest deadline.
+	// across policy deadlines. The resulting set uses its earliest
+	// deadline.
 	successInputs := make([]SweeperInput, 0)
 
 	// separateInputs is a set of inputs that are not to be included in any
@@ -148,7 +149,8 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 		}
 	}
 
-	// The nearest deadline must get first access to scarce wallet inputs. At
+	// The nearest deadline must get first access to scarce wallet inputs.
+	// At
 	// an equal deadline, immediate sets retain precedence over budget.
 	sort.SliceStable(inputSets, func(i, j int) bool {
 		leftDeadline := inputSets[i].DeadlineHeight()
@@ -195,7 +197,8 @@ func (b *BudgetAggregator) createCrossDeadlineInputSets(
 
 	sort.SliceStable(inputs, func(i, j int) bool {
 		if inputs[i].DeadlineHeight == inputs[j].DeadlineHeight {
-			if inputs[i].params.Immediate != inputs[j].params.Immediate {
+			left, right := inputs[i].params, inputs[j].params
+			if left.Immediate != right.Immediate {
 				return inputs[i].params.Immediate
 			}
 
@@ -216,19 +219,26 @@ func (b *BudgetAggregator) createCrossDeadlineInputSets(
 		inputs = inputs[count:]
 		deadline := batch[0].DeadlineHeight
 
-		// NewBudgetInputSet ordinarily rejects mixed deadlines. Normalize
-		// these ephemeral copies to the earliest compatible deadline; the
+		// NewBudgetInputSet ordinarily rejects mixed deadlines.
+		// Normalize these ephemeral copies to the earliest compatible
+		// deadline; the
 		// original pending-input policy remains unchanged.
 		for i := range batch {
 			batch[i].DeadlineHeight = deadline
 			if batch[i].params.DeadlineHeight.IsSome() {
-				batch[i].params.DeadlineHeight = fn.Some(deadline)
+				batch[i].params.DeadlineHeight = fn.Some(
+					deadline,
+				)
 			}
 		}
 
 		set, err := NewBudgetInputSet(batch, deadline, b.auxSweeper)
 		if err != nil {
-			log.Errorf("unable to create cross-deadline input set: %v", err)
+			log.Errorf(
+				"unable to create cross-deadline input set: %v",
+				err,
+			)
+
 			continue
 		}
 

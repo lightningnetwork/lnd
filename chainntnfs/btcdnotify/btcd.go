@@ -1208,8 +1208,10 @@ func (b *BtcdNotifier) LookupMempoolSpendsErr(
 		if result == nil || result.Txid != outpoint.Hash.String() ||
 			result.Vout != outpoint.Index {
 
-			return nil, fmt.Errorf("unexpected spender result for %v",
-				outpoint)
+			return nil, fmt.Errorf(
+				"unexpected spender result for %v",
+				outpoint,
+			)
 		}
 		if result.SpendingTxid == "" {
 			utxo, err := b.chainConn.GetTxOut(
@@ -1220,7 +1222,8 @@ func (b *BtcdNotifier) LookupMempoolSpendsErr(
 			}
 			if utxo == nil {
 				return nil, fmt.Errorf(
-					"spender lookup inconclusive for %v", outpoint,
+					"spender lookup inconclusive for %v",
+					outpoint,
 				)
 			}
 
@@ -1249,8 +1252,11 @@ func (b *BtcdNotifier) LookupMempoolSpendsErr(
 			}
 		}
 		if !found {
-			return nil, fmt.Errorf("transaction %v does not spend %v",
-				spendHash, outpoint)
+			return nil, fmt.Errorf(
+				"transaction %v does not spend %v",
+				spendHash,
+				outpoint,
+			)
 		}
 
 		spends[outpoint] = spend

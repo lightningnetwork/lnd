@@ -276,14 +276,17 @@ func TestChannelLinkDisallowRouteBlindingRelayingFailure(t *testing.T) {
 	harness, err := newSingleLinkTestHarness(t, chanAmt, 0)
 	require.NoError(t, err, "unable to create link")
 
-	coreLink := harness.aliceLink.(*channelLink)
+	require.IsType(t, (*channelLink)(nil), harness.aliceLink)
+	coreLink, _ := harness.aliceLink.(*channelLink)
 	coreLink.cfg.DisallowRouteBlinding = true
 	forceTestRouteRole(coreLink, hop.RouteRoleRelaying)
 
 	require.NoError(t, harness.start(), "unable to start link")
 	t.Cleanup(harness.aliceLink.Stop)
 
-	aliceMsgs := coreLink.cfg.Peer.(*mockPeer).sentMsgs
+	require.IsType(t, (*mockPeer)(nil), coreLink.cfg.Peer)
+	testPeer, _ := coreLink.cfg.Peer.(*mockPeer)
+	aliceMsgs := testPeer.sentMsgs
 	htlc, _ := generateHtlcAndInvoice(t, 0)
 	_, blinding := btcec.PrivKeyFromBytes([]byte("blinding point"))
 	htlc.BlindingPoint = tlv.SomeRecordT(
@@ -320,14 +323,17 @@ func TestChannelLinkBlindedDummyHopFailureForm(t *testing.T) {
 	harness, err := newSingleLinkTestHarness(t, chanAmt, 0)
 	require.NoError(t, err, "unable to create link")
 
-	coreLink := harness.aliceLink.(*channelLink)
+	require.IsType(t, (*channelLink)(nil), harness.aliceLink)
+	coreLink, _ := harness.aliceLink.(*channelLink)
 	coreLink.cfg.DisallowRouteBlinding = true
 	forceTestRouteRole(coreLink, hop.RouteRoleRelaying)
 
 	require.NoError(t, harness.start(), "unable to start link")
 	t.Cleanup(harness.aliceLink.Stop)
 
-	aliceMsgs := coreLink.cfg.Peer.(*mockPeer).sentMsgs
+	require.IsType(t, (*mockPeer)(nil), coreLink.cfg.Peer)
+	testPeer, _ := coreLink.cfg.Peer.(*mockPeer)
+	aliceMsgs := testPeer.sentMsgs
 	htlc, _ := generateHtlcAndInvoice(t, 0)
 
 	ctx := linkTestContext{
@@ -359,7 +365,8 @@ func TestChannelLinkBlindedExitValidationFailureForm(t *testing.T) {
 	harness, err := newSingleLinkTestHarness(t, chanAmt, 0)
 	require.NoError(t, err, "unable to create link")
 
-	coreLink := harness.aliceLink.(*channelLink)
+	require.IsType(t, (*channelLink)(nil), harness.aliceLink)
+	coreLink, _ := harness.aliceLink.(*channelLink)
 	registry := &lookupTrackingRegistry{
 		InvoiceDatabase: coreLink.cfg.Registry,
 		notifies:        make(chan models.CircuitKey, 1),
@@ -368,7 +375,9 @@ func TestChannelLinkBlindedExitValidationFailureForm(t *testing.T) {
 	require.NoError(t, harness.start(), "unable to start link")
 	t.Cleanup(harness.aliceLink.Stop)
 
-	aliceMsgs := coreLink.cfg.Peer.(*mockPeer).sentMsgs
+	require.IsType(t, (*mockPeer)(nil), coreLink.cfg.Peer)
+	testPeer, _ := coreLink.cfg.Peer.(*mockPeer)
+	aliceMsgs := testPeer.sentMsgs
 	htlc, _ := generateHtlcAndInvoice(t, 0)
 	htlc.Expiry--
 	_, blinding := btcec.PrivKeyFromBytes([]byte("blinding point"))
@@ -406,12 +415,15 @@ func TestChannelLinkRejectedBlindedRelayReplay(t *testing.T) {
 	harness, err := newSingleLinkTestHarness(t, chanAmt, 0)
 	require.NoError(t, err, "unable to create link")
 
-	coreLink := harness.aliceLink.(*channelLink)
+	require.IsType(t, (*channelLink)(nil), harness.aliceLink)
+	coreLink, _ := harness.aliceLink.(*channelLink)
 	coreLink.cfg.HodlMask = hodl.AddIncoming.Mask()
 	require.NoError(t, harness.start(), "unable to start link")
 	t.Cleanup(harness.aliceLink.Stop)
 
-	aliceMsgs := coreLink.cfg.Peer.(*mockPeer).sentMsgs
+	require.IsType(t, (*mockPeer)(nil), coreLink.cfg.Peer)
+	testPeer, _ := coreLink.cfg.Peer.(*mockPeer)
+	aliceMsgs := testPeer.sentMsgs
 	add := makeSparseReplayTestAdd(
 		t, 0, lnwire.NewShortChanIDFromInt(99),
 	)
@@ -448,7 +460,8 @@ func TestChannelLinkRejectedBlindedRelayReplay(t *testing.T) {
 	policy.TimeLockDelta = 0
 	coreLink.UpdateForwardingPolicy(policy)
 	coreLink.cfg.HodlMask = hodl.MaskNone
-	coreLink.cfg.DecodeHopIterators = newMockIteratorDecoder().DecodeHopIterators
+	decoder := newMockIteratorDecoder()
+	coreLink.cfg.DecodeHopIterators = decoder.DecodeHopIterators
 
 	coreLink.processRemoteAdds(pkgs[0])
 	require.NoError(t, coreLink.updateCommitTx(t.Context()))
@@ -482,7 +495,11 @@ func assertMalformedCodePersisted(t *testing.T, coreLink *channelLink,
 	malformed, ok := msg.(*lnwire.UpdateFailMalformedHTLC)
 	require.Truef(t, ok, "expected UpdateFailMalformedHTLC, got %T", msg)
 	require.Equal(t, code, malformed.FailureCode)
-	require.Equal(t, sha256.Sum256(htlc.OnionBlob[:]), malformed.ShaOnionBlob)
+	require.Equal(
+		t,
+		sha256.Sum256(htlc.OnionBlob[:]),
+		malformed.ShaOnionBlob,
+	)
 
 	select {
 	case msg = <-aliceMsgs:
@@ -498,7 +515,8 @@ func assertMalformedCodePersisted(t *testing.T, coreLink *channelLink,
 
 	var persisted *lnwire.UpdateFailMalformedHTLC
 	for _, update := range diff.LogUpdates {
-		failure, ok := update.UpdateMsg.(*lnwire.UpdateFailMalformedHTLC)
+		msg := update.UpdateMsg
+		failure, ok := msg.(*lnwire.UpdateFailMalformedHTLC)
 		if ok {
 			persisted = failure
 			break
@@ -527,7 +545,11 @@ func assertStandardFailurePersisted(t *testing.T, coreLink *channelLink,
 	require.Truef(t, ok, "expected UpdateFailHTLC, got %T", msg)
 	failure, err := newMockDeobfuscator().DecryptError(fail.Reason)
 	require.NoError(t, err)
-	require.Equal(t, lnwire.CodeInvalidBlinding, failure.WireMessage().Code())
+	require.Equal(
+		t,
+		lnwire.CodeInvalidBlinding,
+		failure.WireMessage().Code(),
+	)
 
 	select {
 	case msg = <-aliceMsgs:
@@ -573,7 +595,10 @@ func TestChannelLinkBlindedExitReplayAfterPolicyChange(t *testing.T) {
 
 	require.NoError(t, harness.start(), "unable to start link")
 
-	registry := alice.coreLink.cfg.Registry.(*mockInvoiceRegistry)
+	require.IsType(
+		t, (*mockInvoiceRegistry)(nil), alice.coreLink.cfg.Registry,
+	)
+	registry, _ := alice.coreLink.cfg.Registry.(*mockInvoiceRegistry)
 	registry.settleChan = make(chan lntypes.Hash, 2)
 
 	htlc, invoice := generateHtlcAndInvoice(t, 0)
@@ -623,7 +648,8 @@ func TestChannelLinkBlindedExitReplayAfterPolicyChange(t *testing.T) {
 	require.Contains(t, stored.Htlcs, circuitKey)
 
 	// Change policy before restart. The restart harness copies this setting
-	// into the replacement link before its forwarding packages are replayed.
+	// into the replacement link before its forwarding packages are
+	// replayed.
 	alice.coreLink.cfg.DisallowRouteBlinding = true
 	alice.restart(false, false)
 
@@ -653,7 +679,8 @@ func TestProcessRemoteAddsReplaysBlindedExitAdmissionBit(t *testing.T) {
 	)
 	require.NoError(t, err, "unable to create link")
 
-	coreLink := harness.aliceLink.(*channelLink)
+	require.IsType(t, (*channelLink)(nil), harness.aliceLink)
+	coreLink, _ := harness.aliceLink.(*channelLink)
 	coreLink.cfg.DisallowRouteBlinding = true
 	registry := &lookupTrackingRegistry{
 		InvoiceDatabase: coreLink.cfg.Registry,
@@ -705,8 +732,10 @@ func TestChannelLinkLegacyBlindedExitReplay(t *testing.T) {
 	harness, err := newSingleLinkTestHarness(t, chanAmt, 0)
 	require.NoError(t, err, "unable to create link")
 
-	coreLink := harness.aliceLink.(*channelLink)
-	registry := coreLink.cfg.Registry.(*mockInvoiceRegistry)
+	require.IsType(t, (*channelLink)(nil), harness.aliceLink)
+	coreLink, _ := harness.aliceLink.(*channelLink)
+	require.IsType(t, (*mockInvoiceRegistry)(nil), coreLink.cfg.Registry)
+	registry, _ := coreLink.cfg.Registry.(*mockInvoiceRegistry)
 	registry.settleChan = make(chan lntypes.Hash, 2)
 
 	htlc, invoice := generateHtlcAndInvoice(t, 0)

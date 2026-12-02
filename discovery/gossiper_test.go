@@ -1625,7 +1625,10 @@ func TestOrphanSignatureAnnouncementProofPoisoning(t *testing.T) {
 		ShortChannelID: targetScid,
 		ChannelID:      channelID,
 		ExtraOpaqueData: bytes.Repeat(
-			[]byte{1}, lnwire.MaxMsgBody-announceSignaturesFixedSize,
+			[]byte{
+				1,
+			},
+			lnwire.MaxMsgBody-announceSignaturesFixedSize,
 		),
 	}
 	serializedSize, err := proofAnn.SerializedSize()

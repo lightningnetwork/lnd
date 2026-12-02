@@ -981,7 +981,10 @@ func testIndexedTaprootSpend(t *testing.T, miner *rpctest.Harness,
 	spend := wire.NewMsgTx(2)
 	spend.AddTxIn(wire.NewTxIn(outpoint, nil, nil))
 	spend.AddTxOut(wire.NewTxOut(output.Value-10_000, pkScript))
-	prevOutput := txscript.NewCannedPrevOutputFetcher(pkScript, output.Value)
+	prevOutput := txscript.NewCannedPrevOutputFetcher(
+		pkScript,
+		output.Value,
+	)
 	hashes := txscript.NewTxSigHashes(spend, prevOutput)
 	witness, err := txscript.TaprootWitnessSignature(
 		spend, hashes, 0, output.Value, pkScript,
@@ -1010,13 +1013,20 @@ func testIndexedTaprootSpend(t *testing.T, miner *rpctest.Harness,
 				continue
 			}
 		case <-deadline:
-			t.Fatal("notifier did not reach the registration height")
+			t.Fatal(
+				"notifier did not reach the registration " +
+					"height",
+			)
 		}
 
 		break
 	}
 
-	event, err := notifier.RegisterSpendNtfn(outpoint, pkScript, uint32(hint))
+	event, err := notifier.RegisterSpendNtfn(
+		outpoint,
+		pkScript,
+		uint32(hint),
+	)
 	require.NoError(t, err)
 	defer event.Cancel()
 	select {
@@ -2046,9 +2056,7 @@ func TestInterfaces(t *testing.T, targetBackEnd string) {
 		hintCache, err := channeldb.NewHeightHintCache(
 			testCfg, db.Backend,
 		)
-		if err != nil {
-			t.Fatalf("unable to create height hint cache: %v", err)
-		}
+		require.NoError(t, err)
 
 		blockCache := blockcache.NewBlockCache(10000)
 
@@ -2107,31 +2115,42 @@ func TestInterfaces(t *testing.T, targetBackEnd string) {
 			notifierType)
 
 		notifier, err := newNotifier()
-		if err != nil {
-			t.Fatalf("unable to create %v notifier: %v",
-				notifierType, err)
-		}
-		if err := notifier.Start(); err != nil {
-			t.Fatalf("unable to start notifier %v: %v",
-				notifierType, err)
-		}
+		require.NoError(t, err, "create %v notifier", notifierType)
+		require.NoError(t, notifier.Start(),
+			"start %v notifier", notifierType)
 
 		if notifierType != "neutrino" {
-			t.Run("strict mempool spender lookup", func(t *testing.T) {
-				testStrictMempoolSpendLookup(t, miner, notifier)
-			})
+			t.Run(
+				"strict mempool spender lookup",
+				func(t *testing.T) {
+					testStrictMempoolSpendLookup(
+						t,
+						miner,
+						notifier,
+					)
+				},
+			)
 
 			t.Run("indexed Taproot spend", func(t *testing.T) {
 				if notifierType != "btcd" {
-					testIndexedTaprootSpend(t, miner, notifier)
+					testIndexedTaprootSpend(
+						t,
+						miner,
+						notifier,
+					)
+
 					return
 				}
 
 				// Keep the regular btcd suite on its unindexed
-				// backend so it still covers spend hint fallback.
+				// backend so it still covers spend hint
+				// fallback.
 				indexedMiner := unittest.NewMiner(
-					t, unittest.NetParams, []string{"--txindex"},
-					true, 25,
+					t,
+					unittest.NetParams,
+					[]string{"--txindex"},
+					true,
+					25,
 				)
 				rpcConfig := indexedMiner.RPCConfig()
 				indexedNotifier, err := btcdnotify.New(
@@ -2141,7 +2160,10 @@ func TestInterfaces(t *testing.T, targetBackEnd string) {
 				require.NoError(t, err)
 				require.NoError(t, indexedNotifier.Start())
 				t.Cleanup(func() {
-					require.NoError(t, indexedNotifier.Stop())
+					require.NoError(
+						t,
+						indexedNotifier.Stop(),
+					)
 				})
 				testIndexedTaprootSpend(
 					t, indexedMiner, indexedNotifier,
@@ -2185,10 +2207,8 @@ func TestInterfaces(t *testing.T, targetBackEnd string) {
 		// the notifier every time.
 		for _, blockCatchupTest := range blockCatchupTests {
 			notifier, err = newNotifier()
-			if err != nil {
-				t.Fatalf("unable to create %v notifier: %v",
-					notifierType, err)
-			}
+			require.NoError(t, err,
+				"create %v notifier", notifierType)
 
 			testName := fmt.Sprintf("%v %v", notifierType,
 				blockCatchupTest.name)

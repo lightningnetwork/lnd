@@ -39,8 +39,9 @@ import (
 
 const (
 	// maxHtlcCustomRecords rejects oversized downstream offers with the
-	// existing temporary failure before they reach the channel state machine.
-	// The authoritative local and remote log-mutation checks live in lnwallet.
+	// existing temporary failure before they reach the channel state
+	// machine. The authoritative local and remote log-mutation checks live
+	// in lnwallet.
 	maxHtlcCustomRecords = 256
 
 	// DefaultMaxOutgoingCltvExpiry is the maximum outgoing time lock that
@@ -3213,7 +3214,8 @@ func (l *channelLink) releasedExitHopPreimage(add lnwire.UpdateAddHTLC,
 	}
 	if preimage.Hash() != hash {
 		return zero, false, fmt.Errorf(
-			"released exit hop %v has mismatched preimage", circuitKey,
+			"released exit hop %v has mismatched preimage",
+			circuitKey,
 		)
 	}
 
@@ -3343,37 +3345,47 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 		if failureCode != lnwire.CodeNone {
 			// A package inherited from an older version may have
 			// released an exit-hop preimage before persisting its
-			// processed marker. Recover only an exact recorded circuit,
-			// then pass through the same marker barrier used for new
+			// processed marker. Recover only an exact recorded
+			// circuit, then pass through the same marker barrier
+			// used for new
 			// exit-hop decisions before settling it again.
-			isReplay := failureCode == lnwire.CodeInvalidOnionVersion &&
-				chanIterator != nil
-			if fwdPkg.State == channeldb.FwdStateLockedIn && isReplay {
+			isReplay := chanIterator != nil &&
+				failureCode == lnwire.CodeInvalidOnionVersion
+			if fwdPkg.State == channeldb.FwdStateLockedIn &&
+				isReplay {
+
 				payload, _, err := chanIterator.HopPayload()
-				if err == nil && payload.ForwardingInfo().IsExit() {
+				if err == nil &&
+					payload.ForwardingInfo().IsExit() {
+
 					preimage, released, err :=
-						l.releasedExitHopPreimage(add, payload)
-					if err != nil {
-						l.failf(
-							dbFailure,
-							"unable to recover released exit "+
-								"hop: %v", err,
+						l.releasedExitHopPreimage(
+							add,
+							payload,
 						)
+					if err != nil {
+						l.failf(dbFailure, "unable to "+
+							"recover released "+
+							"exit hop: %v", err)
 
 						return
 					}
+
 					if released {
 						fwdPkg.FwdFilter.Set(idx)
 						settlePreimage := preimage
 						settleID := add.ID
 						settleRef := sourceRef
+						settle := func() error {
+							return l.settleHTLC(
+								settlePreimage,
+								settleID,
+								settleRef,
+							)
+						}
 						exitHopCallbacks = append(
-							exitHopCallbacks, func() error {
-								return l.settleHTLC(
-									settlePreimage,
-									settleID, settleRef,
-								)
-							},
+							exitHopCallbacks,
+							settle,
 						)
 
 						continue
@@ -3483,14 +3495,16 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 
 		// A processed package carries a durable admission decision. A
 		// previously forwarded relay must be re-forwarded even if route
-		// blinding was disabled before restart. An admitted exit hop must
-		// likewise recover its invoice resolution. Older packages did not
-		// set the filter bit for exit hops, so retain compatibility with a
+		// blinding was disabled before restart. An admitted exit hop
+		// must likewise recover its invoice resolution. Older packages
+		// did not set the filter bit for exit hops, so retain
+		// compatibility with a
 		// resolution already recorded by the invoice registry.
-		recordedDecision := fwdPkg.State == channeldb.FwdStateProcessed &&
-			fwdPkg.FwdFilter.Contains(idx)
+		processed := fwdPkg.State == channeldb.FwdStateProcessed
+		recordedDecision := processed && fwdPkg.FwdFilter.Contains(idx)
 
-		if !recordedDecision && blinded && l.cfg.DisallowRouteBlinding &&
+		if !recordedDecision && blinded &&
+			l.cfg.DisallowRouteBlinding &&
 			fwdPkg.State == channeldb.FwdStateProcessed &&
 			fwdInfo.IsExit() {
 
@@ -3499,7 +3513,8 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 			if err != nil {
 				l.failf(
 					dbFailure,
-					"unable to look up recorded exit hop: %v",
+					"unable to look up recorded exit "+
+						"hop: %v",
 					err,
 				)
 
@@ -3510,7 +3525,8 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 		// Route blinding is a sender-selected payment property, not a
 		// protocol violation by our channel peer. Reject only the fresh
 		// HTLC, after it is locked in, and leave the link and its other
-		// HTLCs running. The decoded role covers relaying, introduction,
+		// HTLCs running. The decoded role covers relaying,
+		// introduction,
 		// and final blinded hops.
 		if blinded && l.cfg.DisallowRouteBlinding && !recordedDecision {
 			failure := lnwire.NewInvalidBlinding(
@@ -3529,10 +3545,11 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 			continue
 		}
 
-		// Before exit-hop admission bits were written, all processed exit
-		// packages had a clear bit. If policy currently permits the HTLC,
-		// retain the legacy behavior and retry exit-hop processing. This is
-		// indistinguishable from a newer rejection whose response was not
+		// Before exit-hop admission bits were written, all processed
+		// exit packages had a clear bit. If policy currently permits
+		// the HTLC, retain the legacy behavior and retry exit-hop
+		// processing. This is indistinguishable from a newer rejection
+		// whose response was not
 		// committed before restart.
 
 		switch {
@@ -3679,16 +3696,16 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 				continue
 			}
 
-			// A processed relay without an admission bit was rejected
-			// before restart. Validation above normally recreates the
-			// original error, but a configuration change can make it
-			// disappear. Preserve the non-forwarding decision instead of
-			// leaving the HTLC without either a forward or a failure.
+			// A processed relay without an admission bit was
+			// rejected before restart. Validation above normally
+			// recreates the original error, but a configuration
+			// change can make it disappear. Preserve the
+			// non-forwarding decision instead of leaving the HTLC
+			// without either a forward or a failure.
+			cb := func(upd *lnwire.ChannelUpdate1) lnwire.FailureMessage { //nolint:ll
+				return lnwire.NewTemporaryChannelFailure(upd)
+			}
 			if fwdPkg.State == channeldb.FwdStateProcessed {
-				cb := func(upd *lnwire.ChannelUpdate1) lnwire.FailureMessage { //nolint:ll
-					return lnwire.NewTemporaryChannelFailure(upd)
-				}
-
 				failure := l.createFailureWithUpdate(
 					true, hop.Source, cb,
 				)
@@ -3698,9 +3715,12 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 					obfuscator, false, blinded,
 				)
 
-				l.log.Warnf("replayed non-forwarded htlc(id=%v) "+
-					"no longer reproduces its original failure",
-					add.ID)
+				l.log.Warnf(
+					"replayed non-forwarded htlc(id=%v) "+
+						"no longer reproduces its "+
+						"original failure",
+					add.ID,
+				)
 
 				continue
 			}

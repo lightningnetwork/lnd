@@ -103,7 +103,8 @@ func sendShutdownEvents(chanID lnwire.ChannelID, chanPoint wire.OutPoint,
 	// longer needed. A clean channel without a link can also report final
 	// balances on its first shutdown, so persistence remains mandatory.
 	if chanState.FinalBalances().IsNone() {
-		// Before closing, we'll attempt to send a disable update for the
+		// Before closing, we'll attempt to send a disable update for
+		// the
 		// channel. We do so before closing the channel as otherwise the
 		// current edge policy won't be retrievable from the graph.
 		if err := chanState.DisableChannel(); err != nil {

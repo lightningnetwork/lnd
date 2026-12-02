@@ -4933,6 +4933,7 @@ func (h *persistentLinkHarness) restartLink(
 	bticker := ticker.NewForce(time.Hour)
 
 	//nolint:ll
+	disallowBlinding := h.coreLink.cfg.DisallowRouteBlinding
 	aliceCfg := ChannelLinkConfig{
 		FwrdingPolicy:      globalPolicy,
 		Peer:               alicePeer,
@@ -4977,7 +4978,7 @@ func (h *persistentLinkHarness) restartLink(
 		NotifyChannelUpdate:        func(*cstate.OpenChannel) {},
 		HtlcNotifier:               h.hSwitch.cfg.HtlcNotifier,
 		SyncStates:                 syncStates,
-		DisallowRouteBlinding:      h.coreLink.cfg.DisallowRouteBlinding,
+		DisallowRouteBlinding:      disallowBlinding,
 		GetAliases:                 getAliases,
 		ShouldFwdExpAccountability: func() bool { return true },
 	}

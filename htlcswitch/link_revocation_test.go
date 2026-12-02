@@ -76,7 +76,8 @@ func TestRemoteRevocationNotifications(t *testing.T) {
 	backupErr := errors.New("backup unavailable")
 	towerFailure := LinkFailureError{code: ErrInternalError}
 	revokeFailure := LinkFailureError{
-		code: ErrInvalidRevocation, FailureAction: LinkFailureDisconnect,
+		code:          ErrInvalidRevocation,
+		FailureAction: LinkFailureDisconnect,
 	}
 	tests := []struct {
 		name        string
@@ -151,7 +152,9 @@ func TestRemoteRevocationNotifications(t *testing.T) {
 				failure *LinkFailureError
 				wantSet []channeldb.HTLC
 			)
-			chanID := lnwire.NewChanIDFromOutPoint(bob.ChannelPoint())
+			chanID := lnwire.NewChanIDFromOutPoint(
+				bob.ChannelPoint(),
+			)
 			rev := &lnwire.RevokeAndAck{}
 			if !tc.rejected {
 				rev = pendingForwardingRevocation(t, alice, bob)
@@ -187,18 +190,22 @@ func TestRemoteRevocationNotifications(t *testing.T) {
 				return tc.courtErr
 			}
 			if !tc.noTower {
-				link.cfg.TowerClient = revocationTower{backup: func(
-					id *lnwire.ChannelID, height uint64) error {
+				link.cfg.TowerClient = revocationTower{
+					backup: func(
+						id *lnwire.ChannelID,
+						height uint64) error {
 
-					calls = append(calls, "tower")
-					require.Equal(t, &chanID, id)
-					require.Equal(t, oldHeight, height)
+						calls = append(calls, "tower")
+						require.Equal(t, &chanID, id)
+						require.Equal(t,
+							oldHeight, height)
 
-					return tc.backupErr
-				}}
+						return tc.backupErr
+					}}
 			}
 			link.cfg.OnChannelFailure = func(id lnwire.ChannelID,
-				scid lnwire.ShortChannelID, f LinkFailureError) {
+				scid lnwire.ShortChannelID,
+				f LinkFailureError) {
 
 				calls = append(calls, "fail")
 				require.Equal(t, chanID, id)
@@ -214,25 +221,37 @@ func TestRemoteRevocationNotifications(t *testing.T) {
 			}
 			link.cfg.DecodeHopIterators = newMockIteratorDecoder().
 				DecodeHopIterators
-			link.cfg.ExtractErrorEncrypter = func(*btcec.PublicKey) (
+			link.cfg.ExtractErrorEncrypter = func(
+				*btcec.PublicKey) (
 				hop.ErrorEncrypter, lnwire.FailCode) {
 
 				return NewMockObfuscator(), lnwire.CodeNone
 			}
-			link.cfg.ForwardPackets = func(_ <-chan struct{}, _ bool,
+			link.cfg.ForwardPackets = func(
+				_ <-chan struct{}, _ bool,
 				pkts ...*htlcPacket) error {
 
 				calls = append(calls, "forward")
 				require.Len(t, pkts, 1)
 				add, ok := pkts[0].htlc.(*lnwire.UpdateAddHTLC)
 				require.True(t, ok)
-				require.Equal(t, wantSet[0].RHash, add.PaymentHash)
-				require.Equal(t, lnwire.NewMSatFromSatoshis(10000),
-					add.Amount)
+				require.Equal(
+					t,
+					wantSet[0].RHash,
+					add.PaymentHash,
+				)
+				require.Equal(
+					t,
+					lnwire.NewMSatFromSatoshis(10000),
+					add.Amount,
+				)
 				require.Equal(t, uint32(testStartingHeight+20),
 					add.Expiry)
-				require.Equal(t, lnwire.NewShortChanIDFromInt(42),
-					pkts[0].outgoingChanID)
+				require.Equal(
+					t,
+					lnwire.NewShortChanIDFromInt(42),
+					pkts[0].outgoingChanID,
+				)
 
 				return nil
 			}
@@ -240,8 +259,12 @@ func TestRemoteRevocationNotifications(t *testing.T) {
 			err = link.processRemoteRevokeAndAck(t.Context(), rev)
 			require.ErrorIs(t, err, tc.wantErr)
 			if tc.courtErr != nil {
-				require.EqualError(t, err,
-					"unable to notify contract update: "+courtErr.Error())
+				require.EqualError(
+					t,
+					err,
+					"unable to notify contract update: "+
+						courtErr.Error(),
+				)
 			}
 			require.Equal(t, tc.wantCalls, calls)
 			require.Equal(t, tc.wantFailure, failure)

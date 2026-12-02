@@ -1458,9 +1458,10 @@ func (c *ChannelStateDB) AdvanceCommitChainTail(channel *OpenChannel,
 
 		// Persist the unsigned acked updates that are not included in
 		// their new commitment. The key is absent until this node first
-		// revokes, which the opener of a fresh channel has not done, and
-		// in state written by older versions. There is nothing to filter
-		// then, but we must still store the local updates the peer has yet
+		// revokes, which the opener of a fresh channel has not done,
+		// and in state written by older versions. There is nothing to
+		// filter then, but we must still store the local updates the
+		// peer has yet
 		// to sign below, so an absent key is treated as an empty set.
 		var validUpdates []LogUpdate
 		updateBytes := chanBucket.Get(unsignedAckedUpdatesKey)
@@ -1913,7 +1914,9 @@ func archiveClosedChannel(tx kvdb.RwTx, chanKey []byte,
 	// The channel may have confirmed after the watcher took its snapshot.
 	// A canceled funding attempt never acquired a routing SCID.
 	archived := *summary
-	if archived.ShortChanID.IsDefault() && archived.CloseType != FundingCanceled {
+	if archived.ShortChanID.IsDefault() &&
+		archived.CloseType != FundingCanceled {
+
 		archived.ShortChanID = chanState.ShortChannelID
 	}
 	err = putChannelCloseSummary(tx, chanKey, &archived, chanState)

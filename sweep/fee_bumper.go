@@ -850,7 +850,11 @@ func (t *TxPublisher) createRBFCompliantTx(
 				var feeErr error
 				increased, feeErr = f.Increment()
 				if feeErr != nil {
-					return nil, fmt.Errorf("%w: %w", feeErr, err)
+					return nil, fmt.Errorf(
+						"%w: %w",
+						feeErr,
+						err,
+					)
 				}
 			}
 
@@ -1473,7 +1477,11 @@ func (t *TxPublisher) broadcast(record *monitorRecord) (*BumpResult, error) {
 			t.cfg.AuxSweeper.IsSome(),
 		)
 		if err != nil {
-			return nil, fmt.Errorf("persist sweep tx %v: %w", txid, err)
+			return nil, fmt.Errorf(
+				"persist sweep tx %v: %w",
+				txid,
+				err,
+			)
 		}
 	}
 
@@ -2133,9 +2141,10 @@ func (t *TxPublisher) handleResume(r *monitorRecord) {
 
 		default:
 			t.handleResult(&BumpResult{
-				Event:     TxFailed,
-				Tx:        tx,
-				Err:       fmt.Errorf("resume fee function: %w", err),
+				Event: TxFailed,
+				Tx:    tx,
+				Err: fmt.Errorf("resume fee function: "+
+					"%w", err),
 				requestID: r.requestID,
 			})
 
@@ -2146,8 +2155,9 @@ func (t *TxPublisher) handleResume(r *monitorRecord) {
 	for index, txIn := range tx.TxIn {
 		r.outpointToTxIndex[txIn.PreviousOutPoint] = index
 	}
-	// Do not republish through the wallet here. Recovery already proved that
-	// the wallet retains the exact transaction, while a new backend rejection
+	// Do not republish through the wallet here. Recovery already proved
+	// that the wallet retains the exact transaction, while a new backend
+	// rejection
 	// can make btcwallet remove it and release its inputs. The wallet's own
 	// rebroadcaster remains responsible for the accepted transaction.
 	t.handleInitialResult(r, &BumpResult{
@@ -2266,7 +2276,8 @@ func (t *TxPublisher) handleFeeBumpTx(r *monitorRecord, currentHeight int32) {
 
 	// If the fee rate was not increased, there's no need to bump the fee.
 	if !increased {
-		// A rounded fee curve can reach its final rate without returning
+		// A rounded fee curve can reach its final rate without
+		// returning
 		// ErrMaxPosition. At the deadline, apply the same positively
 		// attributed conflict handling as the explicit ceiling.
 		if confTarget <= 1 {
@@ -2436,7 +2447,8 @@ func (t *TxPublisher) createAndPublishTx(
 
 	// A wallet publication error is ambiguous: the transaction may already
 	// be accepted by the backend or rebroadcaster. Keep monitoring the last
-	// accepted transaction and retry this candidate rate instead of retiring
+	// accepted transaction and retry this candidate rate instead of
+	// retiring
 	// its inputs.
 	if result.Event == TxFailed {
 		r.retryCandidate.Store(true)

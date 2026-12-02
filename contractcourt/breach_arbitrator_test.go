@@ -515,7 +515,10 @@ func TestRetributionSerializationLegacyDelay(t *testing.T) {
 	require.GreaterOrEqual(t, len(encoded), 4)
 
 	var restored retributionInfo
-	require.NoError(t, restored.Decode(bytes.NewReader(encoded[:len(encoded)-4])))
+	require.NoError(
+		t,
+		restored.Decode(bytes.NewReader(encoded[:len(encoded)-4])),
+	)
 	require.Zero(t, restored.remoteDelay)
 
 	require.NoError(t, restored.Decode(bytes.NewReader(encoded)))
@@ -1281,7 +1284,9 @@ func (j *justiceTestAuxSweeper) DeriveSweepAddr(inputs []input.Input,
 	j.deriveCalls++
 	for _, inp := range inputs {
 		if j.failOutpoint != nil && inp.OutPoint() == *j.failOutpoint {
-			return fn.Err[sweep.SweepOutput](errors.New("derive failed"))
+			return fn.Err[sweep.SweepOutput](
+				errors.New("derive failed"),
+			)
 		}
 	}
 	if j.noOutput {
@@ -1373,7 +1378,8 @@ func TestSelectJusticeInputsEconomicHTLCs(t *testing.T) {
 			var baseEstimate input.TxWeightEstimator
 			baseEstimate.AddP2TROutput()
 			require.NoError(
-				t, commitInput.WitnessType().AddWeightEstimation(
+				t,
+				commitInput.WitnessType().AddWeightEstimation(
 					&baseEstimate,
 				),
 			)
@@ -1383,15 +1389,20 @@ func TestSelectJusticeInputsEconomicHTLCs(t *testing.T) {
 				fn.None[tlv.Blob](),
 			)
 			trialEstimate := baseEstimate
-			require.NoError(t, addJusticeInputWeight(&trialEstimate, &htlc))
+			require.NoError(
+				t,
+				addJusticeInputWeight(&trialEstimate, &htlc),
+			)
 			marginalWeight := trialEstimate.Weight() -
 				baseEstimate.Weight()
 
-			// This value pays the witness fee but not the input's base
+			// This value pays the witness fee but not the input's
+			// base
 			// bytes. The incomplete private candidate admitted it.
-			witnessOnlyWeight := marginalWeight - lntypes.WeightUnit(
-				input.InputSize*blockchain.WitnessScaleFactor,
+			baseWeight := lntypes.WeightUnit(
+				input.InputSize * blockchain.WitnessScaleFactor,
 			)
+			witnessOnlyWeight := marginalWeight - baseWeight
 			witnessOnlyValue := feeRate.FeeForWeight(
 				witnessOnlyWeight,
 			) + 1
@@ -1485,7 +1496,8 @@ func TestJusticeInputWeightAnchorHTLC(t *testing.T) {
 	require.Equal(t, expectedEstimate.Weight(), exactEstimate.Weight())
 
 	// Build the old non-anchor bound explicitly. HtlcOfferedRevoke now uses
-	// the confirmed accepted-script upper bound, which is deliberately larger
+	// the confirmed accepted-script upper bound, which is deliberately
+	// larger
 	// than the exact script in this fixture.
 	nonAnchorEstimate := baseEstimate
 	nonAnchorEstimate.AddWitnessInput(
@@ -1501,8 +1513,9 @@ func TestJusticeInputWeightAnchorHTLC(t *testing.T) {
 	// A value just above the non-anchor marginal fee is still below the
 	// actual confirmed-script marginal fee and must be deferred.
 	const feeRate = chainfee.SatPerKWeight(12_500)
-	nonAnchorMarginal := nonAnchorEstimate.Weight() - baseEstimate.Weight() -
-		input.WitnessHeaderSize
+	nonAnchorMarginal :=
+		nonAnchorEstimate.Weight() - baseEstimate.Weight() -
+			input.WitnessHeaderSize
 	txOut.Value = int64(feeRate.FeeForWeight(nonAnchorMarginal) + 1)
 	htlc.amt = btcutil.Amount(txOut.Value)
 	selected, _ := selectJusticeInputs(feeRate, &htlc)
@@ -1674,7 +1687,8 @@ func TestLeaseBreachOutputs(t *testing.T) {
 
 	tx := txs.spendLocked.justiceTx
 	fetcher := txscript.NewCannedPrevOutputFetcher(
-		restored.signDesc.Output.PkScript, restored.signDesc.Output.Value,
+		restored.signDesc.Output.PkScript,
+		restored.signDesc.Output.Value,
 	)
 	hashes := txscript.NewTxSigHashes(tx, fetcher)
 	engine, err := txscript.NewEngine(
@@ -1755,7 +1769,8 @@ func TestLeaseBreachPublication(t *testing.T) {
 	}
 	select {
 	case tx := <-published:
-		t.Fatalf("transaction published before lease maturity: %v", tx)
+		require.FailNowf(t, "unexpected test result",
+			"transaction published before lease maturity: %v", tx)
 	case <-time.After(100 * time.Millisecond):
 	}
 
@@ -1772,7 +1787,10 @@ func TestLeaseBreachPublication(t *testing.T) {
 			t, lease.outpoint, mature.TxIn[0].PreviousOutPoint,
 		)
 	case <-time.After(defaultTimeout):
-		t.Fatal("lease justice transaction was not published at maturity")
+		t.Fatal(
+			"lease justice transaction was not published at " +
+				"maturity",
+		)
 	}
 }
 
@@ -2000,7 +2018,9 @@ func TestLeaseRetryErrorPreservesCachedPublication(t *testing.T) {
 		brar.cfg.Estimator = estimator
 
 		published := make(chan *wire.MsgTx, 2)
-		brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
+		brar.cfg.PublishTransaction = func(
+			tx *wire.MsgTx, _ string) error {
+
 			published <- tx
 
 			return nil
@@ -2026,10 +2046,14 @@ func TestLeaseRetryErrorPreservesCachedPublication(t *testing.T) {
 		select {
 		case <-published:
 		case <-time.After(defaultTimeout):
-			t.Fatal("initial immediate transaction was not published")
+			t.Fatal(
+				"initial immediate transaction was not " +
+					"published",
+			)
 		}
 
-		notifier := brar.cfg.Notifier.(*mock.SpendNotifier)
+		require.IsType(t, (*mock.SpendNotifier)(nil), brar.cfg.Notifier)
+		notifier, _ := brar.cfg.Notifier.(*mock.SpendNotifier)
 		select {
 		case notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: 104}:
 		case <-time.After(defaultTimeout):
@@ -2062,7 +2086,9 @@ func TestLeaseRetryErrorPreservesCachedPublication(t *testing.T) {
 		brar.cfg.Estimator = estimator
 
 		published := make(chan *wire.MsgTx, 2)
-		brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
+		brar.cfg.PublishTransaction = func(
+			tx *wire.MsgTx, _ string) error {
+
 			published <- tx
 
 			return nil
@@ -2091,11 +2117,15 @@ func TestLeaseRetryErrorPreservesCachedPublication(t *testing.T) {
 			t.Fatal("initial mature lease was not published")
 		}
 
-		notifier := brar.cfg.Notifier.(*mock.SpendNotifier)
+		require.IsType(t, (*mock.SpendNotifier)(nil), brar.cfg.Notifier)
+		notifier, _ := brar.cfg.Notifier.(*mock.SpendNotifier)
 		select {
 		case notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: 101}:
 		case <-time.After(defaultTimeout):
-			t.Fatal("lease retry block notification was not accepted")
+			t.Fatal(
+				"lease retry block notification was not " +
+					"accepted",
+			)
 		}
 		select {
 		case retry := <-published:
@@ -2795,17 +2825,15 @@ func testBreachSpends(t *testing.T, test breachTest) {
 	select {
 	case contractBreaches <- breach:
 	case <-time.After(15 * time.Second):
-		t.Fatalf("breach not delivered")
+		require.FailNow(t, "breach not delivered")
 	}
 
 	// We'll also wait to consume the ACK back from the breach arbiter.
 	select {
 	case err := <-processACK:
-		if err != nil {
-			t.Fatalf("handoff failed: %v", err)
-		}
+		require.NoError(t, err)
 	case <-time.After(time.Second * 15):
-		t.Fatalf("breach arbiter didn't send ack back")
+		require.FailNow(t, "breach arbiter didn't send ack back")
 	}
 
 	state := alice.State()
@@ -2834,12 +2862,13 @@ func testBreachSpends(t *testing.T, test breachTest) {
 
 	// Notify that the breaching transaction is confirmed, to trigger the
 	// retribution logic.
-	notifier := brar.cfg.Notifier.(*mock.SpendNotifier)
+	require.IsType(t, (*mock.SpendNotifier)(nil), brar.cfg.Notifier)
+	notifier, _ := brar.cfg.Notifier.(*mock.SpendNotifier)
 
 	select {
 	case notifier.ConfChan <- &chainntnfs.TxConfirmation{}:
 	case <-time.After(15 * time.Second):
-		t.Fatalf("conf not delivered")
+		require.FailNow(t, "conf not delivered")
 	}
 
 	// The breach arbiter should attempt to sweep all outputs on the
@@ -2849,15 +2878,13 @@ func testBreachSpends(t *testing.T, test breachTest) {
 	select {
 	case tx = <-publTx:
 	case <-time.After(5 * time.Second):
-		t.Fatalf("tx was not published")
+		require.FailNow(t, "tx was not published")
 	}
 
 	// All outputs should initially spend from the force closed txn.
 	forceTxID := forceCloseTx.TxHash()
 	for _, txIn := range tx.TxIn {
-		if txIn.PreviousOutPoint.Hash != forceTxID {
-			t.Fatalf("og justice tx not spending commitment")
-		}
+		require.Equal(t, forceTxID, txIn.PreviousOutPoint.Hash)
 	}
 
 	localOutpoint := retribution.LocalOutpoint
@@ -2938,14 +2965,20 @@ func testBreachSpends(t *testing.T, test breachTest) {
 		}
 
 		if len(spentBy) > 0 {
-			justiceTx = test.whenNonZeroInputs(t, inputsToSweep, publTx, htlc2ndLevlTx.TxHash())
+			justiceTx = test.whenNonZeroInputs(
+				t,
+				inputsToSweep,
+				publTx,
+				htlc2ndLevlTx.TxHash(),
+			)
 		} else {
 			// Reset the publishing error so that any publication,
 			// made by the breach arbiter, if any, will succeed.
 			publMtx.Lock()
 			publErr = nil
 			publMtx.Unlock()
-			justiceTx = test.whenZeroInputs(t, inputsToSweep, publTx, htlc2ndLevlTx.TxHash())
+			justiceTx = test.whenZeroInputs(t, inputsToSweep,
+				publTx, htlc2ndLevlTx.TxHash())
 		}
 	}
 
@@ -3142,8 +3175,10 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 	txFee := func(tx *wire.MsgTx) btcutil.Amount {
 		var inputValue, outputValue btcutil.Amount
 		for _, txIn := range tx.TxIn {
+			index := txIn.PreviousOutPoint.Index
+			output := forceCloseTx.TxOut[index]
 			inputValue += btcutil.Amount(
-				forceCloseTx.TxOut[txIn.PreviousOutPoint.Index].Value,
+				output.Value,
 			)
 		}
 		for _, txOut := range tx.TxOut {
@@ -3224,7 +3259,7 @@ func TestJusticeFeeRate(t *testing.T) {
 		Estimator:  chainfee.NewStaticEstimator(startRate, 0),
 		MaxFeeRate: maxRate,
 	}}
-	budget := btcutil.Amount(maxRate.FeeForWeight(weight))
+	budget := maxRate.FeeForWeight(weight)
 
 	atStart, err := arbiter.justiceFeeRate(
 		100, 100, 10, budget, weight, 0,
@@ -3249,7 +3284,11 @@ func TestJusticeFeeRate(t *testing.T) {
 		100, 100, 10, budget, weight, 2_000,
 	)
 	require.NoError(t, err)
-	require.Greater(t, replacement.FeeForWeight(weight), btcutil.Amount(2_000))
+	require.Greater(
+		t,
+		replacement.FeeForWeight(weight),
+		btcutil.Amount(2_000),
+	)
 
 	nextScheduled, err := arbiter.justiceFeeRate(
 		100, 105, 10, budget, weight, 0,
@@ -3628,7 +3667,8 @@ func TestBreachDeferredJusticeOutputReconsideredAfterRestart(t *testing.T) {
 	// transaction or terminating the breach worker.
 	select {
 	case tx := <-published:
-		t.Fatalf("unexpected high-fee transaction published: %v", tx)
+		require.FailNowf(t, "unexpected test result",
+			"unexpected high-fee transaction published: %v", tx)
 	default:
 	}
 
@@ -3645,8 +3685,9 @@ func TestBreachDeferredJusticeOutputReconsideredAfterRestart(t *testing.T) {
 		for _, txOut := range tx.TxOut {
 			outputValue += btcutil.Amount(txOut.Value)
 		}
+		htlcOutput := forceCloseTx.TxOut[htlcRetribution.OutPoint.Index]
 		actualFee := btcutil.Amount(
-			forceCloseTx.TxOut[htlcRetribution.OutPoint.Index].Value,
+			htlcOutput.Value,
 		) - outputValue
 		require.Equal(t, expectedLowFee, actualFee)
 	case <-time.After(defaultTimeout):

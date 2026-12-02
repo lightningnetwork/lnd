@@ -3369,7 +3369,8 @@ func (f *Manager) waitForFundingConfirmation(
 			confDetails.BlockHeight)
 
 		// In the case of requiring a single confirmation, it can happen
-		// that the Confirmed channel is read from first, in which case the
+		// that the Confirmed channel is read from first, in which case
+		// the
 		// confirmation height will not be set. If this happens, we take
 		// the confirmation height from the Confirmed channel.
 		if completeChan.ConfirmationHeight == 0 {
@@ -3377,9 +3378,12 @@ func (f *Manager) waitForFundingConfirmation(
 				confDetails.BlockHeight,
 			)
 			if err != nil {
-				log.Errorf("failed to update confirmed state for "+
-					"ChannelPoint(%v): %v",
-					completeChan.FundingOutpoint, err)
+				log.Errorf(
+					"failed to update confirmed state for "+
+						"ChannelPoint(%v): %v",
+					completeChan.FundingOutpoint,
+					err,
+				)
 
 				return
 			}
@@ -3396,7 +3400,8 @@ func (f *Manager) waitForFundingConfirmation(
 	}
 
 	// handleUpdate persists the first confirmation height. Once the funding
-	// transaction has appeared in a block, the unconfirmed-funding timeout no
+	// transaction has appeared in a block, the unconfirmed-funding timeout
+	// no
 	// longer applies while that confirmation remains on chain.
 	handleUpdate := func(updDetails chainntnfs.TxUpdateInfo) error {
 		fundingSeen = true
@@ -3406,7 +3411,8 @@ func (f *Manager) waitForFundingConfirmation(
 			updDetails.BlockHeight, updDetails.NumConfsLeft)
 
 		// Only update the confirmation height the first time a
-		// confirmation is received, since on subsequent confirmations the
+		// confirmation is received, since on subsequent confirmations
+		// the
 		// block height will remain the same.
 		if completeChan.ConfirmationHeight != 0 {
 			return nil
@@ -3425,16 +3431,21 @@ func (f *Manager) waitForFundingConfirmation(
 	for {
 		select {
 		case <-historicalDone:
-			// The notifier queues a historical confirmation or update
-			// before it signals scan completion. Consume that result here
-			// so a catch-up epoch cannot race it through the timeout path.
+			// The notifier queues a historical confirmation or
+			// update before it signals scan completion. Consume
+			// that result here so a catch-up epoch cannot race it
+			// through the timeout path.
 			select {
 			case confDetails, ok := <-confNtfn.Confirmed:
 				if !ok {
-					log.Warnf("ChainNotifier shutting down, "+
-						"cannot complete funding flow for "+
-						"ChannelPoint(%v)",
-						completeChan.FundingOutpoint)
+					log.Warnf(
+						"ChainNotifier shutting down, "+
+							"cannot complete "+
+							"funding "+
+							"flow for "+
+							"ChannelPoint(%v)",
+						completeChan.FundingOutpoint,
+					)
 
 					return
 				}
@@ -3449,18 +3460,25 @@ func (f *Manager) waitForFundingConfirmation(
 			select {
 			case updDetails, ok := <-confNtfn.Updates:
 				if !ok {
-					log.Warnf("ChainNotifier shutting down, "+
-						"cannot process updates for "+
-						"ChannelPoint(%v)",
-						completeChan.FundingOutpoint)
+					log.Warnf(
+						"ChainNotifier shutting down, "+
+							"cannot process "+
+							"updates for "+
+							"ChannelPoint(%v)",
+						completeChan.FundingOutpoint,
+					)
 
 					return
 				}
 
 				if err := handleUpdate(updDetails); err != nil {
-					log.Errorf("failed to update confirmed state "+
-						"for ChannelPoint(%v): %v",
-						completeChan.FundingOutpoint, err)
+					log.Errorf(
+						"failed to update confirmed "+
+							"state "+
+							"for channel %v: %v",
+						completeChan.FundingOutpoint,
+						err,
+					)
 
 					return
 				}
@@ -3470,38 +3488,52 @@ func (f *Manager) waitForFundingConfirmation(
 			}
 
 			// A clean historical miss supersedes a persisted first-
-			// confirmation height. This covers a reorg followed by shutdown
+			// confirmation height. This covers a reorg followed by
+			// shutdown
 			// before the prior registration consumed NegativeConf.
-			if !historicalFound && completeChan.ConfirmationHeight != 0 {
+			if !historicalFound &&
+				completeChan.ConfirmationHeight != 0 {
+
 				fundingSeen = false
 				err := completeChan.MarkConfirmationHeight(0)
 				if err != nil {
-					log.Errorf("failed to clear stale confirmed state "+
-						"for ChannelPoint(%v): %v",
-						completeChan.FundingOutpoint, err)
+					log.Errorf(
+						"failed to clear stale "+
+							"confirmed state "+
+							"for channel %v: %v",
+						completeChan.FundingOutpoint,
+						err,
+					)
 
 					return
 				}
 			}
 
-			// Register for deadline epochs only after the historical scan
-			// has completed. This loop remains the sole owner of both the
-			// confirmation events and the terminal timeout decision.
+			// Register for deadline epochs only after the
+			// historical scan has completed. This loop remains the
+			// sole owner of both the confirmation events and the
+			// terminal timeout decision.
 			if epochClient == nil && !completeChan.IsInitiator &&
 				!completeChan.IsZeroConf() {
 
 				epochClient, err =
-					f.cfg.Notifier.RegisterBlockEpochNtfn(nil)
+					f.cfg.Notifier.RegisterBlockEpochNtfn(
+						nil,
+					)
 				if err != nil {
-					timeoutChan <- fmt.Errorf("unable to register "+
-						"for epoch notification: %v", err)
+					timeoutChan <- fmt.Errorf("unable to "+
+						"register "+
+						"for epoch notification: %v",
+						err)
+
 					return
 				}
 
 				epochChan = epochClient.Epochs
 			}
 
-			// A historical scan completes only once per registration.
+			// A historical scan completes only once per
+			// registration.
 			historicalDone = nil
 
 		case updDetails, ok := <-confNtfn.Updates:
@@ -3519,9 +3551,12 @@ func (f *Manager) waitForFundingConfirmation(
 			}
 
 			if err := handleUpdate(updDetails); err != nil {
-				log.Errorf("failed to update confirmed state for "+
-					"ChannelPoint(%v): %v",
-					completeChan.FundingOutpoint, err)
+				log.Errorf(
+					"failed to update confirmed state for "+
+						"ChannelPoint(%v): %v",
+					completeChan.FundingOutpoint,
+					err,
+				)
 
 				return
 			}
@@ -3567,23 +3602,29 @@ func (f *Manager) waitForFundingConfirmation(
 
 		case epoch, ok := <-epochChan:
 			if !ok {
-				timeoutChan <- fmt.Errorf("epoch client shutting down")
+				timeoutChan <- fmt.Errorf("epoch client " +
+					"shutting down")
 				return
 			}
 			if uint32(epoch.Height) <= maxWaitHeight {
 				continue
 			}
 
-			// The notifier enqueues confirmations and updates before it
-			// publishes the corresponding block epoch. Drain those events
+			// The notifier enqueues confirmations and updates
+			// before it publishes the corresponding block epoch.
+			// Drain those events
 			// before making the terminal timeout decision.
 			select {
 			case confDetails, ok := <-confNtfn.Confirmed:
 				if !ok {
-					log.Warnf("ChainNotifier shutting down, "+
-						"cannot complete funding flow for "+
-						"ChannelPoint(%v)",
-						completeChan.FundingOutpoint)
+					log.Warnf(
+						"ChainNotifier shutting down, "+
+							"cannot complete "+
+							"funding "+
+							"flow for "+
+							"ChannelPoint(%v)",
+						completeChan.FundingOutpoint,
+					)
 
 					return
 				}
@@ -3598,18 +3639,25 @@ func (f *Manager) waitForFundingConfirmation(
 			select {
 			case updDetails, ok := <-confNtfn.Updates:
 				if !ok {
-					log.Warnf("ChainNotifier shutting down, "+
-						"cannot process updates for "+
-						"ChannelPoint(%v)",
-						completeChan.FundingOutpoint)
+					log.Warnf(
+						"ChainNotifier shutting down, "+
+							"cannot process "+
+							"updates for "+
+							"ChannelPoint(%v)",
+						completeChan.FundingOutpoint,
+					)
 
 					return
 				}
 
 				if err := handleUpdate(updDetails); err != nil {
-					log.Errorf("failed to update confirmed state "+
-						"for ChannelPoint(%v): %v",
-						completeChan.FundingOutpoint, err)
+					log.Errorf(
+						"failed to update confirmed "+
+							"state "+
+							"for channel %v: %v",
+						completeChan.FundingOutpoint,
+						err,
+					)
 
 					return
 				}
@@ -3622,7 +3670,8 @@ func (f *Manager) waitForFundingConfirmation(
 			}
 
 			log.Warnf("Waited for funding deadline without seeing "+
-				"transaction confirmed, cancelling ChannelPoint(%v)",
+				"transaction confirmed, cancelling "+
+				"ChannelPoint(%v)",
 				completeChan.FundingOutpoint)
 			timeoutChan <- ErrConfirmationTimeout
 			return

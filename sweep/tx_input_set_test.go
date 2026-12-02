@@ -232,20 +232,21 @@ func TestNeedWalletInput(t *testing.T) {
 			err:  errEmptyInputs,
 		},
 		{
-			// When a normal-only sweep covers both its fee budget and
+			// When a normal-only sweep covers both its fee budget
+			// and
 			// its output reserve, it doesn't need a wallet input.
 			name: "no required outputs",
 			setupInputs: func() []SweeperInput {
 				// Create a sign descriptor to be used in the
 				// pending input when calculating budgets can
 				// be borrowed.
+				dustLimit := lnwallet.DustLimitForSize(
+					len(dummyChangePkScript),
+				)
 				sd := &input.SignDescriptor{
 					Output: &wire.TxOut{
-						Value: budget + int64(
-							lnwallet.DustLimitForSize(
-								len(dummyChangePkScript),
-							),
-						),
+						Value: budget +
+							int64(dustLimit),
 					},
 				}
 				mockInput.On("SignDesc").Return(sd).Once()
@@ -1542,8 +1543,11 @@ func TestEffectiveBudgetIncludesRequiredOutputFee(t *testing.T) {
 	))
 
 	req := &BumpRequest{
-		Inputs:          set.Inputs(),
-		Budget:          feeBudget(&set, changePkScript.DeliveryAddress),
+		Inputs: set.Inputs(),
+		Budget: feeBudget(
+			&set,
+			changePkScript.DeliveryAddress,
+		),
 		DeliveryAddress: changePkScript,
 		MaxFeeRate:      chainfee.SatPerKWeight(math.MaxInt64),
 	}

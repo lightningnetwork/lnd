@@ -784,7 +784,8 @@ func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 		invoiceCanceled = false
 
 		// AMP child preimages are scoped to the set and hash. A regular
-		// invoice releases its invoice-level preimage for the exact HTLC
+		// invoice releases its invoice-level preimage for the exact
+		// HTLC
 		// once that HTLC enters a preimage-released state.
 		if setID != nil {
 			settled := invoice.HTLCSet(setID, HtlcStateSettled)
@@ -810,8 +811,10 @@ func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 			htlc, ok := invoice.Htlcs[key]
 			if ok && htlc.State.PreimageReleased() {
 				if invoice.Terms.PaymentPreimage == nil {
-					return nil, fmt.Errorf("released invoice htlc "+
-						"%v missing payment preimage", key)
+					return nil, fmt.Errorf("released "+
+						"invoice htlc "+
+						"%v missing payment preimage",
+						key)
 				}
 
 				preimage = *invoice.Terms.PaymentPreimage
@@ -834,14 +837,18 @@ func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 			return nil, nil
 		}
 		if htlc.State != HtlcStateAccepted {
-			return nil, fmt.Errorf("cannot expire htlc %v in state %v",
-				key, htlc.State)
+			return nil, fmt.Errorf(
+				"cannot expire htlc %v in state %v",
+				key,
+				htlc.State,
+			)
 		}
 
 		canceledKeys = make(map[CircuitKey]struct{})
 		if invoice.State == ContractAccepted {
 			// A fully accepted hold invoice cannot remain accepted
-			// after one of its HTLCs expires. Cancel it atomically so
+			// after one of its HTLCs expires. Cancel it atomically
+			// so
 			// a concurrent SettleHodlInvoice cannot release the
 			// preimage afterward.
 			for htlcKey, invoiceHtlc := range invoice.Htlcs {
@@ -1068,8 +1075,11 @@ func (i *InvoiceRegistry) processKeySend(ctx invoiceUpdateCtx) (*Invoice,
 		return nil, err
 	}
 	if preimage.Hash() != ctx.hash {
-		return nil, fmt.Errorf("invalid keysend preimage %v for hash %v",
-			preimage, ctx.hash)
+		return nil, fmt.Errorf(
+			"invalid keysend preimage %v for hash %v",
+			preimage,
+			ctx.hash,
+		)
 	}
 
 	// Only allow keysend for non-mpp payments.
@@ -1449,10 +1459,11 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	var updateSubscribers bool
 	var addedInvoice *Invoice
 	if !isReplayed {
-		// Reject a fresh HTLC that is already expired before invoking the
-		// external interceptor. Recorded HTLCs bypass this check so their
-		// durable outcome remains authoritative after expiry. The normal
-		// CLTV-window checks retain their existing update ordering below.
+		// Reject a fresh HTLC that is already expired before invoking
+		// the external interceptor. Recorded HTLCs bypass this check so
+		// their durable outcome remains authoritative after expiry. The
+		// normal CLTV-window checks retain their existing update
+		// ordering below.
 		if ctx.currentHeight >= 0 &&
 			uint32(ctx.currentHeight) >= ctx.expiry {
 
@@ -1462,7 +1473,8 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 		setID := (*SetID)(ctx.setID())
 		var cancelSet bool
 
-		// An AMP invoice is looked up by payment address, while its child
+		// An AMP invoice is looked up by payment address, while its
+		// child
 		// hash and set ID are independently unique. Check both indexes
 		// before inserting a new address so a collision remains an HTLC
 		// failure and never creates a placeholder row.
@@ -1480,14 +1492,19 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 				)
 				switch {
 				case lookupErr == nil,
-					errors.Is(lookupErr, ErrInvRefEquivocation):
+					errors.Is(
+						lookupErr,
+						ErrInvRefEquivocation,
+					):
 
 					return ctx.failRes(
 						ResultInvoiceNotFound,
 					), nil, nil
 
 				case errors.Is(lookupErr, ErrInvoiceNotFound),
-					errors.Is(lookupErr, ErrNoInvoicesCreated):
+					errors.Is(
+						lookupErr, ErrNoInvoicesCreated,
+					):
 
 				default:
 					return nil, nil, lookupErr
@@ -1613,7 +1630,8 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 			if failed {
 				updateNewInvoice = false
 			} else if updateDesc == nil {
-				return nil, nil, errors.New("accepted spontaneous " +
+				return nil, nil, errors.New("accepted " +
+					"spontaneous " +
 					"invoice has no update")
 			}
 		}
@@ -1625,8 +1643,14 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 					ctx.hash,
 				)
 				if err != nil {
-					if errors.Is(err, ErrDuplicateInvoice) ||
-						errors.Is(err, ErrDuplicatePayAddr) {
+					if errors.Is(
+						err,
+						ErrDuplicateInvoice,
+					) ||
+						errors.Is(
+							err,
+							ErrDuplicatePayAddr,
+						) {
 
 						return ctx.failRes(
 							ResultInvoiceNotFound,
@@ -1657,11 +1681,13 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 				AddIndex: addedInvoice.AddIndex,
 			}
 			if addedInvoice.Terms.PaymentAddr != BlankPayAddr {
-				deleteRef.PayAddr = &addedInvoice.Terms.PaymentAddr
+				deleteRef.PayAddr =
+					&addedInvoice.Terms.PaymentAddr
 			}
 
 			return i.idb.DeleteInvoice(
-				context.Background(), []InvoiceDeleteRef{deleteRef},
+				context.Background(),
+				[]InvoiceDeleteRef{deleteRef},
 			)
 		}
 
@@ -1669,7 +1695,8 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 			cleanupErr := cleanupAddedInvoice()
 			if cleanupErr != nil {
 				return nil, nil, errors.Join(err, fmt.Errorf(
-					"unable to remove rejected spontaneous "+
+					"unable to remove rejected "+
+						"spontaneous "+
 						"invoice: %w", cleanupErr,
 				))
 			}
@@ -1696,10 +1723,16 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 		}
 
 		if addedInvoice != nil {
-			if _, failed := resolution.(*HtlcFailResolution); failed {
+			_, failed := resolution.(*HtlcFailResolution)
+			if failed {
 				if err := cleanupAddedInvoice(); err != nil {
-					return nil, nil, fmt.Errorf("unable to remove "+
-						"rejected spontaneous invoice: %w", err)
+					return nil, nil, fmt.Errorf(
+						"unable to remove "+
+							"rejected "+
+							"spontaneous "+
+							"invoice: %w",
+						err,
+					)
 				}
 
 				addedInvoice = nil
@@ -1869,7 +1902,10 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 		invoiceExpiry := makeInvoiceExpiry(ctx.hash, addedInvoice)
 		if invoiceExpiry != nil {
-			invoicesToExpire = append(invoicesToExpire, invoiceExpiry)
+			invoicesToExpire = append(
+				invoicesToExpire,
+				invoiceExpiry,
+			)
 		}
 	}
 

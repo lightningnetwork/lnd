@@ -36,7 +36,8 @@ func (c *countingWalletController) NewAddress(addrType lnwallet.AddressType,
 }
 
 // drainOutgoing keeps the peer's outgoing queue moving for the duration of a
-// test. The peer is not started here, so nothing else would read the queue and a
+// test. The peer is not started here, so nothing else would read the queue and
+// a
 // sender waiting on a result would block forever.
 func drainOutgoing(t *testing.T, p *Brontide, sent chan<- lnwire.Message) {
 	t.Helper()
@@ -60,7 +61,8 @@ func drainOutgoing(t *testing.T, p *Brontide, sent chan<- lnwire.Message) {
 	}()
 }
 
-// rbfCloseHarness prepares a peer that has negotiated the RBF coop close feature
+// rbfCloseHarness prepares a peer that has negotiated the RBF coop close
+// feature
 // over its own channel, with the wallet's address derivations counted, and
 // returns the pieces a test drives the closer with.
 func rbfCloseHarness(t *testing.T) (*Brontide, *lnwallet.LightningChannel,
@@ -85,23 +87,36 @@ func rbfCloseHarness(t *testing.T) (*Brontide, *lnwallet.LightningChannel,
 	drainOutgoing(t, alicePeer, sent)
 	useTestCloseRouter(t, alicePeer)
 
-	// Negotiate the RBF coop close feature so the closer under test is the RBF
-	// one, and leave the local upfront shutdown script unset so the delivery
+	// Negotiate the RBF coop close feature so the closer under test is the
+	// RBF one, and leave the local upfront shutdown script unset so the
+	// delivery
 	// script is derived rather than taken from the channel.
 	rbfBits := lnwire.NewRawFeatureVector(lnwire.RbfCoopCloseOptional)
-	alicePeer.cfg.Features = lnwire.NewFeatureVector(rbfBits, lnwire.Features)
-	alicePeer.remoteFeatures = lnwire.NewFeatureVector(rbfBits, lnwire.Features)
+	alicePeer.cfg.Features = lnwire.NewFeatureVector(
+		rbfBits,
+		lnwire.Features,
+	)
+	alicePeer.remoteFeatures = lnwire.NewFeatureVector(
+		rbfBits,
+		lnwire.Features,
+	)
 	require.True(t, alicePeer.rbfCoopCloseAllowed(lnChan.ChanType()))
 
 	// The channel has a link in production. Report it as flushed in both
-	// directions so the closer reaches its fee phase, which is what a second
+	// directions so the closer reaches its fee phase, which is what a
+	// second
 	// close attempt over the same channel sees.
 	mockLink := newMockUpdateHandler(chanID)
 	mockLink.DisableAdds(htlcswitch.Outgoing)
 	mockLink.DisableAdds(htlcswitch.Incoming)
 	harness.mockSwitch.links = append(harness.mockSwitch.links, mockLink)
 
-	baseWallet := alicePeer.cfg.Wallet.WalletController.(*mock.WalletController)
+	require.IsType(
+		t, (*mock.WalletController)(nil),
+		alicePeer.cfg.Wallet.WalletController,
+	)
+	baseWallet, _ :=
+		alicePeer.cfg.Wallet.WalletController.(*mock.WalletController)
 	counting := &countingWalletController{WalletController: baseWallet}
 	alicePeer.cfg.Wallet.WalletController = counting
 
@@ -130,7 +145,8 @@ func persistedShutdownScript(t *testing.T,
 // shutdown message cannot make us derive a fresh delivery address on each
 // attempt. The RBF closer is re-initialized after every protocol error, so the
 // peer's next shutdown reaches a new state machine; each of those used to draw
-// another wallet address. Left unbounded, the resulting address gap puts a later
+// another wallet address. Left unbounded, the resulting address gap puts a
+// later
 // deposit outside the wallet's seed recovery window.
 func TestRbfRepeatedShutdownKeepsDeliveryScript(t *testing.T) {
 	t.Parallel()
@@ -166,8 +182,9 @@ func TestRbfRepeatedShutdownKeepsDeliveryScript(t *testing.T) {
 	firstScript := ours.Address
 	require.Equal(t, firstScript, persistedShutdownScript(t, lnChan))
 
-	// The peer now repeats its shutdown, each time reaching a closer that the
-	// previous error re-initialized. This is the retry a peer gets for free.
+	// The peer now repeats its shutdown, each time reaching a closer that
+	// the previous error re-initialized. This is the retry a peer gets for
+	// free.
 	for range 5 {
 		_, err := alicePeer.initRbfChanCloser(lnChan)
 		require.NoError(t, err)
@@ -195,21 +212,24 @@ func TestRbfRepeatedShutdownKeepsDeliveryScript(t *testing.T) {
 }
 
 // TestRbfDeliveryScriptDerivesOnce checks that a channel which has never sent a
-// shutdown gets exactly one script derived, and that the script takes part in the
+// shutdown gets exactly one script derived, and that the script takes part in
+// the
 // reuse afterwards.
 func TestRbfDeliveryScriptDerivesOnce(t *testing.T) {
 	t.Parallel()
 
 	alicePeer, lnChan, _, counting, _ := rbfCloseHarness(t)
 
-	// Nothing has been sent for this channel yet, so this is the first and only
+	// Nothing has been sent for this channel yet, so this is the first and
+	// only
 	// derivation.
 	script, err := alicePeer.rbfDeliveryScript(lnChan)
 	require.NoError(t, err)
 	require.NotEmpty(t, script)
 	require.EqualValues(t, 1, counting.draws.Load())
 
-	// Once that script is on record, as sending a shutdown would leave it, the
+	// Once that script is on record, as sending a shutdown would leave it,
+	// the
 	// next caller reuses it instead of deriving another.
 	require.NoError(t, lnChan.MarkShutdownSent(
 		channeldb.NewShutdownInfo(script, false),

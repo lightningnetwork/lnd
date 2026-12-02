@@ -5000,7 +5000,7 @@ func addTestChannelRecord(t *testing.T, cdb chanstate.Store,
 func fillPendingChannels(t *testing.T, cdb chanstate.Store, num int) {
 	t.Helper()
 
-	for i := 0; i < num; i++ {
+	for range num {
 		var privBytes [32]byte
 		_, err := rand.Read(privBytes[:])
 		require.NoError(t, err)

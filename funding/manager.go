@@ -2436,6 +2436,7 @@ func (f *Manager) funderProcessAcceptChannel(peer lnpeer.Peer,
 			log.Errorf("Unable to send PSBT funding params for "+
 				"pending_chan_id=%x: funding manager "+
 				"shutting down", pendingChanID[:])
+
 			return
 		}
 
@@ -3439,6 +3440,7 @@ func (f *Manager) waitForFundingConfirmation(
 				}
 
 				handleConfirmed(confDetails)
+
 				return
 
 			default:
@@ -3560,6 +3562,7 @@ func (f *Manager) waitForFundingConfirmation(
 			}
 
 			handleConfirmed(confDetails)
+
 			return
 
 		case epoch, ok := <-epochChan:
@@ -3586,6 +3589,7 @@ func (f *Manager) waitForFundingConfirmation(
 				}
 
 				handleConfirmed(confDetails)
+
 				return
 
 			default:

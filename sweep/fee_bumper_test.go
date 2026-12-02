@@ -1742,7 +1742,7 @@ func TestIsMempoolConflictCandidate(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-		testCase := testCase
+
 		t.Run(testCase.witness.String(), func(t *testing.T) {
 			t.Parallel()
 
@@ -1779,9 +1779,9 @@ func TestPublishedTimeoutConflictAtFeeCeiling(t *testing.T) {
 		input.TaprootHtlcAcceptedLocalSuccess,
 	}
 	for _, witnessType := range witnessTypes {
-		witnessType := witnessType
+
 		for _, testCase := range testCases {
-			testCase := testCase
+
 			t.Run(witnessType.String()+"/"+testCase.name, func(t *testing.T) {
 				t.Parallel()
 
@@ -2732,7 +2732,7 @@ func TestResumeAcceptedTxAtDeadlineRetriesRejectedReplacement(t *testing.T) {
 	t.Parallel()
 
 	for _, confTarget := range []int32{1, 0} {
-		confTarget := confTarget
+
 		t.Run(fmt.Sprintf("target_%d", confTarget), func(t *testing.T) {
 			t.Parallel()
 
@@ -2800,7 +2800,9 @@ func TestResumeAcceptedTxAtDeadlineRetriesRejectedReplacement(t *testing.T) {
 				record.acceptedFeeRate.Load())
 			select {
 			case unexpected := <-results:
-				t.Fatalf("unexpected rejected result: %v", unexpected)
+				require.FailNowf(
+					t, "unexpected rejected result", "%v", unexpected,
+				)
 			default:
 			}
 

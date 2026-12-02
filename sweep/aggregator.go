@@ -179,6 +179,7 @@ func canBatchAcrossDeadlines(inp input.Input) bool {
 	}
 
 	locktime, required := inp.RequiredLockTime()
+
 	return required && locktime == 0
 }
 

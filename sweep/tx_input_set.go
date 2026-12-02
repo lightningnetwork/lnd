@@ -403,7 +403,6 @@ func (b *BudgetInputSet) addPreservedWalletInputs(
 		if err := walletInput.WitnessType().AddWeightEstimation(
 			&trial,
 		); err != nil {
-
 			return added, fmt.Errorf("estimate wallet input weight: %w",
 				err)
 		}

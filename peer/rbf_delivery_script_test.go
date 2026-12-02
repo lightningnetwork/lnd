@@ -168,7 +168,7 @@ func TestRbfRepeatedShutdownKeepsDeliveryScript(t *testing.T) {
 
 	// The peer now repeats its shutdown, each time reaching a closer that the
 	// previous error re-initialized. This is the retry a peer gets for free.
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		_, err := alicePeer.initRbfChanCloser(lnChan)
 		require.NoError(t, err)
 

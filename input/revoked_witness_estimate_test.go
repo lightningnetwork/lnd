@@ -46,9 +46,9 @@ func TestRevokedHtlcWitnessSizeUpperBounds(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-		testCase := testCase
+
 		for _, confirmed := range []bool{false, true} {
-			confirmed := confirmed
+
 			name := testCase.name + "/legacy"
 			if confirmed {
 				name = testCase.name + "/anchors"

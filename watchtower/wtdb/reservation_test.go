@@ -88,7 +88,7 @@ func TestTowerDBDefaultReservationBudget(t *testing.T) {
 
 	const maxUpdates = ^uint16(0)
 	const maxSessions = DefaultMaxReservedUpdates / uint64(maxUpdates)
-	for i := uint64(0); i < maxSessions; i++ {
+	for i := range maxSessions {
 		require.NoError(t, db.InsertSessionInfo(
 			reservationSession(uint32(i), maxUpdates),
 		))
@@ -274,7 +274,7 @@ func TestTowerDBReservationConcurrentLastSlot(t *testing.T) {
 		switch {
 		case err == nil:
 			successes++
-		case err == ErrSessionReservationExhausted:
+		case errors.Is(err, ErrSessionReservationExhausted):
 			exhausted++
 		default:
 			require.NoError(t, err)
@@ -377,6 +377,7 @@ func TestTowerDBReservationMigrationRollback(t *testing.T) {
 
 		sessions := tx.ReadWriteBucket(sessionsBkt)
 		session := reservationSession(1, 1)
+
 		return sessions.Put(session.ID[:], []byte{1})
 	}, func() {})
 	require.NoError(t, err)
@@ -397,6 +398,7 @@ func TestTowerDBReservationMigrationRollback(t *testing.T) {
 		metadata := tx.ReadBucket(metadataBkt)
 		require.NotNil(t, metadata)
 		require.Nil(t, metadata.Get(reservedUpdatesKey))
+
 		return nil
 	}, func() {})
 	require.NoError(t, err)

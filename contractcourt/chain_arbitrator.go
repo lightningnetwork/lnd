@@ -551,6 +551,7 @@ func newActiveChannelArbitrator(channel *chanstate.OpenChannel,
 			if scid.IsDefault() {
 				scid = channel.ShortChanID()
 			}
+
 			return c.FindOutgoingHTLCDeadline(scid, htlc)
 		},
 		NotifyChannelResolved: func() {
@@ -588,6 +589,7 @@ func newActiveChannelArbitrator(channel *chanstate.OpenChannel,
 	}
 
 	channelArb = NewChannelArbitrator(arbCfg, htlcSets, chanLog)
+
 	return channelArb, nil
 }
 
@@ -1453,12 +1455,12 @@ func (c *ChainArbitrator) loadPendingCloseChannels() error {
 		scid := closeChanInfo.ShortChanID
 		if scid.IsDefault() {
 			channel, err := chanStateDB.FetchHistoricalChannel(&chanPoint)
-			switch err {
-			case nil:
+			switch {
+			case err == nil:
 				scid = channel.ShortChanID()
+			case errors.Is(err, channeldb.ErrNoHistoricalBucket),
+				errors.Is(err, channeldb.ErrChannelNotFound):
 
-			case channeldb.ErrNoHistoricalBucket,
-				channeldb.ErrChannelNotFound:
 				// Older databases may lack historical state.
 
 			default:

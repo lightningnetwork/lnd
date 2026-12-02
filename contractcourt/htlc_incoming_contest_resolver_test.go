@@ -167,7 +167,7 @@ func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-		testCase := testCase
+
 		t.Run(testCase.name, func(t *testing.T) {
 			defer timeout()()
 
@@ -477,7 +477,7 @@ func TestHtlcIncomingResolverInvoicePreimageRestart(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-		testCase := testCase
+
 		t.Run(testCase.name, func(t *testing.T) {
 			defer timeout()()
 

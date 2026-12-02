@@ -320,7 +320,6 @@ func validateSignatureBoundary(hrp string, netPrefixLength int,
 	}
 
 	for hrpLength := netPrefixLength; hrpLength <= maxHrpLength; hrpLength++ {
-
 		candidateHrp := string(signedPayload[:hrpLength])
 		amount := candidateHrp[netPrefixLength:]
 		if !candidateValidAmount(amount) {
@@ -383,6 +382,7 @@ func candidateValidAmount(amount string) bool {
 	}
 
 	_, err := decodeAmount(amount)
+
 	return err == nil
 }
 

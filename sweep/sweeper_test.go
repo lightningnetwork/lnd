@@ -938,9 +938,9 @@ func TestPublishedTimeoutRecovery(t *testing.T) {
 		for _, outpoint := range append(
 			append([]wire.OutPoint(nil), tracked...), funder,
 		) {
-
 			tx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
 		}
+
 		return tx
 	}
 	rootTx := makeSweepTx(1)
@@ -1040,16 +1040,20 @@ func makeSecondLevelSuccessInput(t *testing.T,
 		legacy := input.MakeHtlcSecondLevelSuccessAnchorInput(
 			signedTx, &input.SignDetails{}, lntypes.Preimage{1}, 0,
 		)
+
 		return &legacy
 
 	case input.TaprootHtlcAcceptedLocalSuccess:
 		taproot := input.MakeHtlcSecondLevelSuccessTaprootInput(
 			signedTx, &input.SignDetails{}, lntypes.Preimage{1}, 0,
 		)
+
 		return &taproot
 
 	default:
-		t.Fatalf("unexpected success witness type %v", witness)
+		require.FailNowf(
+			t, "unexpected success witness type", "%v", witness,
+		)
 		return nil
 	}
 }
@@ -1074,7 +1078,7 @@ func TestPublishedSuccessRecovery(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-		testCase := testCase
+
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 

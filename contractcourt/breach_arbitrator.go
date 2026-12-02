@@ -934,7 +934,6 @@ Loop:
 					if err := b.publishJusticeTx(
 						finalTx, label,
 					); err != nil {
-
 						brarLog.Errorf("Unable to broadcast "+
 							"reconsidered justice tx: %v", err)
 					}
@@ -2307,7 +2306,6 @@ func selectJusticeInputs(feePerKw chainfee.SatPerKWeight,
 		// input's non-witness bytes and any CompactSize transition.
 		trialEstimate := weightEstimate
 		if err := addJusticeInputWeight(&trialEstimate, inp); err != nil {
-
 			brarLog.Warnf("could not determine input weight for "+
 				"breached output in retribution info: %v", err)
 
@@ -2340,7 +2338,6 @@ func selectJusticeInputs(feePerKw chainfee.SatPerKWeight,
 			marginalFee := feePerKw.FeeForWeight(marginalWeight)
 			value := btcutil.Amount(inp.SignDesc().Output.Value)
 			if inp.ResolutionBlob().IsNone() && value <= marginalFee {
-
 				brarLog.Infof("Deferring uneconomical breached "+
 					"HTLC output %v: value=%v, marginal_fee=%v, "+
 					"marginal_weight=%v", inp.OutPoint(), value,

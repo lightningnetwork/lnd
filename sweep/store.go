@@ -187,6 +187,7 @@ func decodeOutpoints(r io.Reader, val interface{}, buf *[8]byte,
 	}
 
 	*outpoints = decoded
+
 	return nil
 }
 
@@ -213,6 +214,7 @@ func decodeDeliveryAddress(r io.Reader, val interface{}, _ *[8]byte,
 	}
 
 	*deliveryAddress = decoded
+
 	return nil
 }
 

@@ -132,6 +132,7 @@ func (h *htlcIncomingContestResolver) abandon() ContractResolver {
 	}
 
 	h.markResolved()
+
 	return nil
 }
 
@@ -728,6 +729,7 @@ func (h *htlcIncomingContestResolver) applyPreimage(
 	}
 
 	h.successOwned = true
+
 	return true, nil
 }
 

@@ -94,6 +94,7 @@ func WithMaxReservedUpdates(maxReservedUpdates uint64) TowerDBOption {
 		}
 
 		db.maxReservedUpdates = maxReservedUpdates
+
 		return nil
 	}
 }

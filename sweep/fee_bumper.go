@@ -713,6 +713,7 @@ func incompatibleTimeoutSpend(inp input.Input, spender *wire.MsgTx) bool {
 		}
 
 		out := spender.TxOut[index]
+
 		return out.Value != required.Value ||
 			!bytes.Equal(out.PkScript, required.PkScript)
 	}

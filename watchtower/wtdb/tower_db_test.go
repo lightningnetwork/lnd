@@ -3,7 +3,6 @@ package wtdb_test
 import (
 	"bytes"
 	"encoding/binary"
-	"reflect"
 	"testing"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -284,18 +283,14 @@ func TestTowerDBRetransmissionProperty(t *testing.T) {
 			},
 			RewardAddress: []byte{},
 		}
-		if err := db.InsertSessionInfo(session); err != nil {
-			t.Fatalf("unable to insert session: %v", err)
-		}
+		require.NoError(t, db.InsertSessionInfo(session))
 
 		firstUpdate := updateFromInt(sessionID, 1, 0)
 		original := updateFromInt(sessionID, 2, 0)
-		if _, err := db.InsertStateUpdate(firstUpdate); err != nil {
-			t.Fatalf("unable to insert first update: %v", err)
-		}
-		if _, err := db.InsertStateUpdate(original); err != nil {
-			t.Fatalf("unable to insert original update: %v", err)
-		}
+		_, err := db.InsertStateUpdate(firstUpdate)
+		require.NoError(t, err)
+		_, err = db.InsertStateUpdate(original)
+		require.NoError(t, err)
 
 		replay := updateFromInt(
 			sessionID, 2,
@@ -321,73 +316,49 @@ func TestTowerDBRetransmissionProperty(t *testing.T) {
 			).Draw(t, "blob_delta"))
 		}
 
-		var (
-			priorHintMatches []wtdb.Match
-			err              error
-		)
+		var priorHintMatches []wtdb.Match
 		if !sameHint {
 			priorHintMatches, err = db.QueryMatches([]blob.BreachHint{
 				replay.Hint,
 			})
-			if err != nil {
-				t.Fatalf("unable to query replay hint: %v", err)
-			}
+			require.NoError(t, err)
 		}
 
 		lastApplied, err := db.InsertStateUpdate(replay)
-		switch {
-		case sameHint && err != nil:
-			t.Fatalf("same-hint replay failed: %v", err)
-
-		case !sameHint && err != wtdb.ErrSeqNumAlreadyApplied:
-			t.Fatalf("conflicting hint returned %v", err)
+		if sameHint {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, wtdb.ErrSeqNumAlreadyApplied)
 		}
-		if lastApplied != 2 {
-			t.Fatalf("last applied changed: got %d", lastApplied)
-		}
+		require.Equal(t, uint16(2), lastApplied)
 
 		matches, err := db.QueryMatches([]blob.BreachHint{
 			original.Hint,
 		})
-		if err != nil {
-			t.Fatalf("unable to query original hint: %v", err)
-		}
-		if len(matches) != 1 {
-			t.Fatalf("original match count changed: %d", len(matches))
-		}
-		if !bytes.Equal(
-			matches[0].EncryptedBlob, original.EncryptedBlob,
-		) {
-
-			t.Fatal("stored encrypted blob changed")
-		}
+		require.NoError(t, err)
+		require.Len(t, matches, 1)
+		require.Equal(
+			t, original.EncryptedBlob, matches[0].EncryptedBlob,
+		)
 
 		if !sameHint {
 			matches, err = db.QueryMatches([]blob.BreachHint{
 				replay.Hint,
 			})
-			if err != nil {
-				t.Fatalf("unable to query replay hint: %v", err)
-			}
-			if !reflect.DeepEqual(matches, priorHintMatches) {
-				t.Fatalf("conflicting hint matches changed: got %v, "+
-					"want %v", matches, priorHintMatches)
-			}
+			require.NoError(t, err)
+			require.Equal(t, priorHintMatches, matches)
 		}
 
 		storedSession, err := db.GetSessionInfo(sessionID)
-		if err != nil {
-			t.Fatalf("unable to load session: %v", err)
-		}
+		require.NoError(t, err)
 		expectedClientLastApplied := uint16(0)
 		if sameHint {
 			expectedClientLastApplied = replay.LastApplied
 		}
-		if storedSession.ClientLastApplied != expectedClientLastApplied {
-			t.Fatalf("client last applied changed: got %d, want %d",
-				storedSession.ClientLastApplied,
-				expectedClientLastApplied)
-		}
+		require.Equal(
+			t, expectedClientLastApplied,
+			storedSession.ClientLastApplied,
+		)
 	})
 }
 

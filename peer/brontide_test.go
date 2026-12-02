@@ -841,6 +841,7 @@ func TestRbfCloserWithoutLink(t *testing.T) {
 					),
 				})
 				require.ErrorIs(t, err, msgmux.ErrUnableToRouteMsg)
+
 				return
 			}
 

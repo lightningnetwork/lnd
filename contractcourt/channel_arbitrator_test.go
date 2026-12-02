@@ -1674,7 +1674,6 @@ func TestChannelArbitratorRestartContractClosedResolvers(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			log := &mockArbitratorLog{
@@ -1788,7 +1787,9 @@ func TestChannelArbitratorRestartContractClosedResolvers(t *testing.T) {
 
 			select {
 			case <-chanArbCtx.resolvedChan:
-				t.Fatalf("channel resolved with a contested HTLC")
+				require.FailNow(
+					t, "channel resolved with a contested HTLC",
+				)
 			default:
 			}
 		})
@@ -2191,6 +2192,7 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 					return nil, chanstate.ErrHtlcUnknown
 				}
 				evidenceChecked = true
+
 				return &chanstate.FinalHtlcInfo{
 					Settled:  true,
 					Offchain: false,
@@ -2270,7 +2272,6 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 			useReportFallback: true,
 		},
 	} {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newFixture(t, true, test.useReportFallback)
@@ -2336,7 +2337,7 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 		select {
 		case <-fixture.ctx.resolvedChan:
 		case <-time.After(defaultTimeout):
-			t.Fatalf("channel was not marked resolved")
+			require.FailNow(t, "channel was not marked resolved")
 		}
 
 		persisted, err := fixture.backing.FetchUnresolvedContracts()
@@ -2359,7 +2360,7 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 		select {
 		case <-failed:
 		case <-time.After(defaultTimeout):
-			t.Fatalf("state commit was not attempted")
+			require.FailNow(t, "state commit was not attempted")
 		}
 
 		persisted, err := fixture.backing.FetchUnresolvedContracts()

@@ -193,6 +193,7 @@ func TestRemoteRevocationNotifications(t *testing.T) {
 					calls = append(calls, "tower")
 					require.Equal(t, &chanID, id)
 					require.Equal(t, oldHeight, height)
+
 					return tc.backupErr
 				}}
 			}
@@ -232,6 +233,7 @@ func TestRemoteRevocationNotifications(t *testing.T) {
 					add.Expiry)
 				require.Equal(t, lnwire.NewShortChanIDFromInt(42),
 					pkts[0].outgoingChanID)
+
 				return nil
 			}
 

@@ -112,6 +112,7 @@ func newTowerDB(t *testing.T) wtserver.DB {
 // requested database options for server tests.
 func newTowerDBWithOpts(t *testing.T,
 	opts ...wtdb.TowerDBOption) wtserver.DB {
+
 	t.Helper()
 
 	bdb, err := wtdb.NewBoltBackendCreator(

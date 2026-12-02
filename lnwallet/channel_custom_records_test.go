@@ -65,7 +65,7 @@ func TestCustomRecordAdmissionBoundaries(t *testing.T) {
 	t.Parallel()
 
 	for _, incoming := range []bool{false, true} {
-		incoming := incoming
+
 		direction := "local"
 		if incoming {
 			direction = "remote"
@@ -74,7 +74,7 @@ func TestCustomRecordAdmissionBoundaries(t *testing.T) {
 		for _, count := range []int{
 			maxHtlcCustomRecords, maxHtlcCustomRecords + 1,
 		} {
-			count := count
+
 			t.Run(direction+"/"+fmt.Sprint(count), func(t *testing.T) {
 				t.Parallel()
 
@@ -115,6 +115,7 @@ func TestCustomRecordAdmissionBoundaries(t *testing.T) {
 						t, remoteBefore,
 						customRecordState(channel.updateLogs.Remote),
 					)
+
 					return
 				}
 
@@ -131,6 +132,7 @@ func TestCustomRecordAdmissionBoundaries(t *testing.T) {
 						t, localBefore,
 						customRecordState(channel.updateLogs.Local),
 					)
+
 					return
 				}
 

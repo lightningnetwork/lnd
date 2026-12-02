@@ -2437,7 +2437,6 @@ func (s *UtxoSweeper) publishedTimeoutRecoveries(current InputsMap,
 	referenced := fn.NewSet[chainhash.Hash]()
 	for hash := range accepted {
 		if replaced := records[hash].Replaces; replaced != (chainhash.Hash{}) {
-
 			referenced.Add(replaced)
 		}
 	}
@@ -2609,6 +2608,7 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 	}
 
 	relayFeeRate := s.cfg.FeeEstimator.RelayFeePerKW()
+
 	return s.cfg.Wallet.WithCoinSelectLock(func() error {
 		targets := append(
 			[]wire.OutPoint(nil), recovery.tip.WalletInputs...,
@@ -2752,7 +2752,6 @@ func (s *UtxoSweeper) publishTimeoutRecovery(recovery *timeoutRecovery,
 				s.cfg.Wallet, relayFeeRate,
 				excluded.Union(preservedOutpoints),
 			); err != nil {
-
 				return err
 			}
 		}
@@ -2793,7 +2792,6 @@ func (s *UtxoSweeper) tryPublishedTimeoutRecovery(current InputsMap,
 		if err := s.publishTimeoutRecovery(
 			recovery, walletConflicts,
 		); err != nil {
-
 			log.Warnf("Unable to recover published timeout batch: %v", err)
 			continue
 		}

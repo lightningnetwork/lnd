@@ -1012,6 +1012,7 @@ func testIndexedTaprootSpend(t *testing.T, miner *rpctest.Harness,
 		case <-deadline:
 			t.Fatal("notifier did not reach the registration height")
 		}
+
 		break
 	}
 

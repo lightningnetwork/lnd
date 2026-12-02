@@ -93,6 +93,7 @@ func (l *finalBalancesLink) IsFlushing(direction bool) bool {
 	if direction == htlcswitch.Incoming {
 		return l.incoming
 	}
+
 	return l.outgoing
 }
 

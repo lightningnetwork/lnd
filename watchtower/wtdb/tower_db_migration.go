@@ -35,6 +35,7 @@ func migrateTowerSessionReservations(tx kvdb.RwTx) error {
 		}
 
 		reserved += sessionReservation
+
 		return nil
 	})
 	if err != nil {

@@ -2138,7 +2138,7 @@ func TestSelectJusticeInputsCompactSizeBoundary(t *testing.T) {
 	// boundary, when adding the 252nd input still uses a one-byte count.
 	var beforeBoundary input.TxWeightEstimator
 	beforeBoundary.AddP2TROutput()
-	for i := 0; i < 251; i++ {
+	for range 251 {
 		require.NoError(
 			t, input.CommitmentNoDelay.AddWeightEstimation(
 				&beforeBoundary,
@@ -2158,7 +2158,7 @@ func TestSelectJusticeInputsCompactSizeBoundary(t *testing.T) {
 	// expands the input-count encoding.
 	htlcValue := feeRate.FeeForWeight(preBoundaryWeight) + 1
 	inputs := make([]input.Input, 0, 253)
-	for i := 0; i < 252; i++ {
+	for i := range 252 {
 		commitInput := newOutput(
 			uint32(1000+i), input.CommitmentNoDelay,
 			btcutil.Amount(5e9),
@@ -2204,7 +2204,7 @@ func TestSelectJusticeInputsAttackShape(t *testing.T) {
 	)
 	inputs := make([]input.Input, 0, 1+2*htlcPerSide)
 	inputs = append(inputs, &commitInput)
-	for i := 0; i < htlcPerSide; i++ {
+	for i := range htlcPerSide {
 		accepted := newOutput(
 			uint32(3001+i), input.HtlcAcceptedRevoke, htlcValue,
 		)
@@ -2239,7 +2239,7 @@ func TestSelectJusticeInputsSharesWitnessHeader(t *testing.T) {
 
 	signDesc := breachedOutputs[0].signDesc
 	inputs := make([]input.Input, 0, nInputs)
-	for i := 0; i < nInputs; i++ {
+	for i := range nInputs {
 		op := breachedOutputs[0].outpoint
 		op.Index = uint32(5000 + i)
 
@@ -2344,7 +2344,7 @@ func TestCreateSweepTxCachesAddressForDeferredAuxSet(t *testing.T) {
 	htlc.amt = value
 
 	sweepAddr := fn.None[lnwallet.AddrWithKey]()
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		sweepTx, err := brar.createSweepTxWithSweepAddr(
 			feeRate, &sweepAddr, &htlc,
 		)
@@ -2986,6 +2986,7 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 		case <-brar.quit:
 			return fmt.Errorf("brar quit")
 		}
+
 		return nil
 	}
 
@@ -3012,17 +3013,15 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 	select {
 	case contractBreaches <- breach:
 	case <-time.After(defaultTimeout):
-		t.Fatalf("breach not delivered")
+		require.FailNow(t, "breach not delivered")
 	}
 
 	// We'll also wait to consume the ACK back from the breach arbiter.
 	select {
 	case err := <-processACK:
-		if err != nil {
-			t.Fatalf("handoff failed: %v", err)
-		}
+		require.NoError(t, err, "handoff failed")
 	case <-time.After(defaultTimeout):
-		t.Fatalf("breach arbiter didn't send ack back")
+		require.FailNow(t, "breach arbiter didn't send ack back")
 	}
 
 	state := alice.State()
@@ -3051,12 +3050,13 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 
 	// Notify that the breaching transaction is confirmed, to trigger the
 	// retribution logic.
-	notifier := brar.cfg.Notifier.(*mock.SpendNotifier)
+	require.IsType(t, &mock.SpendNotifier{}, brar.cfg.Notifier)
+	notifier, _ := brar.cfg.Notifier.(*mock.SpendNotifier)
 
 	select {
 	case notifier.ConfChan <- &chainntnfs.TxConfirmation{}:
 	case <-time.After(defaultTimeout):
-		t.Fatalf("conf not delivered")
+		require.FailNow(t, "conf not delivered")
 	}
 
 	// The breach arbiter should attempt to sweep all outputs on the
@@ -3065,7 +3065,7 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 	select {
 	case justiceTx = <-publTx:
 	case <-time.After(defaultTimeout):
-		t.Fatalf("tx was not published")
+		require.FailNow(t, "tx was not published")
 	}
 
 	require.Len(t, justiceTx.TxIn, 3)
@@ -3073,9 +3073,7 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 	// All outputs should initially spend from the force closed txn.
 	forceTxID := forceCloseTx.TxHash()
 	for _, txIn := range justiceTx.TxIn {
-		if txIn.PreviousOutPoint.Hash != forceTxID {
-			t.Fatalf("og justice tx not spending commitment")
-		}
+		require.Equal(t, forceTxID, txIn.PreviousOutPoint.Hash)
 	}
 
 	// Now we'll pretend some blocks pass without the justice tx
@@ -3087,7 +3085,7 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 		splitOffset = deadlineOffset
 	}
 	const pollInterval = 500 * time.Millisecond
-	for i := uint32(0); i < splitOffset; i++ {
+	for i := range splitOffset {
 		notifier.EpochChan <- &chainntnfs.BlockEpoch{
 			Height: blockHeight + int32(i),
 		}
@@ -3095,7 +3093,7 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 		// On every epoch, check that no new tx is published.
 		select {
 		case <-publTx:
-			t.Fatalf("tx was published")
+			require.FailNow(t, "tx was published")
 		case <-time.After(pollInterval):
 		}
 	}
@@ -3112,14 +3110,14 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 		spending = make(map[wire.OutPoint]struct{})
 		maxIndex = uint32(len(forceCloseTx.TxOut)) - 1
 	)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		var tx *wire.MsgTx
 		select {
 		case tx = <-publTx:
 			splits = append(splits, tx)
 
 		case <-time.After(defaultTimeout):
-			t.Fatalf("tx not published")
+			require.FailNow(t, "tx not published")
 		}
 
 		// Check that every input is from the breached tx and that
@@ -3127,13 +3125,10 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 		for _, in := range tx.TxIn {
 			op := in.PreviousOutPoint
 			_, ok := spending[op]
-			if ok {
-				t.Fatal("already spent")
-			}
+			require.False(t, ok, "already spent")
 
-			if op.Hash != forceTxID || op.Index > maxIndex {
-				t.Fatalf("not spending breach")
-			}
+			require.Equal(t, forceTxID, op.Hash)
+			require.LessOrEqual(t, op.Index, maxIndex)
 
 			spending[op] = struct{}{}
 		}
@@ -3167,7 +3162,7 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 		chainfee.FeePerKwFloor.FeeForWeightRoundUp(replacementWeight)
 	require.GreaterOrEqual(t, txFee(splits[0]), minReplacementFee)
 	for _, txIn := range splits[0].TxIn {
-		require.Less(t, txIn.Sequence, uint32(wire.MaxTxInSequenceNum-1))
+		require.Less(t, txIn.Sequence, wire.MaxTxInSequenceNum-1)
 	}
 	commitBudget := calculateBudget(
 		btcutil.Amount(retribution.RemoteOutputSignDesc.Output.Value),
@@ -3197,7 +3192,7 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 		}
 
 	case <-time.After(defaultTimeout):
-		t.Fatalf("tx not published")
+		require.FailNow(t, "tx not published")
 	}
 
 	// Finally notify that the second split confirms, making the breach

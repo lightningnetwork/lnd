@@ -1142,7 +1142,7 @@ func TestEffectiveBudgetReservesChange(t *testing.T) {
 		inputs: make([]*SweeperInput, 0, numInputs),
 	}
 	inputValue := totalInput / numInputs
-	for i := 0; i < numInputs; i++ {
+	for i := range numInputs {
 		value := inputValue
 		if i == numInputs-1 {
 			value += totalInput % numInputs

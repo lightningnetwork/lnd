@@ -134,22 +134,248 @@ func TestHtlcIncomingResolverExitSettle(t *testing.T) {
 	ctx.resolve()
 
 	data := <-ctx.registry.notifyChan
+<<<<<<< HEAD
 	if data.expiry != testHtlcExpiry {
 		t.Fatal("incorrect expiry")
 	}
 	if data.currentHeight != testInitialBlockHeight {
 		t.Fatal("incorrect block height")
 	}
+=======
+	require.EqualValues(t, testHtlcExpiry, data.expiry)
+	require.EqualValues(t, testInitialBlockHeight, data.currentHeight)
+	require.EqualValues(t, 1, ctx.registry.notifyCalls.Load())
+>>>>>>> 4da12bf41 (contractcourt: apply recorded invoice preimages during launch)
 
 	ctx.waitForResult(true)
 
-	expetedOnion := lnmock.MockOnion()
-	if !bytes.Equal(
-		ctx.onionProcessor.offeredOnionBlob, expetedOnion[:],
-	) {
+	expectedOnion := lnmock.MockOnion()
+	require.Equal(t, expectedOnion[:], ctx.onionProcessor.offeredOnionBlob)
+}
 
-		t.Fatal("unexpected onion blob")
+// TestHtlcIncomingResolverLaunchRecordedSettlement asserts that Launch eagerly
+// applies the invoice preimage and launches the success resolver when—and only
+// when—the specific HTLC already has a released settlement recorded on a
+// non-AMP invoice, without invoking NotifyExitHopHtlc.
+func TestHtlcIncomingResolverLaunchRecordedSettlement(t *testing.T) {
+	t.Parallel()
+
+	preimage := testResPreimage
+	wrongPreimage := lntypes.Preimage{9, 9, 9}
+	otherKey := models.CircuitKey{
+		ChanID: lnwire.NewShortChanIDFromInt(42),
+		HtlcID: 7,
 	}
+	ampFeatures := lnwire.NewFeatureVector(
+		lnwire.NewRawFeatureVector(lnwire.AMPRequired),
+		lnwire.Features,
+	)
+
+	makeInvoice := func(state invoices.ContractState,
+		p *lntypes.Preimage, features *lnwire.FeatureVector,
+		htlcs map[models.CircuitKey]*invoices.InvoiceHTLC,
+	) map[lntypes.Hash]invoices.Invoice {
+
+		return map[lntypes.Hash]invoices.Invoice{
+			testResHash: {
+				State: state,
+				Terms: invoices.ContractTerm{
+					PaymentPreimage: p,
+					Features:        features,
+				},
+				Htlcs: htlcs,
+			},
+		}
+	}
+
+	makeHTLCs := func(key models.CircuitKey,
+		state invoices.HtlcState,
+	) map[models.CircuitKey]*invoices.InvoiceHTLC {
+
+		return map[models.CircuitKey]*invoices.InvoiceHTLC{
+			key: {
+				State: state,
+			},
+		}
+	}
+
+	t.Run("released settlement launches eagerly", func(t *testing.T) {
+		states := []struct {
+			name         string
+			invoiceState invoices.ContractState
+			htlcState    invoices.HtlcState
+		}{
+			{
+				name:         "pending settle",
+				invoiceState: invoices.ContractPendingSettle,
+				htlcState:    invoices.HtlcStatePendingSettle,
+			},
+			{
+				name:         "settled",
+				invoiceState: invoices.ContractSettled,
+				htlcState:    invoices.HtlcStateSettled,
+			},
+		}
+
+		for _, tc := range states {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				defer timeout()()
+
+				ctx := newIncomingResolverTestContext(t, true)
+				htlcs := makeHTLCs(
+					testResCircuitKey, tc.htlcState,
+				)
+				ctx.registry.invoices = makeInvoice(
+					tc.invoiceState, &preimage, nil, htlcs,
+				)
+
+				require.NoError(t, ctx.resolver.Launch())
+				require.Zero(t, ctx.registry.notifyCalls.Load())
+				require.Equal(
+					t, [32]byte(preimage),
+					ctx.resolver.htlcResolution.Preimage,
+				)
+				require.True(t, ctx.resolver.isLaunched())
+				require.Len(t, ctx.sweeper.sweptInputs, 1)
+
+				// Subsequent Resolve replays through the
+				// registry and hands back the already-launched
+				// success resolver without re-sweeping.
+				res := invoices.NewSettleResolution(
+					preimage, testResCircuitKey,
+					testAcceptHeight,
+					invoices.ResultReplayToSettled,
+				)
+				ctx.registry.notifyResolution = res
+				ctx.resolve()
+
+				data := <-ctx.registry.notifyChan
+				require.EqualValues(
+					t, testInitialBlockHeight,
+					data.currentHeight,
+				)
+				ctx.waitForResult(true)
+				require.IsType(
+					t, &htlcSuccessResolver{},
+					ctx.nextResolver,
+				)
+				require.NoError(t, ctx.nextResolver.Launch())
+				require.Len(t, ctx.sweeper.sweptInputs, 1)
+			})
+		}
+	})
+
+	t.Run("non-released or mismatched htlc skipped", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			invoices map[lntypes.Hash]invoices.Invoice
+		}{
+			{
+				name: "open invoice",
+				invoices: makeInvoice(
+					invoices.ContractOpen, &preimage,
+					nil, nil,
+				),
+			},
+			{
+				name: "accepted hold htlc",
+				invoices: makeInvoice(
+					invoices.ContractAccepted, &preimage,
+					nil, makeHTLCs(
+						testResCircuitKey,
+						invoices.HtlcStateAccepted,
+					),
+				),
+			},
+			{
+				name: "canceled htlc on settled invoice",
+				invoices: makeInvoice(
+					invoices.ContractSettled, &preimage,
+					nil, makeHTLCs(
+						testResCircuitKey,
+						invoices.HtlcStateCanceled,
+					),
+				),
+			},
+			{
+				name: "failed htlc on settled invoice",
+				invoices: makeInvoice(
+					invoices.ContractSettled, &preimage,
+					nil, makeHTLCs(
+						testResCircuitKey,
+						invoices.HtlcStateFailed,
+					),
+				),
+			},
+			{
+				name: "other circuit key on settled invoice",
+				invoices: makeInvoice(
+					invoices.ContractSettled, &preimage,
+					nil, makeHTLCs(
+						otherKey,
+						invoices.HtlcStateSettled,
+					),
+				),
+			},
+			{
+				name: "amp invoice",
+				invoices: makeInvoice(
+					invoices.ContractSettled, &preimage,
+					ampFeatures, makeHTLCs(
+						testResCircuitKey,
+						invoices.HtlcStateSettled,
+					),
+				),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				ctx := newIncomingResolverTestContext(t, true)
+				ctx.registry.invoices = tc.invoices
+
+				require.NoError(t, ctx.resolver.Launch())
+				require.Zero(t, ctx.registry.notifyCalls.Load())
+				require.EqualValues(
+					t, lntypes.ZeroHash,
+					ctx.resolver.htlcResolution.Preimage,
+				)
+				require.False(t, ctx.resolver.isLaunched())
+				require.Empty(t, ctx.sweeper.sweptInputs)
+			})
+		}
+	})
+
+	t.Run("preimage mismatch returns error", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := newIncomingResolverTestContext(t, true)
+		htlcs := makeHTLCs(testResCircuitKey, invoices.HtlcStateSettled)
+		ctx.registry.invoices = makeInvoice(
+			invoices.ContractSettled, &wrongPreimage, nil, htlcs,
+		)
+
+		require.Error(t, ctx.resolver.Launch())
+		require.Zero(t, ctx.registry.notifyCalls.Load())
+		require.False(t, ctx.resolver.isLaunched())
+		require.Empty(t, ctx.sweeper.sweptInputs)
+	})
+
+	t.Run("lookup error returns error", func(t *testing.T) {
+		t.Parallel()
+
+		lookupErr := errors.New("invoice db read failed")
+		ctx := newIncomingResolverTestContext(t, true)
+		ctx.registry.lookupErr = lookupErr
+
+		require.ErrorIs(t, ctx.resolver.Launch(), lookupErr)
+		require.Zero(t, ctx.registry.notifyCalls.Load())
+		require.False(t, ctx.resolver.isLaunched())
+		require.Empty(t, ctx.sweeper.sweptInputs)
+	})
 }
 
 // TestHtlcIncomingResolverExitSettleAMP tests that a settled AMP HTLC is
@@ -549,6 +775,7 @@ func (m mockCustomHtlcChecker) IsCustomHTLC(lnwire.CustomRecords) bool {
 }
 
 type incomingResolverTestContext struct {
+	sweeper                *mockSweeper
 	registry               *mockRegistry
 	witnessBeacon          *mockWitnessBeacon
 	resolver               *htlcIncomingContestResolver
@@ -577,6 +804,7 @@ func newIncomingResolverTestContext(t *testing.T, isExit bool) *incomingResolver
 	checkPointChan := make(chan struct{}, 1)
 
 	c := &incomingResolverTestContext{
+		sweeper:        newMockSweeper(),
 		registry:       registry,
 		witnessBeacon:  witnessBeacon,
 		notifier:       notifier,
@@ -607,7 +835,7 @@ func newIncomingResolverTestContext(t *testing.T, isExit bool) *incomingResolver
 
 				return nil
 			},
-			Sweeper: newMockSweeper(),
+			Sweeper: c.sweeper,
 		},
 		PutResolverReport: func(_ kvdb.RwTx,
 			_ *channeldb.ResolverReport) error {

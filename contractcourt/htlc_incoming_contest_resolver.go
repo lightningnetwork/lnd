@@ -11,6 +11,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
@@ -62,18 +63,53 @@ func newIncomingContestResolver(
 
 	return &htlcIncomingContestResolver{
 		htlcExpiry:          htlc.RefundTimeout,
-		successOwned:        res.Preimage != lntypes.ZeroHash,
+		successOwned:        resolutionHasPreimage(res, htlc.RHash),
 		htlcSuccessResolver: success,
 	}
 }
 
-// resolutionHasPreimage returns whether the resolution contains a preimage
-// that satisfies the HTLC hash. This also recognizes an all-zero preimage.
+// successTxPreimageIndex returns the witness index that carries the preimage
+// in a second-level HTLC success transaction.
+func successTxPreimageIndex(tx *wire.MsgTx) (int, bool) {
+	if tx == nil || len(tx.TxIn) == 0 || len(tx.TxOut) == 0 {
+		return 0, false
+	}
+
+	idx := 3
+	if txscript.IsPayToTaproot(tx.TxOut[0].PkScript) {
+		idx = 2
+	}
+	if len(tx.TxIn[0].Witness) <= idx {
+		return 0, false
+	}
+
+	return idx, true
+}
+
+// resolutionHasPreimage returns whether the resolution contains an applied
+// preimage that satisfies the HTLC hash. An all-zero preimage is treated as
+// applied only when a second-level success transaction witness actually carries
+// all 32 zero bytes, so an unset zero-initialized resolution never falsely
+// claims ownership for hash(0^32).
 func resolutionHasPreimage(res lnwallet.IncomingHtlcResolution,
 	hash lntypes.Hash) bool {
 
 	preimage := lntypes.Preimage(res.Preimage)
-	return preimage.Matches(hash)
+	if !preimage.Matches(hash) {
+		return false
+	}
+	if res.Preimage != lntypes.ZeroHash {
+		return true
+	}
+
+	idx, ok := successTxPreimageIndex(res.SignedSuccessTx)
+	if !ok {
+		return false
+	}
+
+	return bytes.Equal(
+		res.SignedSuccessTx.TxIn[0].Witness[idx], preimage[:],
+	)
 }
 
 // successHasOwnership returns whether the embedded success resolver owns the
@@ -273,14 +309,16 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 		HtlcID: h.htlc.HtlcIndex,
 	}
 	expired := uint32(currentHeight) >= h.htlcExpiry
+	invalidFinal := h.invalidFinalHtlc(payload, uint32(currentHeight))
 
-	// At expiry, the released-preimage check and terminal invoice decision
-	// must be atomic. Otherwise an invoice can settle after a read reports
-	// no preimage but before this resolver abandons the on-chain HTLC. This
-	// runs before final-hop validation because an accepted HTLC must be made
-	// terminal on every path that abandons its resolver. It does not apply
-	// new-payment validation or otherwise admit a new HTLC.
-	if payload.FwdInfo.IsExit() && expired {
+	// At expiry or before final-hop abandonment, the released-preimage
+	// check and terminal invoice decision must be atomic. Otherwise an
+	// invoice can settle after a read reports no preimage but before this
+	// resolver abandons the on-chain HTLC. This runs before final-hop
+	// abandonment because an accepted HTLC must be made terminal on every
+	// path that abandons its resolver. It does not apply new-payment
+	// validation or otherwise admit a new HTLC.
+	if payload.FwdInfo.IsExit() && (expired || invalidFinal) {
 		applied, err := h.applyExpiryResolution(payload, circuitKey)
 		if err != nil {
 			return nil, err
@@ -294,7 +332,7 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 	// keep the on-chain path aligned with link-level handling by recording
 	// a failed final outcome and leaving timeout resolution to the remote
 	// party.
-	if h.invalidFinalHtlc(payload, uint32(currentHeight)) {
+	if invalidFinal {
 		log.Infof("%T(%v): final-hop HTLC did not match expected "+
 			"details (amt=%v, expected_amt=%v, expiry=%v, "+
 			"expected_expiry=%v, height=%v, max=%v), resolving as "+
@@ -455,6 +493,22 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 	// actual current height. A recorded settlement takes precedence over
 	// expiry in either case.
 	if expired {
+		// For a forwarded HTLC, do a final non-blocking lookup in the
+		// preimage cache in case the preimage arrived after Launch.
+		if !payload.FwdInfo.IsExit() {
+			if preimage, ok := h.PreimageDB.LookupPreimage(
+				h.htlc.RHash,
+			); ok {
+				applied, err := h.applyPreimage(preimage)
+				if err != nil {
+					return nil, err
+				}
+				if applied {
+					return h.htlcSuccessResolver, nil
+				}
+			}
+		}
+
 		// TODO(roasbeef): should also somehow check if outgoing is
 		// resolved or not
 		//  * may need to hook into the circuit map
@@ -562,17 +616,33 @@ func (h *htlcIncomingContestResolver) Resolve() (ContractResolver, error) {
 			// resolved and exit.
 			newHeight := uint32(newBlock.Height)
 			if newHeight >= h.htlcExpiry {
-				// The registry may have released the preimage while
-				// this resolver was waiting. Atomically claim with that
-				// preimage or exclude the HTLC from later settlement
-				// before abandoning it.
+				// The registry may have released the preimage
+				// while this resolver was waiting. Atomically
+				// claim with that preimage or exclude the HTLC
+				// from later settlement before abandoning it.
+				// For forwarded HTLCs, check the cache once in
+				// case the preimage arrived with this epoch.
 				var applied bool
-				if payload.FwdInfo.IsExit() {
+				switch {
+				case payload.FwdInfo.IsExit():
 					applied, err = h.applyExpiryResolution(
 						payload, circuitKey,
 					)
 					if err != nil {
 						return nil, err
+					}
+
+				default:
+					p, ok := h.PreimageDB.LookupPreimage(
+						h.htlc.RHash,
+					)
+					if ok {
+						applied, err = h.applyPreimage(
+							p,
+						)
+						if err != nil {
+							return nil, err
+						}
 					}
 				}
 				if applied {
@@ -628,64 +698,33 @@ func (h *htlcIncomingContestResolver) applyPreimage(
 		return false, nil
 	}
 
-	if h.successOwned {
-		return true, nil
+	alreadyApplied := h.successOwned ||
+		h.htlcResolution.Preimage != lntypes.ZeroHash
+
+	// Update htlcResolution with the matching preimage if not already set.
+	if h.htlcResolution.Preimage != preimage {
+		h.htlcResolution.Preimage = preimage
 	}
 
-	// We may already have the preimage since both the `Launch` and
-	// `Resolve` methods will look for it.
-	if h.htlcResolution.Preimage != lntypes.ZeroHash {
+	// If this is our commitment transaction, ensure the canned witness for
+	// the second-level HTLC success transaction carries the preimage even
+	// if successOwned or Preimage was already populated.
+	if idx, ok := successTxPreimageIndex(
+		h.htlcResolution.SignedSuccessTx,
+	); ok && !bytes.Equal(
+		h.htlcResolution.SignedSuccessTx.TxIn[0].Witness[idx],
+		preimage[:],
+	) {
+		h.htlcResolution.SignedSuccessTx.TxIn[0].Witness[idx] =
+			preimage[:]
+	}
+
+	if alreadyApplied {
 		h.log.Debugf("already applied preimage for htlc=%x",
 			h.htlc.RHash)
-
-		h.successOwned = true
-		return true, nil
-	}
-
-	// Update htlcResolution with the matching preimage.
-	h.htlcResolution.Preimage = preimage
-
-	log.Infof("%T(%v): applied preimage=%v", h,
-		h.htlcResolution.ClaimOutpoint, preimage)
-
-	isSecondLevel := h.htlcResolution.SignedSuccessTx != nil
-
-	// If we didn't have to go to the second level to claim (this
-	// is the remote commitment transaction), then we don't need to
-	// modify our canned witness.
-	if !isSecondLevel {
-		h.successOwned = true
-		return true, nil
-	}
-
-	isTaproot := txscript.IsPayToTaproot(
-		h.htlcResolution.SignedSuccessTx.TxOut[0].PkScript,
-	)
-
-	// If this is our commitment transaction, then we'll need to
-	// populate the witness for the second-level HTLC transaction.
-	switch {
-	// For taproot channels, the witness for sweeping with success
-	// looks like:
-	//   - <sender sig> <receiver sig> <preimage> <success_script>
-	//     <control_block>
-	//
-	// So we'll insert it at the 3rd index of the witness.
-	case isTaproot:
-		//nolint:ll
-		h.htlcResolution.SignedSuccessTx.TxIn[0].Witness[2] = preimage[:]
-
-	// Within the witness for the success transaction, the
-	// preimage is the 4th element as it looks like:
-	//
-	//  * <0> <sender sig> <recvr sig> <preimage> <witness script>
-	//
-	// We'll populate it within the witness, as since this
-	// was a "contest" resolver, we didn't yet know of the
-	// preimage.
-	case !isTaproot:
-		//nolint:ll
-		h.htlcResolution.SignedSuccessTx.TxIn[0].Witness[3] = preimage[:]
+	} else {
+		log.Infof("%T(%v): applied preimage=%v", h,
+			h.htlcResolution.ClaimOutpoint, preimage)
 	}
 
 	h.successOwned = true

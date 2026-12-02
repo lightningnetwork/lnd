@@ -1115,11 +1115,16 @@ func (h *htlcSuccessResolver) resolveSuccessTxOutput(op wire.OutPoint) error {
 
 // Launch creates an input based on the details of the incoming htlc resolution
 // and offers it to the sweeper.
-func (h *htlcSuccessResolver) Launch() error {
+func (h *htlcSuccessResolver) Launch() (err error) {
 	if !h.tryMarkLaunched() {
 		h.log.Tracef("already launched")
 		return nil
 	}
+	defer func() {
+		if err != nil {
+			h.resetLaunched()
+		}
+	}()
 
 	h.log.Debugf("launching resolver...")
 

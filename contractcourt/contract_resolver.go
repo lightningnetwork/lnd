@@ -270,6 +270,11 @@ func (r *contractResolverKit) tryMarkLaunched() bool {
 	return r.launched.CompareAndSwap(false, true)
 }
 
+// resetLaunched clears the launched flag so a failed launch can be retried.
+func (r *contractResolverKit) resetLaunched() {
+	r.launched.Store(false)
+}
+
 var (
 	// errResolverShuttingDown is returned when the resolver stops
 	// progressing because it received the quit signal.

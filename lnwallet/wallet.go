@@ -2850,6 +2850,13 @@ func validateShimRemoteKey(intent chanfunding.Intent,
 
 	shimIntent, ok := intent.(*chanfunding.ShimIntent)
 	if !ok {
+		// Only pointer *chanfunding.ShimIntent canned shims commit to
+		// an externally pre-constructed 2-of-2 or MuSig2 script.
+		// PsbtIntent and FullIntent embed ShimIntent by value and
+		// construct the funding output script directly from the
+		// peer's contribution, and duplicate
+		// accept_channel re-entry during PSBT wait is ignored by
+		// funderProcessAcceptChannel.
 		return nil
 	}
 

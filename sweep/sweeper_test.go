@@ -1370,6 +1370,408 @@ func TestHandleBumpEventTxPublished(t *testing.T) {
 	require.Equal(t, Published, s.inputs[op].state)
 }
 
+// newSweepTestTx constructs a structurally valid RBF-signaling test sweep tx
+// spending the provided outpoints to a standard P2WPKH output so fixtures pass
+// blockchain.CheckTransactionSanity.
+func newSweepTestTx(lockTime uint32, ops ...wire.OutPoint) *wire.MsgTx {
+	tx := wire.NewMsgTx(2)
+	tx.LockTime = lockTime
+
+	// Signal BIP-125 RBF opt-in on each input via sequence < 0xfffffffe.
+	for _, op := range ops {
+		txIn := wire.NewTxIn(&op, nil, nil)
+		txIn.Sequence = wire.MaxTxInSequenceNum - 2
+		tx.AddTxIn(txIn)
+	}
+
+	// Build a standard 22-byte P2WPKH output (OP_0 + 20-byte witness
+	// program) whose non-dust value drops with lockTime so higher-numbered
+	// replacements pay the incremental RBF relay fee.
+	p2wpkhScript := make([]byte, 22)
+	p2wpkhScript[0] = 0x00
+	p2wpkhScript[1] = 0x14
+	outValue := int64(5000) - int64(lockTime)*400
+	tx.AddTxOut(wire.NewTxOut(outValue, p2wpkhScript))
+
+	return tx
+}
+
+// TestHandleBumpEventTxReplacedPrunesSupersededSuccess verifies that when a
+// replacement sweep is active in the mempool, handleBumpEventTxReplaced prunes
+// both the unconfirmed predecessor and an unconfirmed UpdateParams sibling
+// without duplicating CancelRebroadcast for the predecessor.
+func TestHandleBumpEventTxReplacedPrunesSupersededSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Wire store, wallet, mempool, and input-set mocks for one
+	// tracked input with predecessor tx1, sibling tx2, and active tx3.
+	store := &MockSweeperStore{}
+	defer store.AssertExpectations(t)
+	wallet := &MockWallet{}
+	defer wallet.AssertExpectations(t)
+	mempool := chainntnfs.NewMockMempoolWatcher()
+	defer mempool.AssertExpectations(t)
+	set := &MockInputSet{}
+	defer set.AssertExpectations(t)
+
+	s := New(&UtxoSweeperConfig{
+		Store:   store,
+		Wallet:  wallet,
+		Mempool: mempool,
+	})
+	inp := createMockInput(t, s, Published)
+	set.On("Inputs").Return([]input.Input{inp}).Once()
+	op := inp.OutPoint()
+
+	tx1 := newSweepTestTx(1, op)
+	tx1Hash := tx1.TxHash()
+	tx2 := newSweepTestTx(2, op)
+	tx2Hash := tx2.TxHash()
+	tx3 := newSweepTestTx(3, op)
+	tx3Hash := tx3.TxHash()
+
+	// Expect base GetTx + CancelRebroadcast(tx1), mempool confirmation for
+	// tx3, removal of both unconfirmed tx1 and tx2, and CancelRebroadcast
+	// for tx2 only (tx1 is skipped via alreadyCancelled), all before
+	// DeleteTx(tx1) and StoreTx(tx3).
+	store.On("GetTx", tx1Hash).Return(&TxRecord{
+		Txid: tx1Hash,
+	}, nil).Once()
+	cancelTx1 := wallet.On("CancelRebroadcast", tx1Hash).Once()
+	mempool.On("LookupInputMempoolSpend", op).Return(fn.Some(*tx3)).Once()
+	store.On("ListSweeps").Return(
+		[]chainhash.Hash{tx1Hash, tx2Hash}, nil,
+	).Once()
+
+	wallet.On("FetchTx", tx1Hash).Return(tx1, nil).Once()
+	wallet.On("GetTransactionDetails", &tx1Hash).Return(
+		&lnwallet.TransactionDetail{
+			BlockHash: nil,
+		}, nil,
+	).Once()
+	removeTx1 := wallet.On("RemoveDescendants", tx1).Return(nil).Once()
+
+	wallet.On("FetchTx", tx2Hash).Return(tx2, nil).Once()
+	wallet.On("GetTransactionDetails", &tx2Hash).Return(
+		&lnwallet.TransactionDetail{
+			BlockHash: nil,
+		}, nil,
+	).Once()
+	removeTx2 := wallet.On("RemoveDescendants", tx2).Return(nil).Once()
+	cancelTx2 := wallet.On("CancelRebroadcast", tx2Hash).Once()
+
+	deleteTx1 := store.On("DeleteTx", tx1Hash).Return(nil).Once()
+	deleteTx1.NotBefore(cancelTx1, removeTx1, removeTx2, cancelTx2)
+	store.On("StoreTx", &TxRecord{
+		Txid:      tx3Hash,
+		Published: true,
+	}).Return(nil).Once().NotBefore(deleteTx1)
+
+	resp := &bumpResp{
+		result: &BumpResult{
+			Tx:         tx3,
+			ReplacedTx: tx1,
+			Event:      TxReplaced,
+		},
+		set: set,
+	}
+
+	// Act: Handle the TxReplaced event for tx3 replacing tx1.
+	err := s.handleBumpEventTxReplaced(resp)
+
+	// Assert: Verify handling succeeds and input remains Published.
+	require.NoError(t, err)
+	require.Equal(t, Published, s.inputs[op].state)
+}
+
+// TestHandleBumpEventTxReplacedRetainsMempoolWinner verifies that a delayed
+// TxReplaced event for tx3 does not prune newer active mempool winner tx4
+// while still cancelling predecessor tx1 rebroadcasting.
+func TestHandleBumpEventTxReplacedRetainsMempoolWinner(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Wire mocks with mempool returning tx4 as the active spender
+	// while processing a delayed TxReplaced for tx3 replacing tx1.
+	store := &MockSweeperStore{}
+	defer store.AssertExpectations(t)
+	wallet := &MockWallet{}
+	defer wallet.AssertExpectations(t)
+	mempool := chainntnfs.NewMockMempoolWatcher()
+	defer mempool.AssertExpectations(t)
+	set := &MockInputSet{}
+	defer set.AssertExpectations(t)
+
+	s := New(&UtxoSweeperConfig{
+		Store:   store,
+		Wallet:  wallet,
+		Mempool: mempool,
+	})
+	inp := createMockInput(t, s, Published)
+	set.On("Inputs").Return([]input.Input{inp}).Once()
+	op := inp.OutPoint()
+
+	tx1 := newSweepTestTx(1, op)
+	tx1Hash := tx1.TxHash()
+	tx3 := newSweepTestTx(3, op)
+	tx3Hash := tx3.TxHash()
+	tx4 := newSweepTestTx(4, op)
+
+	// Expect unconditional CancelRebroadcast(tx1) and store updates, while
+	// mempool mismatch skips ListSweeps and any wallet deletion.
+	store.On("GetTx", tx1Hash).Return(&TxRecord{
+		Txid: tx1Hash,
+	}, nil).Once()
+	wallet.On("CancelRebroadcast", tx1Hash).Once()
+	mempool.On("LookupInputMempoolSpend", op).Return(fn.Some(*tx4)).Once()
+	store.On("DeleteTx", tx1Hash).Return(nil).Once()
+	store.On("StoreTx", &TxRecord{
+		Txid:      tx3Hash,
+		Published: true,
+	}).Return(nil).Once()
+
+	resp := &bumpResp{
+		result: &BumpResult{
+			Tx:         tx3,
+			ReplacedTx: tx1,
+			Event:      TxReplaced,
+		},
+		set: set,
+	}
+
+	// Act: Handle the delayed TxReplaced event while tx4 holds mempool.
+	err := s.handleBumpEventTxReplaced(resp)
+
+	// Assert: Verify handling succeeds; deferred mock expectations fail if
+	// ListSweeps, RemoveDescendants, or CancelRebroadcast(tx4) are called.
+	require.NoError(t, err)
+	require.Equal(t, Published, s.inputs[op].state)
+}
+
+// TestHandleBumpEventTxPublishedPrunesSupersededSuccess verifies that
+// handleBumpEventTxPublished prunes unconfirmed sweeps spending the active
+// tracked input while skipping itself, tip-lagged mined sweeps (BlockHash set
+// with zero confirmations), and sweeps sharing only an untracked wallet UTXO.
+func TestHandleBumpEventTxPublishedPrunesSupersededSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Wire mocks with one tracked input, one untracked wallet
+	// UTXO, and one unrelated outpoint.
+	store := &MockSweeperStore{}
+	defer store.AssertExpectations(t)
+	wallet := &MockWallet{}
+	defer wallet.AssertExpectations(t)
+	mempool := chainntnfs.NewMockMempoolWatcher()
+	defer mempool.AssertExpectations(t)
+	set := &MockInputSet{}
+	defer set.AssertExpectations(t)
+
+	s := New(&UtxoSweeperConfig{
+		Store:   store,
+		Wallet:  wallet,
+		Mempool: mempool,
+	})
+	inp := createMockInput(t, s, PendingPublish)
+	set.On("Inputs").Return([]input.Input{inp}).Once()
+
+	op := inp.OutPoint()
+	walletOp := wire.OutPoint{
+		Hash:  chainhash.Hash{0x11},
+		Index: 1,
+	}
+	otherOp := wire.OutPoint{
+		Hash:  chainhash.Hash{0x22},
+		Index: 2,
+	}
+
+	replacementTx := newSweepTestTx(10, op, walletOp)
+	replacementHash := replacementTx.TxHash()
+	supersededTx := newSweepTestTx(1, op)
+	supersededHash := supersededTx.TxHash()
+	minedTx := newSweepTestTx(2, op)
+	minedHash := minedTx.TxHash()
+	minedBlockHash := chainhash.Hash{0xaa}
+	sharedWalletTx := newSweepTestTx(3, otherOp, walletOp)
+	sharedWalletHash := sharedWalletTx.TxHash()
+
+	// Confirm replacementTx is active for tracked op, prune supersededTx,
+	// skip tip-lagged minedTx via BlockHash != nil, and skip sharedWalletTx
+	// before GetTransactionDetails.
+	mempool.On("LookupInputMempoolSpend", op).Return(
+		fn.Some(*replacementTx),
+	).Once()
+	store.On("ListSweeps").Return([]chainhash.Hash{
+		replacementHash,
+		supersededHash,
+		minedHash,
+		sharedWalletHash,
+	}, nil).Once()
+
+	wallet.On("FetchTx", supersededHash).Return(supersededTx, nil).Once()
+	wallet.On("GetTransactionDetails", &supersededHash).Return(
+		&lnwallet.TransactionDetail{
+			BlockHash: nil,
+		}, nil,
+	).Once()
+	wallet.On("RemoveDescendants", supersededTx).Return(nil).Once()
+	wallet.On("CancelRebroadcast", supersededHash).Once()
+
+	wallet.On("FetchTx", minedHash).Return(minedTx, nil).Once()
+	wallet.On("GetTransactionDetails", &minedHash).Return(
+		&lnwallet.TransactionDetail{
+			BlockHash:        &minedBlockHash,
+			BlockHeight:      201,
+			NumConfirmations: 0,
+		}, nil,
+	).Once()
+
+	wallet.On("FetchTx", sharedWalletHash).Return(
+		sharedWalletTx, nil,
+	).Once()
+
+	store.On("StoreTx", &TxRecord{
+		Txid:      replacementHash,
+		Published: true,
+	}).Return(nil).Once()
+
+	resp := &bumpResp{
+		result: &BumpResult{
+			Tx:    replacementTx,
+			Event: TxPublished,
+		},
+		set: set,
+	}
+
+	// Act: Handle TxPublished for replacementTx.
+	err := s.handleBumpEventTxPublished(resp)
+
+	// Assert: Verify publish succeeds and marks the input Published.
+	require.NoError(t, err)
+	require.Equal(t, Published, s.inputs[op].state)
+}
+
+// TestHandleBumpEventTxPublishedSkipsDetailError verifies that a
+// GetTransactionDetails error fails safe by skipping RemoveDescendants and
+// CancelRebroadcast while still publishing the new sweep.
+func TestHandleBumpEventTxPublishedSkipsDetailError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Wire mocks with mempool confirming replacementTx and
+	// GetTransactionDetails failing on the prior sweep.
+	store := &MockSweeperStore{}
+	defer store.AssertExpectations(t)
+	wallet := &MockWallet{}
+	defer wallet.AssertExpectations(t)
+	mempool := chainntnfs.NewMockMempoolWatcher()
+	defer mempool.AssertExpectations(t)
+	set := &MockInputSet{}
+	defer set.AssertExpectations(t)
+
+	s := New(&UtxoSweeperConfig{
+		Store:   store,
+		Wallet:  wallet,
+		Mempool: mempool,
+	})
+	inp := createMockInput(t, s, PendingPublish)
+	set.On("Inputs").Return([]input.Input{inp}).Once()
+	op := inp.OutPoint()
+
+	replacementTx := newSweepTestTx(2, op)
+	replacementHash := replacementTx.TxHash()
+	supersededTx := newSweepTestTx(1, op)
+	supersededHash := supersededTx.TxHash()
+
+	mempool.On("LookupInputMempoolSpend", op).Return(
+		fn.Some(*replacementTx),
+	).Once()
+	store.On("ListSweeps").Return(
+		[]chainhash.Hash{supersededHash}, nil,
+	).Once()
+	wallet.On("FetchTx", supersededHash).Return(supersededTx, nil).Once()
+	wallet.On("GetTransactionDetails", &supersededHash).Return(
+		nil, errDummy,
+	).Once()
+	store.On("StoreTx", &TxRecord{
+		Txid:      replacementHash,
+		Published: true,
+	}).Return(nil).Once()
+
+	resp := &bumpResp{
+		result: &BumpResult{
+			Tx:    replacementTx,
+			Event: TxPublished,
+		},
+		set: set,
+	}
+
+	// Act: Handle TxPublished while GetTransactionDetails returns an error.
+	err := s.handleBumpEventTxPublished(resp)
+
+	// Assert: Verify publish succeeds; deferred mock expectations fail if
+	// RemoveDescendants or CancelRebroadcast is called after lookup error.
+	require.NoError(t, err)
+	require.Equal(t, Published, s.inputs[op].state)
+}
+
+// TestRemoveConflictSweepDescendantsSkipsPrunedAndFetchError verifies that the
+// unified conflict scan cancels rebroadcast on (nil, nil) pruned lookups,
+// continues past per-tx FetchTx errors, and prunes subsequent unconfirmed
+// conflicting sweeps.
+func TestRemoveConflictSweepDescendantsSkipsPrunedAndFetchError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Configure ListSweeps with a pruned hash, a failing FetchTx
+	// hash, and a live unconfirmed conflicting sweep.
+	store := &MockSweeperStore{}
+	defer store.AssertExpectations(t)
+	wallet := &MockWallet{}
+	defer wallet.AssertExpectations(t)
+
+	s := New(&UtxoSweeperConfig{
+		Store:  store,
+		Wallet: wallet,
+	})
+	op := wire.OutPoint{
+		Hash:  chainhash.Hash{0x33},
+		Index: 0,
+	}
+	outpoints := map[wire.OutPoint]struct{}{
+		op: {},
+	}
+
+	prunedHash := chainhash.Hash{0x44}
+	fetchErrHash := chainhash.Hash{0x55}
+	conflictTx := newSweepTestTx(1, op)
+	conflictHash := conflictTx.TxHash()
+
+	store.On("ListSweeps").Return([]chainhash.Hash{
+		prunedHash,
+		fetchErrHash,
+		conflictHash,
+	}, nil).Once()
+
+	wallet.On("FetchTx", prunedHash).Return(nil, nil).Once()
+	wallet.On("CancelRebroadcast", prunedHash).Once()
+	wallet.On("FetchTx", fetchErrHash).Return(nil, errDummy).Once()
+	wallet.On("FetchTx", conflictHash).Return(conflictTx, nil).Once()
+	wallet.On("GetTransactionDetails", &conflictHash).Return(
+		&lnwallet.TransactionDetail{
+			BlockHash: nil,
+		}, nil,
+	).Once()
+	wallet.On("RemoveDescendants", conflictTx).Return(nil).Once()
+	wallet.On("CancelRebroadcast", conflictHash).Once()
+
+	// Act: Run the direct conflict scan with no skip or cancel overrides.
+	err := s.removeConflictSweepDescendants(
+		outpoints, fn.None[chainhash.Hash](),
+		fn.None[chainhash.Hash](),
+	)
+
+	// Assert: Verify the scan succeeds; deferred mock expectations prove
+	// prunedHash was cancelled and conflictTx was pruned after fetchErr.
+	require.NoError(t, err)
+}
+
 // TestMonitorFeeBumpResult checks terminal and ongoing publisher results
 // control monitor exit and cancellation of the accepted transaction.
 func TestMonitorFeeBumpResult(t *testing.T) {

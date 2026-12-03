@@ -612,9 +612,12 @@ func (s *UtxoSweeper) SweepInput(inp input.Input,
 // accepted (the commitment tx will be different in all of those cases) and have
 // to be removed as soon as one of them confirmes (they do have the same
 // ExclusiveGroup). For neutrino backends the corresponding BIP 157 serving full
-// nodes do not signal invalid transactions anymore.
+// nodes do not signal invalid transactions anymore. When skipTxid is set, that
+// tx is skipped; when alreadyCancelled is set, its rebroadcast cancellation is
+// skipped to avoid a duplicate send on the rebroadcaster channel.
 func (s *UtxoSweeper) removeConflictSweepDescendants(
-	outpoints map[wire.OutPoint]struct{}) error {
+	outpoints map[wire.OutPoint]struct{},
+	skipTxid, alreadyCancelled fn.Option[chainhash.Hash]) error {
 
 	// Obtain all the past sweeps that we've done so far. We'll need these
 	// to ensure that if the spendingTx spends any of the same inputs, then
@@ -636,48 +639,74 @@ func (s *UtxoSweeper) removeConflictSweepDescendants(
 	// TODO(roasbeef): need to start to remove all transaction hashes after
 	// every N blocks (assumed point of no return)
 	for _, sweepHash := range pastSweepHashes {
-		sweepTx, err := s.cfg.Wallet.FetchTx(sweepHash)
-		if err != nil {
-			return err
-		}
-
-		// Transaction wasn't found in the wallet, may have already
-		// been replaced/removed.
-		if sweepTx == nil {
-			// If it was removed, then we'll play it safe and mark
-			// it as no longer need to be rebroadcasted.
-			s.cfg.Wallet.CancelRebroadcast(sweepHash)
+		// Skip the active replacement tx, which may already appear in
+		// stored sweeps and would otherwise match its own inputs.
+		if skipTxid == fn.Some(sweepHash) {
 			continue
 		}
 
-		// Check to see if this past sweep transaction spent any of the
-		// same inputs as spendingTx.
-		var isConflicting bool
-		for _, txIn := range sweepTx.TxIn {
-			if _, ok := outpoints[txIn.PreviousOutPoint]; ok {
-				isConflicting = true
-				break
+		// Continue past per-tx fetch errors so one unreadable record
+		// does not abort cleanup of remaining sweeps.
+		sweepTx, err := s.cfg.Wallet.FetchTx(sweepHash)
+		if err != nil {
+			log.Warnf("Unable to fetch past sweep tx=%v: %v",
+				sweepHash, err)
+			continue
+		}
+
+		// A nil tx wasn't found in the wallet (already replaced or
+		// removed), so skip overlap/removal and fall through to cancel
+		// rebroadcast. Present sweeps require input overlap first.
+		if sweepTx != nil {
+			// Check to see if this past sweep transaction spent any
+			// of the same inputs as the spending tx.
+			var isConflicting bool
+			for _, txIn := range sweepTx.TxIn {
+				_, ok := outpoints[txIn.PreviousOutPoint]
+				if ok {
+					isConflicting = true
+					break
+				}
+			}
+			if !isConflicting {
+				continue
+			}
+
+			// Fail safe on lookup errors or mined sweeps via
+			// BlockHash != nil so tip-lagged mined records stay
+			// untouched. Legacy KV uses a separate db tx; SQL
+			// btcwallet enforces atomic unconfirmed-only deletion.
+			detail, err := s.cfg.Wallet.GetTransactionDetails(
+				&sweepHash,
+			)
+			if err != nil {
+				log.Warnf("Unable to fetch details for past "+
+					"sweep tx=%v: %v", sweepHash, err)
+				continue
+			}
+			if detail.BlockHash != nil {
+				continue
+			}
+
+			// Signal the wallet to remove the sweep tx and all
+			// unconfirmed descendants spending its outputs.
+			log.Debugf("Removing sweep txid=%v from wallet: %v",
+				sweepTx.TxHash(),
+				lnutils.SpewLogClosure(sweepTx))
+
+			err = s.cfg.Wallet.RemoveDescendants(sweepTx)
+			if err != nil {
+				log.Warnf("Unable to remove descendants: %v",
+					err)
 			}
 		}
 
-		if !isConflicting {
-			continue
+		// Cancel rebroadcast once for pruned or conflicting sweeps,
+		// skipping alreadyCancelled to avoid an extra blocking send
+		// on the rebroadcaster's unbuffered confirmation channel.
+		if alreadyCancelled != fn.Some(sweepHash) {
+			s.cfg.Wallet.CancelRebroadcast(sweepHash)
 		}
-
-		// If it is conflicting, then we'll signal the wallet to remove
-		// all the transactions that are descendants of outputs created
-		// by the sweepTx and the sweepTx itself.
-		log.Debugf("Removing sweep txid=%v from wallet: %v",
-			sweepTx.TxHash(), lnutils.SpewLogClosure(sweepTx))
-
-		err = s.cfg.Wallet.RemoveDescendants(sweepTx)
-		if err != nil {
-			log.Warnf("Unable to remove descendants: %v", err)
-		}
-
-		// If this transaction was conflicting, then we'll stop
-		// rebroadcasting it in the background.
-		s.cfg.Wallet.CancelRebroadcast(sweepHash)
 	}
 
 	return nil
@@ -857,7 +886,10 @@ func (s *UtxoSweeper) removeExclusiveGroup(group uint64, op wire.OutPoint) {
 		outpoints := map[wire.OutPoint]struct{}{
 			outpoint: {},
 		}
-		err := s.removeConflictSweepDescendants(outpoints)
+		err := s.removeConflictSweepDescendants(
+			outpoints, fn.None[chainhash.Hash](),
+			fn.None[chainhash.Hash](),
+		)
 		if err != nil {
 			log.Warnf("Unable to remove conflicting sweep tx from "+
 				"wallet for outpoint %v : %v", outpoint, err)
@@ -1527,7 +1559,10 @@ func (s *UtxoSweeper) handleInputSpent(spend *chainntnfs.SpendDetail) {
 			"by (txid=%v): %v", spendingTx.TxHash(),
 			lnutils.SpewLogClosure(spendingTx))
 
-		err := s.removeConflictSweepDescendants(inputsSpent)
+		err := s.removeConflictSweepDescendants(
+			inputsSpent, fn.None[chainhash.Hash](),
+			fn.None[chainhash.Hash](),
+		)
 		if err != nil {
 			log.Warnf("unable to remove descendant transactions "+
 				"due to tx %v: ", spendHash)
@@ -1957,6 +1992,10 @@ func (s *UtxoSweeper) handleBumpEventTxReplaced(resp *bumpResp) error {
 	// Cancel the rebroadcasting of the replaced tx.
 	s.cfg.Wallet.CancelRebroadcast(oldTxid)
 
+	// Prune oldTx and any unconfirmed UpdateParams sibling sweeps before
+	// deleting oldTxid from the store, avoiding a second CancelRebroadcast.
+	s.pruneSupersededSweeps(newTx, fn.Some(oldTxid))
+
 	log.Infof("RBFed tx=%v(fee=%v sats, feerate=%v sats/kw) with new "+
 		"tx=%v(fee=%v sats, feerate=%v sats/kw)", record.Txid,
 		record.Fee, record.FeeRate, tr.Txid, tr.Fee, tr.FeeRate)
@@ -1978,6 +2017,43 @@ func (s *UtxoSweeper) handleBumpEventTxReplaced(resp *bumpResp) error {
 	return s.markInputsPublished(tr, resp.set)
 }
 
+// pruneSupersededSweeps removes unconfirmed past sweeps from the wallet when
+// tx is confirmed to be the active mempool spender of one or more tracked
+// inputs.
+func (s *UtxoSweeper) pruneSupersededSweeps(tx *wire.MsgTx,
+	alreadyCancelled fn.Option[chainhash.Hash]) {
+
+	// Intersect tx inputs with tracked inputs and require s.cfg.Mempool to
+	// confirm tx is the active mempool spender (gettxspendingprevout on
+	// btcd/Core >= 24; polling cache + GetRawTransaction on pre-v24 Core).
+	// On lookup miss/lag and Neutrino (Mempool == nil), retain records.
+	txHash := tx.TxHash()
+	trackedInputs := make(map[wire.OutPoint]struct{})
+	for _, txIn := range tx.TxIn {
+		op := txIn.PreviousOutPoint
+		if _, ok := s.inputs[op]; !ok {
+			continue
+		}
+
+		s.mempoolLookup(op).WhenSome(func(activeTx wire.MsgTx) {
+			if activeTx.TxHash() == txHash {
+				trackedInputs[op] = struct{}{}
+			}
+		})
+	}
+	if len(trackedInputs) == 0 {
+		return
+	}
+
+	err := s.removeConflictSweepDescendants(
+		trackedInputs, fn.Some(txHash), alreadyCancelled,
+	)
+	if err != nil {
+		log.Warnf("Unable to prune superseded sweeps for tx=%v: %v",
+			txHash, err)
+	}
+}
+
 // handleBumpEventTxPublished handles the case where the sweeping tx has been
 // successfully published.
 func (s *UtxoSweeper) handleBumpEventTxPublished(resp *bumpResp) error {
@@ -1988,6 +2064,10 @@ func (s *UtxoSweeper) handleBumpEventTxPublished(resp *bumpResp) error {
 		FeeRate: uint64(r.FeeRate),
 		Fee:     uint64(r.Fee),
 	}
+
+	// Remove any superseded unconfirmed sweeps spending the same tracked
+	// inputs before recording the new sweep as published.
+	s.pruneSupersededSweeps(tx, fn.None[chainhash.Hash]())
 
 	// Inputs have been successfully published so we update their
 	// states.
@@ -2166,7 +2246,10 @@ func (s *UtxoSweeper) handleUnknownSpendTx(inp *SweeperInput, tx *wire.MsgTx) {
 		spentInputs[txIn.PreviousOutPoint] = struct{}{}
 	}
 
-	err := s.removeConflictSweepDescendants(spentInputs)
+	err := s.removeConflictSweepDescendants(
+		spentInputs, fn.None[chainhash.Hash](),
+		fn.None[chainhash.Hash](),
+	)
 	if err != nil {
 		log.Warnf("unable to remove descendant transactions "+
 			"due to tx %v: ", txid)

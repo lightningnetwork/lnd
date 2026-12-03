@@ -2231,6 +2231,10 @@ func (f *Manager) funderProcessAcceptChannel(peer lnpeer.Peer,
 	// Update the timestamp once the fundingAcceptMsg has been handled.
 	defer resCtx.updateTimestamp()
 
+	// Refreshing resCtx.lastUpdated via the deferred call above on
+	// ignored duplicate accept_channel messages does not extend PSBT
+	// zombie reservation lifetime because pruneZombieReservations
+	// unconditionally skips reservations where IsPsbt() is true.
 	if resCtx.reservation.State() != lnwallet.SentOpenChannel ||
 		resCtx.psbtIntent != nil {
 

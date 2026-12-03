@@ -11000,19 +11000,35 @@ func (lc *LightningChannel) ZeroConfRealScid() fn.Option[lnwire.ShortChannelID] 
 	return fn.None[lnwire.ShortChannelID]()
 }
 
+// HasNoOpFlag returns true if the given HTLC custom records carry the NoOp
+// bit, regardless of the channel the HTLC was offered on.
+func HasNoOpFlag(records lnwire.CustomRecords) bool {
+	_, noopFlag := records[uint64(NoOpHtlcTLVEntry.TypeVal())]
+
+	return noopFlag
+}
+
+// IsNoOpHtlc returns true if an HTLC with the given custom records, offered on
+// a channel of the given type, is treated as a NoOp add by the channel state
+// machine. Settling such an HTLC can credit its amount back to the sender, so
+// callers forwarding it must make sure the forward was authorized.
+func IsNoOpHtlc(records lnwire.CustomRecords,
+	chanType channeldb.ChannelType) bool {
+
+	return HasNoOpFlag(records) && chanType.HasTapscriptRoot()
+}
+
 // entryTypeForHtlc returns the add type that should be used for adding this
 // HTLC to the channel. If the channel has a tapscript root and the HTLC carries
 // the NoOp bit in the custom records then we'll convert this to a NoOp add.
 func (lc *LightningChannel) entryTypeForHtlc(records lnwire.CustomRecords,
 	chanType channeldb.ChannelType) updateType {
 
-	noopTLV := uint64(NoOpHtlcTLVEntry.TypeVal())
-	_, noopFlag := records[noopTLV]
-	if noopFlag && chanType.HasTapscriptRoot() {
+	if IsNoOpHtlc(records, chanType) {
 		return NoOpAdd
 	}
 
-	if noopFlag && !chanType.HasTapscriptRoot() {
+	if HasNoOpFlag(records) {
 		lc.log.Warnf("Received flag for noop-add over a channel that " +
 			"doesn't have a tapscript root")
 	}

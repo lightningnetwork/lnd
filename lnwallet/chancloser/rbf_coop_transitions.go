@@ -2332,6 +2332,13 @@ func (l *RemoteCloseStart) ProcessEvent(event ProtocolEvent, env *Environment,
 			return nil, err
 		}
 
+		// A peer-chosen future LockTime yields a non-final close tx
+		// candidate for this passive remote iteration without
+		// locking channel funds: a local RBF re-offer
+		// (SendOfferEvent -> LocalCloseStart) provides a cooperative
+		// replacement when the peer replies with closing_sig, and
+		// unilateral force close (ChainArbitrator.ForceCloseContract)
+		// provides independent recovery without peer cooperation.
 		chanOpts := []lnwallet.ChanCloseOpt{
 			lnwallet.WithCustomSequence(mempool.MaxRBFSequence),
 			lnwallet.WithCustomLockTime(msg.SigMsg.LockTime),

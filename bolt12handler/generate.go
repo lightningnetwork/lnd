@@ -1,6 +1,7 @@
 package bolt12handler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -98,9 +99,11 @@ type PaymentPathResult struct {
 // envelope to embed in the final hop's encrypted data.
 type PaymentPathBuilder interface {
 	// BuildPaymentPaths returns blinded payment paths suitable for
-	// embedding in a BOLT 12 invoice.
-	BuildPaymentPaths(amountMsat uint64, pathID []byte,
-		invoiceEnvelope []byte) (*PaymentPathResult, error)
+	// embedding in a BOLT 12 invoice. The context is the one of the
+	// invoice request, so Handler.Stop ends the work.
+	BuildPaymentPaths(ctx context.Context, amountMsat uint64,
+		pathID []byte, invoiceEnvelope []byte) (*PaymentPathResult,
+		error)
 }
 
 // InvoiceResult contains the output of invoice generation.
@@ -126,9 +129,10 @@ type InvoiceResult struct {
 // request. The invoice mirrors the request, and the node identity key signs
 // it. The invoice envelope records offerHash, the hash of the offer that the
 // request answers. If cfg.PathBuilder is nil or fails, a single-hop blinded
-// path is used as fallback.
-func GenerateInvoice(cfg *InvoiceConfig, ir *bolt12.InvoiceRequest,
-	offerHash [32]byte) (*InvoiceResult, error) {
+// path is used as fallback. If ctx ends during the path search, GenerateInvoice
+// returns the error of ctx.
+func GenerateInvoice(ctx context.Context, cfg *InvoiceConfig,
+	ir *bolt12.InvoiceRequest, offerHash [32]byte) (*InvoiceResult, error) {
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -197,9 +201,12 @@ func GenerateInvoice(cfg *InvoiceConfig, ir *bolt12.InvoiceRequest,
 	var pathResult *PaymentPathResult
 	if cfg.PathBuilder != nil {
 		pathResult, err = cfg.PathBuilder.BuildPaymentPaths(
-			invoiceAmount, pathID[:], invoiceEnvelope,
+			ctx, invoiceAmount, pathID[:], invoiceEnvelope,
 		)
 		switch {
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+
 		case err != nil:
 			log.Debugf("Multi-hop payment path construction "+
 				"failed, falling back to single-hop: %v",

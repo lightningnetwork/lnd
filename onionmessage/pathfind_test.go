@@ -359,3 +359,81 @@ func TestFindPathSameSourceAndDest(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, path, 0)
 }
+
+// TestFindPathConnectedFirstHop tests that the search skips first hops that
+// are not connected, and that it finds the other route.
+func TestFindPathConnectedFirstHop(t *testing.T) {
+	t.Parallel()
+
+	source := vertexFromByte(1)
+	offline := vertexFromByte(2)
+	online := vertexFromByte(3)
+	dest := vertexFromByte(4)
+
+	newGraph := func() *mockNodeTraverser {
+		graph := newMockNodeTraverser()
+		nodes := []route.Vertex{source, offline, online, dest}
+		for _, v := range nodes {
+			graph.addNode(v, onionFeatures())
+		}
+
+		// The offline peer comes first in the edge order of the
+		// source, so a search without the filter takes it.
+		graph.addEdge(source, offline)
+		graph.addEdge(source, online)
+		graph.addEdge(offline, dest)
+		graph.addEdge(online, dest)
+
+		return graph
+	}
+
+	connected := func(v route.Vertex) bool {
+		return v != offline
+	}
+
+	// The unfiltered graph finds the route over the offline peer.
+	path, err := FindPath(t.Context(), newGraph(), source, dest, 20)
+	require.NoError(t, err)
+	require.Equal(t, OnionMessagePath{offline, dest}, path)
+
+	graph := NewConnectedFirstHopGraph(newGraph(), source, connected)
+	path, err = FindPath(t.Context(), graph, source, dest, 20)
+	require.NoError(t, err)
+	require.Equal(t, OnionMessagePath{online, dest}, path)
+
+	// Only the first hops of the source are filtered. A node that is not
+	// connected can still be a later hop.
+	graph = NewConnectedFirstHopGraph(
+		newGraph(), source, func(v route.Vertex) bool {
+			return v == online
+		},
+	)
+	path, err = FindPath(t.Context(), graph, source, offline, 20)
+	require.NoError(t, err)
+	require.Equal(t, OnionMessagePath{online, dest, offline}, path)
+}
+
+// TestFindPathNoConnectedFirstHop tests that the search finds no path when no
+// first hop is connected, also when the destination is a direct neighbor.
+func TestFindPathNoConnectedFirstHop(t *testing.T) {
+	t.Parallel()
+
+	source := vertexFromByte(1)
+	peer := vertexFromByte(2)
+	dest := vertexFromByte(3)
+
+	graph := newMockNodeTraverser()
+	for _, v := range []route.Vertex{source, peer, dest} {
+		graph.addNode(v, onionFeatures())
+	}
+	graph.addEdge(source, peer)
+	graph.addEdge(source, dest)
+	graph.addEdge(peer, dest)
+
+	filtered := NewConnectedFirstHopGraph(
+		graph, source, func(route.Vertex) bool { return false },
+	)
+
+	_, err := FindPath(t.Context(), filtered, source, dest, 20)
+	require.ErrorIs(t, err, ErrNoPathFound)
+}

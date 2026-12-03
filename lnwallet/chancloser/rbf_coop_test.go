@@ -1401,21 +1401,44 @@ func TestRbfChannelActiveTransitions(t *testing.T) {
 		closeHarness.assertStateTransitions(&CloseFin{})
 	})
 
-	// If we send in a local shutdown event, but fail to get an addr, the
-	// state machine should terminate.
+	// If we send in a local shutdown event without an upfront or explicit
+	// delivery script, channel disablement runs first and a wallet
+	// derivation failure aborts before mutating link adds, persisting
+	// ShutdownInfo, or sending any wire message.
 	t.Run("local_initiated_close_addr_fail", func(t *testing.T) {
+		// Arrange: create a closer with no preset delivery script whose
+		// channel still requires disablement, and configure wallet
+		// script derivation to fail.
 		closeHarness := newCloser(t, &harnessCfg{})
 		defer closeHarness.stopAndAssert()
 
+		closeHarness.chanObserver.On("FinalBalances").Return(
+			fn.None[ShutdownBalances](),
+		).Once()
+		closeHarness.chanObserver.On("DisableChannel").Return(
+			nil,
+		).Once()
 		closeHarness.failNewAddrFunc()
 
-		// We don't specify an upfront shutdown addr, and don't specify
-		// on here in the vent, so we should call new addr, but then
-		// fail.
+		// Act: initiate a local cooperative close so sendShutdownEvents
+		// attempts wallet script derivation after DisableChannel.
 		closeHarness.sendEventAndExpectFailure(
 			ctx, &SendShutdown{}, errfailAddr,
 		)
+
+		// Assert: the closer reported errfailAddr and remained in
+		// ChannelActive without disabling outgoing adds, persisting
+		// ShutdownInfo, or sending messages.
 		closeHarness.assertNoStateTransitions()
+		closeHarness.chanObserver.AssertNotCalled(
+			t, "DisableOutgoingAdds",
+		)
+		closeHarness.chanObserver.AssertNotCalled(
+			t, "MarkShutdownSent", mock.Anything, mock.Anything,
+		)
+		closeHarness.daemonAdapters.AssertNotCalled(
+			t, "SendMessages", mock.Anything, mock.Anything,
+		)
 	})
 
 	// A clean channel without a link can report final balances before its
@@ -1625,6 +1648,59 @@ func TestRbfChannelActiveTransitions(t *testing.T) {
 			ctx, shutdownEvent, ErrTaprootShutdownNonceMissing,
 		)
 		closeHarness.assertNoStateTransitions()
+	})
+
+	// If the remote party initiates a shutdown while DisableChannel fails
+	// (for example, before the channel edge exists in the graph), the state
+	// machine aborts before deriving a wallet delivery script, disabling
+	// link adds, persisting ShutdownInfo, or sending a reply.
+	t.Run("remote_initiated_disable_channel_fail", func(t *testing.T) {
+		// Arrange: create a closer with no local upfront shutdown
+		// script, configure DisableChannel to fail with a distinct
+		// sentinel error, and arm failNewAddrFunc so an ordering
+		// regression surfaces a wallet-derivation call or error.
+		errDisableChan := errors.New("edge not found")
+		closeHarness := newCloser(t, &harnessCfg{})
+		defer closeHarness.stopAndAssert()
+
+		closeHarness.chanObserver.On("FinalBalances").Return(
+			fn.None[ShutdownBalances](),
+		).Once()
+		closeHarness.chanObserver.On("DisableChannel").Return(
+			errDisableChan,
+		).Once()
+		closeHarness.failNewAddrFunc()
+
+		// Act: deliver a valid inbound ShutdownReceived event from the
+		// remote peer.
+		validRemoteAddr := lnwire.DeliveryAddress(append(
+			[]byte{txscript.OP_0, txscript.OP_DATA_20},
+			bytes.Repeat([]byte{0x02}, 20)...,
+		))
+		shutdownEvent := &ShutdownReceived{
+			ShutdownScript: validRemoteAddr,
+		}
+		closeHarness.sendEventAndExpectFailure(
+			ctx, shutdownEvent, errDisableChan,
+		)
+
+		// Assert: reporting errDisableChan (with failNewAddrFunc
+		// armed) proves DisableChannel aborted before NewDeliveryScript
+		// and without advancing state, disabling outgoing or incoming
+		// adds, persisting ShutdownInfo, or sending messages.
+		closeHarness.assertNoStateTransitions()
+		closeHarness.chanObserver.AssertNotCalled(
+			t, "DisableOutgoingAdds",
+		)
+		closeHarness.chanObserver.AssertNotCalled(
+			t, "DisableIncomingAdds",
+		)
+		closeHarness.chanObserver.AssertNotCalled(
+			t, "MarkShutdownSent", mock.Anything, mock.Anything,
+		)
+		closeHarness.daemonAdapters.AssertNotCalled(
+			t, "SendMessages", mock.Anything, mock.Anything,
+		)
 	})
 
 	// Any other event should be ignored.

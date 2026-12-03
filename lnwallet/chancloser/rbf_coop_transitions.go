@@ -30,25 +30,21 @@ var (
 	ErrThawHeightNotReached = fmt.Errorf("thaw height not reached")
 )
 
-// sendShutdownEvents is a helper function that returns a set of daemon
-// events we need to emit when we decide that we should send a shutdown
-// message. We'll also mark the channel as borked as well, as at this
-// point, we no longer want to continue with normal operation. This
-// function also returns the actual closee nonce used (either provided
-// or auto-generated) for taproot channels.
+// sendShutdownEvents returns the daemon events needed to send a shutdown
+// message and marks the channel as closing. Delivery script derivation via
+// presetDeliveryAddr or env.NewDeliveryScript runs after Taproot nonce
+// generation and network channel disablement so ClosingNonce and
+// DisableChannel failures do not advance the wallet address index, and before
+// disabling outgoing link adds or updating ShutdownInfo so derivation errors
+// leave link add state and the shutdown record untouched. It also returns the
+// resolved local delivery script and the Taproot local closee nonce.
 func sendShutdownEvents(chanID lnwire.ChannelID, chanPoint wire.OutPoint,
-	deliveryAddr lnwire.DeliveryAddress, peerPub btcec.PublicKey,
-	postSendEvent fn.Option[ProtocolEvent], chanState ChanStateObserver,
-	env *Environment, localCloseeNonce fn.Option[lnwire.Musig2Nonce],
-	customRecords lnwire.CustomRecords,
-) (protofsm.DaemonEventSet, fn.Option[lnwire.Musig2Nonce], error) {
-
-	// Create the shutdown message.
-	shutdownMsg := &lnwire.Shutdown{
-		ChannelID:     chanID,
-		Address:       deliveryAddr,
-		CustomRecords: customRecords,
-	}
+	presetDeliveryAddr fn.Option[lnwire.DeliveryAddress],
+	peerPub btcec.PublicKey, postSendEvent fn.Option[ProtocolEvent],
+	chanState ChanStateObserver, env *Environment,
+	localCloseeNonce fn.Option[lnwire.Musig2Nonce],
+) (protofsm.DaemonEventSet, lnwire.DeliveryAddress,
+	fn.Option[lnwire.Musig2Nonce], lnwire.CustomRecords, error) {
 
 	none := fn.None[lnwire.Musig2Nonce]()
 
@@ -62,12 +58,77 @@ func sendShutdownEvents(chanID lnwire.ChannelID, chanPoint wire.OutPoint,
 		// ClosingComplete message.
 		closeeNonces, err := env.RemoteMusigSession.ClosingNonce()
 		if err != nil {
-			return nil, none, fmt.Errorf("unable to generate "+
-				"closee nonce: %w", err)
+			return nil, nil, none, nil, fmt.Errorf("unable to "+
+				"generate closee nonce: %w", err)
 		}
 		localCloseeNonce = fn.Some(
 			lnwire.Musig2Nonce(closeeNonces.PubNonce),
 		)
+	}
+
+	// A channel with final balances is already clean and flushed, so the
+	// link and graph side effects below have already happened or are no
+	// longer needed. A clean channel without a link can also report final
+	// balances on its first shutdown, so persistence remains mandatory.
+	needLinkDisable := chanState.FinalBalances().IsNone()
+	if needLinkDisable {
+		// Before closing, we'll attempt to send a disable update for
+		// the channel. We do so before deriving a wallet delivery
+		// script so ungraphed or failing channels do not advance the
+		// wallet address index when DisableChannel fails.
+		if err := chanState.DisableChannel(); err != nil {
+			return nil, nil, none, nil, fmt.Errorf("unable to disable "+
+				"channel: %w", err)
+		}
+	}
+
+	// Resolve our local delivery script after ClosingNonce and
+	// DisableChannel succeed so those failures do not derive wallet
+	// addresses, and before DisableOutgoingAdds and
+	// MarkShutdownSent run so a derivation error leaves link add state
+	// and the shutdown record untouched.
+	deliveryAddr, err := presetDeliveryAddr.UnwrapOrFuncErr(
+		env.NewDeliveryScript,
+	)
+	if err != nil {
+		return nil, nil, none, nil, err
+	}
+
+	customRecords, err := env.shutdownCustomRecords(deliveryAddr)
+	if err != nil {
+		return nil, nil, none, nil, err
+	}
+
+	if needLinkDisable {
+		chancloserLog.Infof("ChannelPoint(%v): disabling outgoing "+
+			"adds", chanPoint)
+
+		// As we're about to send a shutdown, we'll disable adds in the
+		// outgoing direction.
+		if err := chanState.DisableOutgoingAdds(); err != nil {
+			return nil, nil, none, nil, fmt.Errorf("unable to disable "+
+				"outgoing adds: %w", err)
+		}
+	}
+
+	// If we have a post-send event, then this means that we're the
+	// responder. We'll use this fact below to update state in the DB.
+	isInitiator := postSendEvent.IsNone()
+
+	// To be able to survive a restart, we'll also write to disk
+	// information about the shutdown we're about to send out.
+	err = chanState.MarkShutdownSent(deliveryAddr, isInitiator)
+	if err != nil {
+		return nil, nil, none, nil, fmt.Errorf("unable to mark "+
+			"shutdown sent: %w", err)
+	}
+
+	// Create the shutdown message now that the delivery script is resolved
+	// and persisted.
+	shutdownMsg := &lnwire.Shutdown{
+		ChannelID:     chanID,
+		Address:       deliveryAddr,
+		CustomRecords: customRecords,
 	}
 
 	// If we have a closee nonce, then make sure to include it in the
@@ -94,47 +155,11 @@ func sendShutdownEvents(chanID lnwire.ChannelID, chanPoint wire.OutPoint,
 		PostSendEvent: postSendEvent,
 	}
 
-	// If we have a post-send event, then this means that we're the
-	// responder. We'll use this fact below to update state in the DB.
-	isInitiator := postSendEvent.IsNone()
-
-	// A channel with final balances is already clean and flushed, so the
-	// link and graph side effects below have already happened or are no
-	// longer needed. A clean channel without a link can also report final
-	// balances on its first shutdown, so persistence remains mandatory.
-	if chanState.FinalBalances().IsNone() {
-		// Before closing, we'll attempt to send a disable update for
-		// the
-		// channel. We do so before closing the channel as otherwise the
-		// current edge policy won't be retrievable from the graph.
-		if err := chanState.DisableChannel(); err != nil {
-			return nil, none, fmt.Errorf("unable to disable "+
-				"channel: %w", err)
-		}
-
-		chancloserLog.Infof("ChannelPoint(%v): disabling outgoing "+
-			"adds", chanPoint)
-
-		// As we're about to send a shutdown, we'll disable adds in the
-		// outgoing direction.
-		if err := chanState.DisableOutgoingAdds(); err != nil {
-			return nil, none, fmt.Errorf("unable to disable "+
-				"outgoing adds: %w", err)
-		}
-	}
-
-	// To be able to survive a restart, we'll also write to disk
-	// information about the shutdown we're about to send out.
-	err := chanState.MarkShutdownSent(deliveryAddr, isInitiator)
-	if err != nil {
-		return nil, none, fmt.Errorf("unable to mark "+
-			"shutdown sent: %w", err)
-	}
-
 	chancloserLog.Debugf("ChannelPoint(%v): marking channel as borked",
 		chanPoint)
 
-	return protofsm.DaemonEventSet{msgsToSend}, localCloseeNonce, nil
+	return protofsm.DaemonEventSet{msgsToSend}, deliveryAddr,
+		localCloseeNonce, customRecords, nil
 }
 
 // initLocalMusigCloseeNonce initializes the LocalMusigSession with the remote's
@@ -289,36 +314,23 @@ func (c *ChannelActive) ProcessEvent(event ProtocolEvent, env *Environment,
 			return nil, err
 		}
 
-		// If we have an upfront shutdown addr we'll use that,
-		// otherwise, we'll generate a new delivery script.
-		shutdownAddr, err := env.LocalUpfrontShutdown.UnwrapOrFuncErr(
-			env.NewDeliveryScript,
-		)
-		if err != nil {
-			return nil, err
-		}
-
 		chancloserLog.Infof("ChannelPoint(%v): sending shutdown msg "+
 			"at next clean commit state", env.ChanPoint)
 
-		// If an aux closer is present, it may want to add custom
-		// records to our shutdown message.
-		customRecords, err := env.shutdownCustomRecords(shutdownAddr)
-		if err != nil {
-			return nil, err
-		}
-
 		// Now that we know the shutdown message is valid, we'll obtain
-		// the set of daemon events we need to emit. We'll also specify
-		// that once the message has actually been sent, that we
-		// generate receive an input event of a ShutdownComplete.
-		daemonEvents, closeeNonce, err := sendShutdownEvents(
-			env.ChanID, env.ChanPoint, shutdownAddr,
-			env.ChanPeer,
-			fn.Some[ProtocolEvent](&ShutdownComplete{}),
-			env.ChanObserver, env, fn.None[lnwire.Musig2Nonce](),
-			customRecords,
-		)
+		// the set of daemon events we need to emit, deferring wallet
+		// script derivation inside sendShutdownEvents until
+		// ClosingNonce and DisableChannel succeed. Once the message
+		// has actually been sent, we'll receive an input event of
+		// ShutdownComplete.
+		daemonEvents, shutdownAddr, closeeNonce, customRecords, err :=
+			sendShutdownEvents(
+				env.ChanID, env.ChanPoint,
+				env.LocalUpfrontShutdown, env.ChanPeer,
+				fn.Some[ProtocolEvent](&ShutdownComplete{}),
+				env.ChanObserver, env,
+				fn.None[lnwire.Musig2Nonce](),
+			)
 		if err != nil {
 			return nil, err
 		}
@@ -327,7 +339,8 @@ func (c *ChannelActive) ProcessEvent(event ProtocolEvent, env *Environment,
 			env.ChanPoint)
 
 		// We just received a shutdown, so we'll disable the adds in
-		// the outgoing direction.
+		// the incoming direction after sendShutdownEvents has resolved
+		// and persisted our shutdown script.
 		if err := env.ChanObserver.DisableIncomingAdds(); err != nil {
 			return nil, fmt.Errorf("unable to disable incoming "+
 				"adds: %w", err)
@@ -376,29 +389,13 @@ func (c *ChannelActive) processSendShutdown(
 	closeeNonce fn.Option[lnwire.Musig2Nonce], env *Environment,
 ) (*CloseStateTransition, error) {
 
-	// If we have an upfront shutdown addr or a delivery addr then we'll
-	// use that. Otherwise, we'll generate a new delivery addr.
-	shutdownScript, err := env.LocalUpfrontShutdown.Alt(
-		deliveryAddr,
-	).UnwrapOrFuncErr(env.NewDeliveryScript)
-	if err != nil {
-		return nil, err
-	}
-
-	customRecords, err := env.shutdownCustomRecords(shutdownScript)
-	if err != nil {
-		return nil, err
-	}
-
-	// We'll emit some daemon events to send the shutdown message and
-	// disable the channel on the network level. In this case, we don't need
-	// a post send event as receiving their shutdown is what'll move us
-	// beyond the ShutdownPending state.
-	daemonEvents, localCloseeNonce, err := sendShutdownEvents(
-		env.ChanID, env.ChanPoint, shutdownScript, env.ChanPeer,
-		fn.None[ProtocolEvent](), env.ChanObserver, env, closeeNonce,
-		customRecords,
-	)
+	presetScript := env.LocalUpfrontShutdown.Alt(deliveryAddr)
+	daemonEvents, shutdownScript, localCloseeNonce, customRecords, err :=
+		sendShutdownEvents(
+			env.ChanID, env.ChanPoint, presetScript, env.ChanPeer,
+			fn.None[ProtocolEvent](), env.ChanObserver, env,
+			closeeNonce,
+		)
 	if err != nil {
 		return nil, err
 	}

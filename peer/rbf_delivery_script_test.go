@@ -7,6 +7,7 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
+	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/htlcswitch"
 	"github.com/lightningnetwork/lnd/lntest/mock"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -61,12 +62,12 @@ func drainOutgoing(t *testing.T, p *Brontide, sent chan<- lnwire.Message) {
 	}()
 }
 
-// rbfCloseHarness prepares a peer that has negotiated the RBF coop close
-// feature
-// over its own channel, with the wallet's address derivations counted, and
-// returns the pieces a test drives the closer with.
-func rbfCloseHarness(t *testing.T) (*Brontide, *lnwallet.LightningChannel,
-	lnwire.ChannelID, *countingWalletController, chan lnwire.Message) {
+// rbfCloseUnflushedHarness prepares a peer that has negotiated the RBF coop
+// close feature over its own channel with an active unflushed link and a
+// wallet controller that counts address derivations.
+func rbfCloseUnflushedHarness(t *testing.T) (*Brontide,
+	*lnwallet.LightningChannel, lnwire.ChannelID, *mockUpdateHandler,
+	*countingWalletController, chan lnwire.Message) {
 
 	t.Helper()
 
@@ -89,8 +90,7 @@ func rbfCloseHarness(t *testing.T) (*Brontide, *lnwallet.LightningChannel,
 
 	// Negotiate the RBF coop close feature so the closer under test is the
 	// RBF one, and leave the local upfront shutdown script unset so the
-	// delivery
-	// script is derived rather than taken from the channel.
+	// delivery script is derived rather than taken from the channel.
 	rbfBits := lnwire.NewRawFeatureVector(lnwire.RbfCoopCloseOptional)
 	alicePeer.cfg.Features = lnwire.NewFeatureVector(
 		rbfBits, lnwire.Features,
@@ -100,13 +100,7 @@ func rbfCloseHarness(t *testing.T) (*Brontide, *lnwallet.LightningChannel,
 	)
 	require.True(t, alicePeer.rbfCoopCloseAllowed(lnChan.ChanType()))
 
-	// The channel has a link in production. Report it as flushed in both
-	// directions so the closer reaches its fee phase, which is what a
-	// second
-	// close attempt over the same channel sees.
 	mockLink := newMockUpdateHandler(chanID)
-	mockLink.DisableAdds(htlcswitch.Outgoing)
-	mockLink.DisableAdds(htlcswitch.Incoming)
 	harness.mockSwitch.links = append(harness.mockSwitch.links, mockLink)
 
 	require.IsType(
@@ -117,6 +111,24 @@ func rbfCloseHarness(t *testing.T) (*Brontide, *lnwallet.LightningChannel,
 		alicePeer.cfg.Wallet.WalletController.(*mock.WalletController)
 	counting := &countingWalletController{WalletController: baseWallet}
 	alicePeer.cfg.Wallet.WalletController = counting
+
+	return alicePeer, lnChan, chanID, mockLink, counting, sent
+}
+
+// rbfCloseHarness prepares a peer that has negotiated the RBF coop close
+// feature over its own channel with a flushed link and counted wallet address
+// derivations.
+func rbfCloseHarness(t *testing.T) (*Brontide, *lnwallet.LightningChannel,
+	lnwire.ChannelID, *countingWalletController, chan lnwire.Message) {
+
+	t.Helper()
+
+	// Report the channel link as flushed in both directions so the closer
+	// reaches its fee phase on the first shutdown.
+	alicePeer, lnChan, chanID, mockLink, counting, sent :=
+		rbfCloseUnflushedHarness(t)
+	mockLink.DisableAdds(htlcswitch.Outgoing)
+	mockLink.DisableAdds(htlcswitch.Incoming)
 
 	return alicePeer, lnChan, chanID, counting, sent
 }
@@ -253,4 +265,79 @@ func TestRbfDeliveryScriptRejectsEmptyRecord(t *testing.T) {
 	_, err := alicePeer.rbfDeliveryScript(lnChan)
 	require.ErrorContains(t, err, "stored shutdown script is empty")
 	require.Zero(t, counting.draws.Load())
+}
+
+// TestRbfRepeatedShutdownDisableChannelError verifies that repeated inbound
+// shutdown messages for a channel whose DisableChannel step fails (for example,
+// before a channel edge exists in the graph) do not derive fresh wallet
+// delivery addresses or persist ShutdownInfo across ReportError closer
+// re-initializations.
+func TestRbfRepeatedShutdownDisableChannelError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: prepare an RBF peer with an unflushed channel link and an
+	// empty channel graph so FinalBalances returns None and DisableChannel
+	// fails with graphdb.ErrEdgeNotFound on every inbound shutdown.
+	alicePeer, lnChan, chanID, mockLink, counting, sent :=
+		rbfCloseUnflushedHarness(t)
+	t.Cleanup(func() {
+		alicePeer.deleteActiveChanCloser(chanID, lnChan.ChannelPoint())
+		alicePeer.cg.Quit()
+	})
+
+	remoteScript := genScript(t, p2wshAddress)
+	shutdownMsg := msgmux.PeerMsg{
+		PeerPub: *alicePeer.IdentityKey(),
+		Message: lnwire.NewShutdown(chanID, remoteScript),
+	}
+
+	prevCloser, err := alicePeer.initRbfChanCloser(lnChan)
+	require.NoError(t, err)
+
+	// Act: route five consecutive inbound shutdown messages, awaiting both
+	// the outbound DisableChannel error reply and ReportError's replacement
+	// RbfChanCloser instance before delivering the next attempt.
+	for range 5 {
+		require.NoError(t, routeMsg(t, alicePeer, shutdownMsg))
+
+		select {
+		case outMsg := <-sent:
+			errMsg, ok := outMsg.(*lnwire.Error)
+			require.True(
+				t, ok, "expected *lnwire.Error, got %T", outMsg,
+			)
+			require.Equal(t, chanID, errMsg.ChanID)
+			require.Contains(
+				t, string(errMsg.Data),
+				graphdb.ErrEdgeNotFound.Error(),
+			)
+
+		case <-time.After(timeout):
+			require.FailNow(
+				t, "timed out waiting for peer error message",
+			)
+		}
+
+		observed := prevCloser
+		require.Eventually(t, func() bool {
+			closerE, _ := alicePeer.activeChanCloses.Load(chanID)
+			nextCloser := closerE.UnwrapRightOr(nil)
+			if nextCloser == nil || nextCloser == prevCloser {
+				return false
+			}
+
+			observed = nextCloser
+
+			return true
+		}, timeout, 10*time.Millisecond)
+		prevCloser = observed
+	}
+
+	// Assert: zero wallet delivery addresses were derived, no ShutdownInfo
+	// record was persisted, and neither link direction had adds disabled.
+	require.Zero(t, counting.draws.Load())
+	_, err = lnChan.State().ShutdownInfo()
+	require.ErrorIs(t, err, channeldb.ErrNoShutdownInfo)
+	require.False(t, mockLink.isOutgoingAddBlocked.Load())
+	require.False(t, mockLink.isIncomingAddBlocked.Load())
 }

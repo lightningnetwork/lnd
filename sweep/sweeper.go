@@ -719,10 +719,10 @@ func (s *UtxoSweeper) collector() {
 		case input := <-s.newInputs:
 			err := s.handleNewInput(input)
 			if err != nil {
-				log.Errorf("Unable to handle new input: %v",
+				log.Criticalf("Unable to handle new input: %v",
 					err)
 
-				continue
+				return
 			}
 
 			// If this input is forced, we perform an sweep

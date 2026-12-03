@@ -7,6 +7,16 @@ runs:
     - name: Free up disk space
       shell: bash
       run: |
+        # Standard Ubuntu runners already provide ~87 GB of free root disk
+        # space, so only spend 2-3 minutes pruning preinstalled toolsets when
+        # available space drops below 30 GB.
+        min_free_gb=30
+        avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+        if [[ -n "$avail_gb" && "$avail_gb" -ge "$min_free_gb" ]]; then
+          echo "Skipping runner cleanup: ${avail_gb}G free on / (threshold ${min_free_gb}G)."
+          exit 0
+        fi
+
         echo "Removing large toolsets to free up disk space..."
         echo "Disk space before cleanup:"
         df -h

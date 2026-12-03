@@ -56,13 +56,14 @@ read, the run stays held.
 | Tier | Selected for | Purpose | Runners |
 | --- | --- | --- | --- |
 | `held` | New PRs, and PRs with `ci-hold` | Use no runners until a maintainer looks at the PR. `CI result` fails. | 2 |
-| `pr` | PR pushes, reopen, draft and ready toggles | Fast checks: static checks, lint, commits, cross-compilation, fast unit tests, release notes. | 14 (12 as draft, 6 docs-only) |
-| `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: adds the full unit matrix, Linux itests, ARM build, backwards compatibility. | 30 (32 on a PR) |
-| `nightly` | 03:00 UTC daily and manual dispatch, on master | Everything: adds the remaining DB itest variants, Windows and macOS itests, coverage. | 36 |
+| `pr` | PR pushes, reopen, draft and ready toggles | Fast checks: static checks, lint, commits, cross-compilation, fast unit tests, release notes. | 13 (11 as draft, 6 docs-only; 1 fewer on external PRs) |
+| `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: adds the full unit matrix, Linux itests, ARM build, backwards compatibility. | 29 (31 on a member PR, 30 on an external PR) |
+| `nightly` | 03:00 UTC daily and manual dispatch, on master | Everything: adds the remaining DB itest variants, Windows and macOS itests, coverage. | 36 (37 scheduled, including `Report nightly result`) |
 
-Runner counts are jobs per run, including `CI gate` and `CI result`. There is
-no push-to-master run, so nightly is the only run of the jobs that the merge
-queue doesn't run.
+Runner counts are jobs per run, including `CI gate` and `CI result` (plus
+`Report nightly result` in `nightly.yml` on scheduled runs). External PRs skip
+`Cache Cleanup`. There is no push-to-master run, so nightly is the only run of
+the jobs that the merge queue doesn't run.
 
 ## A pull request from open to merge
 
@@ -101,8 +102,8 @@ ten legs run.
 | `Static Checks` (`static-checks`) | | ✅ | ✅ | ✅ |
 | `Lint code` (`lint`) | | ✅ | ✅ | ✅ |
 | `Check commits` (`check-commits`) | | ✅ | PR only | |
-| `Check pinned dependencies` (`dep-pin`, 2 legs) | | ✅ | ✅ | ✅ |
-| `Check release notes updated` (`milestone-check`) | | ✅ | ✅ | |
+| `Check pinned dependencies` (`dep-pin`) | | ✅ | ✅ | ✅ |
+| `Check release notes updated` (`milestone-check`) | | ✅ | PR only | |
 | `Check release notes consistency` (`release-notes-consistency`) | | ✅ | ✅ | |
 | `Cross compilation` i386, amd64 (`cross-compile`) | | ✅ not on drafts | ✅ | ✅ |
 | `Cross compilation` arm (`cross-compile-arm`) | | | ✅ | ✅ |
@@ -114,7 +115,7 @@ ten legs run.
 | `Run windows itest`, `Run macOS itest` | | | | ✅ |
 | `Backwards compatibility test` | | | ✅ | ✅ |
 | `Send coverage report` (`finish`) | | | | ✅ |
-| `Cache Cleanup` (`auto-cleanup-cache`) | | PRs by members | PR only | |
+| `Cache Cleanup` (`auto-cleanup-cache`) | | PRs by members | ✅ (member PRs and merge queue) | ✅ |
 | `CI result` (`ci-result`) | ✅ fails | ✅ | ✅ | ✅ |
 
 "PR only" in the merge column means the job runs when `full-ci` selects the
@@ -181,7 +182,7 @@ merge.
 flowchart TD
     Start(["all gating jobs finished"]) --> H{"tier == held?"}
     H -->|yes| F1["fail: CI is held,<br/>remove the ci-hold label"]
-    H -->|no| L["must_succeed = job list of tier<br/>(PR runs add check-commits)"]
+    H -->|no| L["must_succeed = job list of tier<br/>(PR runs add check-commits, milestone-check)"]
     L --> S["may_skip = docs_only_jobs if docs-only,<br/>cross-compile if draft"]
     S --> Each{"for each job in needs"}
     Each -->|success| OK["ok"]
@@ -227,7 +228,8 @@ but can dispatch the workflow.
 
 ## Setup and caches
 
-Most build jobs remove unused runner toolsets, install Go 1.27.3 through
+Most build jobs check free root disk space (pruning unused runner toolsets only
+when available space is below 30 GB), install Go 1.27.3 through
 `.github/actions/setup-go`, and set `GOTMPDIR` to a directory under
 `$RUNNER_TEMP`, because `/tmp` on the `ubuntu-26.04` image is a small tmpfs.
 Nothing on a runner survives the job; reuse comes from Actions caches.

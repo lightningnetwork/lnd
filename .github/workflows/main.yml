@@ -887,33 +887,36 @@ jobs:
     if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
     name: Check pinned dependencies
     runs-on: ubuntu-latest
-    strategy:
-      # Allow other tests in the matrix to continue if one fails.
-      fail-fast: false
-      matrix:
-        pinned_dep:
-          - google.golang.org/grpc v1.83.1
-          - github.com/golang/protobuf v1.5.4
-
     steps:
       - name: Git checkout
         uses: actions/checkout@v5
 
-      - name: Clean up runner space
-        uses: ./.github/actions/cleanup-space
-
       - name: Ensure dependencies at correct version
-        run: if ! grep -q "${{ matrix.pinned_dep }}" go.mod; then echo dependency ${{ matrix.pinned_dep }} should not be altered ; exit 1 ; fi
+        run: |
+          # Verify every pinned dependency version in a single runner instead
+          # of spawning one job per dependency.
+          pinned_deps=(
+            "google.golang.org/grpc v1.83.1"
+            "github.com/golang/protobuf v1.5.4"
+          )
+          failed=0
+          for dep in "${pinned_deps[@]}"; do
+            if ! grep -q "$dep" go.mod; then
+              echo "dependency $dep should not be altered"
+              failed=1
+            fi
+          done
+          exit $failed
 
   ########################
   # check PR updates release notes
   ########################
   milestone-check:
     name: Check release notes updated
-    # Only meaningful for pull requests, the nightly tier skips it.
-    # Waits for the gate job only to learn whether CI is held.
+    # Only meaningful for pull requests; scripts/check-release-notes.sh is a
+    # no-op on merge_group refs and the nightly tier skips it.
     needs: ci-gate
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.ci-gate.outputs.tier != 'held' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ci-gate.outputs.tier != 'held' }}
     runs-on: ubuntu-latest
     steps:
       - name: Git checkout
@@ -930,10 +933,6 @@ jobs:
         with:
           label: 'no-changelog'
           skip-message: "Changelog check auto-passed due to 'no-changelog' label"
-
-      - name: Clean up runner space
-        if: steps.check-label.outputs.skip != 'true'
-        uses: ./.github/actions/cleanup-space
 
       - name: Release notes check
         if: steps.check-label.outputs.skip != 'true'
@@ -1109,10 +1108,10 @@ jobs:
           fi
 
           pr_jobs="ci-gate static-checks lint cross-compile unit-test dep-pin
-            milestone-check release-notes-consistency"
+            release-notes-consistency"
           merge_jobs="ci-gate static-checks lint cross-compile cross-compile-arm
             unit-test unit-test-merge basic-integration-test integration-test
-            dep-pin milestone-check release-notes-consistency
+            dep-pin release-notes-consistency
             backwards-compatibility-test"
           nightly_jobs="ci-gate static-checks lint cross-compile
             cross-compile-arm unit-test unit-test-merge basic-integration-test
@@ -1128,11 +1127,12 @@ jobs:
             *) echo "::error::Unknown tier '${TIER}'"; exit 1 ;;
           esac
 
-          # Check commits runs for every pull request, also when the full-ci
-          # label selects the merge tier, but never in the merge queue.
+          # Check commits and release-notes fragment checks run for every pull
+          # request, also when the full-ci label selects the merge tier, but
+          # never in the merge queue.
           may_skip=""
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            must_succeed="${must_succeed} check-commits"
+            must_succeed="${must_succeed} check-commits milestone-check"
             if [[ "$DOCS_ONLY" == "true" ]]; then
               may_skip="${may_skip} ${docs_only_jobs}"
             fi

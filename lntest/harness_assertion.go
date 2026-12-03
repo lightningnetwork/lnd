@@ -385,11 +385,15 @@ func (h *HarnessTest) AssertNumNodesWithAddresses(hn *node.HarnessNode,
 			return nil
 		}
 
-		return errNumNotMatched(hn.Name(), "num of nodes with addresses",
-			expected, total, total, 0)
+		return errNumNotMatched(
+			hn.Name(), "num of nodes with addresses",
+			expected, total, total, 0,
+		)
 	}, DefaultTimeout)
 
-	require.NoError(h, err, "timeout while checking for graph node addresses")
+	require.NoError(
+		h, err, "timeout while checking for graph node addresses",
+	)
 }
 
 // ReceiveOpenChannelUpdate waits until a message is received on the stream or

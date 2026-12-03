@@ -238,11 +238,12 @@ Nothing on a runner survives the job; reuse comes from Actions caches.
 flowchart LR
     subgraph Writers
         NightlyLint["nightly lint job"]
+        AnyLinter["any lint job on tools/ miss"]
         NightlyGo["one nightly job per build prefix"]
         AnyMod["any job on a go.sum miss"]
     end
     subgraph Caches["Actions cache"]
-        Img["linter image layers<br/>(BuildKit type=gha)"]
+        Bin["native custom-gcl binary<br/>(tools/custom-gcl)"]
         Ana["lint-analysis-* snapshot<br/>(~/.cache/golangci-lint)"]
         Mod["shared Go module cache<br/>(~/go/pkg/mod)"]
         Build["Go build cache snapshots<br/>(per OS and job-family prefix)"]
@@ -251,26 +252,26 @@ flowchart LR
         Lint["every lint job"]
         Jobs["every Go job"]
     end
-    NightlyLint -->|"--cache-to, ignore-error"| Img
+    AnyLinter -->|"actions/cache save"| Bin
     NightlyLint -->|"actions/cache/save"| Ana
     AnyMod -->|"actions/cache save"| Mod
     NightlyGo -->|"actions/cache save"| Build
-    Img -->|"--cache-from"| Lint
+    Bin --> Lint
     Ana -->|"actions/cache/restore"| Lint
     Mod --> Jobs
     Build -->|"actions/cache/restore"| Jobs
 ```
 
 A cache entry saved by a PR run is only readable by that PR and by master, so
-the linter caches and Go build-cache snapshots are written only by nightly runs
-on master, which every PR can read. That also keeps PR runs from filling the
-repository's shared 10 GB cache space.
+the linter analysis cache and Go build-cache snapshots are written only by
+nightly runs on master, which every PR can read. That also keeps PR runs from
+filling the repository's shared 10 GB cache space.
 
 | Cache | Key | Notes |
 | --- | --- | --- |
 | Go module cache | OS, Go version, `go.sum` hash | Shared across all Go jobs on the same OS regardless of job prefix (`~/go/pkg/mod`). |
 | Go build cache | OS, Go version, job-family prefix (`unit-test`, `integration-test`, `static-checks`, `cross-compile-{i386,amd64,arm}`), `go.sum` hash, run id | Saved by one nightly writer per OS and prefix; all other jobs restore the newest matching snapshot without uploading. Lint and commit checks restore the `unit-test` prefix. |
-| Linter image | BuildKit layer digests | Holds the compiled custom `golangci-lint`. A failed export doesn't fail lint. |
+| Native custom linter | OS, Go version, hash of `tools/` module, config, and custom linters | Caches `tools/custom-gcl` so CI lint runs natively against the host `GOROOT` and restored `GOCACHE`. |
 | Linter analysis | OS, Go version, hash of the lint config, tools module and custom linters, run id | Saved after both lint steps, even if lint failed; not on cancellation. |
 
 `Cache Cleanup` deletes cache entries unused for 48 hours (preserving 24-hour

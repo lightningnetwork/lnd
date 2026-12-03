@@ -360,57 +360,66 @@ jobs:
           # Use the same cache from unit test job to save time.
           key-prefix: unit-test
 
-      # The lint targets build a Docker image that compiles the custom
-      # golangci-lint binary from source, which takes several minutes on a
-      # cold runner. Set up BuildKit with the GitHub Actions cache backend
-      # so the image layers (and with them the compiled binary) can be
-      # reused across runs whenever the tools/ inputs are unchanged. The
-      # ghaction-github-runtime step exposes the GitHub cache credentials
-      # to plain run: steps; without it the gha cache backend in a
-      # manually invoked docker build has no way to reach the cache store.
-      - name: Expose GitHub runtime credentials for BuildKit
-        # crazy-max/ghaction-github-runtime v3
-        uses: crazy-max/ghaction-github-runtime@3cb05d89e1f492524af3d41a1c98c83bc3025124
+      # Compute the custom-linter fingerprint once so the cached binary key and
+      # analysis-cache lookup/save keys cannot drift when tools/ or custom
+      # linter inputs change.
+      - name: Configure lint cache keys
+        id: lint-cache
+        env:
+          LINTER_HASH: ${{ hashFiles('tools/go.mod', 'tools/go.sum', 'tools/.custom-gcl.yml', 'tools/linters/go.mod', 'tools/linters/go.sum', 'tools/linters/**/*.go') }}
+          CONFIG_HASH: ${{ hashFiles('.golangci.yml') }}
+          KEY_ENV: ${{ runner.os }}-go-${{ env.GO_VERSION }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          analysis_prefix="lint-analysis-${KEY_ENV}-${CONFIG_HASH}-${LINTER_HASH}-"
+          {
+            printf '%s\n' "binary-key=custom-gcl-${KEY_ENV}-${LINTER_HASH}"
+            printf '%s\n' "analysis-prefix=${analysis_prefix}"
+            printf '%s\n' "analysis-key=${analysis_prefix}${RUN_ID}"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Set up Docker Buildx
-        # docker/setup-buildx-action v3
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      # Cache the compiled native custom-gcl binary keyed by OS, Go version,
+      # and tools/linter sources. Running custom-gcl directly on the runner
+      # shares the host GOROOT and GOCACHE restored by setup-go instead of
+      # cold-loading Go packages inside a mismatched Docker container GOROOT.
+      - name: Cache custom golangci-lint binary
+        id: custom-gcl-cache
+        uses: actions/cache@v4
+        with:
+          path: tools/custom-gcl
+          key: ${{ steps.lint-cache.outputs.binary-key }}
+
+      - name: Build custom golangci-lint binary
+        if: steps.custom-gcl-cache.outputs.cache-hit != 'true'
+        run: make build-native-linter
 
       # golangci-lint keeps a per-file analysis cache that makes repeat
-      # runs skip packages whose sources didn't change. The lint targets
-      # bind mount this directory into the tools container as
-      # /root/.cache/golangci-lint, but nothing ever persisted it between
-      # runs, so every lint job re-analyzed the whole repo from scratch
-      # ("File cache stats: 0 entries of total size 0B" in the logs).
+      # runs skip packages whose sources didn't change.
       #
       # Restore the most recent snapshot in every run, keyed by the lint
       # config, the tools module and the custom linter plugins, so a run
       # never reuses analysis results produced by a different linter. Only
-      # the nightly run saves a new snapshot (the workflow's tier input):
-      # entries saved by PR and merge queue runs are only readable by that
-      # same PR and by master, so saving from every run would churn the
-      # repo's shared cache space, which is already at its size limit,
-      # without any reuse. The nightly run also lints master, so its
-      # snapshot covers the sources most PRs share. golangci-lint's own
-      # cache metadata decides which entries are valid for the sources at
-      # hand, so stale entries from an older snapshot are re-analyzed.
+      # the nightly run on the default branch saves a new snapshot (via
+      # ci-gate's write-caches output): entries saved by PR and merge queue
+      # runs are only readable by that same PR and by master, so saving from
+      # every run would churn the repo's shared cache space, which is already
+      # at its size limit, without any reuse. The nightly run also lints
+      # master, so its snapshot covers the sources most PRs share.
+      # golangci-lint's own cache metadata decides which entries are valid for
+      # the sources at hand, so stale entries from an older snapshot are
+      # re-analyzed.
       - name: golangci-lint analysis cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/golangci-lint
-          key: lint-analysis-${{ runner.os }}-go-${{ env.GO_VERSION }}-${{ hashFiles('.golangci.yml', 'tools/go.mod', 'tools/go.sum', 'tools/.custom-gcl.yml', 'tools/linters/**/*.go') }}-${{ github.run_id }}
-          restore-keys: |
-            lint-analysis-${{ runner.os }}-go-${{ env.GO_VERSION }}-${{ hashFiles('.golangci.yml', 'tools/go.mod', 'tools/go.sum', 'tools/.custom-gcl.yml', 'tools/linters/**/*.go') }}-
+          key: ${{ steps.lint-cache.outputs.analysis-key }}
+          restore-keys: ${{ steps.lint-cache.outputs.analysis-prefix }}
 
       - name: lint
-        env:
-          # Only the nightly run writes the linter image cache, see the
-          # Makefile's docker-tools target for why.
-          LINT_WRITE_CACHE: ${{ inputs.tier == 'nightly' && '1' || '' }}
-        run: GOGC=50 make lint
+        run: GOGC=50 make check-go-version lint-config-check-native lint-source-native
 
       - name: lint submodules
-        run: GOGC=50 make lint-module
+        run: GOGC=50 make lint-module-native
 
       # Save after both lint steps, including on a failure, so the
       # analysis that did run isn't lost. A cancelled run is left alone.
@@ -419,7 +428,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/golangci-lint
-          key: lint-analysis-${{ runner.os }}-go-${{ env.GO_VERSION }}-${{ hashFiles('.golangci.yml', 'tools/go.mod', 'tools/go.sum', 'tools/.custom-gcl.yml', 'tools/linters/**/*.go') }}-${{ github.run_id }}
+          key: ${{ steps.lint-cache.outputs.analysis-key }}
 
   ########################
   # cross compilation

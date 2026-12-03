@@ -13,7 +13,7 @@ RUN apk add --no-cache --update alpine-sdk \
 # Copy in the local repository to build from.
 COPY . /go/src/github.com/lightningnetwork/lnd
 
-#  Install/build lnd.
+# Build only the release binaries copied into the final stage (lnd and lncli).
 # Note: When using `docker build`, setting the environmental variable
 # `DOCKER_BUILDKIT=1` is required to enable
 # [BuildKit](https://docs.docker.com/build/buildkit)
@@ -21,8 +21,7 @@ COPY . /go/src/github.com/lightningnetwork/lnd
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     cd /go/src/github.com/lightningnetwork/lnd \
-    &&  make \
-    &&  make release-install manpages
+    && make release-install
 
 # Start a new, final image to reduce size.
 FROM alpine AS final

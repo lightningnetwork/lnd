@@ -198,19 +198,30 @@ release-install:
 	env CGO_ENABLED=0 $(GOINSTALL) -v -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" $(PKG)/cmd/lnd
 	env CGO_ENABLED=0 $(GOINSTALL) -v -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" $(PKG)/cmd/lncli
 
-#? cross-release-install: Build lnd and lncli release binaries for single/all supported platforms to /tmp (useful for checking cross compilation or priming release build cache).
+# Default output directory for cross-release-install. CI overrides this to
+# $RUNNER_TEMP so large cross-compiled binaries do not fill Ubuntu's /tmp tmpfs.
+CROSS_OUT_DIR ?= /tmp
+
+#? cross-release-install: Build lnd and lncli release binaries for single/all supported platforms to $(CROSS_OUT_DIR) (default /tmp, useful for checking cross compilation or priming release build cache).
+# The loop enables set -e so the first failing platform fails CI immediately
+# instead of being masked by later iterations, and sets GOOS/GOARCH/GOARM per
+# command so GOARM resets cleanly across mixed ARMv6, ARMv7, and non-ARM runs.
 cross-release-install:
 	@$(call print, "Cross compiling release lnd and lncli.")
+	set -e; \
+	mkdir -p "$(CROSS_OUT_DIR)"; \
 	for sys in $(BUILD_SYSTEM); do \
 		echo "Building lnd and lncli for $$sys"; \
-		export CGO_ENABLED=0 GOOS=$$(echo $$sys | cut -d- -f1) GOARCH=$$(echo $$sys | cut -d- -f2); \
-		if [ "$$GOARCH" = "armv6" ]; then \
-			export GOARCH=arm; GOARM=6; \
-		elif [ "$$GOARCH" = "armv7" ]; then \
-			export GOARCH=arm; GOARM=7; \
+		os=$$(echo $$sys | cut -d- -f1); \
+		arch=$$(echo $$sys | cut -d- -f2); \
+		arm=""; \
+		if [ "$$arch" = "armv6" ]; then \
+			arch=arm; arm=6; \
+		elif [ "$$arch" = "armv7" ]; then \
+			arch=arm; arm=7; \
 		fi; \
-		$(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o /tmp/lnd-$$sys $(PKG)/cmd/lnd; \
-		$(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o /tmp/lncli-$$sys $(PKG)/cmd/lncli; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch GOARM=$$arm $(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o "$(CROSS_OUT_DIR)/lnd-$$sys" $(PKG)/cmd/lnd; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch GOARM=$$arm $(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o "$(CROSS_OUT_DIR)/lncli-$$sys" $(PKG)/cmd/lncli; \
 		echo; \
 	done
 

@@ -455,8 +455,11 @@ jobs:
           key-prefix: cross-compile-${{ matrix.name }}
           save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && 'yes' || 'no' }}
 
+      # Compile release binaries directly without make release's vendor,
+      # git-archive, tarball, and per-target cache-wipe steps, writing outputs
+      # under RUNNER_TEMP to keep Ubuntu's /tmp tmpfs free.
       - name: Build release for all architectures
-        run: make release sys="${{ matrix.sys }}"
+        run: make cross-release-install sys="${{ matrix.sys }}" CROSS_OUT_DIR="$RUNNER_TEMP/cross-compile"
 
   ########################
   # cross compilation of the arm targets (merge and nightly tiers)

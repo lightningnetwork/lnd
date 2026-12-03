@@ -1,7 +1,6 @@
 package sweep
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"sync"
@@ -179,6 +178,11 @@ type BumpRequest struct {
 	// its tracked sweeper entry is removed. Nil means no group membership.
 	ExclusiveGroup *uint64
 
+	// SoleTrackedInput identifies the tracked input when this request
+	// sweeps exactly one tracked input (with or without wallet funders).
+	// Nil when multiple tracked inputs are batched together.
+	SoleTrackedInput *wire.OutPoint
+
 	// DeadlineHeight is the block height at which the tx should be
 	// confirmed.
 	DeadlineHeight int32
@@ -200,28 +204,6 @@ type BumpRequest struct {
 	// Immediate is used to specify that the tx should be broadcast
 	// immediately.
 	Immediate bool
-
-	// persistTx stores ownership before a transaction is published. The
-	// replaces hash is zero for an ordinary initial attempt.
-	persistTx func(*wire.MsgTx, chainfee.SatPerKWeight, btcutil.Amount,
-		chainhash.Hash, []byte, bool) error
-
-	// replacesTxid identifies the accepted transaction replaced by an
-	// initial provenance-recovery attempt.
-	replacesTxid chainhash.Hash
-
-	// resumeTx is an accepted transaction whose monitor must be restored
-	// without constructing a replacement.
-	resumeTx *wire.MsgTx
-
-	// resumeFeeRate and resumeFee are the persisted fee metadata for
-	// resumeTx.
-	resumeFeeRate chainfee.SatPerKWeight
-	resumeFee     btcutil.Amount
-
-	// resumeAtCeiling reports that the prior publisher handed off this
-	// transaction only after exhausting its fee curve.
-	resumeAtCeiling bool
 }
 
 // MaxFeeRateAllowed returns the maximum fee rate allowed for the given
@@ -354,11 +336,6 @@ type BumpResult struct {
 
 	// requestID is the ID of the request that created this record.
 	requestID uint64
-
-	// deliveryAddress and auxSweeper preserve reconstruction metadata in
-	// the durable publication record.
-	deliveryAddress []byte
-	auxSweeper      bool
 }
 
 // String returns a human-readable string for the result.
@@ -423,6 +400,9 @@ type TxPublisherConfig struct {
 	// AuxSweeper is an optional interface that can be used to modify the
 	// way sweep transaction are generated.
 	AuxSweeper fn.Option[AuxSweeper]
+
+	// Store persists published sweep txns for conflict attribution.
+	Store SweeperStore
 }
 
 // TxPublisher is an implementation of the Bumper interface. It utilizes the
@@ -510,8 +490,10 @@ func (t *TxPublisher) Broadcast(req *BumpRequest) <-chan *BumpResult {
 	subscriber := make(chan *BumpResult, 1)
 	t.subscriberChans.Store(record.requestID, subscriber)
 
-	// Publish the tx immediately if specified.
+	// Publish the tx immediately if specified, holding bumpRunning until
+	// the initial result is delivered and the live record is registered.
 	if req.Immediate {
+		record.bumpRunning.Store(true)
 		t.handleInitialBroadcast(record)
 	} else {
 		// Delayed requests must be visible to the block loop. Immediate
@@ -531,9 +513,8 @@ func (t *TxPublisher) storeInitialRecord(req *BumpRequest) *monitorRecord {
 	requestID := t.requestCounter.Add(1)
 
 	return &monitorRecord{
-		requestID:    requestID,
-		req:          req,
-		replacesTxid: req.replacesTxid,
+		requestID: requestID,
+		req:       req,
 	}
 }
 
@@ -549,11 +530,6 @@ func (t *TxPublisher) updateRecord(r *monitorRecord,
 	r.fee = sweepCtx.fee
 	r.outpointToTxIndex = sweepCtx.outpointToTxIndex
 	r.req.ExtraTxOut = sweepCtx.extraTxOut
-	if r.req.resumeTx != nil {
-		feeRate := int64(r.feeFunction.FeeRate())
-		r.acceptedFeeRate.Store(feeRate)
-		r.attemptedFeeRate.Store(feeRate)
-	}
 
 	return r
 }
@@ -647,150 +623,161 @@ func (t *TxPublisher) initializeFeeFunction(
 // isMempoolFeeError shares full-candidate fee policy with diagnostic probes.
 // None of these refusals proves that an individual input is invalid.
 func isMempoolFeeError(err error) bool {
-	return errors.Is(err, lnwallet.ErrMempoolFee) ||
-		errors.Is(err, chain.ErrInsufficientFee) ||
+	return isReplacementFeeError(err) ||
 		errors.Is(err, chain.ErrMinRelayFeeNotMet) ||
 		errors.Is(err, chain.ErrMempoolMinFeeNotMet)
 }
 
-// timeoutMempoolConflict identifies a competing spend of an outgoing timeout
-// or incoming success path before initial publication. Ordinary fee policy
-// applies when the lookup is unavailable or the observed spend is compatible
-// with our sweep.
-func (t *TxPublisher) timeoutMempoolConflict(r *monitorRecord) *BumpResult {
-	watcher, ok := t.cfg.Notifier.(chainntnfs.MempoolWatcher)
-	if !ok || len(r.req.Inputs) < 2 {
+// isReplacementFeeError reports whether a replacement rejection is an RBF fee
+// refusal that can be retried at a higher fee rate on a subsequent block.
+func isReplacementFeeError(err error) bool {
+	return errors.Is(err, chain.ErrInsufficientFee) ||
+		errors.Is(err, lnwallet.ErrMempoolFee)
+}
+
+// foreignConflictError preserves the attributed foreign-conflict BumpResult
+// across createRBFCompliantTx and handleInitialTxError so strict mempool
+// lookups are never repeated for the same fee refusal.
+type foreignConflictError struct {
+	result *BumpResult
+	cause  error
+}
+
+// Error returns the underlying failure description.
+func (e *foreignConflictError) Error() string {
+	return e.cause.Error()
+}
+
+// Unwrap returns the underlying cause error, which owns the
+// chain.ErrMempoolConflict identity.
+func (e *foreignConflictError) Unwrap() error {
+	return e.cause
+}
+
+// isForeignMempoolSpend reports whether a mempool spend of op exists and is
+// missing from store. Owned spends and store errors fail closed.
+func isForeignMempoolSpend(store SweeperStore,
+	spends map[wire.OutPoint]wire.MsgTx, op wire.OutPoint) bool {
+
+	spender, ok := spends[op]
+	if !ok {
+		return false
+	}
+
+	_, storeErr := store.GetTx(spender.TxHash())
+
+	return errors.Is(storeErr, ErrTxNotFound)
+}
+
+// hasForeignConflict queries a strict mempool watcher for op and returns true
+// only when the observed spender is absent from the sweeper store.
+func (t *TxPublisher) hasForeignConflict(op wire.OutPoint) bool {
+	watcher, ok := t.cfg.Notifier.(chainntnfs.MempoolWatcherWithError)
+	if !ok {
+		return false
+	}
+
+	spends, err := watcher.LookupMempoolSpendsErr([]wire.OutPoint{op})
+	if err != nil {
+		return false
+	}
+
+	return isForeignMempoolSpend(t.cfg.Store, spends, op)
+}
+
+// lookupMempoolSpends queries watcher in one batch and falls back to per-item
+// queries if a multi-outpoint batch fails, scoping any inconclusive backend
+// lookup error strictly to its own outpoint.
+func lookupMempoolSpends(watcher chainntnfs.MempoolWatcherWithError,
+	outpoints []wire.OutPoint) map[wire.OutPoint]wire.MsgTx {
+
+	spends, err := watcher.LookupMempoolSpendsErr(outpoints)
+	if err == nil {
+		return spends
+	}
+	if len(outpoints) <= 1 {
 		return nil
 	}
 
-	for _, inp := range r.req.Inputs {
-		if !isMempoolConflictCandidate(inp) {
+	spends = make(map[wire.OutPoint]wire.MsgTx, len(outpoints))
+	for _, op := range outpoints {
+		single, singleErr := watcher.LookupMempoolSpendsErr(
+			[]wire.OutPoint{op},
+		)
+		if singleErr != nil {
 			continue
 		}
-
-		outpoint := inp.OutPoint()
-		spend := watcher.LookupInputMempoolSpend(outpoint)
-		if spend.IsNone() {
-			continue
-		}
-		spender := spend.UnsafeFromSome()
-		if !incompatibleTimeoutSpend(inp, &spender) {
-			continue
-		}
-
-		return &BumpResult{
-			Event:     TxFailed,
-			Err:       chain.ErrMempoolConflict,
-			BadInput:  &outpoint,
-			requestID: r.requestID,
+		if tx, ok := single[op]; ok {
+			spends[op] = tx
 		}
 	}
 
-	return nil
+	return spends
 }
 
-// incompatibleTimeoutSpend checks the constraints a local HTLC transaction
-// must satisfy. A matching output and locktime do not establish ownership.
-func incompatibleTimeoutSpend(inp input.Input, spender *wire.MsgTx) bool {
-	outpoint := inp.OutPoint()
-	for index, txIn := range spender.TxIn {
-		if txIn.PreviousOutPoint != outpoint {
-			continue
-		}
-
-		if lockTime, ok := inp.RequiredLockTime(); ok &&
-			spender.LockTime < lockTime {
-
-			return true
-		}
-
-		required := inp.RequiredTxOut()
-		if required == nil {
-			return false
-		}
-		if index >= len(spender.TxOut) {
-			return true
-		}
-
-		out := spender.TxOut[index]
-
-		return out.Value != required.Value ||
-			!bytes.Equal(out.PkScript, required.PkScript)
-	}
-
-	return false
-}
-
-// publishedTimeoutMempoolConflict identifies a competing outgoing timeout or
-// incoming success spend against the last accepted transaction. Funder reuse
-// is authorized later by the sweeper under its coin-selection lock.
-func (t *TxPublisher) publishedTimeoutMempoolConflict(
-	r *monitorRecord) *BumpResult {
+// findForeignMempoolConflict attributes a batch rejection or fee stall to the
+// first input spent in the mempool by a tx absent from SweeperStore. When
+// skipSoleTracked is true and the request sweeps a single tracked input, that
+// sole tracked input is excluded so fee rejections continue RBF escalation to
+// outbid replaceable competitors while still isolating multi-tracked batches
+// and conflicted wallet funders promptly.
+//
+// Backends without MempoolWatcherWithError (such as neutrino BIP 157/158 light
+// clients without mempool access) skip mempool-conflict attribution
+// and resolve competing spends on-chain instead.
+func (t *TxPublisher) findForeignMempoolConflict(
+	r *monitorRecord, skipSoleTracked bool) *BumpResult {
 
 	watcher, ok := t.cfg.Notifier.(chainntnfs.MempoolWatcherWithError)
-	if !ok || r.tx == nil || len(r.req.Inputs) < 2 {
+	if !ok {
 		return nil
 	}
 
-	htlcInputs := make([]input.Input, 0, len(r.req.Inputs))
+	// Exclude the sole tracked input during early fee-error checks so a
+	// singleton can RBF-outbid a lower-fee foreign spend while any wallet
+	// funder in the same request is still checked and isolated promptly.
 	outpoints := make([]wire.OutPoint, 0, len(r.req.Inputs))
 	for _, inp := range r.req.Inputs {
-		if !isMempoolConflictCandidate(inp) {
+		op := inp.OutPoint()
+		if skipSoleTracked && r.req.SoleTrackedInput != nil &&
+			op == *r.req.SoleTrackedInput {
+
 			continue
 		}
-		htlcInputs = append(htlcInputs, inp)
-		outpoints = append(outpoints, inp.OutPoint())
+		outpoints = append(outpoints, op)
 	}
 	if len(outpoints) == 0 {
 		return nil
 	}
 
-	spends, err := watcher.LookupMempoolSpendsErr(outpoints)
-	if err != nil {
+	spends := lookupMempoolSpends(watcher, outpoints)
+	if len(spends) == 0 {
 		return nil
 	}
-	for _, inp := range htlcInputs {
-		outpoint := inp.OutPoint()
-		spender, ok := spends[outpoint]
-		if !ok {
-			continue
-		}
-		if spender.TxHash() == r.tx.TxHash() ||
-			!incompatibleTimeoutSpend(inp, &spender) {
 
+	var feeRate chainfee.SatPerKWeight
+	if r.feeFunction != nil {
+		feeRate = r.feeFunction.FeeRate()
+	}
+
+	for _, op := range outpoints {
+		if !isForeignMempoolSpend(t.cfg.Store, spends, op) {
 			continue
 		}
+
+		conflictOp := op
 
 		return &BumpResult{
 			Event:     TxFailed,
 			Tx:        r.tx,
-			FeeRate:   r.feeFunction.FeeRate(),
+			FeeRate:   feeRate,
 			Err:       chain.ErrMempoolConflict,
-			BadInput:  &outpoint,
+			BadInput:  &conflictOp,
 			requestID: r.requestID,
 		}
 	}
 
 	return nil
-}
-
-// isMempoolConflictCandidate reports whether an aggregate input has a remote
-// competing path that can be positively attributed by a mempool lookup.
-func isMempoolConflictCandidate(inp input.Input) bool {
-	switch inp.WitnessType() {
-	case input.HtlcOfferedTimeoutSecondLevelInputConfirmed,
-		input.TaprootHtlcLocalOfferedTimeout,
-		input.HtlcOfferedRemoteTimeout,
-		input.TaprootHtlcOfferedRemoteTimeout,
-		input.TaprootHtlcOfferedRemoteTimeoutFinal,
-		input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
-		input.TaprootHtlcAcceptedLocalSuccess:
-
-		return true
-
-	default:
-		return false
-	}
 }
 
 // createRBFCompliantTx creates a tx that is compliant with RBF rules. It does
@@ -826,6 +813,19 @@ func (t *TxPublisher) createRBFCompliantTx(
 		// Fee policy can reject a healthy candidate. Reuse the same
 		// family for full candidates and no-broadcast subset probes.
 		case isMempoolFeeError(err):
+			// Stop escalating fees if a foreign mempool spend is
+			// already competing for a multi-tracked batch or wallet
+			// funder, while letting a sole tracked input escalate
+			// to outbid a replaceable lower-fee foreign spend.
+			conflict := t.findForeignMempoolConflict(r, true)
+			if conflict != nil {
+				return nil, &foreignConflictError{
+					result: conflict,
+					cause: fmt.Errorf("%w: %w",
+						chain.ErrMempoolConflict, err),
+				}
+			}
+
 			if !errors.Is(err, chain.ErrInsufficientFee) {
 				// Non-RBF refusal means the starting rate was
 				// below the backend's current relay floor.
@@ -1316,9 +1316,23 @@ func (t *TxPublisher) diagnoseInputSet(r *monitorRecord) inputDiagnosis {
 	case errors.Is(err, errProbeTxConstruction):
 		return inputDiagnosis{outcome: diagnosisAborted, probeErr: err}
 
-	case errors.Is(err, ErrInputMissing),
-		errors.Is(err, chain.ErrMempoolConflict),
-		isInputScriptFailure(err):
+	case errors.Is(err, ErrInputMissing), isInputScriptFailure(err):
+		return inputDiagnosis{
+			outcome:  diagnosisAttributed,
+			badInput: badInput,
+			probeErr: err,
+		}
+
+	// Only blame an input for a mempool conflict if strict lookup and store
+	// absence prove the competing spender is foreign.
+	case errors.Is(err, chain.ErrMempoolConflict):
+		if !t.hasForeignConflict(badInput) {
+			return inputDiagnosis{
+				outcome:  diagnosisAborted,
+				probeErr: err,
+			}
+		}
+
 		return inputDiagnosis{
 			outcome:  diagnosisAttributed,
 			badInput: badInput,
@@ -1467,18 +1481,14 @@ func (t *TxPublisher) broadcast(record *monitorRecord) (*BumpResult, error) {
 
 	// Persist ownership before publication. A successful publication must
 	// never become observable without a durable sweeper record.
-	if record.req.persistTx != nil {
-		err := record.req.persistTx(
-			tx, record.feeFunction.FeeRate(), record.fee,
-			record.replacesTxid,
-			record.req.DeliveryAddress.DeliveryAddress,
-			t.cfg.AuxSweeper.IsSome(),
-		)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"persist sweep tx %v: %w", txid, err,
-			)
-		}
+	err = t.cfg.Store.StoreTx(&TxRecord{
+		Txid:      txid,
+		FeeRate:   uint64(record.feeFunction.FeeRate()),
+		Fee:       uint64(record.fee),
+		Published: false,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("persist sweep tx %v: %w", txid, err)
 	}
 
 	// Set the event, and change it to TxFailed if the wallet fails to
@@ -1511,11 +1521,6 @@ func (t *TxPublisher) broadcast(record *monitorRecord) (*BumpResult, error) {
 		FeeRate:   record.feeFunction.FeeRate(),
 		Err:       err,
 		requestID: record.requestID,
-		deliveryAddress: append(
-			[]byte(nil),
-			record.req.DeliveryAddress.DeliveryAddress...,
-		),
-		auxSweeper: t.cfg.AuxSweeper.IsSome(),
 	}
 
 	return result, nil
@@ -1543,63 +1548,44 @@ func (t *TxPublisher) notifyResult(result *BumpResult) {
 	}
 }
 
-// removeResult releases tracking for a completed publisher attempt. TxFailed
-// leaves the sweeper responsible for retaining and retrying its inputs under
-// a new request.
-func (t *TxPublisher) removeResult(result *BumpResult) {
-	id := result.requestID
+// isTerminalBumpEvent reports whether event concludes the lifetime of a monitor
+// record in TxPublisher.
+func isTerminalBumpEvent(event BumpEvent) bool {
+	switch event {
+	case TxFailed, TxConfirmed, TxFatal, TxUnknownSpend:
+		return true
 
-	var txid chainhash.Hash
-	if result.Tx != nil {
-		txid = result.Tx.TxHash()
-	}
-
-	// Finished attempts must release their publisher records. TxFailed
-	// keeps the inputs retryable in the sweeper under a fresh request.
-	switch result.Event {
-	case TxFailed:
-		log.Warnf("Removing monitor record=%v, tx=%v, due to err: %v",
-			id, txid, result.Err)
-
-	case TxConfirmed:
-		// Remove the record if the tx is confirmed.
-		log.Debugf("Removing confirmed monitor record=%v, tx=%v", id,
-			txid)
-
-	case TxFatal:
-		// Remove the record if there's an error.
-		log.Debugf("Removing monitor record=%v due to fatal err: %v",
-			id, result.Err)
-
-	case TxUnknownSpend:
-		// Remove the record if there's an unknown spend.
-		log.Debugf("Removing monitor record=%v due unknown spent: "+
-			"%v", id, result.Err)
-
-	// Do nothing if it's neither failed or confirmed.
 	default:
-		log.Tracef("Skipping record removal for id=%v, event=%v", id,
-			result.Event)
-
-		return
+		return false
 	}
-
-	if record, ok := t.records.Load(id); ok {
-		record.retired.Store(true)
-	}
-	t.records.Delete(id)
-	t.subscriberChans.Delete(id)
 }
 
-// handleResult handles the result of a tx broadcast. It will notify the
-// subscriber and remove the record if the tx is confirmed or failed to be
-// broadcast.
+// handleResult handles the result of a tx broadcast. For terminal events, it
+// tombstones bumpRunning and removes the monitor record before notifying the
+// subscriber, then deletes the subscriber channel afterward.
 func (t *TxPublisher) handleResult(result *BumpResult) {
-	// Notify the subscriber.
+	id := result.requestID
+	terminal := isTerminalBumpEvent(result.Event)
+	if terminal {
+		var txid chainhash.Hash
+		if result.Tx != nil {
+			txid = result.Tx.TxHash()
+		}
+
+		log.Debugf("Removing monitor record=%v, event=%v, tx=%v, "+
+			"err=%v", id, result.Event, txid, result.Err)
+
+		if record, ok := t.records.Load(id); ok {
+			record.bumpRunning.Store(true)
+		}
+		t.records.Delete(id)
+	}
+
 	t.notifyResult(result)
 
-	// Remove the record if it's failed or confirmed.
-	t.removeResult(result)
+	if terminal {
+		t.subscriberChans.Delete(id)
+	}
 }
 
 // handleInitialResult delivers the first result before making a live record
@@ -1609,27 +1595,24 @@ func (t *TxPublisher) handleResult(result *BumpResult) {
 func (t *TxPublisher) handleInitialResult(r *monitorRecord,
 	result *BumpResult) {
 
-	t.notifyResult(result)
 	if result.Event == TxPublished {
+		t.notifyResult(result)
 		t.records.Store(r.requestID, r)
+		r.bumpRunning.Store(false)
+
+		return
 	}
-	t.removeResult(result)
+
+	t.handleResult(result)
 }
 
 // monitorRecord is used to keep track of the tx being monitored by the
 // publisher internally.
 type monitorRecord struct {
-	// bumpMu serializes fee advancement through candidate publication and
-	// result installation for this record.
-	bumpMu sync.Mutex
-
 	// bumpRunning prevents block processing from inspecting or dispatching
-	// this record while a bump attempt is in flight.
+	// this record while a worker is active, and stays true as a tombstone
+	// once the record reaches a terminal result.
 	bumpRunning atomic.Bool
-
-	// retired prevents an already queued callback from resurrecting a
-	// record after a terminal result removed it.
-	retired atomic.Bool
 
 	// retryCandidate records an attempted replacement rate that did not
 	// displace the accepted transaction and must be retried when the fee
@@ -1654,10 +1637,6 @@ type monitorRecord struct {
 	// outpointToTxIndex is a map of outpoint to tx index.
 	outpointToTxIndex map[wire.OutPoint]int
 
-	// replacesTxid identifies the accepted transaction replaced by this
-	// candidate. A zero hash means this is an ordinary initial attempt.
-	replacesTxid chainhash.Hash
-
 	// spentInputs are the inputs spent by another tx which caused the
 	// current tx failed.
 	spentInputs map[wire.OutPoint]*wire.MsgTx
@@ -1669,12 +1648,6 @@ type monitorRecord struct {
 	// inputExcluded carries the sweeper's conclusive decision across
 	// goroutines, regardless of which fact arrives first.
 	inputExcluded atomic.Bool
-
-	// acceptedFeeRate is the rate paid by the last accepted restored
-	// transaction. attemptedFeeRate retains a higher candidate rate that
-	// was rejected without displacing it.
-	acceptedFeeRate  atomic.Int64
-	attemptedFeeRate atomic.Int64
 }
 
 // Start starts the publisher by subscribing to block epoch updates and kicking
@@ -1766,7 +1739,7 @@ func (t *TxPublisher) processRecords() {
 	// into two groups.
 	visitor := func(requestID uint64, r *monitorRecord) error {
 		log.Tracef("Checking monitor recordID=%v", requestID)
-		if r.bumpRunning.Load() || r.retired.Load() {
+		if !r.bumpRunning.CompareAndSwap(false, true) {
 			return nil
 		}
 
@@ -1856,10 +1829,8 @@ func (t *TxPublisher) processRecords() {
 	currentHeight := t.currentHeight.Load()
 
 	// For records that are not confirmed, we perform a fee bump if needed.
+	// visitor already claimed bumpRunning for every queued record.
 	for _, r := range feeBumpRecords {
-		if !r.bumpRunning.CompareAndSwap(false, true) {
-			continue
-		}
 		t.wg.Add(1)
 		go t.handleFeeBumpTx(r, currentHeight)
 	}
@@ -1967,16 +1938,16 @@ func (t *TxPublisher) handleBadInputs(r *monitorRecord,
 // handleInitialTxError maps initialization failures to retry or terminal
 // results. Backend uncertainty retains inputs and the next retry fee.
 func (t *TxPublisher) handleInitialTxError(r *monitorRecord, err error) {
-	// A fee refusal only justifies splitting a batch if the backend can
-	// attribute it to a competing spend of a particular timeout.
-	if errors.Is(err, ErrMaxPosition) &&
-		(errors.Is(err, chain.ErrInsufficientFee) ||
-			errors.Is(err, lnwallet.ErrMempoolFee)) {
-
-		if conflict := t.timeoutMempoolConflict(r); conflict != nil {
-			t.handleResult(conflict)
-			return
-		}
+	// Attribute any competing foreign mempool spend before escalating fees
+	// or falling back to whole-set retries.
+	var foreignErr *foreignConflictError
+	if errors.As(err, &foreignErr) {
+		t.handleInitialResult(r, foreignErr.result)
+		return
+	}
+	if conflict := t.findForeignMempoolConflict(r, false); conflict != nil {
+		t.handleInitialResult(r, conflict)
+		return
 	}
 
 	// Create a bump result to be sent to the sweeper.
@@ -2074,10 +2045,6 @@ func (t *TxPublisher) handleInitialTxError(r *monitorRecord, err error) {
 // 3. notify the initial broadcast result back to the caller.
 func (t *TxPublisher) handleInitialBroadcast(r *monitorRecord) {
 	log.Debugf("Initial broadcast for requestID=%v", r.requestID)
-	if r.req.resumeTx != nil {
-		t.handleResume(r)
-		return
-	}
 
 	var (
 		result *BumpResult
@@ -2102,131 +2069,44 @@ func (t *TxPublisher) handleInitialBroadcast(r *monitorRecord) {
 	result, err = t.broadcast(record)
 	if err != nil {
 		// The broadcast failed, which can only happen if the tx record
-		// cannot be found or the aux sweeper returns an error. In
-		// either case, we will send back a TxFail event so these
+		// cannot be stored or the aux sweeper returns an error. In
+		// either case, we will send back a TxFailed event so these
 		// inputs can be retried.
 		result = &BumpResult{
 			Event:     TxFailed,
 			Err:       err,
 			requestID: r.requestID,
 		}
+	} else if result.Event == TxFailed {
+		conflict := t.findForeignMempoolConflict(record, false)
+		if conflict != nil {
+			conflict.Tx = result.Tx
+			result = conflict
+		}
 	}
 
 	t.handleInitialResult(r, result)
 }
 
-// handleResume restores monitoring for an accepted transaction without
-// constructing a replacement.
-func (t *TxPublisher) handleResume(r *monitorRecord) {
-	tx := r.req.resumeTx.Copy()
-	feeRate := r.req.resumeFeeRate
-	r.tx = tx
-	r.fee = r.req.resumeFee
-	r.acceptedFeeRate.Store(int64(feeRate))
-	r.attemptedFeeRate.Store(int64(feeRate))
-	if r.req.resumeAtCeiling {
-		r.feeFunction = fixedFeeFunction(feeRate)
-	} else {
-		feeFunction, err := t.initializeResumeFeeFunction(r.req)
-		switch {
-		case err == nil:
-			r.feeFunction = feeFunction
-
-		case errors.Is(err, ErrZeroFeeRateDelta):
-			r.feeFunction = fixedFeeFunction(feeRate)
-
-		default:
-			t.handleResult(&BumpResult{
-				Event: TxFailed,
-				Tx:    tx,
-				Err: fmt.Errorf("resume fee function: "+
-					"%w", err),
-				requestID: r.requestID,
-			})
-
-			return
-		}
-	}
-	r.outpointToTxIndex = make(map[wire.OutPoint]int, len(tx.TxIn))
-	for index, txIn := range tx.TxIn {
-		r.outpointToTxIndex[txIn.PreviousOutPoint] = index
-	}
-	// Do not republish through the wallet here. Recovery already proved
-	// that the wallet retains the exact transaction, while a new backend
-	// rejection
-	// can make btcwallet remove it and release its inputs. The wallet's own
-	// rebroadcaster remains responsible for the accepted transaction.
-	t.handleInitialResult(r, &BumpResult{
-		Event:     TxPublished,
-		Tx:        tx,
-		FeeRate:   feeRate,
-		Fee:       r.fee,
-		requestID: r.requestID,
-		deliveryAddress: append(
-			[]byte(nil), r.req.DeliveryAddress.DeliveryAddress...,
-		),
-		auxSweeper: t.cfg.AuxSweeper.IsSome(),
-	})
-}
-
-// initializeResumeFeeFunction restores a persisted current rate without
-// discarding the remaining budget at or after the deadline.
-func (t *TxPublisher) initializeResumeFeeFunction(
-	req *BumpRequest) (FeeFunction, error) {
-
-	maxFeeRate, err := req.MaxFeeRateAllowed()
-	if err != nil {
-		return nil, err
-	}
-	currentFeeRate := req.resumeFeeRate
-	if currentFeeRate >= maxFeeRate {
-		return fixedFeeFunction(currentFeeRate), nil
-	}
-
-	confTarget := calcCurrentConfTarget(
-		t.currentHeight.Load(), req.DeadlineHeight,
-	)
-	if confTarget > 1 {
-		return t.initializeFeeFunction(req)
-	}
-
-	return &LinearFeeFunction{
-		startingFeeRate: currentFeeRate,
-		endingFeeRate:   maxFeeRate,
-		currentFeeRate:  currentFeeRate,
-		width:           1,
-		deltaFeeRate: mSatPerKWeight(
-			btcutil.Amount(maxFeeRate-currentFeeRate) * 1000,
-		),
-	}, nil
-}
-
-// fixedFeeFunction returns a fee function whose current and maximum rates are
-// identical. It retains monitoring without authorizing another replacement.
-func fixedFeeFunction(feeRate chainfee.SatPerKWeight) FeeFunction {
-	return &LinearFeeFunction{
-		startingFeeRate: feeRate,
-		endingFeeRate:   feeRate,
-		currentFeeRate:  feeRate,
-	}
-}
-
 // handleFeeBumpTx checks if the tx needs to be bumped, and if so, it will
-// attempt to bump the fee of the tx.
+// attempt to bump the fee of the tx. Callers must hold the record's bumpRunning
+// claim, which is released on non-terminal exit and left set on termination.
 //
 // NOTE: Must be run as a goroutine to avoid blocking on sending the result.
 func (t *TxPublisher) handleFeeBumpTx(r *monitorRecord, currentHeight int32) {
 	defer t.wg.Done()
-	defer r.bumpRunning.Store(false)
-	r.bumpMu.Lock()
-	defer r.bumpMu.Unlock()
-	if r.retired.Load() {
-		return
-	}
+
+	terminal := false
+	defer func() {
+		if !terminal {
+			r.bumpRunning.Store(false)
+		}
+	}()
 
 	// Confirmed exclusive-group evidence retires rejected retained attempts
 	// even when fee growth has stopped. Bare rejection cannot do so.
 	if r.retainedReplacement.Load() && r.inputExcluded.Load() {
+		terminal = true
 		t.handleResult(&BumpResult{
 			Event:     TxFailed,
 			Tx:        r.tx,
@@ -2252,12 +2132,9 @@ func (t *TxPublisher) handleFeeBumpTx(r *monitorRecord, currentHeight int32) {
 	increased, err := r.feeFunction.IncreaseFeeRate(confTarget)
 	if err != nil {
 		if errors.Is(err, ErrMaxPosition) {
-			conflict := t.publishedTimeoutMempoolConflict(r)
-			if conflict != nil {
-				t.handleResult(conflict)
-				return
-			}
-			if t.retryPendingCandidate(r) {
+			var handled bool
+			handled, terminal = t.handleStalledBump(r, false)
+			if handled {
 				return
 			}
 		}
@@ -2271,19 +2148,13 @@ func (t *TxPublisher) handleFeeBumpTx(r *monitorRecord, currentHeight int32) {
 	}
 
 	// If the fee rate was not increased, there's no need to bump the fee.
+	// Still check for foreign mempool conflicts so an evicted batch does
+	// not stall while the schedule catches up, skipping a sole tracked
+	// input until the deadline confirmation target is reached.
 	if !increased {
-		// A rounded fee curve can reach its final rate without
-		// returning
-		// ErrMaxPosition. At the deadline, apply the same positively
-		// attributed conflict handling as the explicit ceiling.
-		if confTarget <= 1 {
-			conflict := t.publishedTimeoutMempoolConflict(r)
-			if conflict != nil {
-				t.handleResult(conflict)
-				return
-			}
-		}
-		if t.retryPendingCandidate(r) {
+		var handled bool
+		handled, terminal = t.handleStalledBump(r, confTarget > 1)
+		if handled {
 			return
 		}
 
@@ -2299,29 +2170,46 @@ func (t *TxPublisher) handleFeeBumpTx(r *monitorRecord, currentHeight int32) {
 
 	// If there's a result, we will notify the caller about the result.
 	resultOpt.WhenSome(func(result BumpResult) {
+		terminal = isTerminalBumpEvent(result.Event)
+
 		// Notify the new result.
 		t.handleResult(&result)
 	})
 }
 
+// handleStalledBump resolves a fee-bump stall at the fee curve ceiling or when
+// no increase is scheduled, first checking for foreign mempool conflicts and
+// otherwise retrying any pending candidate rate. When skipSoleTracked is true,
+// a sole tracked input is skipped so it can keep RBF-escalating until the
+// deadline confirmation target or ceiling is reached.
+func (t *TxPublisher) handleStalledBump(r *monitorRecord,
+	skipSoleTracked bool) (bool, bool) {
+
+	conflict := t.findForeignMempoolConflict(r, skipSoleTracked)
+	if conflict != nil {
+		t.handleResult(conflict)
+		return true, true
+	}
+
+	return t.retryPendingCandidate(r)
+}
+
 // retryPendingCandidate retries an ambiguous or fee-rejected rate that did
 // not displace the accepted transaction. Conflict attribution always runs
 // before this helper.
-func (t *TxPublisher) retryPendingCandidate(r *monitorRecord) bool {
-	if r.req.resumeTx != nil {
-		if r.attemptedFeeRate.Load() <= r.acceptedFeeRate.Load() {
-			return false
-		}
-	} else if !r.retryCandidate.Load() {
-		return false
+func (t *TxPublisher) retryPendingCandidate(r *monitorRecord) (bool, bool) {
+	if !r.retryCandidate.Load() {
+		return false, false
 	}
 
+	terminal := false
 	resultOpt := t.createAndPublishTx(r)
 	resultOpt.WhenSome(func(result BumpResult) {
+		terminal = isTerminalBumpEvent(result.Event)
 		t.handleResult(&result)
 	})
 
-	return true
+	return true, terminal
 }
 
 // handleUnknownSpent is called when the inputs are spent by a unknown tx. It
@@ -2382,9 +2270,6 @@ func (t *TxPublisher) createAndPublishTx(
 
 	// Fetch the old tx.
 	oldTx := r.tx
-	if r.req.resumeTx != nil {
-		r.attemptedFeeRate.Store(int64(r.feeFunction.FeeRate()))
-	}
 
 	// Create a new tx with the new fee rate.
 	//
@@ -2412,16 +2297,26 @@ func (t *TxPublisher) createAndPublishTx(
 		feeFunction:       r.feeFunction,
 		fee:               sweepCtx.fee,
 		outpointToTxIndex: sweepCtx.outpointToTxIndex,
-		replacesTxid:      oldTx.TxHash(),
 	}
 
-	// Attempt to broadcast this new tx.
+	// Attempt to broadcast this new tx. Leave r.tx intact and mark
+	// retryCandidate so a persistence failure can retry at this rate.
 	result, err := t.broadcast(record)
 	if err != nil {
 		log.Infof("Failed to broadcast replacement tx %v: %v",
 			sweepCtx.tx.TxHash(), err)
+		r.retryCandidate.Store(true)
 
 		return fn.None[BumpResult]()
+	}
+
+	isFeeErr := isReplacementFeeError(result.Err)
+	if result.Err != nil {
+		conflict := t.findForeignMempoolConflict(r, isFeeErr)
+		if conflict != nil {
+			conflict.Tx = oldTx
+			return fn.Some(*conflict)
+		}
 	}
 
 	// If the result error is fee related, we will return no error and let
@@ -2429,9 +2324,7 @@ func (t *TxPublisher) createAndPublishTx(
 	//
 	// NOTE: we may get this error if we've bypassed the mempool check,
 	// which means we are using neutrino backend.
-	if errors.Is(result.Err, chain.ErrInsufficientFee) ||
-		errors.Is(result.Err, lnwallet.ErrMempoolFee) {
-
+	if isFeeErr {
 		log.Debugf("Failed to bump tx %v: %v", oldTx.TxHash(),
 			result.Err)
 
@@ -2444,8 +2337,7 @@ func (t *TxPublisher) createAndPublishTx(
 	// A wallet publication error is ambiguous: the transaction may already
 	// be accepted by the backend or rebroadcaster. Keep monitoring the last
 	// accepted transaction and retry this candidate rate instead of
-	// retiring
-	// its inputs.
+	// retiring its inputs.
 	if result.Event == TxFailed {
 		r.retryCandidate.Store(true)
 
@@ -2932,6 +2824,17 @@ func prepareSweepTx(inputs []input.Input, changePkScript lnwallet.AddrWithKey,
 func (t *TxPublisher) handleReplacementTxError(r *monitorRecord,
 	oldTx *wire.MsgTx, err error) fn.Option[BumpResult] {
 
+	// Check for a competing foreign mempool spend before fee-retry or
+	// retention branches so an active conflict isolates promptly. On
+	// replacement fee refusals, skip a sole tracked input so the deadline
+	// fee function can keep escalating to outbid a replaceable competitor.
+	isFeeErr := isReplacementFeeError(err)
+	conflict := t.findForeignMempoolConflict(r, isFeeErr)
+	if conflict != nil {
+		conflict.Tx = oldTx
+		return fn.Some(*conflict)
+	}
+
 	// If the error is fee related, we will return no error and let the fee
 	// bumper retry it at next block.
 	//
@@ -2942,9 +2845,7 @@ func (t *TxPublisher) handleReplacementTxError(r *monitorRecord,
 	// - if the deadline is close, we expect the fee function to give us a
 	//   higher fee rate. If the fee rate cannot satisfy the RBF rules, it
 	//   means the budget is not enough.
-	if errors.Is(err, chain.ErrInsufficientFee) ||
-		errors.Is(err, lnwallet.ErrMempoolFee) {
-
+	if isFeeErr {
 		log.Debugf("Failed to bump tx %v: %v", oldTx.TxHash(), err)
 		return fn.None[BumpResult]()
 	}

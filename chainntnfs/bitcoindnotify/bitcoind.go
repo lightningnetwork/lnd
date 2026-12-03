@@ -2,6 +2,7 @@ package bitcoindnotify
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -31,6 +32,10 @@ const (
 	// interface.
 	notifierTypeRPCPolling = "bitcoind-rpc-polling"
 )
+
+// errTxNotInMempool indicates that a cached mempool spender is already
+// confirmed and therefore no longer present in the live mempool.
+var errTxNotInMempool = errors.New("tx not in mempool")
 
 // TODO(roasbeef): generalize struct below:
 //  * move chans to config
@@ -1159,11 +1164,31 @@ func (b *BitcoindNotifier) LookupMempoolSpendsErr(
 
 		spend, ok := transactions[spendHash]
 		if !ok {
-			tx, err := b.chainConn.GetRawTransaction(&spendHash)
+			rawTx, err := b.chainConn.GetRawTransactionVerbose(
+				&spendHash,
+			)
 			if err != nil {
 				return nil, err
 			}
-			spend = *tx.MsgTx().Copy()
+
+			// Fail closed if the spender already confirmed while a
+			// stale entry still lingers in the event cache.
+			if rawTx.BlockHash != "" || rawTx.Confirmations > 0 {
+				return nil, fmt.Errorf("%w: tx %v is confirmed",
+					errTxNotInMempool, spendHash)
+			}
+
+			rawBytes, err := hex.DecodeString(rawTx.Hex)
+			if err != nil {
+				return nil, err
+			}
+
+			parsedTx, err := btcutil.NewTxFromBytes(rawBytes)
+			if err != nil {
+				return nil, err
+			}
+
+			spend = *parsedTx.MsgTx().Copy()
 			transactions[spendHash] = spend
 		}
 

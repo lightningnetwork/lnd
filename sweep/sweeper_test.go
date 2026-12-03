@@ -1,7 +1,6 @@
 package sweep
 
 import (
-	"bytes"
 	"crypto/rand"
 	"errors"
 	"math"
@@ -13,8 +12,6 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
-	base "github.com/btcsuite/btcwallet/wallet"
-	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/chainio"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -52,7 +49,7 @@ func (w *lockTrackingWallet) WithCoinSelectLock(f func() error) error {
 		w.locked = false
 	}()
 
-	return f()
+	return w.MockWallet.WithCoinSelectLock(f)
 }
 
 // createMockInput creates a mock input and saves it to the sweeper's inputs
@@ -1010,1560 +1007,6 @@ func TestSweepPendingInputsExclusiveGroupWalletSharing(t *testing.T) {
 	})
 }
 
-// TestPublishedTimeoutRecovery checks that restart recovery scans timeout
-// conflicts once, then reconstructs one complete accepted lineage.
-func TestPublishedTimeoutRecovery(t *testing.T) {
-	t.Parallel()
-
-	badSeed := createTestInput(10_000, input.HtlcOfferedRemoteTimeout)
-	badOutpoint := badSeed.OutPoint()
-	bad := input.NewCsvInputWithCltv(
-		&badOutpoint, input.HtlcOfferedRemoteTimeout,
-		badSeed.SignDesc(), 1, 0, 10,
-	)
-	survivor := createTestInput(20_000, input.WitnessKeyHash)
-	funder := wire.OutPoint{Hash: chainhash.Hash{33}, Index: 2}
-	tracked := []wire.OutPoint{bad.OutPoint(), survivor.OutPoint()}
-
-	makeSweepTx := func(lockTime uint32) *wire.MsgTx {
-		tx := &wire.MsgTx{LockTime: lockTime}
-		for _, outpoint := range append(
-			append([]wire.OutPoint(nil), tracked...), funder,
-		) {
-			tx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
-		}
-
-		return tx
-	}
-	rootTx := makeSweepTx(1)
-	tipTx := makeSweepTx(2)
-	rootRecord := &TxRecord{
-		Txid:         rootTx.TxHash(),
-		FeeRate:      1_000,
-		Fee:          500,
-		Published:    true,
-		WalletInputs: []wire.OutPoint{funder},
-		Inputs:       tracked,
-	}
-	tipRecord := &TxRecord{
-		Txid:            tipTx.TxHash(),
-		FeeRate:         1_000,
-		Fee:             500,
-		Published:       true,
-		WalletInputs:    []wire.OutPoint{funder},
-		Inputs:          tracked,
-		Replaces:        rootTx.TxHash(),
-		DeliveryAddress: changePkScript.DeliveryAddress,
-	}
-	historicalRecord := &TxRecord{
-		Txid:         chainhash.Hash{99},
-		Published:    true,
-		WalletInputs: []wire.OutPoint{{Hash: chainhash.Hash{98}}},
-	}
-
-	store := NewMockSweeperStore()
-	watcher := chainntnfs.NewMockMempoolWatcher()
-	t.Cleanup(func() {
-		store.AssertExpectations(t)
-		watcher.AssertExpectations(t)
-	})
-
-	store.On("ListSweeps").Return([]chainhash.Hash{
-		rootTx.TxHash(), tipTx.TxHash(), historicalRecord.Txid,
-	}, nil).Once()
-	store.On("GetTx", rootTx.TxHash()).Return(rootRecord, nil).Once()
-	store.On("GetTx", tipTx.TxHash()).Return(tipRecord, nil).Once()
-	store.On("GetTx", historicalRecord.Txid).Return(
-		historicalRecord, nil,
-	).Once()
-
-	competitor := wire.MsgTx{LockTime: 3}
-	competitor.AddTxIn(&wire.TxIn{
-		PreviousOutPoint: bad.OutPoint(),
-	})
-	watcher.On(
-		"LookupMempoolSpendsErr", []wire.OutPoint{bad.OutPoint()},
-	).Return(map[wire.OutPoint]wire.MsgTx{
-		bad.OutPoint(): competitor,
-	}, nil).Once()
-
-	s := New(&UtxoSweeperConfig{
-		Store:   store,
-		Mempool: watcher,
-	})
-	current := InputsMap{
-		bad.OutPoint(): {
-			Input: bad,
-			state: PublishFailed,
-		},
-		survivor.OutPoint(): {
-			Input: &survivor,
-			state: PublishFailed,
-		},
-	}
-
-	recoveries := s.publishedTimeoutRecoveries(current, chainhash.Hash{})
-	require.Len(t, recoveries, 1)
-	recovery := recoveries[0]
-	require.Equal(t, tipRecord, recovery.tip)
-	require.False(t, recovery.atCeiling)
-	require.Same(t, current[bad.OutPoint()],
-		recovery.current[bad.OutPoint()])
-	require.True(t, recovery.allowed.Equal(fn.NewSet(
-		rootTx.TxHash(), tipTx.TxHash(),
-	)))
-}
-
-func makeSecondLevelSuccessInput(t *testing.T,
-	witness input.WitnessType) input.Input {
-
-	t.Helper()
-
-	seed := createTestInput(10_000, witness)
-	signedTx := wire.NewMsgTx(2)
-	signedTx.AddTxIn(&wire.TxIn{
-		PreviousOutPoint: seed.OutPoint(),
-	})
-	signedTx.AddTxOut(&wire.TxOut{
-		Value: 9_000, PkScript: []byte{0x51},
-	})
-
-	switch witness {
-	case input.HtlcAcceptedSuccessSecondLevelInputConfirmed:
-		legacy := input.MakeHtlcSecondLevelSuccessAnchorInput(
-			signedTx, &input.SignDetails{}, lntypes.Preimage{1}, 0,
-		)
-
-		return &legacy
-
-	case input.TaprootHtlcAcceptedLocalSuccess:
-		taproot := input.MakeHtlcSecondLevelSuccessTaprootInput(
-			signedTx, &input.SignDetails{}, lntypes.Preimage{1}, 0,
-		)
-
-		return &taproot
-
-	default:
-		require.FailNowf(
-			t, "unexpected success witness type", "%v", witness,
-		)
-
-		return nil
-	}
-}
-
-// TestPublishedSuccessRecovery checks that restart recovery reconstructs a
-// wallet-funded accepted lineage for both second-level success variants.
-func TestPublishedSuccessRecovery(t *testing.T) {
-	const legacySuccess = input.HtlcAcceptedSuccessSecondLevelInputConfirmed
-	t.Parallel()
-
-	testCases := []struct {
-		name    string
-		witness input.WitnessType
-	}{
-		{
-			name:    "legacy",
-			witness: legacySuccess,
-		},
-		{
-			name:    "taproot",
-			witness: input.TaprootHtlcAcceptedLocalSuccess,
-		},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			success := makeSecondLevelSuccessInput(
-				t, testCase.witness,
-			)
-			sibling := createTestInput(20_000, input.WitnessKeyHash)
-			funder := wire.OutPoint{
-				Hash: chainhash.Hash{35}, Index: 2,
-			}
-			tipTx := wire.NewMsgTx(2)
-			for _, op := range []wire.OutPoint{
-				success.OutPoint(), sibling.OutPoint(), funder,
-			} {
-				tipTx.AddTxIn(&wire.TxIn{PreviousOutPoint: op})
-			}
-			tipTx.AddTxOut(success.RequiredTxOut())
-			tipRecord := &TxRecord{
-				Txid:            tipTx.TxHash(),
-				FeeRate:         1_000,
-				Fee:             500,
-				Published:       true,
-				WalletInputs:    []wire.OutPoint{funder},
-				DeliveryAddress: changePkScript.DeliveryAddress,
-				Inputs: []wire.OutPoint{
-					success.OutPoint(), sibling.OutPoint(),
-				},
-			}
-
-			store := NewMockSweeperStore()
-			watcher := chainntnfs.NewMockMempoolWatcher()
-			t.Cleanup(func() {
-				store.AssertExpectations(t)
-				watcher.AssertExpectations(t)
-			})
-			store.On("ListSweeps").Return(
-				[]chainhash.Hash{tipRecord.Txid}, nil,
-			).Once()
-			store.On("GetTx", tipRecord.Txid).Return(
-				tipRecord, nil,
-			).Once()
-
-			competitor := wire.NewMsgTx(2)
-			competitor.AddTxIn(&wire.TxIn{
-				PreviousOutPoint: success.OutPoint(),
-			})
-			watcher.On(
-				"LookupMempoolSpendsErr",
-				[]wire.OutPoint{success.OutPoint()},
-			).Return(map[wire.OutPoint]wire.MsgTx{
-				success.OutPoint(): *competitor,
-			}, nil).Once()
-
-			current := InputsMap{
-				success.OutPoint(): {
-					Input: success,
-					state: PublishFailed,
-				},
-				sibling.OutPoint(): {
-					Input: &sibling,
-					state: PublishFailed,
-				},
-			}
-			s := New(&UtxoSweeperConfig{
-				Store: store, Mempool: watcher,
-			})
-
-			recoveries := s.publishedTimeoutRecoveries(
-				current, chainhash.Hash{},
-			)
-			require.Len(t, recoveries, 1)
-			require.Equal(t, tipRecord, recoveries[0].tip)
-			require.True(t, recoveries[0].allowed.Equal(
-				fn.NewSet(tipRecord.Txid),
-			))
-		})
-	}
-}
-
-// TestPublishedTimeoutRecoveryRearmsAcceptedTip checks that a live handoff can
-// rearm its exact accepted transaction after a transient competitor vanishes.
-func TestPublishedTimeoutRecoveryRearmsAcceptedTip(t *testing.T) {
-	t.Parallel()
-
-	timeoutSeed := createTestInput(
-		10_000, input.HtlcOfferedRemoteTimeout,
-	)
-	timeoutOutpoint := timeoutSeed.OutPoint()
-	timeout := input.NewCsvInputWithCltv(
-		&timeoutOutpoint, input.HtlcOfferedRemoteTimeout,
-		timeoutSeed.SignDesc(), 1, 0, 10,
-	)
-	sibling := createTestInput(20_000, input.WitnessKeyHash)
-	funder := wire.OutPoint{Hash: chainhash.Hash{34}, Index: 2}
-
-	tipTx := wire.NewMsgTx(2)
-	for _, outpoint := range []wire.OutPoint{
-		timeout.OutPoint(), sibling.OutPoint(), funder,
-	} {
-		tipTx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
-	}
-	tipRecord := &TxRecord{
-		Txid:            tipTx.TxHash(),
-		FeeRate:         1_000,
-		Fee:             500,
-		Published:       true,
-		WalletInputs:    []wire.OutPoint{funder},
-		DeliveryAddress: changePkScript.DeliveryAddress,
-		Inputs: []wire.OutPoint{
-			timeout.OutPoint(), sibling.OutPoint(),
-		},
-	}
-
-	store := NewMockSweeperStore()
-	watcher := chainntnfs.NewMockMempoolWatcher()
-	t.Cleanup(func() {
-		store.AssertExpectations(t)
-		watcher.AssertExpectations(t)
-	})
-	watcher.On(
-		"LookupMempoolSpendsErr", []wire.OutPoint{timeout.OutPoint()},
-	).Return(map[wire.OutPoint]wire.MsgTx{}, nil).Once()
-	store.On("ListSweeps").Return(
-		[]chainhash.Hash{tipTx.TxHash()}, nil,
-	).Once()
-	store.On("GetTx", tipTx.TxHash()).Return(tipRecord, nil).Once()
-
-	current := InputsMap{
-		timeout.OutPoint(): {
-			Input: timeout,
-			state: PublishFailed,
-		},
-		sibling.OutPoint(): {
-			Input: &sibling,
-			state: PublishFailed,
-		},
-	}
-	s := New(&UtxoSweeperConfig{
-		Store:   store,
-		Mempool: watcher,
-	})
-
-	recoveries := s.publishedTimeoutRecoveries(
-		current, tipTx.TxHash(),
-	)
-	require.Len(t, recoveries, 1)
-	require.Equal(t, tipRecord, recoveries[0].tip)
-	require.True(t, recoveries[0].atCeiling)
-	require.True(t, recoveries[0].allowed.Equal(
-		fn.NewSet(tipTx.TxHash()),
-	))
-}
-
-// TestPublishedTimeoutRecoveryReconcilesIntent checks that an interrupted
-// pre-publication child suppresses its parent only after strict backend
-// evidence proves the child was accepted.
-func TestPublishedTimeoutRecoveryReconcilesIntent(t *testing.T) {
-	t.Parallel()
-
-	timeoutSeed := createTestInput(
-		10_000, input.HtlcOfferedRemoteTimeout,
-	)
-	timeoutOutpoint := timeoutSeed.OutPoint()
-	timeout := input.NewCsvInputWithCltv(
-		&timeoutOutpoint, input.HtlcOfferedRemoteTimeout,
-		timeoutSeed.SignDesc(), 1, 0, 10,
-	)
-	sibling := createTestInput(20_000, input.WitnessKeyHash)
-	funder := wire.OutPoint{Hash: chainhash.Hash{37}, Index: 2}
-	makeTx := func(sequence uint32) *wire.MsgTx {
-		tx := wire.NewMsgTx(2)
-		tx.LockTime = 10
-		for _, outpoint := range []wire.OutPoint{
-			timeout.OutPoint(), sibling.OutPoint(), funder,
-		} {
-			tx.AddTxIn(&wire.TxIn{
-				PreviousOutPoint: outpoint,
-				Sequence:         sequence,
-			})
-		}
-		if required := timeout.RequiredTxOut(); required != nil {
-			tx.AddTxOut(required)
-		}
-
-		return tx
-	}
-	rootTx := makeTx(1)
-	childTx := makeTx(2)
-	tracked := []wire.OutPoint{
-		timeout.OutPoint(), sibling.OutPoint(),
-	}
-	rootRecord := &TxRecord{
-		Txid:            rootTx.TxHash(),
-		FeeRate:         1_000,
-		Fee:             500,
-		Published:       true,
-		WalletInputs:    []wire.OutPoint{funder},
-		Inputs:          tracked,
-		DeliveryAddress: changePkScript.DeliveryAddress,
-	}
-	childIntent := &TxRecord{
-		Txid:            childTx.TxHash(),
-		FeeRate:         1_000,
-		Fee:             500,
-		WalletInputs:    []wire.OutPoint{funder},
-		Inputs:          tracked,
-		Replaces:        rootTx.TxHash(),
-		DeliveryAddress: changePkScript.DeliveryAddress,
-	}
-	current := InputsMap{
-		timeout.OutPoint(): {Input: timeout},
-		sibling.OutPoint(): {Input: &sibling},
-	}
-
-	testCases := []struct {
-		name     string
-		spender  *wire.MsgTx
-		expected chainhash.Hash
-	}{
-		{
-			name:     "unsubmitted child preserves parent",
-			spender:  rootTx,
-			expected: rootTx.TxHash(),
-		},
-		{
-			name:     "accepted child suppresses parent",
-			spender:  childTx,
-			expected: childTx.TxHash(),
-		},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			store := NewMockSweeperStore()
-			watcher := chainntnfs.NewMockMempoolWatcher()
-			t.Cleanup(func() {
-				store.AssertExpectations(t)
-				watcher.AssertExpectations(t)
-			})
-			store.On("ListSweeps").Return([]chainhash.Hash{
-				rootTx.TxHash(), childTx.TxHash(),
-			}, nil).Once()
-			store.On("GetTx", rootTx.TxHash()).Return(
-				rootRecord, nil,
-			).Once()
-			store.On("GetTx", childTx.TxHash()).Return(
-				childIntent, nil,
-			).Once()
-			timeoutSpends := make(map[wire.OutPoint]wire.MsgTx)
-			if testCase.spender != nil {
-				timeoutSpends[timeout.OutPoint()] =
-					*testCase.spender
-			}
-			watcher.On(
-				"LookupMempoolSpendsErr",
-				[]wire.OutPoint{timeout.OutPoint()},
-			).Return(timeoutSpends, nil).Once()
-
-			funderSpends := map[wire.OutPoint]wire.MsgTx{}
-			if testCase.spender != nil {
-				funderSpends[funder] = *testCase.spender
-			}
-			watcher.On(
-				"LookupMempoolSpendsErr",
-				[]wire.OutPoint{funder},
-			).Return(funderSpends, nil).Once()
-
-			s := New(&UtxoSweeperConfig{
-				Store: store, Mempool: watcher,
-			})
-			recoveries := s.publishedTimeoutRecoveries(
-				current, chainhash.Hash{},
-			)
-			require.Len(t, recoveries, 1)
-			require.Equal(t, testCase.expected,
-				recoveries[0].tip.Txid)
-		})
-	}
-}
-
-// TestPublishedTimeoutRecoveryDisjointLineages checks that independent
-// accepted batches can both recover after restart without authorizing an
-// overlapping lineage.
-func TestPublishedTimeoutRecoveryDisjointLineages(t *testing.T) {
-	t.Parallel()
-
-	makeTimeout := func(value int64, expiry uint32) *input.BaseInput {
-		seed := createTestInput(value, input.HtlcOfferedRemoteTimeout)
-		outpoint := seed.OutPoint()
-
-		return input.NewCsvInputWithCltv(
-			&outpoint, input.HtlcOfferedRemoteTimeout,
-			seed.SignDesc(), 1, 0, expiry,
-		)
-	}
-
-	timeoutOne := makeTimeout(10_000, 10)
-	timeoutTwo := makeTimeout(11_000, 11)
-	siblingOne := createTestInput(20_000, input.WitnessKeyHash)
-	siblingTwo := createTestInput(21_000, input.WitnessKeyHash)
-	funderOne := wire.OutPoint{Hash: chainhash.Hash{35}, Index: 1}
-	funderTwo := wire.OutPoint{Hash: chainhash.Hash{36}, Index: 2}
-
-	makeRecord := func(timeout, sibling wire.OutPoint,
-		funder wire.OutPoint, lockTime uint32) *TxRecord {
-
-		tx := &wire.MsgTx{LockTime: lockTime}
-		for _, outpoint := range []wire.OutPoint{
-			timeout, sibling, funder,
-		} {
-			tx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
-		}
-
-		return &TxRecord{
-			Txid:            tx.TxHash(),
-			FeeRate:         1_000,
-			Fee:             500,
-			Published:       true,
-			WalletInputs:    []wire.OutPoint{funder},
-			Inputs:          []wire.OutPoint{timeout, sibling},
-			DeliveryAddress: changePkScript.DeliveryAddress,
-		}
-	}
-	recordOne := makeRecord(
-		timeoutOne.OutPoint(), siblingOne.OutPoint(), funderOne, 1,
-	)
-	recordTwo := makeRecord(
-		timeoutTwo.OutPoint(), siblingTwo.OutPoint(), funderTwo, 2,
-	)
-
-	competitorOne := wire.MsgTx{LockTime: 3}
-	competitorOne.AddTxIn(&wire.TxIn{
-		PreviousOutPoint: timeoutOne.OutPoint(),
-	})
-	competitorTwo := wire.MsgTx{LockTime: 4}
-	competitorTwo.AddTxIn(&wire.TxIn{
-		PreviousOutPoint: timeoutTwo.OutPoint(),
-	})
-	current := InputsMap{
-		timeoutOne.OutPoint(): {Input: timeoutOne},
-		timeoutTwo.OutPoint(): {Input: timeoutTwo},
-		siblingOne.OutPoint(): {Input: &siblingOne},
-		siblingTwo.OutPoint(): {Input: &siblingTwo},
-	}
-
-	testCases := []struct {
-		name      string
-		preferred chainhash.Hash
-		failFirst bool
-		expected  fn.Set[chainhash.Hash]
-	}{
-		{
-			name: "restart recovers both",
-			expected: fn.NewSet(
-				recordOne.Txid, recordTwo.Txid,
-			),
-		},
-		{
-			name:      "live handoff recovers one",
-			preferred: recordTwo.Txid,
-			expected:  fn.NewSet(recordTwo.Txid),
-		},
-		{
-			name:      "ambiguous timeout isolates its lineage",
-			failFirst: true,
-			expected:  fn.NewSet(recordTwo.Txid),
-		},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			store := NewMockSweeperStore()
-			watcher := chainntnfs.NewMockMempoolWatcher()
-			t.Cleanup(func() {
-				store.AssertExpectations(t)
-				watcher.AssertExpectations(t)
-			})
-			firstSpends := map[wire.OutPoint]wire.MsgTx{
-				timeoutOne.OutPoint(): competitorOne,
-			}
-			var firstErr error
-			if testCase.failFirst {
-				firstSpends = nil
-				firstErr = errDummy
-			}
-			watcher.On(
-				"LookupMempoolSpendsErr",
-				[]wire.OutPoint{timeoutOne.OutPoint()},
-			).Return(firstSpends, firstErr).Once()
-			watcher.On(
-				"LookupMempoolSpendsErr",
-				[]wire.OutPoint{timeoutTwo.OutPoint()},
-			).Return(map[wire.OutPoint]wire.MsgTx{
-				timeoutTwo.OutPoint(): competitorTwo,
-			}, nil).Once()
-			store.On("ListSweeps").Return([]chainhash.Hash{
-				recordOne.Txid, recordTwo.Txid,
-			}, nil).Once()
-			store.On("GetTx", recordOne.Txid).Return(
-				recordOne, nil,
-			).Once()
-			store.On("GetTx", recordTwo.Txid).Return(
-				recordTwo, nil,
-			).Once()
-
-			s := New(&UtxoSweeperConfig{
-				Store:   store,
-				Mempool: watcher,
-			})
-			recoveries := s.publishedTimeoutRecoveries(
-				current, testCase.preferred,
-			)
-			got := fn.NewSet[chainhash.Hash]()
-			for _, recovery := range recoveries {
-				got.Add(recovery.tip.Txid)
-			}
-			require.True(t, got.Equal(testCase.expected))
-		})
-	}
-}
-
-// TestPublishedTimeoutRecoveryResumesSurvivorLineage verifies that restart
-// restores an accepted survivor child after its only disputed timeout is no
-// longer reoffered.
-func TestPublishedTimeoutRecoveryResumesSurvivorLineage(t *testing.T) {
-	t.Parallel()
-
-	timeout := createTestInput(10_000, input.HtlcOfferedRemoteTimeout)
-	survivor := createTestInput(20_000, input.WitnessKeyHash)
-	funder := wire.OutPoint{Hash: chainhash.Hash{40}, Index: 1}
-	root := &TxRecord{
-		Txid:         chainhash.Hash{41},
-		FeeRate:      1_000,
-		Fee:          500,
-		Published:    true,
-		WalletInputs: []wire.OutPoint{funder},
-		Inputs: []wire.OutPoint{
-			timeout.OutPoint(), survivor.OutPoint(),
-		},
-		DeliveryAddress: changePkScript.DeliveryAddress,
-	}
-	tip := &TxRecord{
-		Txid:            chainhash.Hash{42},
-		FeeRate:         2_000,
-		Fee:             700,
-		Published:       true,
-		WalletInputs:    []wire.OutPoint{funder},
-		Inputs:          []wire.OutPoint{survivor.OutPoint()},
-		Replaces:        root.Txid,
-		DeliveryAddress: changePkScript.DeliveryAddress,
-	}
-
-	store := NewMockSweeperStore()
-	watcher := chainntnfs.NewMockMempoolWatcher()
-	t.Cleanup(func() {
-		store.AssertExpectations(t)
-		watcher.AssertExpectations(t)
-	})
-	store.On("ListSweeps").Return(
-		[]chainhash.Hash{root.Txid, tip.Txid}, nil,
-	).Once()
-	store.On("GetTx", root.Txid).Return(root, nil).Once()
-	store.On("GetTx", tip.Txid).Return(tip, nil).Once()
-
-	s := New(&UtxoSweeperConfig{Store: store, Mempool: watcher})
-	recoveries := s.publishedTimeoutRecoveries(InputsMap{
-		survivor.OutPoint(): {Input: &survivor},
-	}, chainhash.Hash{})
-	require.Len(t, recoveries, 1)
-	require.Equal(t, tip, recoveries[0].tip)
-	require.True(t, recoveries[0].allowed.Equal(
-		fn.NewSet(root.Txid, tip.Txid),
-	))
-}
-
-// TestPublishedTimeoutRecoveryFailsClosed checks that legacy and ambiguous
-// store state cannot authorize historical wallet-input reuse.
-func TestPublishedTimeoutRecoveryFailsClosed(t *testing.T) {
-	t.Parallel()
-
-	badSeed := createTestInput(10_000, input.HtlcOfferedRemoteTimeout)
-	badOutpoint := badSeed.OutPoint()
-	bad := input.NewCsvInputWithCltv(
-		&badOutpoint, input.HtlcOfferedRemoteTimeout,
-		badSeed.SignDesc(), 1, 0, 10,
-	)
-	survivor := createTestInput(20_000, input.WitnessKeyHash)
-	current := InputsMap{
-		bad.OutPoint():      {Input: bad},
-		survivor.OutPoint(): {Input: &survivor},
-	}
-
-	testCases := []struct {
-		name    string
-		records []*TxRecord
-	}{
-		{
-			name: "legacy record",
-			records: []*TxRecord{{
-				Txid:      chainhash.Hash{1},
-				Published: true,
-				Inputs: []wire.OutPoint{
-					bad.OutPoint(), survivor.OutPoint(),
-				},
-			}},
-		},
-		{
-			name: "ambiguous tips",
-			records: []*TxRecord{
-				{
-					Txid:      chainhash.Hash{2},
-					Published: true,
-					WalletInputs: []wire.OutPoint{
-						{Index: 1},
-					},
-					Inputs: []wire.OutPoint{
-						bad.OutPoint(),
-						survivor.OutPoint(),
-					},
-				},
-				{
-					Txid:      chainhash.Hash{3},
-					Published: true,
-					WalletInputs: []wire.OutPoint{
-						{Index: 2},
-					},
-					Inputs: []wire.OutPoint{
-						bad.OutPoint(),
-						survivor.OutPoint(),
-					},
-				},
-			},
-		},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			store := NewMockSweeperStore()
-			watcher := chainntnfs.NewMockMempoolWatcher()
-			t.Cleanup(func() {
-				store.AssertExpectations(t)
-				watcher.AssertExpectations(t)
-			})
-			competitor := wire.MsgTx{LockTime: 1}
-			competitor.AddTxIn(&wire.TxIn{
-				PreviousOutPoint: bad.OutPoint(),
-			})
-			watcher.On(
-				"LookupMempoolSpendsErr",
-				[]wire.OutPoint{bad.OutPoint()},
-			).Return(map[wire.OutPoint]wire.MsgTx{
-				bad.OutPoint(): competitor,
-			}, nil).Once()
-
-			hashes := make([]chainhash.Hash,
-				0, len(testCase.records))
-			for _, record := range testCase.records {
-				hashes = append(hashes, record.Txid)
-				store.On("GetTx", record.Txid).Return(
-					record, nil,
-				).Once()
-			}
-			store.On("ListSweeps").Return(hashes, nil).Once()
-
-			s := New(&UtxoSweeperConfig{
-				Store:   store,
-				Mempool: watcher,
-			})
-			recoveries := s.publishedTimeoutRecoveries(
-				current, chainhash.Hash{},
-			)
-			require.Empty(t, recoveries)
-		})
-	}
-}
-
-// TestInputSetMatchesRecord checks that exact transaction rearming rejects a
-// partially reoffered tracked set or a reduced wallet-funder set.
-func TestInputSetMatchesRecord(t *testing.T) {
-	t.Parallel()
-
-	trackedOne := createTestInput(10_000, input.WitnessKeyHash)
-	trackedTwo := createTestInput(20_000, input.WitnessKeyHash)
-	funder := createTestInput(30_000, input.WitnessKeyHash)
-	newPending := func(inp input.Input) *SweeperInput {
-		return &SweeperInput{Input: inp}
-	}
-	record := &TxRecord{
-		Inputs: []wire.OutPoint{
-			trackedOne.OutPoint(), trackedTwo.OutPoint(),
-		},
-		WalletInputs: []wire.OutPoint{funder.OutPoint()},
-	}
-
-	testCases := []struct {
-		name     string
-		inputs   []*SweeperInput
-		funders  []wire.OutPoint
-		expected bool
-	}{
-		{
-			name: "exact",
-			inputs: []*SweeperInput{
-				newPending(&trackedOne),
-				newPending(&trackedTwo),
-				newPending(&funder),
-			},
-			funders:  []wire.OutPoint{funder.OutPoint()},
-			expected: true,
-		},
-		{
-			name: "missing tracked input",
-			inputs: []*SweeperInput{
-				newPending(&trackedOne), newPending(&funder),
-			},
-			funders: []wire.OutPoint{funder.OutPoint()},
-		},
-		{
-			name: "missing funder",
-			inputs: []*SweeperInput{
-				newPending(&trackedOne),
-				newPending(&trackedTwo),
-			},
-		},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			set := &BudgetInputSet{
-				inputs:       testCase.inputs,
-				walletInputs: testCase.funders,
-			}
-			require.Equal(t, testCase.expected,
-				inputSetMatchesRecord(set, record))
-		})
-	}
-}
-
-// TestWalletFunderSpenders verifies that recovery permits missing historical
-// predecessors and a retained successor intent, but rejects an unrelated live
-// wallet spender.
-func TestWalletFunderSpenders(t *testing.T) {
-	t.Parallel()
-
-	tracked := wire.OutPoint{Hash: chainhash.Hash{61}, Index: 1}
-	funder := wire.OutPoint{Hash: chainhash.Hash{62}, Index: 2}
-	makeTx := func(sequence uint32) *wire.MsgTx {
-		tx := wire.NewMsgTx(2)
-		tx.AddTxIn(&wire.TxIn{
-			PreviousOutPoint: tracked, Sequence: sequence,
-		})
-		tx.AddTxIn(&wire.TxIn{
-			PreviousOutPoint: funder, Sequence: sequence,
-		})
-
-		return tx
-	}
-	parentTx := makeTx(1)
-	childTx := makeTx(2)
-	otherTx := makeTx(3)
-	parent := &TxRecord{
-		Txid: parentTx.TxHash(), Inputs: []wire.OutPoint{tracked},
-		WalletInputs: []wire.OutPoint{funder},
-	}
-	child := &TxRecord{
-		Txid: childTx.TxHash(), Inputs: []wire.OutPoint{tracked},
-		WalletInputs: []wire.OutPoint{funder}, Replaces: parent.Txid,
-	}
-	detail := func(tx *wire.MsgTx) *lnwallet.TransactionDetail {
-		var raw bytes.Buffer
-		require.NoError(t, tx.Serialize(&raw))
-
-		return &lnwallet.TransactionDetail{
-			Hash: tx.TxHash(), RawTx: raw.Bytes(),
-		}
-	}
-
-	testCases := []struct {
-		name     string
-		tip      *TxRecord
-		lineage  map[chainhash.Hash]*TxRecord
-		details  []*lnwallet.TransactionDetail
-		expected fn.Set[chainhash.Hash]
-		err      bool
-	}{
-		{
-			name: "historical predecessor absent",
-			tip:  child,
-			lineage: map[chainhash.Hash]*TxRecord{
-				parent.Txid: parent, child.Txid: child,
-			},
-			details: []*lnwallet.TransactionDetail{detail(
-				childTx)},
-			expected: fn.NewSet(child.Txid),
-		},
-		{
-			name: "successor intent retained",
-			tip:  parent,
-			lineage: map[chainhash.Hash]*TxRecord{
-				parent.Txid: parent, child.Txid: child,
-			},
-			details: []*lnwallet.TransactionDetail{
-				detail(parentTx), detail(childTx),
-			},
-			expected: fn.NewSet(parent.Txid, child.Txid),
-		},
-		{
-			name: "unrelated spender",
-			tip:  parent,
-			lineage: map[chainhash.Hash]*TxRecord{
-				parent.Txid: parent,
-			},
-			details: []*lnwallet.TransactionDetail{
-				detail(parentTx), detail(otherTx),
-			},
-			err: true,
-		},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			recovery := &timeoutRecovery{
-				tip:           testCase.tip,
-				walletLineage: testCase.lineage,
-			}
-			spenders, err := walletFunderSpenders(
-				testCase.details, recovery,
-			)
-			if testCase.err {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			require.True(t, spenders[funder].Equal(
-				testCase.expected),
-			)
-		})
-	}
-}
-
-// TestPublishHealthyHTLCSubset checks that recovery revalidates authority under
-// the coin-selection lock, removes disputed success inputs, and records the
-// accepted aggregate as the immediate survivor's parent.
-func TestPublishHealthyHTLCSubset(t *testing.T) {
-	t.Parallel()
-
-	walletMock := &MockWallet{}
-	wallet := &lockTrackingWallet{MockWallet: walletMock}
-	watcher := chainntnfs.NewMockMempoolWatcher()
-	aggregator := &mockUtxoAggregator{}
-	publisher := &MockBumper{}
-	estimator := &chainfee.MockEstimator{}
-	t.Cleanup(func() {
-		walletMock.AssertExpectations(t)
-		watcher.AssertExpectations(t)
-		aggregator.AssertExpectations(t)
-		publisher.AssertExpectations(t)
-		estimator.AssertExpectations(t)
-	})
-
-	makeTimeout := func(value int64, expiry uint32) input.Input {
-		seed := createTestInput(value, input.HtlcOfferedRemoteTimeout)
-		outpoint := seed.OutPoint()
-		return input.NewCsvInputWithCltv(
-			&outpoint, input.HtlcOfferedRemoteTimeout,
-			seed.SignDesc(), 1, 0, expiry,
-		)
-	}
-	badOne := makeSecondLevelSuccessInput(
-		t,
-		input.HtlcAcceptedSuccessSecondLevelInputConfirmed,
-	)
-	badTwo := makeSecondLevelSuccessInput(
-		t, input.TaprootHtlcAcceptedLocalSuccess,
-	)
-	survivor := makeTimeout(10_000, 12)
-	funder := wire.OutPoint{Hash: chainhash.Hash{44}, Index: 2}
-
-	newPending := func(inp input.Input) *SweeperInput {
-		return &SweeperInput{
-			Input: inp,
-			state: PublishFailed,
-			params: Params{
-				Budget:         15_000,
-				DeadlineHeight: fn.Some(int32(200)),
-			},
-			DeadlineHeight: 200,
-		}
-	}
-	badOnePending := newPending(badOne)
-	badTwoPending := newPending(badTwo)
-	survivorPending := newPending(survivor)
-	current := InputsMap{
-		badOne.OutPoint():   badOnePending,
-		badTwo.OutPoint():   badTwoPending,
-		survivor.OutPoint(): survivorPending,
-	}
-	survivors := InputsMap{survivor.OutPoint(): survivorPending}
-	set := &BudgetInputSet{
-		inputs: []*SweeperInput{
-			survivorPending,
-		},
-		deadlineHeight: 200,
-	}
-	aggregator.On("ClusterInputs", survivors).Return([]InputSet{set}).Once()
-
-	tipTx := wire.NewMsgTx(2)
-	for _, outpoint := range []wire.OutPoint{
-		badOne.OutPoint(), badTwo.OutPoint(),
-		survivor.OutPoint(), funder,
-	} {
-		tipTx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
-	}
-	tipTx.AddTxOut(badOne.RequiredTxOut())
-	tipTx.AddTxOut(badTwo.RequiredTxOut())
-	tipRecord := &TxRecord{
-		Txid:         tipTx.TxHash(),
-		Published:    true,
-		WalletInputs: []wire.OutPoint{funder},
-		Inputs: []wire.OutPoint{
-			badOne.OutPoint(), badTwo.OutPoint(),
-			survivor.OutPoint(),
-		},
-	}
-	recovery := &timeoutRecovery{
-		tip:     tipRecord,
-		allowed: fn.NewSet(tipTx.TxHash()),
-		current: current,
-	}
-	recovery.walletLineage = map[chainhash.Hash]*TxRecord{
-		tipRecord.Txid: tipRecord,
-	}
-
-	badOneSpend := wire.NewMsgTx(2)
-	badOneSpend.LockTime = 1
-	badOneSpend.AddTxIn(&wire.TxIn{
-		PreviousOutPoint: badOne.OutPoint(),
-	})
-	badTwoSpend := wire.NewMsgTx(2)
-	badTwoSpend.LockTime = 1
-	badTwoSpend.AddTxIn(&wire.TxIn{
-		PreviousOutPoint: badTwo.OutPoint(),
-	})
-	watcher.On(
-		"LookupMempoolSpendsErr", mock.MatchedBy(
-			func(outpoints []wire.OutPoint) bool {
-				return fn.NewSet(outpoints...).Equal(fn.NewSet(
-					funder, badOne.OutPoint(),
-					badTwo.OutPoint(), survivor.OutPoint(),
-				))
-			},
-		),
-	).Run(func(mock.Arguments) {
-		require.True(t, wallet.locked)
-	}).Return(map[wire.OutPoint]wire.MsgTx{
-		badOne.OutPoint(): *badOneSpend,
-		badTwo.OutPoint(): *badTwoSpend,
-	}, nil).Once()
-
-	walletMock.On("LockedOutpoints").Run(func(mock.Arguments) {
-		require.True(t, wallet.locked)
-	}).Return(nil).Once()
-	walletMock.On("ListLeasedOutputs").Run(func(mock.Arguments) {
-		require.True(t, wallet.locked)
-	}).Return(nil, nil).Once()
-	var tipRaw bytes.Buffer
-	require.NoError(t, tipTx.Serialize(&tipRaw))
-	walletMock.On(
-		"ListTransactionDetails", int32(-1), int32(-1), "",
-		uint32(0), uint32(0),
-	).Run(func(mock.Arguments) {
-		require.True(t, wallet.locked)
-	}).Return([]*lnwallet.TransactionDetail{{
-		Hash: tipTx.TxHash(), RawTx: tipRaw.Bytes(),
-	}}, uint64(0), uint64(0), nil).Once()
-	walletMock.On("FetchOutpointInfo", mock.MatchedBy(
-		func(outpoint *wire.OutPoint) bool {
-			return outpoint != nil && *outpoint == funder
-		},
-	)).Run(func(mock.Arguments) {
-		require.True(t, wallet.locked)
-	}).Return(&lnwallet.Utxo{
-		AddressType:   lnwallet.WitnessPubKey,
-		Value:         30_000,
-		Confirmations: 6,
-		PkScript: append(
-			[]byte{0x00, 0x14}, make([]byte, 20)...,
-		),
-		OutPoint: funder,
-	}, nil).Once()
-	walletMock.On("FetchTx", tipTx.TxHash()).Run(func(mock.Arguments) {
-		require.True(t, wallet.locked)
-	}).Return(tipTx, nil).Once()
-
-	estimator.On("RelayFeePerKW").Return(chainfee.FeePerKwFloor).Once()
-	resultChan := make(chan *BumpResult, 1)
-	publisher.On("Broadcast", mock.MatchedBy(func(req *BumpRequest) bool {
-		inputs := fn.NewSet[wire.OutPoint]()
-		for _, inp := range req.Inputs {
-			inputs.Add(inp.OutPoint())
-		}
-
-		return req.Immediate && inputs.Equal(fn.NewSet(
-			survivor.OutPoint(), funder,
-		))
-	})).Run(func(mock.Arguments) {
-		require.True(t, wallet.locked)
-	}).Return(resultChan).Once()
-
-	s := New(&UtxoSweeperConfig{
-		Wallet:       wallet,
-		Mempool:      watcher,
-		Aggregator:   aggregator,
-		Publisher:    publisher,
-		FeeEstimator: estimator,
-		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
-			return fn.Ok(changePkScript)
-		},
-		MaxFeeRate: DefaultMaxFeeRate,
-	})
-	for outpoint, pending := range current {
-		s.inputs[outpoint] = pending
-	}
-
-	err := s.publishTimeoutRecovery(
-		recovery, fn.NewSet[wire.OutPoint](),
-	)
-	require.NoError(t, err)
-	require.False(t, wallet.locked)
-	require.Equal(t, PublishFailed, badOnePending.state)
-	require.Equal(t, PublishFailed, badTwoPending.state)
-	require.Equal(t, PendingPublish, survivorPending.state)
-
-	child := wire.NewMsgTx(2)
-	child.AddTxIn(&wire.TxIn{PreviousOutPoint: survivor.OutPoint()})
-	child.AddTxIn(&wire.TxIn{PreviousOutPoint: funder})
-	store := NewMockSweeperStore()
-	store.On("StoreTx", mock.MatchedBy(func(record *TxRecord) bool {
-		return record.Txid == child.TxHash() && record.Published &&
-			record.Replaces == tipTx.TxHash() &&
-			len(record.Inputs) == 1 &&
-			record.Inputs[0] == survivor.OutPoint() &&
-			len(record.WalletInputs) == 1 &&
-			record.WalletInputs[0] == funder
-	})).Return(nil).Once()
-	t.Cleanup(func() { store.AssertExpectations(t) })
-	s.cfg.Store = store
-	resultChan <- &BumpResult{
-		Event: TxPublished,
-		Tx:    child,
-	}
-	select {
-	case resp := <-s.bumpRespChan:
-		require.NoError(t, s.handleBumpEvent(resp))
-	case <-time.After(time.Second):
-		t.Fatal("timeout waiting for survivor publication")
-	}
-	close(s.quit)
-	s.wg.Wait()
-	require.Equal(t, Published, survivorPending.state)
-}
-
-// TestPublishTimeoutRecoveryRearmsAcceptedTip checks that recovery republishes
-// the full accepted set when a transient competitor is no longer present.
-func TestPublishTimeoutRecoveryRearmsAcceptedTip(t *testing.T) {
-	t.Parallel()
-
-	walletMock := &MockWallet{}
-	wallet := &lockTrackingWallet{MockWallet: walletMock}
-	watcher := chainntnfs.NewMockMempoolWatcher()
-	aggregator := &mockUtxoAggregator{}
-	estimator := &chainfee.MockEstimator{}
-	store := NewMockSweeperStore()
-	t.Cleanup(func() {
-		walletMock.AssertExpectations(t)
-		watcher.AssertExpectations(t)
-		aggregator.AssertExpectations(t)
-		estimator.AssertExpectations(t)
-		store.AssertExpectations(t)
-	})
-
-	timeoutSeed := createTestInput(
-		10_000, input.HtlcOfferedRemoteTimeout,
-	)
-	timeoutOutpoint := timeoutSeed.OutPoint()
-	timeout := input.NewCsvInputWithCltv(
-		&timeoutOutpoint, input.HtlcOfferedRemoteTimeout,
-		timeoutSeed.SignDesc(), 1, 0, 10,
-	)
-	sibling := createTestInput(20_000, input.WitnessKeyHash)
-	funder := wire.OutPoint{Hash: chainhash.Hash{45}, Index: 2}
-	newPending := func(inp input.Input) *SweeperInput {
-		return &SweeperInput{
-			Input: inp,
-			state: PublishFailed,
-			params: Params{
-				Budget:         40_000,
-				DeadlineHeight: fn.Some(int32(200)),
-			},
-			DeadlineHeight: 200,
-		}
-	}
-	timeoutPending := newPending(timeout)
-	siblingPending := newPending(&sibling)
-	current := InputsMap{
-		timeout.OutPoint(): timeoutPending,
-		sibling.OutPoint(): siblingPending,
-	}
-	set := &BudgetInputSet{
-		inputs: []*SweeperInput{
-			timeoutPending, siblingPending,
-		},
-		deadlineHeight: 200,
-	}
-	aggregator.On("ClusterInputs", current).Return(
-		[]InputSet{set},
-	).Once()
-
-	tipTx := wire.NewMsgTx(2)
-	for _, outpoint := range []wire.OutPoint{
-		timeout.OutPoint(), sibling.OutPoint(), funder,
-	} {
-		tipTx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
-	}
-	tipTx.AddTxOut(&wire.TxOut{
-		Value: 20_000, PkScript: changePkScript.DeliveryAddress,
-	})
-	childTx := tipTx.Copy()
-	childTx.TxIn[0].Sequence = 1
-	childRecord := &TxRecord{
-		Txid:            childTx.TxHash(),
-		WalletInputs:    []wire.OutPoint{funder},
-		DeliveryAddress: changePkScript.DeliveryAddress,
-		Inputs: []wire.OutPoint{
-			timeout.OutPoint(), sibling.OutPoint(),
-		},
-		Replaces: tipTx.TxHash(),
-	}
-	recovery := &timeoutRecovery{
-		tip: &TxRecord{
-			Txid:            tipTx.TxHash(),
-			FeeRate:         1_000,
-			Fee:             500,
-			Published:       true,
-			WalletInputs:    []wire.OutPoint{funder},
-			DeliveryAddress: changePkScript.DeliveryAddress,
-			Inputs: []wire.OutPoint{
-				timeout.OutPoint(), sibling.OutPoint(),
-			},
-		},
-		allowed:   fn.NewSet(tipTx.TxHash()),
-		current:   current,
-		atCeiling: true,
-	}
-	recovery.walletLineage = map[chainhash.Hash]*TxRecord{
-		recovery.tip.Txid: recovery.tip,
-		childRecord.Txid:  childRecord,
-	}
-
-	watcher.On(
-		"LookupMempoolSpendsErr", mock.MatchedBy(
-			func(outpoints []wire.OutPoint) bool {
-				return fn.NewSet(outpoints...).Equal(fn.NewSet(
-					funder, timeout.OutPoint(),
-				))
-			},
-		),
-	).Run(func(mock.Arguments) {
-		require.True(t, wallet.locked)
-	}).Return(map[wire.OutPoint]wire.MsgTx{
-		funder: *tipTx,
-	}, nil).Once()
-	walletMock.On("LockedOutpoints").Return(nil).Once()
-	walletMock.On("ListLeasedOutputs").Return(nil, nil).Once()
-	var tipRaw bytes.Buffer
-	require.NoError(t, tipTx.Serialize(&tipRaw))
-	var childRaw bytes.Buffer
-	require.NoError(t, childTx.Serialize(&childRaw))
-	walletMock.On(
-		"ListTransactionDetails", int32(-1), int32(-1), "",
-		uint32(0), uint32(0),
-	).Return([]*lnwallet.TransactionDetail{
-		{Hash: tipTx.TxHash(), RawTx: tipRaw.Bytes()},
-		{Hash: childTx.TxHash(), RawTx: childRaw.Bytes()},
-	}, uint64(0), uint64(0), nil).Once()
-	walletMock.On("FetchOutpointInfo", mock.MatchedBy(
-		func(outpoint *wire.OutPoint) bool {
-			return outpoint != nil && *outpoint == funder
-		},
-	)).Return(&lnwallet.Utxo{
-		AddressType:   lnwallet.WitnessPubKey,
-		Value:         30_000,
-		Confirmations: 6,
-		PkScript: append(
-			[]byte{0x00, 0x14}, make([]byte, 20)...,
-		),
-		OutPoint: funder,
-	}, nil).Once()
-	walletMock.On("FetchTx", tipTx.TxHash()).Return(tipTx, nil).Once()
-	walletMock.On(
-		"ListUnspentWitnessFromDefaultAccount",
-		int32(1), int32(math.MaxInt32),
-	).Return([]*lnwallet.Utxo{{
-		AddressType: lnwallet.WitnessPubKey,
-		Value:       100_000,
-		OutPoint: wire.OutPoint{
-			Hash: chainhash.Hash{46}, Index: 3,
-		},
-	}}, nil).Maybe()
-	estimator.On("RelayFeePerKW").Return(chainfee.FeePerKwFloor).Once()
-	store.On("StoreTx", mock.MatchedBy(func(record *TxRecord) bool {
-		return record.Txid == tipTx.TxHash() && record.Published &&
-			record.Replaces == recovery.tip.Replaces &&
-			record.FeeRate == recovery.tip.FeeRate &&
-			record.Fee == recovery.tip.Fee &&
-			fn.NewSet(record.Inputs...).Equal(
-				fn.NewSet(recovery.tip.Inputs...),
-			) && fn.NewSet(record.WalletInputs...).Equal(
-			fn.NewSet(recovery.tip.WalletInputs...),
-		) && bytes.Equal(
-			record.DeliveryAddress,
-			recovery.tip.DeliveryAddress,
-		) && record.AuxSweeper == recovery.tip.AuxSweeper
-	})).Return(nil).Once()
-
-	publisher := NewTxPublisher(TxPublisherConfig{Wallet: wallet})
-
-	s := New(&UtxoSweeperConfig{
-		Wallet:       wallet,
-		Mempool:      watcher,
-		Aggregator:   aggregator,
-		Publisher:    publisher,
-		FeeEstimator: estimator,
-		Store:        store,
-		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
-			t.Fatal("accepted transaction resume derived a new " +
-				"script")
-			return fn.Err[lnwallet.AddrWithKey](errDummy)
-		},
-		MaxFeeRate: DefaultMaxFeeRate,
-	})
-	for outpoint, pending := range current {
-		s.inputs[outpoint] = pending
-	}
-
-	err := s.publishTimeoutRecovery(
-		recovery, fn.NewSet[wire.OutPoint](),
-	)
-	require.NoError(t, err)
-	walletMock.AssertNotCalled(
-		t, "ListUnspentWitnessFromDefaultAccount", int32(1),
-		int32(math.MaxInt32),
-	)
-	require.False(t, wallet.locked)
-	require.Equal(t, PendingPublish, timeoutPending.state)
-	require.Equal(t, PendingPublish, siblingPending.state)
-
-	monitored := make([]*monitorRecord, 0, 1)
-	publisher.records.ForEach(func(_ uint64, record *monitorRecord) error {
-		monitored = append(monitored, record)
-		return nil
-	})
-	require.Len(t, monitored, 1)
-	require.Equal(t, tipTx.TxHash(), monitored[0].tx.TxHash())
-	require.Equal(t, chainfee.SatPerKWeight(1_000),
-		monitored[0].feeFunction.FeeRate())
-	increased, err := monitored[0].feeFunction.Increment()
-	require.False(t, increased)
-	require.ErrorIs(t, err, ErrMaxPosition)
-
-	select {
-	case resp := <-s.bumpRespChan:
-		require.Equal(t, recovery.tip, resp.resumeRecord)
-		require.NoError(t, s.handleBumpEvent(resp))
-	case <-time.After(time.Second):
-		t.Fatal("timeout waiting for accepted transaction resume")
-	}
-	require.Equal(t, Published, timeoutPending.state)
-	require.Equal(t, Published, siblingPending.state)
-	close(s.quit)
-	s.wg.Wait()
-}
-
-// TestPublishTimeoutRecoveryFailsClosed checks that a recovery never reuses a
-// historical wallet input when any current authority check is inconclusive.
-func TestPublishTimeoutRecoveryFailsClosed(t *testing.T) {
-	t.Parallel()
-
-	type recoveryCase struct {
-		name            string
-		lookupErr       error
-		locked          bool
-		leased          bool
-		confirmations   int64
-		walletCoSpender bool
-		funderSpent     bool
-	}
-	testCases := []recoveryCase{
-		{name: "strict lookup error", lookupErr: errDummy},
-		{name: "transient wallet lock", locked: true, confirmations: 6},
-		{name: "durable wallet lease", leased: true, confirmations: 6},
-		{name: "unconfirmed funder"},
-		{name: "wallet co-spender", confirmations: 6,
-			walletCoSpender: true},
-		{name: "evicted funder still spent", funderSpent: true},
-	}
-
-	run := func(t *testing.T, testCase recoveryCase) {
-		t.Parallel()
-
-		walletMock := &MockWallet{}
-		wallet := &lockTrackingWallet{MockWallet: walletMock}
-		watcher := chainntnfs.NewMockMempoolWatcher()
-		aggregator := &mockUtxoAggregator{}
-		estimator := &chainfee.MockEstimator{}
-		t.Cleanup(func() {
-			walletMock.AssertExpectations(t)
-			watcher.AssertExpectations(t)
-			aggregator.AssertExpectations(t)
-			estimator.AssertExpectations(t)
-		})
-
-		badSeed := createTestInput(
-			10_000, input.HtlcOfferedRemoteTimeout,
-		)
-		badOutpoint := badSeed.OutPoint()
-		bad := input.NewCsvInputWithCltv(
-			&badOutpoint, input.HtlcOfferedRemoteTimeout,
-			badSeed.SignDesc(), 1, 0, 10,
-		)
-		survivor := createTestInput(10_000, input.WitnessKeyHash)
-		funder := wire.OutPoint{Hash: chainhash.Hash{55}, Index: 2}
-		badPending := &SweeperInput{Input: bad, state: PublishFailed}
-		survivorPending := &SweeperInput{
-			Input: &survivor,
-			state: PublishFailed,
-			params: Params{
-				Budget:         15_000,
-				DeadlineHeight: fn.Some(int32(200)),
-			},
-			DeadlineHeight: 200,
-		}
-		current := InputsMap{
-			bad.OutPoint():      badPending,
-			survivor.OutPoint(): survivorPending,
-		}
-
-		tipTx := wire.NewMsgTx(2)
-		for _, outpoint := range []wire.OutPoint{
-			bad.OutPoint(), survivor.OutPoint(), funder,
-		} {
-			tipTx.AddTxIn(&wire.TxIn{PreviousOutPoint: outpoint})
-		}
-		recovery := &timeoutRecovery{
-			tip: &TxRecord{
-				Txid:         tipTx.TxHash(),
-				Published:    true,
-				WalletInputs: []wire.OutPoint{funder},
-				Inputs: []wire.OutPoint{
-					bad.OutPoint(), survivor.OutPoint(),
-				},
-			},
-			allowed: fn.NewSet(tipTx.TxHash()),
-			current: current,
-		}
-		recovery.walletLineage = map[chainhash.Hash]*TxRecord{
-			recovery.tip.Txid: recovery.tip,
-		}
-
-		competitor := wire.NewMsgTx(2)
-		competitor.LockTime = 1
-		competitor.AddTxIn(&wire.TxIn{
-			PreviousOutPoint: bad.OutPoint(),
-		})
-		spends := map[wire.OutPoint]wire.MsgTx{
-			bad.OutPoint(): *competitor,
-		}
-		if testCase.funderSpent {
-			spends[funder] = *tipTx
-		}
-		if testCase.lookupErr != nil {
-			spends = nil
-		}
-		watcher.On(
-			"LookupMempoolSpendsErr", mock.Anything,
-		).Return(spends, testCase.lookupErr).Once()
-		estimator.On("RelayFeePerKW").Return(
-			chainfee.FeePerKwFloor,
-		).Once()
-
-		if testCase.lookupErr == nil {
-			survivors := InputsMap{
-				survivor.OutPoint(): survivorPending,
-			}
-			set := &BudgetInputSet{
-				inputs: []*SweeperInput{
-					survivorPending,
-				},
-				deadlineHeight: 200,
-			}
-			aggregator.On("ClusterInputs", survivors).Return(
-				[]InputSet{set},
-			).Once()
-
-			var locked []*wire.OutPoint
-			if testCase.locked {
-				locked = []*wire.OutPoint{&funder}
-			}
-			walletMock.On("LockedOutpoints").Return(locked).Once()
-			var leases []*base.ListLeasedOutputResult
-			if testCase.leased {
-				leases = []*base.ListLeasedOutputResult{{
-					LockedOutput: &wtxmgr.LockedOutput{
-						Outpoint: funder,
-					},
-				}}
-			}
-			walletMock.On("ListLeasedOutputs").Return(
-				leases, nil,
-			).Once()
-
-			var tipRaw bytes.Buffer
-			require.NoError(t, tipTx.Serialize(&tipRaw))
-			details := []*lnwallet.TransactionDetail{{
-				Hash: tipTx.TxHash(), RawTx: tipRaw.Bytes(),
-			}}
-			if testCase.walletCoSpender {
-				extra := wire.NewMsgTx(2)
-				extra.AddTxIn(&wire.TxIn{
-					PreviousOutPoint: funder,
-				})
-				var extraRaw bytes.Buffer
-				require.NoError(t, extra.Serialize(&extraRaw))
-				details = append(details,
-					&lnwallet.TransactionDetail{
-						Hash:  extra.TxHash(),
-						RawTx: extraRaw.Bytes(),
-					},
-				)
-			}
-			walletMock.On(
-				"ListTransactionDetails", int32(-1), int32(-1),
-				"", uint32(0), uint32(0),
-			).Return(details, uint64(0), uint64(0), nil).Once()
-
-			if !testCase.locked && !testCase.leased &&
-				!testCase.walletCoSpender &&
-				!testCase.funderSpent {
-
-				walletMock.On(
-					"FetchOutpointInfo", mock.Anything,
-				).Return(&lnwallet.Utxo{
-					AddressType:   lnwallet.WitnessPubKey,
-					Value:         30_000,
-					Confirmations: testCase.confirmations,
-					OutPoint:      funder,
-				}, nil).Once()
-			}
-		}
-
-		s := New(&UtxoSweeperConfig{
-			Wallet:       wallet,
-			Mempool:      watcher,
-			Aggregator:   aggregator,
-			FeeEstimator: estimator,
-		})
-		err := s.publishTimeoutRecovery(
-			recovery, fn.NewSet[wire.OutPoint](),
-		)
-		require.Error(t, err)
-		require.False(t, wallet.locked)
-		require.Equal(t, PublishFailed, survivorPending.state)
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			run(t, testCase)
-		})
-	}
-}
-
 // TestHandleBumpEventTxFailed checks that the sweeper correctly handles the
 // case where the bump event tx fails to be published.
 func TestHandleBumpEventTxFailed(t *testing.T) {
@@ -2749,11 +1192,19 @@ func TestHandleBumpEventTxFailedConflict(t *testing.T) {
 	// Arrange the tracked conflict plus an earlier isolated conflict.
 	// Only this batch's healthy siblings may enter the immediate retry;
 	// the previous conflict must wait for a normal block retry.
+	wallet := &MockWallet{}
+	defer wallet.AssertExpectations(t)
+	store := NewMockSweeperStore()
+	defer store.AssertExpectations(t)
 	aggregator := &mockUtxoAggregator{}
 	defer aggregator.AssertExpectations(t)
 	publisher := &MockBumper{}
 	defer publisher.AssertExpectations(t)
+	wallet.On("WithCoinSelectLock", mock.Anything).Return(nil).Once()
+	store.On("ListSweeps").Return([]chainhash.Hash(nil), nil).Once()
 	s := New(&UtxoSweeperConfig{
+		Wallet:     wallet,
+		Store:      store,
 		Aggregator: aggregator,
 		Publisher:  publisher,
 	})
@@ -2809,7 +1260,7 @@ func TestHandleBumpEventTxFailedConflict(t *testing.T) {
 		"ClusterInputs", mock.MatchedBy(matchesInputs),
 	).Return([]InputSet{remaining}).Once()
 	matchesRequest := func(req *BumpRequest) bool {
-		if len(req.Inputs) != 2 {
+		if len(req.Inputs) != 2 || req.SoleTrackedInput != nil {
 			return false
 		}
 		actual := fn.NewSet(
@@ -2838,11 +1289,11 @@ func TestHandleBumpEventTxFailedConflict(t *testing.T) {
 		},
 	})
 
-	// Assert that valid siblings progress and conflict
-	// listeners stay open, with no sweeper-lifetime
-	// exclusion left after selection.
+	// Assert that valid siblings progress, bad input becomes NoInputBatch,
+	// and conflict listeners stay open with no sweeper-lifetime exclusion.
 	require.NoError(t, err)
 	require.False(t, s.excludedWalletInputs.Contains(badOp))
+	require.True(t, s.inputs[badOp].params.NoInputBatch)
 	require.Equal(
 		t, PublishFailed, s.inputs[badOp].state,
 	)
@@ -2855,6 +1306,677 @@ func TestHandleBumpEventTxFailedConflict(t *testing.T) {
 	for _, listener := range listeners {
 		require.Empty(t, listener)
 	}
+}
+
+// TestForeignConflictFunderRelease verifies that foreign mempool conflicts
+// across live failures, newly offered inputs, and ErrNotEnoughInputs recovery
+// isolate NoInputBatch, cancel rebroadcasting before removing descendants under
+// the coin-selection lock while protecting live attempts, and fail closed on
+// indeterminate lookups.
+func TestForeignConflictFunderRelease(t *testing.T) {
+	t.Parallel()
+
+	t.Run("live conflict isolates and releases non-live funders", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange a failed batch alongside a still-live attempt sharing
+		// one historical sweep input, plus an evicted sweep to clean.
+		walletMock := &MockWallet{}
+		wallet := &lockTrackingWallet{MockWallet: walletMock}
+		store := NewMockSweeperStore()
+		aggregator := &mockUtxoAggregator{}
+		publisher := &MockBumper{}
+		t.Cleanup(func() {
+			walletMock.AssertExpectations(t)
+			store.AssertExpectations(t)
+			aggregator.AssertExpectations(t)
+			publisher.AssertExpectations(t)
+		})
+		walletMock.On(
+			"WithCoinSelectLock", mock.Anything,
+		).Return(nil).Once()
+
+		s := New(&UtxoSweeperConfig{
+			Wallet:     wallet,
+			Store:      store,
+			Aggregator: aggregator,
+			Publisher:  publisher,
+		})
+		s.currentOutputScript = fn.Some(lnwallet.AddrWithKey{})
+		t.Cleanup(func() {
+			require.NoError(t, s.Stop())
+		})
+
+		bad := createMockInput(t, s, PendingPublish)
+		survivor := createMockInput(t, s, PendingPublish)
+		liveInp := createMockInput(t, s, PendingPublish)
+		for _, inp := range []*input.MockInput{bad, survivor} {
+			inp.On("RequiredLockTime").Return(
+				uint32(0), false,
+			).Once()
+			inp.On("BlocksToMaturity").Return(uint32(0)).Once()
+			inp.On("HeightHint").Return(uint32(0)).Once()
+		}
+		survivor.On("RequiredTxOut").Return((*wire.TxOut)(nil)).Twice()
+		survivor.On("SignDesc").Return(&input.SignDescriptor{
+			Output: &wire.TxOut{Value: 10_000},
+		}).Twice()
+
+		badOp := bad.OutPoint()
+		funderOp := wire.OutPoint{Hash: chainhash.Hash{77}, Index: 1}
+		evictedTx := &wire.MsgTx{
+			LockTime: 10,
+			TxIn: []*wire.TxIn{
+				{PreviousOutPoint: badOp},
+				{PreviousOutPoint: funderOp},
+			},
+		}
+		protectedTx := &wire.MsgTx{
+			LockTime: 11,
+			TxIn: []*wire.TxIn{
+				{PreviousOutPoint: badOp},
+				{PreviousOutPoint: liveInp.OutPoint()},
+			},
+		}
+		evictedHash := evictedTx.TxHash()
+		protectedHash := protectedTx.TxHash()
+
+		failedSet := &MockInputSet{}
+		liveSet := &MockInputSet{}
+		defer failedSet.AssertExpectations(t)
+		defer liveSet.AssertExpectations(t)
+		failedSet.On("Inputs").Return(
+			[]input.Input{bad, survivor},
+		).Twice()
+		liveSet.On("Inputs").Return([]input.Input{liveInp}).Once()
+		s.nextAttemptID = 2
+		s.inFlightAttempts[1] = failedSet
+		s.inFlightAttempts[2] = liveSet
+
+		var ops []string
+		store.On("ListSweeps").Return([]chainhash.Hash{
+			evictedHash, protectedHash,
+		}, nil).Once()
+		walletMock.On("FetchTx", evictedHash).Run(
+			func(mock.Arguments) {
+				require.True(t, wallet.locked)
+			},
+		).Return(evictedTx, nil).Once()
+		walletMock.On("FetchTx", protectedHash).Return(
+			protectedTx, nil,
+		).Once()
+		walletMock.On("CancelRebroadcast", evictedHash).Run(
+			func(mock.Arguments) {
+				require.True(t, wallet.locked)
+				ops = append(ops, "cancel")
+			},
+		).Once()
+		walletMock.On("RemoveDescendants", evictedTx).Run(
+			func(mock.Arguments) {
+				require.True(t, wallet.locked)
+				ops = append(ops, "remove")
+			},
+		).Return(nil).Once()
+
+		survivorSet := &BudgetInputSet{
+			inputs: []*SweeperInput{s.inputs[survivor.OutPoint()]},
+		}
+		aggregator.On("ClusterInputs", mock.MatchedBy(
+			func(m InputsMap) bool {
+				return len(m) == 1 &&
+					m[survivor.OutPoint()] != nil
+			},
+		)).Return([]InputSet{survivorSet}).Once()
+		publisher.On("Broadcast", mock.Anything).Return(
+			make(chan *BumpResult),
+		).Once()
+
+		// Act by handling the attributed foreign conflict result.
+		err := s.handleBumpEvent(&bumpResp{
+			attemptID: 1,
+			set:       failedSet,
+			result: &BumpResult{
+				Event:    TxFailed,
+				Err:      chain.ErrMempoolConflict,
+				BadInput: &badOp,
+			},
+		})
+
+		// Assert NoInputBatch isolation, CancelRebroadcast before
+		// RemoveDescendants, and live-attempt protection.
+		require.NoError(t, err)
+		require.False(t, wallet.locked)
+		require.True(t, s.inputs[badOp].params.NoInputBatch)
+		require.Equal(t, []string{"cancel", "remove"}, ops)
+		require.NotContains(t, s.inFlightAttempts, uint64(1))
+		require.Contains(t, s.inFlightAttempts, uint64(2))
+		walletMock.AssertNotCalled(
+			t, "CancelRebroadcast", protectedHash,
+		)
+		walletMock.AssertNotCalled(
+			t, "RemoveDescendants", protectedTx,
+		)
+	})
+
+	t.Run("new input foreign conflict isolates and releases", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange a newly offered input whose strict mempool spend is
+		// absent from SweeperStore.
+		walletMock := &MockWallet{}
+		wallet := &lockTrackingWallet{MockWallet: walletMock}
+		store := NewMockSweeperStore()
+		watcher := chainntnfs.NewMockMempoolWatcher()
+		notifier := &chainntnfs.MockChainNotifier{}
+		t.Cleanup(func() {
+			walletMock.AssertExpectations(t)
+			store.AssertExpectations(t)
+			watcher.AssertExpectations(t)
+			notifier.AssertExpectations(t)
+		})
+		walletMock.On(
+			"WithCoinSelectLock", mock.Anything,
+		).Return(nil).Once()
+
+		s := New(&UtxoSweeperConfig{
+			Wallet:   wallet,
+			Store:    store,
+			Mempool:  watcher,
+			Notifier: notifier,
+		})
+
+		inp := createP2WKHInput(10_000)
+		op := inp.OutPoint()
+		foreignTx := wire.MsgTx{LockTime: 19}
+		foreignTx.AddTxIn(&wire.TxIn{PreviousOutPoint: op})
+		evictedTx := &wire.MsgTx{
+			LockTime: 20,
+			TxIn:     []*wire.TxIn{{PreviousOutPoint: op}},
+		}
+		evictedHash := evictedTx.TxHash()
+
+		watcher.On("LookupInputMempoolSpend", op).Return(
+			fn.None[wire.MsgTx](),
+		).Once()
+		watcher.On(
+			"LookupMempoolSpendsErr", []wire.OutPoint{op},
+		).Return(map[wire.OutPoint]wire.MsgTx{
+			op: foreignTx,
+		}, nil).Once()
+		store.On("GetTx", foreignTx.TxHash()).Return(
+			nil, ErrTxNotFound,
+		).Once()
+
+		unindexedLiveHash := chainhash.Hash{99}
+		var ops []string
+		store.On("ListSweeps").Return([]chainhash.Hash{
+			evictedHash, unindexedLiveHash,
+		}, nil).Once()
+		walletMock.On("FetchTx", evictedHash).Run(
+			func(mock.Arguments) {
+				require.True(t, wallet.locked)
+			},
+		).Return(evictedTx, nil).Once()
+		walletMock.On("FetchTx", unindexedLiveHash).Return(
+			(*wire.MsgTx)(nil), nil,
+		).Once()
+		walletMock.On("CancelRebroadcast", evictedHash).Run(
+			func(mock.Arguments) {
+				ops = append(ops, "cancel")
+			},
+		).Once()
+		walletMock.On("RemoveDescendants", evictedTx).Run(
+			func(mock.Arguments) {
+				ops = append(ops, "remove")
+			},
+		).Return(nil).Once()
+		notifier.On(
+			"RegisterSpendNtfn", &op, mock.Anything, mock.Anything,
+		).Return(&chainntnfs.SpendEvent{Cancel: func() {}}, nil).Once()
+
+		// Act by handling the new input.
+		err := s.handleNewInput(&sweepInputMessage{
+			input:      inp,
+			params:     Params{Budget: 2_000},
+			resultChan: make(chan Result, 1),
+		})
+
+		// Assert NoInputBatch isolation, CancelRebroadcast ordering,
+		// and skipping unindexed wallet hashes without cancellation.
+		require.NoError(t, err)
+		require.True(t, s.inputs[op].params.NoInputBatch)
+		require.Equal(t, []string{"cancel", "remove"}, ops)
+		walletMock.AssertNotCalled(
+			t, "CancelRebroadcast", unindexedLiveHash,
+		)
+	})
+
+	t.Run("wallet input foreign conflict releases evicted sweep", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange a tracked survivor input and an appended wallet
+		// input sharing an evicted sweep alongside another wallet
+		// funder, where only the wallet input hits a foreign conflict.
+		walletMock := &MockWallet{}
+		wallet := &lockTrackingWallet{MockWallet: walletMock}
+		store := NewMockSweeperStore()
+		aggregator := &mockUtxoAggregator{}
+		publisher := &MockBumper{}
+		t.Cleanup(func() {
+			walletMock.AssertExpectations(t)
+			store.AssertExpectations(t)
+			aggregator.AssertExpectations(t)
+			publisher.AssertExpectations(t)
+		})
+		walletMock.On(
+			"WithCoinSelectLock", mock.Anything,
+		).Return(nil).Once()
+
+		s := New(&UtxoSweeperConfig{
+			Wallet:     wallet,
+			Store:      store,
+			Aggregator: aggregator,
+			Publisher:  publisher,
+		})
+		s.currentOutputScript = fn.Some(lnwallet.AddrWithKey{})
+		t.Cleanup(func() {
+			require.NoError(t, s.Stop())
+		})
+
+		survivor := createMockInput(t, s, PendingPublish)
+		survOp := survivor.OutPoint()
+		survivor.On("RequiredLockTime").Return(uint32(0), false).Once()
+		survivor.On("BlocksToMaturity").Return(uint32(0)).Once()
+		survivor.On("HeightHint").Return(uint32(0)).Once()
+		survivor.On("RequiredTxOut").Return((*wire.TxOut)(nil)).Twice()
+		survivor.On("SignDesc").Return(&input.SignDescriptor{
+			Output: &wire.TxOut{Value: 10_000},
+		}).Twice()
+
+		badWalletInp := createP2WKHInput(20_000)
+		badWalletOp := badWalletInp.OutPoint()
+		otherFunderOp := wire.OutPoint{
+			Hash: chainhash.Hash{78}, Index: 2,
+		}
+		evictedTx := &wire.MsgTx{
+			LockTime: 25,
+			TxIn: []*wire.TxIn{
+				{PreviousOutPoint: survOp},
+				{PreviousOutPoint: badWalletOp},
+				{PreviousOutPoint: otherFunderOp},
+			},
+		}
+		evictedHash := evictedTx.TxHash()
+
+		failedSet := &MockInputSet{}
+		defer failedSet.AssertExpectations(t)
+		failedSet.On("Inputs").Return(
+			[]input.Input{survivor, badWalletInp},
+		).Twice()
+
+		var ops []string
+		store.On("ListSweeps").Return(
+			[]chainhash.Hash{evictedHash}, nil,
+		).Once()
+		walletMock.On("FetchTx", evictedHash).Return(
+			evictedTx, nil,
+		).Once()
+		walletMock.On("CancelRebroadcast", evictedHash).Run(
+			func(mock.Arguments) {
+				require.True(t, wallet.locked)
+				ops = append(ops, "cancel")
+			},
+		).Once()
+		walletMock.On("RemoveDescendants", evictedTx).Run(
+			func(mock.Arguments) {
+				require.True(t, wallet.locked)
+				ops = append(ops, "remove")
+			},
+		).Return(nil).Once()
+
+		survivorSet := &BudgetInputSet{
+			inputs: []*SweeperInput{s.inputs[survOp]},
+		}
+		aggregator.On("ClusterInputs", mock.MatchedBy(
+			func(m InputsMap) bool {
+				return len(m) == 1 && m[survOp] != nil
+			},
+		)).Return([]InputSet{survivorSet}).Once()
+		publisher.On("Broadcast", mock.Anything).Return(
+			make(chan *BumpResult),
+		).Once()
+
+		// Act by handling an attributed foreign conflict naming the
+		// wallet-only input.
+		err := s.handleBumpEvent(&bumpResp{
+			attemptID: 1,
+			set:       failedSet,
+			result: &BumpResult{
+				Event:    TxFailed,
+				Err:      chain.ErrMempoolConflict,
+				BadInput: &badWalletOp,
+			},
+		})
+
+		// Assert the evicted sweep is cleaned up so other funders are
+		// released while the tracked survivor remains batchable and
+		// retries immediately.
+		require.NoError(t, err)
+		require.False(t, wallet.locked)
+		require.Equal(t, []string{"cancel", "remove"}, ops)
+		require.False(t, s.inputs[survOp].params.NoInputBatch)
+		require.Equal(t, PendingPublish, s.inputs[survOp].state)
+	})
+
+	t.Run("ErrNotEnoughInputs recovery releases locked funders", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange three Init inputs (bad, inconclusive, survivor) where
+		// the initial batch hits ErrNotEnoughInputs because the sole
+		// wallet UTXO is locked in an evicted sweep of bad, and the
+		// batch mempool query fails to exercise per-outpoint fallback.
+		walletMock := &MockWallet{}
+		wallet := &lockTrackingWallet{MockWallet: walletMock}
+		store := NewMockSweeperStore()
+		watcher := chainntnfs.NewMockMempoolWatcher()
+		aggregator := &mockUtxoAggregator{}
+		publisher := &MockBumper{}
+		estimator := &chainfee.MockEstimator{}
+		t.Cleanup(func() {
+			walletMock.AssertExpectations(t)
+			store.AssertExpectations(t)
+			watcher.AssertExpectations(t)
+			aggregator.AssertExpectations(t)
+			publisher.AssertExpectations(t)
+			estimator.AssertExpectations(t)
+		})
+		walletMock.On(
+			"WithCoinSelectLock", mock.Anything,
+		).Return(nil).Times(3)
+
+		s := New(&UtxoSweeperConfig{
+			Wallet:       wallet,
+			Store:        store,
+			Mempool:      watcher,
+			Aggregator:   aggregator,
+			Publisher:    publisher,
+			FeeEstimator: estimator,
+			MaxFeeRate:   DefaultMaxFeeRate,
+		})
+		s.currentOutputScript = fn.Some(lnwallet.AddrWithKey{
+			DeliveryAddress: testPubKey.SerializeCompressed(),
+		})
+		t.Cleanup(func() {
+			require.NoError(t, s.Stop())
+		})
+
+		bad := createMockInput(t, s, Init)
+		inconclusive := createMockInput(t, s, Init)
+		survivorInp := createTestInput(330, input.CommitmentAnchor)
+		badOp := bad.OutPoint()
+		incOp := inconclusive.OutPoint()
+		survOp := survivorInp.OutPoint()
+		s.inputs[survOp] = &SweeperInput{
+			Input: &survivorInp,
+			state: Init,
+			params: Params{
+				Budget: 5_000,
+			},
+		}
+
+		initialSet := &MockInputSet{}
+		defer initialSet.AssertExpectations(t)
+		initialSet.On("NeedWalletInput").Return(true).Once()
+		initialSet.On("AddWalletInputs", mock.Anything, mock.Anything,
+			mock.Anything).Return(ErrNotEnoughInputs).Once()
+
+		survivorSet, err := NewBudgetInputSet(
+			[]SweeperInput{*s.inputs[survOp]}, testHeight,
+			fn.None[AuxSweeper](),
+		)
+		require.NoError(t, err)
+		require.True(t, survivorSet.NeedWalletInput())
+
+		pis := InputsMap{
+			badOp:  s.inputs[badOp],
+			incOp:  s.inputs[incOp],
+			survOp: s.inputs[survOp],
+		}
+		aggregator.On("ClusterInputs", pis).Return(
+			[]InputSet{initialSet},
+		).Once()
+		estimator.On("RelayFeePerKW").Return(
+			chainfee.FeePerKwFloor,
+		).Twice()
+
+		funderOp := wire.OutPoint{
+			Hash:  chainhash.Hash{88},
+			Index: 0,
+		}
+		releasedFunder := &lnwallet.Utxo{
+			AddressType: lnwallet.WitnessPubKey,
+			Value:       50_000,
+			OutPoint:    funderOp,
+		}
+		foreignTx := wire.MsgTx{LockTime: 31}
+		foreignTx.AddTxIn(&wire.TxIn{PreviousOutPoint: badOp})
+		evictedTx := &wire.MsgTx{
+			LockTime: 32,
+			TxIn: []*wire.TxIn{
+				{PreviousOutPoint: badOp},
+				{PreviousOutPoint: funderOp},
+			},
+		}
+		evictedHash := evictedTx.TxHash()
+
+		watcher.On(
+			"LookupMempoolSpendsErr",
+			mock.MatchedBy(func(ops []wire.OutPoint) bool {
+				return fn.NewSet(ops...).Equal(
+					fn.NewSet(badOp, incOp, survOp),
+				)
+			}),
+		).Return(nil, errDummy).Once()
+		watcher.On(
+			"LookupMempoolSpendsErr", []wire.OutPoint{badOp},
+		).Return(map[wire.OutPoint]wire.MsgTx{
+			badOp: foreignTx,
+		}, nil).Once()
+		watcher.On(
+			"LookupMempoolSpendsErr", []wire.OutPoint{incOp},
+		).Return(nil, errDummy).Once()
+		watcher.On(
+			"LookupMempoolSpendsErr", []wire.OutPoint{survOp},
+		).Return(map[wire.OutPoint]wire.MsgTx{}, nil).Once()
+		store.On("GetTx", foreignTx.TxHash()).Return(
+			nil, ErrTxNotFound,
+		).Once()
+		store.On("ListSweeps").Return(
+			[]chainhash.Hash{evictedHash}, nil,
+		).Once()
+		walletMock.On("FetchTx", evictedHash).Return(
+			evictedTx, nil,
+		).Once()
+		walletMock.On("CancelRebroadcast", evictedHash).Once()
+		funderReleased := false
+		walletMock.On("RemoveDescendants", evictedTx).Run(
+			func(mock.Arguments) {
+				funderReleased = true
+			},
+		).Return(nil).Once()
+		walletMock.On(
+			"ListUnspentWitnessFromDefaultAccount",
+			int32(1), int32(math.MaxInt32),
+		).Run(func(mock.Arguments) {
+			require.True(t, funderReleased)
+		}).Return([]*lnwallet.Utxo{releasedFunder}, nil).Once()
+
+		aggregator.On("ClusterInputs", pis).Return(
+			[]InputSet{survivorSet},
+		).Once()
+		publisher.On(
+			"Broadcast",
+			mock.MatchedBy(func(req *BumpRequest) bool {
+				if len(req.Inputs) != 2 ||
+					req.SoleTrackedInput == nil {
+
+					return false
+				}
+				if *req.SoleTrackedInput != survOp {
+					return false
+				}
+
+				return req.Inputs[0].OutPoint() == survOp &&
+					req.Inputs[1].OutPoint() == funderOp
+			}),
+		).Return(make(chan *BumpResult)).Once()
+
+		// Act by running sweepPendingInputs through exhaustion,
+		// foreign-conflict funder release, and survivor retry.
+		s.sweepPendingInputs(pis, nil)
+
+		// Assert bad isolated via per-outpoint fallback, inconclusive
+		// stayed un-isolated, and survivor swept with the released
+		// wallet funder.
+		require.True(t, s.inputs[badOp].params.NoInputBatch)
+		require.False(t, s.inputs[incOp].params.NoInputBatch)
+		require.Equal(t, PendingPublish, s.inputs[survOp].state)
+	})
+
+	t.Run("fail closed on lookup error", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange a sweeper whose strict mempool watcher returns an
+		// error on LookupMempoolSpendsErr while the store and wallet
+		// remain idle.
+		inp := createP2WKHInput(10_000)
+		op := inp.OutPoint()
+		watcher := chainntnfs.NewMockMempoolWatcher()
+		store := NewMockSweeperStore()
+		walletMock := &MockWallet{}
+		notifier := &chainntnfs.MockChainNotifier{}
+		t.Cleanup(func() {
+			walletMock.AssertExpectations(t)
+			store.AssertExpectations(t)
+			watcher.AssertExpectations(t)
+			notifier.AssertExpectations(t)
+		})
+
+		notifier.On(
+			"RegisterSpendNtfn", &op, mock.Anything, mock.Anything,
+		).Return(&chainntnfs.SpendEvent{
+			Cancel: func() {},
+		}, nil).Once()
+		watcher.On("LookupInputMempoolSpend", op).Return(
+			fn.None[wire.MsgTx](),
+		).Once()
+		watcher.On(
+			"LookupMempoolSpendsErr", []wire.OutPoint{op},
+		).Return(nil, errDummy).Once()
+
+		s := New(&UtxoSweeperConfig{
+			Wallet:   walletMock,
+			Store:    store,
+			Mempool:  watcher,
+			Notifier: notifier,
+		})
+
+		// Act by offering the new input through handleNewInput.
+		err := s.handleNewInput(&sweepInputMessage{
+			input:      inp,
+			params:     Params{Budget: 2_000},
+			resultChan: make(chan Result, 1),
+		})
+
+		// Assert the input stays un-isolated for batching and no
+		// wallet cleanup calls occur.
+		require.NoError(t, err)
+		require.False(t, s.inputs[op].params.NoInputBatch)
+		walletMock.AssertNotCalled(
+			t, "WithCoinSelectLock", mock.Anything,
+		)
+		walletMock.AssertNotCalled(
+			t, "CancelRebroadcast", mock.Anything,
+		)
+		walletMock.AssertNotCalled(
+			t, "RemoveDescendants", mock.Anything,
+		)
+	})
+
+	t.Run("fail closed on store error", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange a sweeper whose strict mempool watcher reports a
+		// mempool spender, while SweeperStore.GetTx fails with an
+		// unexpected database error instead of ErrTxNotFound.
+		inp := createP2WKHInput(10_000)
+		op := inp.OutPoint()
+		spender := wire.MsgTx{LockTime: 41}
+		spender.AddTxIn(&wire.TxIn{PreviousOutPoint: op})
+		watcher := chainntnfs.NewMockMempoolWatcher()
+		store := NewMockSweeperStore()
+		walletMock := &MockWallet{}
+		notifier := &chainntnfs.MockChainNotifier{}
+		t.Cleanup(func() {
+			walletMock.AssertExpectations(t)
+			store.AssertExpectations(t)
+			watcher.AssertExpectations(t)
+			notifier.AssertExpectations(t)
+		})
+
+		notifier.On(
+			"RegisterSpendNtfn", &op, mock.Anything, mock.Anything,
+		).Return(&chainntnfs.SpendEvent{
+			Cancel: func() {},
+		}, nil).Once()
+		watcher.On("LookupInputMempoolSpend", op).Return(
+			fn.None[wire.MsgTx](),
+		).Once()
+		watcher.On(
+			"LookupMempoolSpendsErr", []wire.OutPoint{op},
+		).Return(map[wire.OutPoint]wire.MsgTx{
+			op: spender,
+		}, nil).Once()
+		store.On("GetTx", spender.TxHash()).Return(
+			nil, errDummy,
+		).Once()
+
+		s := New(&UtxoSweeperConfig{
+			Wallet:   walletMock,
+			Store:    store,
+			Mempool:  watcher,
+			Notifier: notifier,
+		})
+
+		// Act by offering the new input through handleNewInput.
+		err := s.handleNewInput(&sweepInputMessage{
+			input:      inp,
+			params:     Params{Budget: 2_000},
+			resultChan: make(chan Result, 1),
+		})
+
+		// Assert the input stays un-isolated for batching and no
+		// wallet cleanup calls occur.
+		require.NoError(t, err)
+		require.False(t, s.inputs[op].params.NoInputBatch)
+		walletMock.AssertNotCalled(
+			t, "WithCoinSelectLock", mock.Anything,
+		)
+		walletMock.AssertNotCalled(
+			t, "CancelRebroadcast", mock.Anything,
+		)
+		walletMock.AssertNotCalled(
+			t, "RemoveDescendants", mock.Anything,
+		)
+	})
 }
 
 // TestWalletConflictRetries checks that asynchronous funder conflicts cannot
@@ -2948,7 +2070,10 @@ func TestWalletConflictRetries(t *testing.T) {
 			).Times(len(funders))
 			wallet.On(
 				"WithCoinSelectLock", mock.Anything,
-			).Return(nil).Times(len(funders))
+			).Return(nil).Times(len(funders) + 2)
+			store.On("ListSweeps").Return(
+				[]chainhash.Hash(nil), nil,
+			).Twice()
 			wallet.On(
 				"ListUnspentWitnessFromDefaultAccount",
 				int32(1), int32(math.MaxInt32),
@@ -2964,7 +2089,12 @@ func TestWalletConflictRetries(t *testing.T) {
 				op := utxos[funder].OutPoint
 				tracked := pi.OutPoint()
 				matchesRequest := func(req *BumpRequest) bool {
-					if len(req.Inputs) != 2 {
+					if len(req.Inputs) != 2 ||
+						req.SoleTrackedInput == nil {
+
+						return false
+					}
+					if *req.SoleTrackedInput != tracked {
 						return false
 					}
 					first := req.Inputs[0].OutPoint()
@@ -3118,13 +2248,11 @@ func TestHandleBumpEventTxReplaced(t *testing.T) {
 	// We expect to cancel rebroadcasting the replaced tx.
 	wallet.On("CancelRebroadcast", tx.TxHash()).Once()
 
-	// Save the replacement with its lineage and retain the old record for
+	// Save the replacement record and retain the old record for
 	// late-confirmation recognition.
 	store.On("StoreTx", &TxRecord{
 		Txid:      replacementTx.TxHash(),
 		Published: true,
-		Inputs:    []wire.OutPoint{op},
-		Replaces:  tx.TxHash(),
 	}).Return(nil).Once()
 
 	// Call the method under test.
@@ -3183,7 +2311,6 @@ func TestHandleBumpEventTxPublished(t *testing.T) {
 	store.On("StoreTx", &TxRecord{
 		Txid:      tx.TxHash(),
 		Published: true,
-		Inputs:    []wire.OutPoint{op},
 	}).Return(nil).Once()
 
 	// Call the method under test.
@@ -3280,13 +2407,17 @@ func TestMonitorFeeBumpResult(t *testing.T) {
 			set := &MockInputSet{}
 			defer set.AssertExpectations(t)
 			s := New(&UtxoSweeperConfig{Wallet: wallet})
+			s.bumpRespChan = make(chan *bumpResp)
 			t.Cleanup(func() {
 				require.NoError(t, s.Stop())
 			})
+			canceled := false
 			if testCase.cancelRebroadcast {
 				wallet.On(
 					"CancelRebroadcast", tx.TxHash(),
-				).Once()
+				).Run(func(mock.Arguments) {
+					canceled = true
+				}).Once()
 			}
 			var resultChan chan *BumpResult
 			if testCase.result != nil {
@@ -3304,28 +2435,43 @@ func TestMonitorFeeBumpResult(t *testing.T) {
 			s.wg.Add(1)
 			go func() {
 				s.monitorFeeBumpResult(
-					set, resultChan, nil,
-					chainhash.Hash{}, nil,
+					set, resultChan, nil, 1,
 				)
 				close(done)
 			}()
 
+			// Assert CancelRebroadcast runs before the bumpRespChan
+			// send on terminal results with a non-nil tx.
+			if testCase.result != nil {
+				select {
+				case <-s.bumpRespChan:
+					require.Equal(
+						t, testCase.cancelRebroadcast,
+						canceled,
+					)
+
+				case <-time.After(time.Second):
+					require.FailNow(
+						t, "timeout waiting for bump "+
+							"resp",
+					)
+				}
+			}
+
 			// Assert terminal results/shutdown exit; an ongoing
-			// result waits for cleanup. Required cancellation is
-			// checked once by this case's deferred mock
-			// verification.
+			// result waits for cleanup.
 			if testCase.shouldExit {
 				select {
 				case <-done:
 				case <-time.After(time.Second):
-					require.Fail(t, "monitor not exited")
+					require.FailNow(t, "monitor not exited")
 				}
 
 				return
 			}
 			select {
 			case <-done:
-				require.Fail(t, "monitor exited")
+				require.FailNow(t, "monitor exited")
 			case <-time.After(time.Second):
 			}
 		})
@@ -3696,7 +2842,6 @@ func TestUpdateParamsPendingStrengthenPublished(t *testing.T) {
 	store.On("StoreTx", &TxRecord{
 		Txid:      result.Tx.TxHash(),
 		Published: true,
-		Inputs:    []wire.OutPoint{op},
 	}).Return(nil).Once()
 	aggregator.On(
 		"ClusterInputs", InputsMap{op: pi},
@@ -3807,7 +2952,6 @@ func TestUpdateParamsPendingManualPublished(t *testing.T) {
 	store.On("StoreTx", &TxRecord{
 		Txid:      result.Tx.TxHash(),
 		Published: true,
-		Inputs:    []wire.OutPoint{op},
 	}).Return(nil).Once()
 	aggregator.On(
 		"ClusterInputs", InputsMap{op: pi},
@@ -3910,7 +3054,6 @@ func TestReofferedInputClearsDeferredUpdate(t *testing.T) {
 	store.On("StoreTx", &TxRecord{
 		Txid:      tx.TxHash(),
 		Published: true,
-		Inputs:    []wire.OutPoint{op},
 	}).Return(nil).Once()
 
 	require.NoError(t, s.handleBumpEvent(&bumpResp{
@@ -4158,15 +3301,19 @@ func TestStrengthenOnlyImmediateSweepsOnlyTargetInput(t *testing.T) {
 }
 
 // TestHandleUpdateReqPreservesNoInputBatch checks that fee-bump parameter
-// updates cannot remove an input's batching policy.
+// updates, re-offers, and publish failures cannot clear NoInputBatch.
 func TestHandleUpdateReqPreservesNoInputBatch(t *testing.T) {
 	t.Parallel()
 
+	// Arrange a sweeper tracking one PendingPublish input whose
+	// NoInputBatch flag is already set.
 	s := New(&UtxoSweeperConfig{})
-	inp := createMockInput(t, s, Published)
+	inp := createMockInput(t, s, PendingPublish)
 	op := inp.OutPoint()
 	s.inputs[op].params.NoInputBatch = true
 
+	// Act by applying a fee-bump parameter update that leaves NoInputBatch
+	// unset.
 	_, _, err := s.handleUpdateReq(&updateReq{
 		input: op,
 		params: Params{
@@ -4174,7 +3321,43 @@ func TestHandleUpdateReqPreservesNoInputBatch(t *testing.T) {
 			DeadlineHeight: fn.Some[int32](200),
 		},
 	})
+
+	// Assert handleUpdateReq succeeds and keeps NoInputBatch set.
 	require.NoError(t, err)
+	require.True(t, s.inputs[op].params.NoInputBatch)
+
+	// Arrange a re-offer message for the same input with NoInputBatch
+	// explicitly false.
+	reoffer := &sweepInputMessage{
+		input: inp,
+		params: Params{
+			Budget:         1500,
+			DeadlineHeight: fn.Some[int32](250),
+			NoInputBatch:   false,
+		},
+		resultChan: make(chan Result, 1),
+	}
+
+	// Act by re-offering the input through handleExistingInput.
+	s.handleExistingInput(reoffer, s.inputs[op])
+
+	// Assert handleExistingInput preserves the sticky NoInputBatch flag.
+	require.True(t, s.inputs[op].params.NoInputBatch)
+
+	// Arrange a single-input set returning inp for a publish-failure
+	// transition.
+	s.inputs[op].state = PendingPublish
+	set := &MockInputSet{}
+	defer set.AssertExpectations(t)
+	set.On("Inputs").Return([]input.Input{inp}).Once()
+
+	// Act by marking the set as PublishFailed through
+	// markInputsPublishFailed.
+	s.markInputsPublishFailed(
+		set, fn.None[fn.Option[chainfee.SatPerKWeight]](), false,
+	)
+
+	// Assert markInputsPublishFailed leaves NoInputBatch set.
 	require.True(t, s.inputs[op].params.NoInputBatch)
 }
 

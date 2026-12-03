@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -55,26 +54,6 @@ type TxRecord struct {
 	// Published distinguishes a completed publication result from a durable
 	// pre-publication intent.
 	Published bool
-
-	// WalletInputs are the confirmed wallet outputs that the sweeper added
-	// to fund this transaction. Older records leave this empty.
-	WalletInputs []wire.OutPoint
-
-	// Inputs are the tracked sweep inputs included in this transaction.
-	// Wallet funding inputs are recorded separately above.
-	Inputs []wire.OutPoint
-
-	// Replaces identifies the prior accepted sweep transaction in this
-	// record's replacement lineage. A zero hash means this is the root.
-	Replaces chainhash.Hash
-
-	// DeliveryAddress is the wallet script used for the ordinary sweep
-	// change output. It is needed to resume the fee curve after restart.
-	DeliveryAddress []byte
-
-	// AuxSweeper records that transaction reconstruction depends on an
-	// external output derivation whose key metadata is not persisted here.
-	AuxSweeper bool
 }
 
 // toTlvStream converts TxRecord into a tlv representation.
@@ -88,134 +67,16 @@ func (t *TxRecord) toTlvStream() (*tlv.Stream, error) {
 		// changes.
 		//
 		// NOTE: Txid is stored as the key, so it's not included here.
-		feeRateType  tlv.Type = 0
-		feeType      tlv.Type = 1
-		boolType     tlv.Type = 2
-		walletType   tlv.Type = 3
-		inputsType   tlv.Type = 5
-		replacesType tlv.Type = 7
-		deliveryType tlv.Type = 9
-		auxType      tlv.Type = 11
+		feeRateType tlv.Type = 0
+		feeType     tlv.Type = 1
+		boolType    tlv.Type = 2
 	)
 
 	return tlv.NewStream(
 		tlv.MakeBigSizeRecord(feeRateType, &t.FeeRate),
 		tlv.MakeBigSizeRecord(feeType, &t.Fee),
 		tlv.MakePrimitiveRecord(boolType, &t.Published),
-		makeOutpointsRecord(walletType, &t.WalletInputs),
-		makeOutpointsRecord(inputsType, &t.Inputs),
-		tlv.MakePrimitiveRecord(replacesType, (*[32]byte)(&t.Replaces)),
-		tlv.MakeDynamicRecord(
-			deliveryType, &t.DeliveryAddress,
-			func() uint64 { return uint64(len(t.DeliveryAddress)) },
-			tlv.EVarBytes, decodeDeliveryAddress,
-		),
-		tlv.MakePrimitiveRecord(auxType, &t.AuxSweeper),
 	)
-}
-
-const serializedOutpointSize = 36
-
-const maxStoredDeliveryAddressSize = 10_000
-
-// makeOutpointsRecord creates an optional odd TLV record containing a compact
-// sequence of outpoints. Odd types allow older releases to skip the added
-// provenance during a downgrade.
-func makeOutpointsRecord(typ tlv.Type, outpoints *[]wire.OutPoint) tlv.Record {
-	return tlv.MakeDynamicRecord(
-		typ, outpoints, func() uint64 {
-			return uint64(len(*outpoints) * serializedOutpointSize)
-		}, encodeOutpoints, decodeOutpoints,
-	)
-}
-
-// encodeOutpoints serializes each outpoint as its hash followed by its index.
-func encodeOutpoints(w io.Writer, val interface{}, buf *[8]byte) error {
-	outpoints, ok := val.(*[]wire.OutPoint)
-	if !ok {
-		return fmt.Errorf("unexpected outpoint value %T", val)
-	}
-
-	for _, outpoint := range *outpoints {
-		if _, err := w.Write(outpoint.Hash[:]); err != nil {
-			return err
-		}
-
-		binary.BigEndian.PutUint32(buf[:4], outpoint.Index)
-		if _, err := w.Write(buf[:4]); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// decodeOutpoints decodes a bounded sequence of serialized outpoints.
-func decodeOutpoints(r io.Reader, val interface{}, buf *[8]byte,
-	l uint64) error {
-
-	outpoints, ok := val.(*[]wire.OutPoint)
-	if !ok {
-		return fmt.Errorf("unexpected outpoint value %T", val)
-	}
-	if l%serializedOutpointSize != 0 {
-		return fmt.Errorf("invalid outpoint record length %d", l)
-	}
-
-	const maxStoredSweepInputs = 10_000
-	count := l / serializedOutpointSize
-	if count > maxStoredSweepInputs {
-		return fmt.Errorf("too many stored sweep inputs: %d", count)
-	}
-	if count == 0 {
-		*outpoints = nil
-
-		return nil
-	}
-
-	decoded := make([]wire.OutPoint, 0, count)
-	for range count {
-		var outpoint wire.OutPoint
-		if _, err := io.ReadFull(r, outpoint.Hash[:]); err != nil {
-			return err
-		}
-		if _, err := io.ReadFull(r, buf[:4]); err != nil {
-			return err
-		}
-		outpoint.Index = binary.BigEndian.Uint32(buf[:4])
-		decoded = append(decoded, outpoint)
-	}
-
-	*outpoints = decoded
-
-	return nil
-}
-
-// decodeDeliveryAddress reads a bounded delivery script before allocating it.
-func decodeDeliveryAddress(r io.Reader, val interface{}, _ *[8]byte,
-	l uint64) error {
-
-	deliveryAddress, ok := val.(*[]byte)
-	if !ok {
-		return fmt.Errorf("unexpected delivery address value %T", val)
-	}
-	if l > maxStoredDeliveryAddressSize {
-		return fmt.Errorf("delivery address too large: %d", l)
-	}
-	if l == 0 {
-		*deliveryAddress = nil
-
-		return nil
-	}
-
-	decoded := make([]byte, l)
-	if _, err := io.ReadFull(r, decoded); err != nil {
-		return err
-	}
-
-	*deliveryAddress = decoded
-
-	return nil
 }
 
 // serializeTxRecord serializes a TxRecord based on tlv format.
@@ -257,7 +118,14 @@ func deserializeTxRecord(r io.Reader) (*TxRecord, error) {
 	return &tx, nil
 }
 
-// SweeperStore stores published txes.
+// SweeperStore stores published txes and pre-publication sweep tx intents.
+// Records keep only the four core fields (~53 bytes/entry with key) and omit
+// superseded-row pruning TLVs: replaced txids remain in the store so
+// late confirmations stay recognized as ours via IsOurTx, WalletKit.ListSweeps
+// intersects ListSweeps with Wallet.ListTransactionDetails across any
+// StartHeight, and removeConflictSweepDescendants skips txids where
+// Wallet.FetchTx returns (nil, nil). Strict ownership callers query GetTx so
+// missing rows return ErrTxNotFound and database errors fail closed.
 type SweeperStore interface {
 	// IsOurTx determines whether a tx is published by us, based on its
 	// hash.
@@ -397,7 +265,25 @@ func migrateTxHashes(tx kvdb.RwTx, txHashesBucket kvdb.RwBucket,
 	return nil
 }
 
-// StoreTx stores that we are about to publish a tx.
+// decodeStoredTxRecord decodes stored bucket bytes into a TxRecord, mapping
+// legacy empty values to a Published record.
+func decodeStoredTxRecord(txBytes []byte) (*TxRecord, error) {
+	// For old records, we'd get an empty byte slice here. We can assume
+	// it's already been published. Although it's possible to calculate the
+	// fees and fee rate used here, we skip it as it's unlikely we'd perform
+	// RBF on these old sweeping txns.
+	//
+	// TODO(yy): remove this check once migration is added.
+	if len(txBytes) == 0 {
+		return &TxRecord{Published: true}, nil
+	}
+
+	return deserializeTxRecord(bytes.NewReader(txBytes))
+}
+
+// StoreTx stores that we are about to publish a tx. When writing a
+// pre-publication record (Published == false), any existing Published == true
+// state on that txid is preserved without mutating the caller's record.
 func (s *sweeperStore) StoreTx(tr *TxRecord) error {
 	return kvdb.Update(s.db, func(tx kvdb.RwTx) error {
 		txHashesBucket := tx.ReadWriteBucket(txHashesBucketKey)
@@ -405,14 +291,34 @@ func (s *sweeperStore) StoreTx(tr *TxRecord) error {
 			return errNoTxHashesBucket
 		}
 
+		// Copy the record locally and preserve any existing
+		// Published=true state inside the same kvdb.Update transaction
+		// so repeat pre-publication writes are serialized against
+		// publication without mutating the caller's struct.
+		record := *tr
+		if !record.Published {
+			existingBytes := txHashesBucket.Get(record.Txid[:])
+			if existingBytes != nil {
+				existing, err := decodeStoredTxRecord(
+					existingBytes,
+				)
+				if err != nil {
+					return err
+				}
+				if existing.Published {
+					record.Published = true
+				}
+			}
+		}
+
 		// Serialize tx record.
 		var b bytes.Buffer
-		err := serializeTxRecord(&b, tr)
+		err := serializeTxRecord(&b, &record)
 		if err != nil {
 			return err
 		}
 
-		return txHashesBucket.Put(tr.Txid[:], b.Bytes())
+		return txHashesBucket.Put(record.Txid[:], b.Bytes())
 	}, func() {})
 }
 
@@ -489,24 +395,9 @@ func (s *sweeperStore) GetTx(txid chainhash.Hash) (*TxRecord, error) {
 			return ErrTxNotFound
 		}
 
-		// For old records, we'd get an empty byte slice here. We can
-		// assume it's already been published. Although it's possible
-		// to calculate the fees and fee rate used here, we skip it as
-		// it's unlikely we'd perform RBF on these old sweeping
-		// transactions.
-		//
-		// TODO(yy): remove this check once migration is added.
-		if len(txBytes) == 0 {
-			tr.Published = true
-			return nil
-		}
+		tr, err = decodeStoredTxRecord(txBytes)
 
-		tr, err = deserializeTxRecord(bytes.NewReader(txBytes))
-		if err != nil {
-			return err
-		}
-
-		return nil
+		return err
 	}, func() {
 		tr = &TxRecord{}
 	})

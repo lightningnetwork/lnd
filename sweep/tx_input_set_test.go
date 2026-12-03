@@ -1915,57 +1915,6 @@ func TestAuxSweeperPreservesLegacySelection(t *testing.T) {
 	}
 }
 
-// TestAddPreservedWalletInputsRateSafety checks the two recovery modes. A
-// disputed batch may drop a rate-diluting funder, while an exact accepted
-// transaction must retain the inputs that identify that transaction.
-func TestAddPreservedWalletInputsRateSafety(t *testing.T) {
-	t.Parallel()
-
-	const budget = btcutil.Amount(200_000)
-	newSet := func() *BudgetInputSet {
-		set := &BudgetInputSet{
-			inputs: []*SweeperInput{{
-				Input:  newRequiredOutputInput(t, budget),
-				params: Params{Budget: budget},
-			}},
-		}
-		realInput, err := createWalletTxInput(&lnwallet.Utxo{
-			AddressType: lnwallet.WitnessPubKey,
-			Value:       50_000,
-			OutPoint:    wire.OutPoint{Index: 1},
-		})
-		require.NoError(t, err)
-		set.addWalletTxInput(realInput, 50_000)
-
-		return set
-	}
-
-	dustInput, err := createWalletTxInput(&lnwallet.Utxo{
-		AddressType: lnwallet.WitnessPubKey,
-		Value:       200,
-		OutPoint:    wire.OutPoint{Index: 2},
-	})
-	require.NoError(t, err)
-
-	reaggregated := newSet()
-	added, err := reaggregated.addPreservedWalletInputs(
-		[]input.Input{dustInput}, chainfee.FeePerKwFloor,
-		fn.NewSet[wire.OutPoint](), false,
-	)
-	require.NoError(t, err)
-	require.Zero(t, added)
-	require.Len(t, reaggregated.inputs, 2)
-
-	exact := newSet()
-	added, err = exact.addPreservedWalletInputs(
-		[]input.Input{dustInput}, chainfee.FeePerKwFloor,
-		fn.NewSet[wire.OutPoint](), true,
-	)
-	require.NoError(t, err)
-	require.Equal(t, 1, added)
-	require.Len(t, exact.inputs, 3)
-}
-
 // newRequiredOutputInput returns a mock input with a required output, such as
 // a second-level HTLC input, which cannot pay fees itself.
 func newRequiredOutputInput(t *testing.T,

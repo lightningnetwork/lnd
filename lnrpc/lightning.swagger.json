@@ -3036,7 +3036,8 @@
         "CHANNEL_FUNDING_TIMEOUT",
         "CHANNEL_UPDATE"
       ],
-      "default": "OPEN_CHANNEL"
+      "default": "OPEN_CHANNEL",
+      "description": " - CHANNEL_FUNDING_TIMEOUT: Emitted when a pending responder channel is canceled before opening,\neither because its funding transaction did not confirm in time or\nbecause the confirmed funding transaction failed validation."
     },
     "FailureFailureCode": {
       "type": "string",
@@ -4536,7 +4537,8 @@
           "$ref": "#/definitions/lnrpcChannelPoint"
         },
         "channel_funding_timeout": {
-          "$ref": "#/definitions/lnrpcChannelPoint"
+          "$ref": "#/definitions/lnrpcChannelPoint",
+          "description": "Emitted when a pending responder channel is canceled before opening,\neither because its funding transaction did not confirm in time or\nbecause the confirmed funding transaction failed validation."
         },
         "updated_channel": {
           "$ref": "#/definitions/lnrpcChannelCommitUpdate"

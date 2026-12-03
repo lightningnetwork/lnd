@@ -1,6 +1,7 @@
 package channeldb
 
 import (
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -16,13 +17,11 @@ var (
 )
 
 // SaveInitialForwardingPolicy saves the serialized forwarding policy for the
-// provided permanent channel id to the initialChannelForwardingPolicyBucket.
-func (c *ChannelStateDB) SaveInitialForwardingPolicy(chanID lnwire.ChannelID,
+// provided funding outpoint to the initialChannelForwardingPolicyBucket.
+func (c *ChannelStateDB) SaveInitialForwardingPolicy(outPoint wire.OutPoint,
 	forwardingPolicy *models.ForwardingPolicy) error {
 
-	chanIDCopy := make([]byte, 32)
-	copy(chanIDCopy, chanID[:])
-
+	chanID := lnwire.NewChanIDFromOutPoint(outPoint)
 	scratch := make([]byte, 36)
 	byteOrder.PutUint64(scratch[:8], uint64(forwardingPolicy.MinHTLCOut))
 	byteOrder.PutUint64(scratch[8:16], uint64(forwardingPolicy.MaxHTLC))
@@ -31,6 +30,10 @@ func (c *ChannelStateDB) SaveInitialForwardingPolicy(chanID lnwire.ChannelID,
 	byteOrder.PutUint32(scratch[32:], forwardingPolicy.TimeLockDelta)
 
 	return kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
+		if err := checkChannelNotClosed(tx, outPoint); err != nil {
+			return err
+		}
+
 		bucket, err := tx.CreateTopLevelBucket(
 			initialChannelForwardingPolicyBucket,
 		)
@@ -38,7 +41,7 @@ func (c *ChannelStateDB) SaveInitialForwardingPolicy(chanID lnwire.ChannelID,
 			return err
 		}
 
-		return bucket.Put(chanIDCopy, scratch)
+		return bucket.Put(chanID[:], scratch)
 	}, func() {})
 }
 
@@ -95,17 +98,18 @@ func (c *ChannelStateDB) GetInitialForwardingPolicy(
 func (c *ChannelStateDB) DeleteInitialForwardingPolicy(
 	chanID lnwire.ChannelID) error {
 
-	chanIDCopy := make([]byte, 32)
-	copy(chanIDCopy, chanID[:])
-
 	return kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
-		bucket := tx.ReadWriteBucket(
-			initialChannelForwardingPolicyBucket,
-		)
-		if bucket == nil {
-			return ErrChannelNotFound
-		}
-
-		return bucket.Delete(chanIDCopy)
+		return deleteInitialForwardingPolicy(tx, chanID)
 	}, func() {})
+}
+
+func deleteInitialForwardingPolicy(tx kvdb.RwTx,
+	chanID lnwire.ChannelID) error {
+
+	bucket := tx.ReadWriteBucket(initialChannelForwardingPolicyBucket)
+	if bucket == nil {
+		return ErrChannelNotFound
+	}
+
+	return bucket.Delete(chanID[:])
 }

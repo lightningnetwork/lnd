@@ -2776,7 +2776,10 @@ func runLocalPreimageClaim(ht *lntest.HarnessTest,
 	// - the commit output sweep from the channel with Carol, no timelock.
 	ht.AssertNumPendingSweeps(bob, 3)
 
-	flakeTxNotifierNeutrino(ht)
+	// Bob may process the current tip before registering his commit
+	// output. Give his sweeper a fresh block after registration without
+	// confirming Carol's HTLC sweep yet.
+	ht.MineEmptyBlocks(1)
 
 	// We mine one block to confirm,
 	// - Carol's sweeping tx of the incoming HTLC.

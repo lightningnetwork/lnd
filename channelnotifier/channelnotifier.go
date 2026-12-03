@@ -86,9 +86,10 @@ type FullyResolvedChannelEvent struct {
 	ChannelPoint *wire.OutPoint
 }
 
-// FundingTimeoutEvent represents a new event where a pending-open channel has
-// timed out from the PoV of the funding manager because the funding tx
-// has not confirmed in the allotted time.
+// FundingTimeoutEvent represents an event where a pending-open responder
+// channel is canceled before opening, either because its funding tx did not
+// confirm in the allotted time or because the confirmed funding tx failed
+// validation.
 type FundingTimeoutEvent struct {
 	// ChannelPoint is the channelpoint for the newly inactive channel.
 	ChannelPoint *wire.OutPoint
@@ -220,8 +221,9 @@ func (c *ChannelNotifier) NotifyFullyResolvedChannelEvent(
 	}
 }
 
-// NotifyFundingTimeout notifies the channelEventNotifier goroutine that
-// a funding timeout has occurred for a certain channel point.
+// NotifyFundingTimeout notifies the channelEventNotifier goroutine that a
+// pending responder channel has been canceled due to a funding timeout or
+// post-confirmation validation failure.
 func (c *ChannelNotifier) NotifyFundingTimeout(chanPoint wire.OutPoint) {
 	// Send this event to all channel event subscribers.
 	event := FundingTimeoutEvent{ChannelPoint: &chanPoint}

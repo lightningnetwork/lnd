@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +37,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwallet/chanfunding"
+	"github.com/lightningnetwork/lnd/lnwallet/chanvalidate"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"golang.org/x/crypto/salsa20"
 )
@@ -62,20 +62,6 @@ var (
 	// expected TLV.
 	errNoPartialSig = fmt.Errorf("partial sig not found")
 )
-
-// WriteOutpoint writes an outpoint to an io.Writer. This is not the same as
-// the channeldb variant as this uses WriteVarBytes for the Hash.
-func WriteOutpoint(w io.Writer, o *wire.OutPoint) error {
-	scratch := make([]byte, 4)
-
-	if err := wire.WriteVarBytes(w, 0, o.Hash[:]); err != nil {
-		return err
-	}
-
-	byteOrder.PutUint32(scratch, o.Index)
-	_, err := w.Write(scratch)
-	return err
-}
 
 const (
 	// MinBtcRemoteDelay is the minimum CSV delay we will require the remote
@@ -558,9 +544,8 @@ type Config struct {
 		*chanstate.OpenChannel, *btcec.PublicKey)
 
 	// NotifyFundingTimeout informs the ChannelNotifier when a pending-open
-	// channel times out because the funding transaction hasn't confirmed.
-	// This is only called for the fundee and only if the channel is
-	// zero-conf.
+	// responder channel is discarded because its funding transaction did
+	// not confirm in time or failed post-confirmation validation.
 	NotifyFundingTimeout func(wire.OutPoint, *btcec.PublicKey)
 
 	// EnableUpfrontShutdown specifies whether the upfront shutdown script
@@ -2830,7 +2815,9 @@ func (f *Manager) fundeeProcessFundingCreated(peer lnpeer.Peer,
 	// With a permanent channel id established we can save the respective
 	// forwarding policy in the database. In the channel announcement phase
 	// this forwarding policy is retrieved and applied.
-	err = f.saveInitialForwardingPolicy(cid.chanID, &forwardingPolicy)
+	err = f.cfg.ChannelDB.SaveInitialForwardingPolicy(
+		fundingOut, &forwardingPolicy,
+	)
 	if err != nil {
 		log.Errorf("Unable to store the forwarding policy: %v", err)
 	}
@@ -2943,8 +2930,8 @@ func (f *Manager) funderProcessFundingSigned(peer lnpeer.Peer,
 	// We have to store the forwardingPolicy before the reservation context
 	// is deleted. The policy will then be read and applied in
 	// newChanAnnouncement.
-	err = f.saveInitialForwardingPolicy(
-		permChanID, &resCtx.forwardingPolicy,
+	err = f.cfg.ChannelDB.SaveInitialForwardingPolicy(
+		*fundingPoint, &resCtx.forwardingPolicy,
 	)
 	if err != nil {
 		log.Errorf("Unable to store the forwarding policy: %v", err)
@@ -3102,16 +3089,9 @@ type confirmedChannel struct {
 	fundingTx *wire.MsgTx
 }
 
-// fundingTimeout is called when callers of waitForFundingWithTimeout receive
-// an ErrConfirmationTimeout. It is used to clean-up channel state and mark the
-// channel as closed. The error is only returned for the responder of the
-// channel flow.
-func (f *Manager) fundingTimeout(c *chanstate.OpenChannel,
-	pendingID PendingChanID) error {
-
-	// We'll get a timeout if the number of blocks mined since the channel
-	// was initiated reaches MaxWaitNumBlocksFundingConf and we are not the
-	// channel initiator.
+// discardPendingChannel closes a channel that cannot complete funding and
+// notifies subsystems that still track the pending channel.
+func (f *Manager) discardPendingChannel(c *chanstate.OpenChannel) error {
 	localBalance := c.LocalCommitment.LocalBalance.ToSatoshis()
 	closeInfo := &channeldb.ChannelCloseSummary{
 		ChainHash:               c.ChainHash,
@@ -3125,8 +3105,7 @@ func (f *Manager) fundingTimeout(c *chanstate.OpenChannel,
 		LocalChanConfig:         c.LocalChanCfg,
 	}
 
-	// Close the channel with us as the initiator because we are timing the
-	// channel out.
+	// Record that we initiated the cancellation locally.
 	if err := c.CloseChannel(
 		closeInfo, channeldb.ChanStatusLocalCloseInitiator,
 	); err != nil {
@@ -3134,18 +3113,26 @@ func (f *Manager) fundingTimeout(c *chanstate.OpenChannel,
 			c.FundingOutpoint, err)
 	}
 
-	// Release the discovery signal, the initial forwarding policy row and
-	// any channel opening state row; none of these are cleaned up by the
-	// happy announcement path anymore.
+	// Closing the channel already removed its persisted opening state.
 	chanID := lnwire.NewChanIDFromOutPoint(c.FundingOutpoint)
-	f.cleanupPendingChannel(&c.FundingOutpoint, chanID)
-
-	// Release the channel_ready barrier too so no goroutine is left parked
-	// on this channel.
+	if signal, ok := f.localDiscoverySignals.LoadAndDelete(chanID); ok {
+		close(signal)
+	}
 	f.handleChannelReadyBarriers.Delete(chanID)
 
-	// Notify other subsystems about the funding timeout.
 	f.cfg.NotifyFundingTimeout(c.FundingOutpoint, c.IdentityPub)
+
+	return nil
+}
+
+// fundingTimeout closes a pending channel when the funding responder has
+// waited MaxWaitNumBlocksFundingConf blocks without confirmation.
+func (f *Manager) fundingTimeout(c *chanstate.OpenChannel,
+	pendingID PendingChanID) error {
+
+	if err := f.discardPendingChannel(c); err != nil {
+		return err
+	}
 
 	timeoutErr := fmt.Errorf("timeout waiting for funding tx (%v) to "+
 		"confirm", c.FundingOutpoint)
@@ -3584,11 +3571,35 @@ func (f *Manager) handleFundingConfirmation(
 	// used.
 	err := f.cfg.Wallet.ValidateChannel(completeChan, confChannel.fundingTx)
 	if err != nil {
-		// The confirmed channel failed validation and will never
-		// be used, so release everything the funding flow pinned
-		// for it.
-		f.cleanupPendingChannel(&fundingPoint, chanID)
-		f.handleChannelReadyBarriers.Delete(chanID)
+		// Wallet preparation can fail, for example if the signer is
+		// unavailable. Only discard a responder channel whose
+		// transaction or commitment failed validation; initiators may
+		// have funds in the output (for example with PSBT or shim
+		// funding) and must be handled explicitly by the operator.
+		var scriptErr *chanvalidate.ErrScriptValidateError
+		isValidationErr := errors.Is(
+			err, chanvalidate.ErrInvalidOutPoint,
+		) ||
+			errors.Is(err, chanvalidate.ErrWrongPkScript) ||
+			errors.Is(err, chanvalidate.ErrInvalidSize) ||
+			errors.As(err, &scriptErr)
+		if isValidationErr && !completeChan.IsInitiator {
+			closeErr := f.discardPendingChannel(completeChan)
+			if closeErr == nil {
+				log.Warnf("Discarded invalid pending "+
+					"ChannelPoint(%v): %v", fundingPoint,
+					err)
+			} else {
+				log.Errorf("Unable to discard invalid pending "+
+					"ChannelPoint(%v): %v", fundingPoint,
+					closeErr)
+				err = errors.Join(err, closeErr)
+			}
+		} else if isValidationErr {
+			log.Errorf("Initiator ChannelPoint(%v) failed "+
+				"validation, leaving pending for manual "+
+				"intervention: %v", fundingPoint, err)
+		}
 
 		return fmt.Errorf("unable to validate channel: %w", err)
 	}
@@ -4772,7 +4783,9 @@ func (f *Manager) ensureInitialForwardingPolicy(chanID lnwire.ChannelID,
 	// And finally, if we found that the values currently stored aren't
 	// sufficient for the link, we'll update the database.
 	if needDBUpdate {
-		err := f.saveInitialForwardingPolicy(chanID, forwardingPolicy)
+		err := f.cfg.ChannelDB.SaveInitialForwardingPolicy(
+			channel.FundingOutpoint, forwardingPolicy,
+		)
 		if err != nil {
 			return fmt.Errorf("unable to update initial "+
 				"forwarding policy: %v", err)
@@ -5748,16 +5761,6 @@ func (f *Manager) defaultForwardingPolicy(
 	}
 }
 
-// saveInitialForwardingPolicy saves the forwarding policy for the provided
-// chanPoint in the channelOpeningStateBucket.
-func (f *Manager) saveInitialForwardingPolicy(chanID lnwire.ChannelID,
-	forwardingPolicy *models.ForwardingPolicy) error {
-
-	return f.cfg.ChannelDB.SaveInitialForwardingPolicy(
-		chanID, forwardingPolicy,
-	)
-}
-
 // getInitialForwardingPolicy fetches the initial forwarding policy for a given
 // channel id from the database which will be applied during the channel
 // announcement phase.
@@ -5778,11 +5781,6 @@ func (f *Manager) deleteInitialForwardingPolicy(chanID lnwire.ChannelID) error {
 func (f *Manager) saveChannelOpeningState(chanPoint *wire.OutPoint,
 	state channelOpeningState, shortChanID *lnwire.ShortChannelID) error {
 
-	var outpointBytes bytes.Buffer
-	if err := WriteOutpoint(&outpointBytes, chanPoint); err != nil {
-		return err
-	}
-
 	// Save state and the uint64 representation of the shortChanID
 	// for later use.
 	scratch := make([]byte, 10)
@@ -5790,7 +5788,7 @@ func (f *Manager) saveChannelOpeningState(chanPoint *wire.OutPoint,
 	byteOrder.PutUint64(scratch[2:], shortChanID.ToUint64())
 
 	return f.cfg.ChannelDB.SaveChannelOpeningState(
-		outpointBytes.Bytes(), scratch,
+		*chanPoint, scratch,
 	)
 }
 
@@ -5800,13 +5798,8 @@ func (f *Manager) saveChannelOpeningState(chanPoint *wire.OutPoint,
 func (f *Manager) getChannelOpeningState(chanPoint *wire.OutPoint) (
 	channelOpeningState, *lnwire.ShortChannelID, error) {
 
-	var outpointBytes bytes.Buffer
-	if err := WriteOutpoint(&outpointBytes, chanPoint); err != nil {
-		return 0, nil, err
-	}
-
 	value, err := f.cfg.ChannelDB.GetChannelOpeningState(
-		outpointBytes.Bytes(),
+		*chanPoint,
 	)
 	if err != nil {
 		return 0, nil, err
@@ -5819,13 +5812,8 @@ func (f *Manager) getChannelOpeningState(chanPoint *wire.OutPoint) (
 
 // deleteChannelOpeningState removes any state for chanPoint from the database.
 func (f *Manager) deleteChannelOpeningState(chanPoint *wire.OutPoint) error {
-	var outpointBytes bytes.Buffer
-	if err := WriteOutpoint(&outpointBytes, chanPoint); err != nil {
-		return err
-	}
-
 	return f.cfg.ChannelDB.DeleteChannelOpeningState(
-		outpointBytes.Bytes(),
+		*chanPoint,
 	)
 }
 

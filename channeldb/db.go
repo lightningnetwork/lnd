@@ -1811,30 +1811,58 @@ func (c *ChannelStateDB) AbandonChannel(chanPoint *wire.OutPoint,
 	return dbChan.CloseChannel(summary, ChanStatusLocalCloseInitiator)
 }
 
-// SaveChannelOpeningState saves the serialized channel state for the provided
-// chanPoint to the channelOpeningStateBucket.
-func (c *ChannelStateDB) SaveChannelOpeningState(outPoint,
+// openingStateKey preserves the on-disk funding outpoint encoding, which
+// prefixes the hash with its CompactSize length.
+func openingStateKey(outPoint wire.OutPoint) []byte {
+	key := make([]byte, 1+len(outPoint.Hash)+4)
+	key[0] = byte(len(outPoint.Hash))
+	copy(key[1:], outPoint.Hash[:])
+	binary.BigEndian.PutUint32(key[1+len(outPoint.Hash):], outPoint.Index)
+
+	return key
+}
+
+// checkChannelNotClosed prevents funding state from being recreated after the
+// close transaction removes it. Unregistered outpoints are allowed because
+// the funder stores its policy before persisting the pending channel.
+func checkChannelNotClosed(tx kvdb.RTx, outPoint wire.OutPoint) error {
+	key := openingStateKey(outPoint)
+	closed, err := isOutpointClosed(tx.ReadBucket(outpointBucket), key[1:])
+	if err != nil {
+		return err
+	}
+	if closed {
+		return ErrChannelNotFound
+	}
+
+	return nil
+}
+
+// SaveChannelOpeningState saves the serialized channel state for outPoint.
+func (c *ChannelStateDB) SaveChannelOpeningState(outPoint wire.OutPoint,
 	serializedState []byte) error {
 
+	key := openingStateKey(outPoint)
 	return kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
+		if err := checkChannelNotClosed(tx, outPoint); err != nil {
+			return err
+		}
+
 		return chanstate.SaveChannelOpeningState(
-			tx, outPoint, serializedState,
+			tx, key, serializedState,
 		)
 	}, func() {})
 }
 
-// GetChannelOpeningState fetches the serialized channel state for the provided
-// outPoint from the database, or returns ErrChannelNotFound if the channel
-// is not found.
-func (c *ChannelStateDB) GetChannelOpeningState(outPoint []byte) ([]byte,
-	error) {
+// GetChannelOpeningState fetches the serialized channel state for outPoint.
+func (c *ChannelStateDB) GetChannelOpeningState(outPoint wire.OutPoint) (
+	[]byte, error) {
 
+	key := openingStateKey(outPoint)
 	var serializedState []byte
 	err := kvdb.View(c.backend, func(tx kvdb.RTx) error {
 		var err error
-		serializedState, err = chanstate.GetChannelOpeningState(
-			tx, outPoint,
-		)
+		serializedState, err = chanstate.GetChannelOpeningState(tx, key)
 
 		return err
 	}, func() {
@@ -1844,9 +1872,12 @@ func (c *ChannelStateDB) GetChannelOpeningState(outPoint []byte) ([]byte,
 }
 
 // DeleteChannelOpeningState removes any state for outPoint from the database.
-func (c *ChannelStateDB) DeleteChannelOpeningState(outPoint []byte) error {
+func (c *ChannelStateDB) DeleteChannelOpeningState(
+	outPoint wire.OutPoint) error {
+
+	key := openingStateKey(outPoint)
 	return kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
-		return chanstate.DeleteChannelOpeningState(tx, outPoint)
+		return chanstate.DeleteChannelOpeningState(tx, key)
 	}, func() {})
 }
 

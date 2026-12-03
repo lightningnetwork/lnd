@@ -3659,6 +3659,13 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 				lnwire.ExperimentalAccountableType,
 			)
 
+			// Mark NoOp adds so that the interceptable switch only
+			// lets them create an outgoing circuit once an
+			// interceptor has authorized the forward.
+			incomingNoOp := lnwallet.IsNoOpHtlc(
+				add.CustomRecords, l.channel.State().ChanType,
+			)
+
 			switch fwdPkg.State {
 			case channeldb.FwdStateProcessed:
 				// This add was not forwarded on the previous
@@ -3718,6 +3725,7 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 					inOnionCustomRecords: pld.CustomRecords(),
 					inboundFee:           inboundFee,
 					inWireCustomRecords:  add.CustomRecords.Copy(),
+					incomingNoOp:         incomingNoOp,
 				}
 				switchPackets = append(
 					switchPackets, updatePacket,
@@ -3826,6 +3834,7 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 					inOnionCustomRecords: pld.CustomRecords(),
 					inboundFee:           inboundFee,
 					inWireCustomRecords:  add.CustomRecords.Copy(),
+					incomingNoOp:         incomingNoOp,
 				}
 
 				fwdPkg.FwdFilter.Set(idx)

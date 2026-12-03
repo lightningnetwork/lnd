@@ -6730,3 +6730,136 @@ func TestOnChainResolutionFailure(t *testing.T) {
 		})
 	}
 }
+
+// TestInterceptableSwitchNoOpForwardRequiresAuth verifies that an incoming
+// NoOp forward never creates an outgoing circuit without an explicit
+// interceptor resolution, even when interception is optional. Ordinary
+// forwards keep the optional-interceptor behavior.
+func TestInterceptableSwitchNoOpForwardRequiresAuth(t *testing.T) {
+	t.Parallel()
+
+	c := newInterceptableSwitchTestContext(t)
+	defer c.finish()
+
+	notifier := &mock.ChainNotifier{
+		EpochChan: make(chan *chainntnfs.BlockEpoch, 1),
+	}
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{
+		Height: testStartingHeight,
+	}
+
+	interceptSwitch, err := NewInterceptableSwitch(
+		&InterceptableSwitchConfig{
+			Switch:             c.s,
+			CltvRejectDelta:    c.cltvRejectDelta,
+			CltvInterceptDelta: c.cltvInterceptDelta,
+			Notifier:           notifier,
+		},
+	)
+	require.NoError(t, err)
+	require.NoError(t, interceptSwitch.Start())
+	defer func() {
+		require.NoError(t, interceptSwitch.Stop())
+	}()
+
+	linkQuit := make(chan struct{})
+
+	newNoOpPacket := func() *htlcPacket {
+		packet := c.createTestPacket()
+		packet.incomingNoOp = true
+
+		return packet
+	}
+
+	// Without an interceptor, an ordinary forward is processed normally.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false, c.createTestPacket(),
+	))
+	receivedPkt := assertOutgoingLinkReceive(t, c.bobChannelLink, true)
+	assertNumCircuits(t, c.s, 1, 1)
+
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false,
+		c.createSettlePacket(receivedPkt.outgoingHTLCID),
+	))
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// A new NoOp forward without an interceptor is failed back instead of
+	// being forwarded.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false, newNoOpPacket(),
+	))
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// A replayed NoOp forward without a known circuit is held until an
+	// interceptor connects.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, true, newNoOpPacket(),
+	))
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	interceptSwitch.SetInterceptor(
+		c.forwardInterceptor.InterceptForwardHtlc,
+	)
+	intercepted := c.forwardInterceptor.getIntercepted()
+
+	// Disconnecting the optional interceptor must not release the held
+	// NoOp forward into the switch.
+	interceptSwitch.SetInterceptor(nil)
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// Once the interceptor reconnects, the held forward is replayed and an
+	// explicit resume authorizes it.
+	interceptSwitch.SetInterceptor(
+		c.forwardInterceptor.InterceptForwardHtlc,
+	)
+	require.Equal(
+		t, intercepted.IncomingCircuit,
+		c.forwardInterceptor.getIntercepted().IncomingCircuit,
+	)
+
+	require.NoError(t, interceptSwitch.Resolve(&FwdResolution{
+		Action: FwdActionResume,
+		Key:    intercepted.IncomingCircuit,
+	}))
+	receivedPkt = assertOutgoingLinkReceive(t, c.bobChannelLink, true)
+	assertNumCircuits(t, c.s, 1, 1)
+
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false,
+		c.createSettlePacket(receivedPkt.outgoingHTLCID),
+	))
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// A NoOp forward offered to a connected interceptor is retained when
+	// the interceptor disconnects and is failed back once its auto-fail
+	// height is reached.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false, newNoOpPacket(),
+	))
+	intercepted = c.forwardInterceptor.getIntercepted()
+
+	interceptSwitch.SetInterceptor(nil)
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	autoFailHeight, err := intercepted.Deadline.LeftToSome().UnwrapOrErr(
+		errInvalidHeldDeadlineType,
+	)
+	require.NoError(t, err)
+
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(autoFailHeight),
+	}
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
+}

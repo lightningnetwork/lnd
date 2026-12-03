@@ -119,6 +119,12 @@ type htlcPacket struct {
 	// in the incoming update_add_htlc wire message.
 	inWireCustomRecords lnwire.CustomRecords
 
+	// incomingNoOp is true if the incoming HTLC is a NoOp add on the
+	// incoming channel. Settling it can credit the incoming amount back to
+	// the sender, so the forward must be explicitly authorized by an
+	// interceptor before it may create an outgoing circuit.
+	incomingNoOp bool
+
 	// originalOutgoingChanID is used when sending back failure messages. It
 	// retains the original sender-facing requested SCID for forwarded Adds,
 	// including option_scid_alias channels. This prevents exposing the

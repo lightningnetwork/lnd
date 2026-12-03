@@ -9222,11 +9222,21 @@ func WithCustomPayer(payer lntypes.ChannelParty) ChanCloseOpt {
 
 // CreateCloseProposal is used by both parties in a cooperative channel close
 // workflow to generate proposed close transactions and signatures. This method
-// should only be executed once all pending HTLCs (if any) on the channel have
-// been cleared/removed. Upon completion, the source channel will shift into
-// the "closing" state, which indicates that all incoming/outgoing HTLC
-// requests should be rejected. A signature for the closing transaction is
-// returned.
+// must only be executed once all pending HTLCs (if any) on the channel have
+// been cleared and removed.
+//
+// Pending-HTLC cleanliness is enforced at the caller
+// boundaries rather than re-checked here:
+//   - RBF cooperative close gates final balance reporting and ChannelFlushed
+//     delivery via peer.chanObserver.FinalBalances,
+//     Brontide.initRbfChanCloser, Brontide.chanFlushEventSentinel, and
+//     htlcswitch.channelLink.OnFlushedOnce.
+//   - Legacy cooperative close gates proposal signing via
+//     Brontide.handleCloseMsg and htlcswitch.channelLink.OnFlushedOnce.
+//
+// Upon completion, the source channel shifts into the "closing" state, which
+// indicates that all incoming/outgoing HTLC requests should be rejected. A
+// signature for the closing transaction is returned.
 func (lc *LightningChannel) CreateCloseProposal(proposedFee btcutil.Amount,
 	localDeliveryScript []byte, remoteDeliveryScript []byte,
 	closeOpts ...ChanCloseOpt) (input.Signature, *wire.MsgTx,

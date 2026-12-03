@@ -98,6 +98,9 @@ jobs:
       # True when the PR only touches files under docs/ or markdown files.
       # Merge group and nightly runs never set this.
       docs-only: ${{ steps.docs-only.outputs.docs-only }}
+      # True only for nightly runs on the default branch so feature-branch
+      # manual dispatches restore caches without saving branch-scoped entries.
+      write-caches: ${{ steps.tier.outputs.write-caches }}
     steps:
       # The labels are read from the API rather than the event payload, so
       # that re-running the workflow after adding the full-ci label or
@@ -122,6 +125,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
           INPUT_TIER: ${{ inputs.tier }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HOLD_LABEL: ci-hold
         run: |
@@ -167,8 +171,18 @@ jobs:
             exit 1
           fi
 
-          echo "Selected tier: ${tier}"
+          # Only nightly runs on the default branch publish shared snapshots;
+          # manually dispatched nightly runs on feature branches stay
+          # restore-only so branch-scoped caches do not churn shared storage.
+          write_caches=false
+          if [[ "$tier" == "nightly" && \
+            "$GITHUB_REF" == "refs/heads/${DEFAULT_BRANCH:-master}" ]]; then
+            write_caches=true
+          fi
+
+          echo "Selected tier: ${tier} (write-caches=${write_caches})"
           echo "tier=${tier}" >> "$GITHUB_OUTPUT"
+          echo "write-caches=${write_caches}" >> "$GITHUB_OUTPUT"
 
       # Anything that isn't under docs/ or a markdown file counts as code and
       # runs full CI. Renamed files are checked under both their old and new
@@ -239,7 +253,8 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version: '${{ env.GO_VERSION }}'
-          use-build-cache: 'no'
+          key-prefix: static-checks
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && 'yes' || 'no' }}
 
       ########################
       # sample configuration check
@@ -345,66 +360,75 @@ jobs:
           # Use the same cache from unit test job to save time.
           key-prefix: unit-test
 
-      # The lint targets build a Docker image that compiles the custom
-      # golangci-lint binary from source, which takes several minutes on a
-      # cold runner. Set up BuildKit with the GitHub Actions cache backend
-      # so the image layers (and with them the compiled binary) can be
-      # reused across runs whenever the tools/ inputs are unchanged. The
-      # ghaction-github-runtime step exposes the GitHub cache credentials
-      # to plain run: steps; without it the gha cache backend in a
-      # manually invoked docker build has no way to reach the cache store.
-      - name: Expose GitHub runtime credentials for BuildKit
-        # crazy-max/ghaction-github-runtime v3
-        uses: crazy-max/ghaction-github-runtime@3cb05d89e1f492524af3d41a1c98c83bc3025124
+      # Compute the custom-linter fingerprint once so the cached binary key and
+      # analysis-cache lookup/save keys cannot drift when tools/ or custom
+      # linter inputs change.
+      - name: Configure lint cache keys
+        id: lint-cache
+        env:
+          LINTER_HASH: ${{ hashFiles('tools/go.mod', 'tools/go.sum', 'tools/.custom-gcl.yml', 'tools/linters/go.mod', 'tools/linters/go.sum', 'tools/linters/**/*.go') }}
+          CONFIG_HASH: ${{ hashFiles('.golangci.yml') }}
+          KEY_ENV: ${{ runner.os }}-go-${{ env.GO_VERSION }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          analysis_prefix="lint-analysis-${KEY_ENV}-${CONFIG_HASH}-${LINTER_HASH}-"
+          {
+            printf '%s\n' "binary-key=custom-gcl-${KEY_ENV}-${LINTER_HASH}"
+            printf '%s\n' "analysis-prefix=${analysis_prefix}"
+            printf '%s\n' "analysis-key=${analysis_prefix}${RUN_ID}"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Set up Docker Buildx
-        # docker/setup-buildx-action v3
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      # Cache the compiled native custom-gcl binary keyed by OS, Go version,
+      # and tools/linter sources. Running custom-gcl directly on the runner
+      # shares the host GOROOT and GOCACHE restored by setup-go instead of
+      # cold-loading Go packages inside a mismatched Docker container GOROOT.
+      - name: Cache custom golangci-lint binary
+        id: custom-gcl-cache
+        uses: actions/cache@v4
+        with:
+          path: tools/custom-gcl
+          key: ${{ steps.lint-cache.outputs.binary-key }}
+
+      - name: Build custom golangci-lint binary
+        if: steps.custom-gcl-cache.outputs.cache-hit != 'true'
+        run: make build-native-linter
 
       # golangci-lint keeps a per-file analysis cache that makes repeat
-      # runs skip packages whose sources didn't change. The lint targets
-      # bind mount this directory into the tools container as
-      # /root/.cache/golangci-lint, but nothing ever persisted it between
-      # runs, so every lint job re-analyzed the whole repo from scratch
-      # ("File cache stats: 0 entries of total size 0B" in the logs).
+      # runs skip packages whose sources didn't change.
       #
       # Restore the most recent snapshot in every run, keyed by the lint
       # config, the tools module and the custom linter plugins, so a run
       # never reuses analysis results produced by a different linter. Only
-      # the nightly run saves a new snapshot (the workflow's tier input):
-      # entries saved by PR and merge queue runs are only readable by that
-      # same PR and by master, so saving from every run would churn the
-      # repo's shared cache space, which is already at its size limit,
-      # without any reuse. The nightly run also lints master, so its
-      # snapshot covers the sources most PRs share. golangci-lint's own
-      # cache metadata decides which entries are valid for the sources at
-      # hand, so stale entries from an older snapshot are re-analyzed.
+      # the nightly run on the default branch saves a new snapshot (via
+      # ci-gate's write-caches output): entries saved by PR and merge queue
+      # runs are only readable by that same PR and by master, so saving from
+      # every run would churn the repo's shared cache space, which is already
+      # at its size limit, without any reuse. The nightly run also lints
+      # master, so its snapshot covers the sources most PRs share.
+      # golangci-lint's own cache metadata decides which entries are valid for
+      # the sources at hand, so stale entries from an older snapshot are
+      # re-analyzed.
       - name: golangci-lint analysis cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/golangci-lint
-          key: lint-analysis-${{ runner.os }}-go-${{ env.GO_VERSION }}-${{ hashFiles('.golangci.yml', 'tools/go.mod', 'tools/go.sum', 'tools/.custom-gcl.yml', 'tools/linters/**/*.go') }}-${{ github.run_id }}
-          restore-keys: |
-            lint-analysis-${{ runner.os }}-go-${{ env.GO_VERSION }}-${{ hashFiles('.golangci.yml', 'tools/go.mod', 'tools/go.sum', 'tools/.custom-gcl.yml', 'tools/linters/**/*.go') }}-
+          key: ${{ steps.lint-cache.outputs.analysis-key }}
+          restore-keys: ${{ steps.lint-cache.outputs.analysis-prefix }}
 
       - name: lint
-        env:
-          # Only the nightly run writes the linter image cache, see the
-          # Makefile's docker-tools target for why.
-          LINT_WRITE_CACHE: ${{ inputs.tier == 'nightly' && '1' || '' }}
-        run: GOGC=50 make lint
+        run: GOGC=50 make check-go-version lint-config-check-native lint-source-native
 
       - name: lint submodules
-        run: GOGC=50 make lint-module
+        run: GOGC=50 make lint-module-native
 
       # Save after both lint steps, including on a failure, so the
       # analysis that did run isn't lost. A cancelled run is left alone.
       - name: Save golangci-lint analysis cache
-        if: ${{ !cancelled() && inputs.tier == 'nightly' }}
+        if: ${{ !cancelled() && needs.ci-gate.outputs.write-caches == 'true' }}
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/golangci-lint
-          key: lint-analysis-${{ runner.os }}-go-${{ env.GO_VERSION }}-${{ hashFiles('.golangci.yml', 'tools/go.mod', 'tools/go.sum', 'tools/.custom-gcl.yml', 'tools/linters/**/*.go') }}-${{ github.run_id }}
+          key: ${{ steps.lint-cache.outputs.analysis-key }}
 
   ########################
   # cross compilation
@@ -437,11 +461,14 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version: '${{ env.GO_VERSION }}'
-          key-prefix: cross-compile
-          use-build-cache: 'no'
+          key-prefix: cross-compile-${{ matrix.name }}
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && 'yes' || 'no' }}
 
+      # Compile release binaries directly without make release's vendor,
+      # git-archive, tarball, and per-target cache-wipe steps, writing outputs
+      # under RUNNER_TEMP to keep Ubuntu's /tmp tmpfs free.
       - name: Build release for all architectures
-        run: make release sys="${{ matrix.sys }}"
+        run: make cross-release-install sys="${{ matrix.sys }}" CROSS_OUT_DIR="$RUNNER_TEMP/cross-compile"
 
   ########################
   # cross compilation of the arm targets (merge and nightly tiers)
@@ -505,6 +532,7 @@ jobs:
         with:
           go-version: '${{ env.GO_VERSION }}'
           key-prefix: unit-test
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && matrix.unit_type == 'unit-cover' && 'yes' || 'no' }}
 
       - name: Install bitcoind
         run: ./scripts/install_bitcoind.sh $BITCOIN_VERSION
@@ -638,6 +666,7 @@ jobs:
         with:
           go-version: '${{ env.GO_VERSION }}'
           key-prefix: integration-test
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && matrix.name == 'btcd' && 'yes' || 'no' }}
 
       - name: Install bitcoind
         if: steps.check-label.outputs.skip != 'true'
@@ -805,6 +834,7 @@ jobs:
         with:
           go-version: '${{ env.GO_VERSION }}'
           key-prefix: integration-test
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && 'yes' || 'no' }}
 
       - name: Run itest
         if: steps.check-label.outputs.skip != 'true'
@@ -860,6 +890,7 @@ jobs:
         with:
           go-version: '${{ env.GO_VERSION }}'
           key-prefix: integration-test
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && 'yes' || 'no' }}
 
       - name: Run itest
         if: steps.check-label.outputs.skip != 'true'
@@ -887,33 +918,36 @@ jobs:
     if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
     name: Check pinned dependencies
     runs-on: ubuntu-latest
-    strategy:
-      # Allow other tests in the matrix to continue if one fails.
-      fail-fast: false
-      matrix:
-        pinned_dep:
-          - google.golang.org/grpc v1.83.1
-          - github.com/golang/protobuf v1.5.4
-
     steps:
       - name: Git checkout
         uses: actions/checkout@v5
 
-      - name: Clean up runner space
-        uses: ./.github/actions/cleanup-space
-
       - name: Ensure dependencies at correct version
-        run: if ! grep -q "${{ matrix.pinned_dep }}" go.mod; then echo dependency ${{ matrix.pinned_dep }} should not be altered ; exit 1 ; fi
+        run: |
+          # Verify every pinned dependency version in a single runner instead
+          # of spawning one job per dependency.
+          pinned_deps=(
+            "google.golang.org/grpc v1.83.1"
+            "github.com/golang/protobuf v1.5.4"
+          )
+          failed=0
+          for dep in "${pinned_deps[@]}"; do
+            if ! grep -q "$dep" go.mod; then
+              echo "dependency $dep should not be altered"
+              failed=1
+            fi
+          done
+          exit $failed
 
   ########################
   # check PR updates release notes
   ########################
   milestone-check:
     name: Check release notes updated
-    # Only meaningful for pull requests, the nightly tier skips it.
-    # Waits for the gate job only to learn whether CI is held.
+    # Only meaningful for pull requests; scripts/check-release-notes.sh is a
+    # no-op on merge_group refs and the nightly tier skips it.
     needs: ci-gate
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.ci-gate.outputs.tier != 'held' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ci-gate.outputs.tier != 'held' }}
     runs-on: ubuntu-latest
     steps:
       - name: Git checkout
@@ -930,10 +964,6 @@ jobs:
         with:
           label: 'no-changelog'
           skip-message: "Changelog check auto-passed due to 'no-changelog' label"
-
-      - name: Clean up runner space
-        if: steps.check-label.outputs.skip != 'true'
-        uses: ./.github/actions/cleanup-space
 
       - name: Release notes check
         if: steps.check-label.outputs.skip != 'true'
@@ -1006,28 +1036,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Delete caches older than 12 hours
+      - name: Delete caches older than 48 hours
         continue-on-error: true
         env:
           # GITHUB_TOKEN is required for the gh CLI.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "Finding caches not used in the last 12 hours..."
+          # Keep a 48-hour window so 24-hour nightly caches (including Windows
+          # and macOS snapshots) are not evicted between scheduled runs.
+          echo "Finding caches not used in the last 48 hours..."
 
-          # Get the current time and the cutoff time (12 hours ago) in Unix
+          # Get the current time and the cutoff time (48 hours ago) in Unix
           # timestamp format.
-          cutoff_timestamp=$(date -d "12 hours ago" +%s)
+          cutoff_timestamp=$(date -d "48 hours ago" +%s)
 
-          # Use gh and jq to parse caches. Delete any cache last accessed
-          # before the cutoff time.
-          gh cache list --json key,lastAccessedAt | jq -r '.[] |
-          select(.lastAccessedAt != null) | "\(.lastAccessedAt) \(.key)"' |
-          while read -r last_accessed_at key; do
+          # Sort ascending by last_accessed_at with a high limit because gh
+          # cache list defaults to the 30 most-recently-accessed entries, which
+          # would skip stale >48h caches once active entries exceed 30. Delete
+          # by exact cache id so duplicate keys across refs are not ambiguous.
+          gh cache list --sort last_accessed_at --order asc --limit 1000 \
+            --json id,key,lastAccessedAt | jq -r '.[] |
+            select(.lastAccessedAt != null) |
+            "\(.id) \(.lastAccessedAt) \(.key)"' |
+          while read -r id last_accessed_at key; do
             last_accessed_timestamp=$(date -d "$last_accessed_at" +%s)
 
             if (( last_accessed_timestamp < cutoff_timestamp )); then
-              echo "Deleting old cache. Key: $key, Last Used: $last_accessed_at"
-              gh cache delete "$key"
+              echo "Deleting old cache. ID: $id, Key: $key, Last Used: $last_accessed_at"
+              gh cache delete "$id"
             fi
           done
 
@@ -1109,10 +1145,10 @@ jobs:
           fi
 
           pr_jobs="ci-gate static-checks lint cross-compile unit-test dep-pin
-            milestone-check release-notes-consistency"
+            release-notes-consistency"
           merge_jobs="ci-gate static-checks lint cross-compile cross-compile-arm
             unit-test unit-test-merge basic-integration-test integration-test
-            dep-pin milestone-check release-notes-consistency
+            dep-pin release-notes-consistency
             backwards-compatibility-test"
           nightly_jobs="ci-gate static-checks lint cross-compile
             cross-compile-arm unit-test unit-test-merge basic-integration-test
@@ -1128,11 +1164,12 @@ jobs:
             *) echo "::error::Unknown tier '${TIER}'"; exit 1 ;;
           esac
 
-          # Check commits runs for every pull request, also when the full-ci
-          # label selects the merge tier, but never in the merge queue.
+          # Check commits and release-notes fragment checks run for every pull
+          # request, also when the full-ci label selects the merge tier, but
+          # never in the merge queue.
           may_skip=""
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            must_succeed="${must_succeed} check-commits"
+            must_succeed="${must_succeed} check-commits milestone-check"
             if [[ "$DOCS_ONLY" == "true" ]]; then
               may_skip="${may_skip} ${docs_only_jobs}"
             fi

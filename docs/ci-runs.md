@@ -56,13 +56,14 @@ read, the run stays held.
 | Tier | Selected for | Purpose | Runners |
 | --- | --- | --- | --- |
 | `held` | New PRs, and PRs with `ci-hold` | Use no runners until a maintainer looks at the PR. `CI result` fails. | 2 |
-| `pr` | PR pushes, reopen, draft and ready toggles | Fast checks: static checks, lint, commits, cross-compilation, fast unit tests, release notes. | 14 (12 as draft, 6 docs-only) |
-| `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: adds the full unit matrix, Linux itests, ARM build, backwards compatibility. | 30 (32 on a PR) |
-| `nightly` | 03:00 UTC daily and manual dispatch, on master | Everything: adds the remaining DB itest variants, Windows and macOS itests, coverage. | 36 |
+| `pr` | PR pushes, reopen, draft and ready toggles | Fast checks: static checks, lint, commits, cross-compilation, fast unit tests, release notes. | 13 (11 as draft, 6 docs-only; 1 fewer on external PRs) |
+| `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: adds the full unit matrix, Linux itests, ARM build, backwards compatibility. | 29 (31 on a member PR, 30 on an external PR) |
+| `nightly` | 03:00 UTC daily and manual dispatch, on master | Everything: adds the remaining DB itest variants, Windows and macOS itests, coverage. | 36 (37 scheduled, including `Report nightly result`) |
 
-Runner counts are jobs per run, including `CI gate` and `CI result`. There is
-no push-to-master run, so nightly is the only run of the jobs that the merge
-queue doesn't run.
+Runner counts are jobs per run, including `CI gate` and `CI result` (plus
+`Report nightly result` in `nightly.yml` on scheduled runs). External PRs skip
+`Cache Cleanup`. There is no push-to-master run, so nightly is the only run of
+the jobs that the merge queue doesn't run.
 
 ## A pull request from open to merge
 
@@ -101,8 +102,8 @@ ten legs run.
 | `Static Checks` (`static-checks`) | | ✅ | ✅ | ✅ |
 | `Lint code` (`lint`) | | ✅ | ✅ | ✅ |
 | `Check commits` (`check-commits`) | | ✅ | PR only | |
-| `Check pinned dependencies` (`dep-pin`, 2 legs) | | ✅ | ✅ | ✅ |
-| `Check release notes updated` (`milestone-check`) | | ✅ | ✅ | |
+| `Check pinned dependencies` (`dep-pin`) | | ✅ | ✅ | ✅ |
+| `Check release notes updated` (`milestone-check`) | | ✅ | PR only | |
 | `Check release notes consistency` (`release-notes-consistency`) | | ✅ | ✅ | |
 | `Cross compilation` i386, amd64 (`cross-compile`) | | ✅ not on drafts | ✅ | ✅ |
 | `Cross compilation` arm (`cross-compile-arm`) | | | ✅ | ✅ |
@@ -114,7 +115,7 @@ ten legs run.
 | `Run windows itest`, `Run macOS itest` | | | | ✅ |
 | `Backwards compatibility test` | | | ✅ | ✅ |
 | `Send coverage report` (`finish`) | | | | ✅ |
-| `Cache Cleanup` (`auto-cleanup-cache`) | | PRs by members | PR only | |
+| `Cache Cleanup` (`auto-cleanup-cache`) | | PRs by members | ✅ (member PRs and merge queue) | ✅ |
 | `CI result` (`ci-result`) | ✅ fails | ✅ | ✅ | ✅ |
 
 "PR only" in the merge column means the job runs when `full-ci` selects the
@@ -181,7 +182,7 @@ merge.
 flowchart TD
     Start(["all gating jobs finished"]) --> H{"tier == held?"}
     H -->|yes| F1["fail: CI is held,<br/>remove the ci-hold label"]
-    H -->|no| L["must_succeed = job list of tier<br/>(PR runs add check-commits)"]
+    H -->|no| L["must_succeed = job list of tier<br/>(PR runs add check-commits, milestone-check)"]
     L --> S["may_skip = docs_only_jobs if docs-only,<br/>cross-compile if draft"]
     S --> Each{"for each job in needs"}
     Each -->|success| OK["ok"]
@@ -227,7 +228,8 @@ but can dispatch the workflow.
 
 ## Setup and caches
 
-Most build jobs remove unused runner toolsets, install Go 1.27.3 through
+Most build jobs check free root disk space (pruning unused runner toolsets only
+when available space is below 30 GB), install Go 1.27.3 through
 `.github/actions/setup-go`, and set `GOTMPDIR` to a directory under
 `$RUNNER_TEMP`, because `/tmp` on the `ubuntu-26.04` image is a small tmpfs.
 Nothing on a runner survives the job; reuse comes from Actions caches.
@@ -236,39 +238,46 @@ Nothing on a runner survives the job; reuse comes from Actions caches.
 flowchart LR
     subgraph Writers
         NightlyLint["nightly lint job"]
-        AnyJob["any job on a cache miss"]
+        AnyLinter["any lint job on tools/ miss"]
+        NightlyGo["one nightly job per build prefix"]
+        AnyMod["any job on a go.sum miss"]
     end
     subgraph Caches["Actions cache"]
-        Img["linter image layers<br/>(BuildKit type=gha)"]
+        Bin["native custom-gcl binary<br/>(tools/custom-gcl)"]
         Ana["lint-analysis-* snapshot<br/>(~/.cache/golangci-lint)"]
-        Go["Go module and build cache<br/>(per job-family prefix)"]
+        Mod["shared Go module cache<br/>(~/go/pkg/mod)"]
+        Build["Go build cache snapshots<br/>(per OS and job-family prefix)"]
     end
     subgraph Readers
         Lint["every lint job"]
         Jobs["every Go job"]
     end
-    NightlyLint -->|"--cache-to, ignore-error"| Img
+    AnyLinter -->|"actions/cache save"| Bin
     NightlyLint -->|"actions/cache/save"| Ana
-    AnyJob -->|"actions/cache save"| Go
-    Img -->|"--cache-from"| Lint
+    AnyMod -->|"actions/cache save"| Mod
+    NightlyGo -->|"actions/cache save"| Build
+    Bin --> Lint
     Ana -->|"actions/cache/restore"| Lint
-    Go --> Jobs
+    Mod --> Jobs
+    Build -->|"actions/cache/restore"| Jobs
 ```
 
 A cache entry saved by a PR run is only readable by that PR and by master, so
-the two linter caches are written only by the nightly run on master, which
-every PR can read. That also keeps PR runs from filling the repository's
-shared cache space.
+the linter analysis cache and Go build-cache snapshots are written only by
+nightly runs on master, which every PR can read. That also keeps PR runs from
+filling the repository's shared 10 GB cache space.
 
 | Cache | Key | Notes |
 | --- | --- | --- |
-| Go module and build cache | OS, Go version, job-family prefix (`unit-test`, `integration-test`, `cross-compile`), `go.sum` hash | Restores the exact key or the newest prefix match. Static checks and cross-compilation cache modules only. Lint and commit checks share the `unit-test` prefix. |
-| Linter image | BuildKit layer digests | Holds the compiled custom `golangci-lint`. A failed export doesn't fail lint. |
+| Go module cache | OS, Go version, `go.sum` hash | Shared across all Go jobs on the same OS regardless of job prefix (`~/go/pkg/mod`). |
+| Go build cache | OS, Go version, job-family prefix (`unit-test`, `integration-test`, `static-checks`, `cross-compile-{i386,amd64,arm}`), `go.sum` hash, run id | Saved by one nightly writer per OS and prefix; all other jobs restore the newest matching snapshot without uploading. Lint and commit checks restore the `unit-test` prefix. |
+| Native custom linter | OS, Go version, hash of `tools/` module, config, and custom linters | Caches `tools/custom-gcl` so CI lint runs natively against the host `GOROOT` and restored `GOCACHE`. |
 | Linter analysis | OS, Go version, hash of the lint config, tools module and custom linters, run id | Saved after both lint steps, even if lint failed; not on cancellation. |
 
-`Cache Cleanup` deletes cache entries unused for 12 hours, and its failure
-doesn't block CI. Unit tests also overlay the public `lightninglabs/lnd-fuzz`
-seed corpus without replacing existing seeds.
+`Cache Cleanup` deletes cache entries unused for 48 hours (preserving 24-hour
+nightly snapshots across OSes), and its failure doesn't block CI. Unit tests
+also overlay the public `lightninglabs/lnd-fuzz` seed corpus without replacing
+existing seeds.
 
 ## Troubleshooting
 

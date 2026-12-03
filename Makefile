@@ -198,19 +198,30 @@ release-install:
 	env CGO_ENABLED=0 $(GOINSTALL) -v -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" $(PKG)/cmd/lnd
 	env CGO_ENABLED=0 $(GOINSTALL) -v -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" $(PKG)/cmd/lncli
 
-#? cross-release-install: Build lnd and lncli release binaries for single/all supported platforms to /tmp (useful for checking cross compilation or priming release build cache).
+# Default output directory for cross-release-install. CI overrides this to
+# $RUNNER_TEMP so large cross-compiled binaries do not fill Ubuntu's /tmp tmpfs.
+CROSS_OUT_DIR ?= /tmp
+
+#? cross-release-install: Build lnd and lncli release binaries for single/all supported platforms to $(CROSS_OUT_DIR) (default /tmp, useful for checking cross compilation or priming release build cache).
+# The loop enables set -e so the first failing platform fails CI immediately
+# instead of being masked by later iterations, and sets GOOS/GOARCH/GOARM per
+# command so GOARM resets cleanly across mixed ARMv6, ARMv7, and non-ARM runs.
 cross-release-install:
 	@$(call print, "Cross compiling release lnd and lncli.")
+	set -e; \
+	mkdir -p "$(CROSS_OUT_DIR)"; \
 	for sys in $(BUILD_SYSTEM); do \
 		echo "Building lnd and lncli for $$sys"; \
-		export CGO_ENABLED=0 GOOS=$$(echo $$sys | cut -d- -f1) GOARCH=$$(echo $$sys | cut -d- -f2); \
-		if [ "$$GOARCH" = "armv6" ]; then \
-			export GOARCH=arm; GOARM=6; \
-		elif [ "$$GOARCH" = "armv7" ]; then \
-			export GOARCH=arm; GOARM=7; \
+		os=$$(echo $$sys | cut -d- -f1); \
+		arch=$$(echo $$sys | cut -d- -f2); \
+		arm=""; \
+		if [ "$$arch" = "armv6" ]; then \
+			arch=arm; arm=6; \
+		elif [ "$$arch" = "armv7" ]; then \
+			arch=arm; arm=7; \
 		fi; \
-		$(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o /tmp/lnd-$$sys $(PKG)/cmd/lnd; \
-		$(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o /tmp/lncli-$$sys $(PKG)/cmd/lncli; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch GOARM=$$arm $(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o "$(CROSS_OUT_DIR)/lnd-$$sys" $(PKG)/cmd/lnd; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch GOARM=$$arm $(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o "$(CROSS_OUT_DIR)/lncli-$$sys" $(PKG)/cmd/lncli; \
 		echo; \
 	done
 
@@ -424,6 +435,22 @@ build-native-linter:
 	@$(call print, "Building custom linter natively.")
 	cd tools && CGO_ENABLED=0 $(GOCC) tool $(GOLINT_PKG) custom
 
+# The native lint targets below (lint-config-check-native, lint-source-native,
+# and lint-module-native) intentionally omit a build-native-linter prerequisite
+# and invoke ./tools/custom-gcl directly. Callers such as CI restore the cached
+# binary or run `make build-native-linter` on a cold checkout first, then invoke
+# these targets separately so a cache hit avoids recompiling custom-gcl.
+
+#? lint-config-check-native: Verify that the lint config is up to date using the prebuilt native custom linter
+lint-config-check-native:
+	@$(call print, "Checking lint config is up to date (native).")
+	./tools/custom-gcl config verify -v
+
+#? lint-source-native: Run static code analysis natively using the prebuilt custom linter
+lint-source-native:
+	@$(call print, "Linting source (native).")
+	GOWORK=off ./tools/custom-gcl run -v $(LINT_WORKERS) $(LINT_DIFF)
+
 #? lint-native: Run static code analysis without Docker (faster on macOS)
 lint-native: check-go-version lint-config-check build-native-linter
 	@$(call print, "Linting source (native).")
@@ -443,6 +470,21 @@ lint-module-run:
 	$(DOCKER_TOOLS_LINT_BASE) \
 		--workdir "/build/$(module)" \
 		lnd-tools custom-gcl run -v $(LINT_WORKERS) $(LINT_DIFF) \
+		-c "$(lint_config)"
+
+#? lint-module-native: Run static code analysis natively on all submodules (or specify module=<name>)
+lint-module-native:
+	@$(call print, "Linting submodules (native).")
+	LINT_MODULE_MAKE="$(MAKE)" LINT_MODULE_WORKERS="$(workers)" \
+		LINT_MODULE_TARGET=lint-module-native-run \
+		LINT_CONFIG_ROOT="$(CURDIR)" \
+		scripts/lint_modules.sh "$(module)"
+
+# lint-module-native-run runs the native custom linter for one submodule,
+# reusing the host Go toolchain and build cache.
+lint-module-native-run:
+	cd "$(module)" && \
+		GOWORK=off "$(CURDIR)/tools/custom-gcl" run -v $(LINT_WORKERS) $(LINT_DIFF) \
 		-c "$(lint_config)"
 
 #? protolint: Lint proto files using protolint
@@ -586,8 +628,12 @@ clean-docker-volumes:
 	flake-unit \
 	fmt \
 	lint \
+	lint-config-check-native \
+	lint-source-native \
 	lint-module \
 	lint-module-run \
+	lint-module-native \
+	lint-module-native-run \
 	lint-native \
 	list \
 	rpc \

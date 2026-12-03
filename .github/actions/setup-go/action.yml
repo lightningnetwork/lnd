@@ -7,12 +7,18 @@ inputs:
   key-prefix:
     description: "A prefix to use for the cache key, to separate cache entries from other workflows"
     required: false
-  use-build-cache: 
+  use-build-cache:
     description: "Whether to use the build cache"
     required: false
     # Boolean values aren't supported in the workflow syntax, so we use a
     # string. To not confuse the value with true/false, we use 'yes' and 'no'.
     default: 'yes'
+  save-build-cache:
+    description: "Whether to save a new build cache snapshot after the job completes"
+    required: false
+    # Only nightly writer jobs on master save rotating build cache snapshots so
+    # PR and merge-queue runs do not churn or evict shared repository caches.
+    default: 'no'
 
 runs:
   using: "composite"
@@ -24,65 +30,62 @@ runs:
         go-version: '${{ inputs.go-version }}'
         cache: 'false'
 
-    # When we run go build or go test, the Go compiler calculates a signature
-    # for each package based on the content of its `.go` source files, its
-    # dependencies, and the compiler flags. It then checks the restored build
-    # cache for an entry matching that exact signature to speed up the jobs.
-    # - Cache Hit: If an entry exists (meaning the source files and
-    #   dependencies haven't changed), it reuses the compiled artifact directly
-    #   from the cache.  
-    # - Cache Miss: If no entry exists (because we changed a line of code), it
-    #   recompiles that specific package and stores the new result in the cache
-    #   for the next time.
-    - name: go cache
-      if: ${{ inputs.use-build-cache == 'yes' }}
-      uses: actions/cache@v4
-      with:
-        # In order:
-        # * Module download cache
-        # * Build cache (Linux)
-        # * Build cache (Mac)
-        # * Build cache (Windows)
-        path: |
-          ~/go/pkg/mod
-          ~/.cache/go-build
-          ~/Library/Caches/go-build
-          ~\AppData\Local\go-build
-
-        # The key is used to create and later look up the cache. It's made of
-        # four parts:
-        # - The base part is made from the OS name, Go version and a
-        #   job-specified key prefix. Example: `linux-go-1.27.3-unit-test-`.
-        #   It ensures that a job running on Linux with Go 1.27 only looks for
-        #   caches from the same environment.
-        # - The unique part is the `hashFiles('**/go.sum')`, which calculates a
-        #   hash (a fingerprint) of the go.sum file. 
-        key: ${{ runner.os }}-go-${{ inputs.go-version }}-${{ inputs.key-prefix }}-${{ hashFiles('**/go.sum') }}
-
-        # The restore-keys provides a list of fallback keys. If no cache
-        # matches the key exactly, the action will look for a cache where the
-        # key starts with one of the restore-keys. The action searches the
-        # restore-keys list in order and restores the most recently created
-        # cache that matches the prefix. Once the job is done, a new cache is
-        # created and saved using the new key. 
-        restore-keys: |
-          ${{ runner.os }}-go-${{ inputs.go-version }}-${{ inputs.key-prefix }}-
-
-    # The complete, downloaded source code of all our dependencies (the
-    # libraries lnd project imports). This prevents the go command from having
-    # to re-download every dependency from the internet on every single job
-    # run. It's like having a local library of all the third-party code lnd
-    # needs.
+    # Share a single Go module download cache per OS, Go version, and go.sum
+    # hash across all jobs so every workflow prefix reuses the same module tree
+    # instead of storing duplicate ~467 MB copies in Actions cache storage.
     - name: go module cache
-      if: ${{ inputs.use-build-cache == 'no' }}
       uses: actions/cache@v4
       with:
-        # Just the module download cache.
         path: |
           ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ inputs.go-version }}-${{ inputs.key-prefix }}-no-build-cache-${{ hashFiles('**/go.sum') }}
+        key: ${{ runner.os }}-go-mod-${{ inputs.go-version }}-${{ hashFiles('**/go.sum') }}
         restore-keys: |
-          ${{ runner.os }}-go-${{ inputs.go-version }}-${{ inputs.key-prefix }}-no-build-cache-
+          ${{ runner.os }}-go-mod-${{ inputs.go-version }}-
+
+    # Define the Go build-cache paths, primary key, and ordered restore
+    # prefixes once so save and restore-only jobs share one source of truth.
+    - name: configure go build cache
+      id: build-cache
+      if: ${{ inputs.use-build-cache == 'yes' }}
+      shell: bash
+      env:
+        KEY_PREFIX: ${{ runner.os }}-go-build-${{ inputs.go-version }}-${{ inputs.key-prefix }}
+        SUM_HASH: ${{ hashFiles('**/go.sum') }}
+        RUN_ID: ${{ github.run_id }}
+      run: |
+        {
+          printf '%s\n' "path<<EOF"
+          printf '%s\n' "~/.cache/go-build"
+          printf '%s\n' "~/Library/Caches/go-build"
+          printf '%s\n' '~\AppData\Local\go-build'
+          printf '%s\n' "EOF"
+          printf '%s\n' "key=${KEY_PREFIX}-${SUM_HASH}-${RUN_ID}"
+          printf '%s\n' "restore-keys<<EOF"
+          printf '%s\n' "${KEY_PREFIX}-${SUM_HASH}-"
+          printf '%s\n' "${KEY_PREFIX}-"
+          printf '%s\n' "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    # Save a rotating build-cache snapshot only on designated writer jobs (one
+    # nightly job per OS and key-prefix on master), so every PR and merge-queue
+    # job can restore a warm snapshot without thrashing the 10 GB cache limit.
+    - name: go build cache (save)
+      if: ${{ inputs.use-build-cache == 'yes' && inputs.save-build-cache == 'yes' }}
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.build-cache.outputs.path }}
+        key: ${{ steps.build-cache.outputs.key }}
+        restore-keys: ${{ steps.build-cache.outputs.restore-keys }}
+
+    # Restore the newest build-cache snapshot for this job-family prefix without
+    # uploading a new cache entry on completion.
+    - name: go build cache (restore)
+      if: ${{ inputs.use-build-cache == 'yes' && inputs.save-build-cache != 'yes' }}
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.build-cache.outputs.path }}
+        key: ${{ steps.build-cache.outputs.key }}
+        restore-keys: ${{ steps.build-cache.outputs.restore-keys }}
 
     - name: set GOPATH
       shell: bash

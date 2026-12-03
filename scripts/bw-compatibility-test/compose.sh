@@ -52,10 +52,10 @@ function compose_start() {
   $COMPOSE up -d $service
 }
 
-# compose_rebuild forces the rebuild of the image for a
-# specific service in the cluster.
+# compose_rebuild rebuilds the image for a specific service in the cluster,
+# preserving BuildKit cache mounts defined in dev.Dockerfile.
 function compose_rebuild() {
   local service="$1"
   echo "🐳 Rebuilding $service"
-  $COMPOSE build --no-cache $service
+  $COMPOSE build $service
 }

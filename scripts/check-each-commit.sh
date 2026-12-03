@@ -13,12 +13,16 @@ if [[ "$(git log --pretty="%H %D" | grep "^[0-9a-f]*.* $1")" = "" ]]; then
 	exit 1
 fi
 
-# Keep build cache ephemeral for this run to avoid long-term disk growth.
-TMP_GOCACHE=$(mktemp -d -t lnd-check-commit-gocache.XXXXXX)
-cleanup() {
-	rm -rf "$TMP_GOCACHE"
-}
-trap cleanup EXIT
-export GOCACHE="$TMP_GOCACHE"
+# Locally, keep the build cache ephemeral to avoid long-term disk growth. In CI
+# runs, preserve the runner's restored GOCACHE so the first checked commit does
+# not recompile the entire dependency graph from scratch.
+if [[ -z "${CI:-}" ]]; then
+	TMP_GOCACHE=$(mktemp -d -t lnd-check-commit-gocache.XXXXXX)
+	cleanup() {
+		rm -rf "$TMP_GOCACHE"
+	}
+	trap cleanup EXIT
+	export GOCACHE="$TMP_GOCACHE"
+fi
 
 git rebase --exec scripts/check-commit.sh $1

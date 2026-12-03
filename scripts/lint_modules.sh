@@ -5,21 +5,25 @@ set -u
 TARGET_MODULE="${1:-}"
 MAKE_COMMAND="${LINT_MODULE_MAKE:-make}"
 LINT_WORKERS="${LINT_MODULE_WORKERS:-}"
+# Allow callers (such as lint-module-native) to override the per-module Make
+# target and root config directory while keeping Docker defaults unchanged.
+MAKE_TARGET="${LINT_MODULE_TARGET:-lint-module-run}"
+CONFIG_ROOT="${LINT_CONFIG_ROOT:-/build}"
 
 FAILED_MODULES=()
 MODULE_COUNT=0
 
 lint_module() {
   local module="$1"
-  local lint_config="/build/.golangci.yml"
+  local lint_config="$CONFIG_ROOT/.golangci.yml"
 
   if [ -f "$module/.golangci.yml" ]; then
-    lint_config="/build/$module/.golangci.yml"
+    lint_config="$CONFIG_ROOT/$module/.golangci.yml"
   fi
 
   local make_args=(
     --no-print-directory
-    lint-module-run
+    "$MAKE_TARGET"
     "module=$module"
     "lint_config=$lint_config"
   )

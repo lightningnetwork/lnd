@@ -18,6 +18,7 @@
     - [Database](#database)
     - [Code Health](#code-health)
     - [Tooling and Documentation](#tooling-and-documentation)
+    - [Experimental](#experimental)
 - [Contributors (Alphabetical Order)](#contributors-alphabetical-order)
 
 # Bug Fixes
@@ -242,6 +243,8 @@
   `DOCKER_BUILDKIT=1`. BuildKit also does not unnecessarily rebuild images when
   the build context is a remote git repository because COPY layers are more
   smartly compared to cache.
+
+## Experimental
 
 # Contributors (Alphabetical Order)
 

@@ -10,10 +10,11 @@ name: CI
 #            instead.
 #   merge:   Merge queue. The real gate: the pr tier plus the full unit test
 #            matrix, the basic itests, the key database itests, the arm cross
-#            compilation and the backwards compatibility test.
+#            compilation.
 #   nightly: Scheduled and manual runs on master, see nightly.yml. Everything
 #            of the merge tier plus the remaining itests, the Windows and
-#            macOS itests and the coverage report.
+#            macOS itests, the coverage report and the non-blocking backwards
+#            compatibility test.
 #   held:    Pull requests carrying the ci-hold label. New PRs get the label
 #            from ci-hold.yml when they are opened, so that their CI doesn't
 #            occupy any runners until a maintainer removes it. All jobs skip

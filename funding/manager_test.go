@@ -3382,15 +3382,21 @@ func TestFundingManagerRestartPartialConfirmationAtDeadline(t *testing.T) {
 	assertNumPendingChannelsBecomes(t, bob, 0)
 }
 
-// TestFundingManagerRestartHistoricalMissClearsStaleConfirmation verifies that
-// restart clears a persisted first-confirmation height when the replacement
-// historical scan proves that the funding transaction is no longer in the
-// chain.
-func TestFundingManagerRestartHistoricalMissClearsStaleConfirmation(
+// TestFundingManagerRestartHistoricalMissPreservesConfirmation verifies that a
+// responder restart whose historical scan completes without emitting an update
+// (for example, when TxNotifier narrowed startHeight via confirmHintCache or
+// skipped scanning because startHeight exceeded currentHeight) preserves a
+// persisted first-confirmation height across post-deadline block epochs.
+func TestFundingManagerRestartHistoricalMissPreservesConfirmation(
 	t *testing.T) {
 
 	t.Parallel()
 
+	// Arrange: open a multi-confirmation inbound channel on Bob, record its
+	// first confirmation at the 2,016-block deadline height, and restart
+	// Bob's funding manager with both historical scan completion and
+	// block-epoch registration held so we can prove historical-miss
+	// handling finishes before delivering the post-deadline epoch.
 	alice, bob := setupFundingManagers(t)
 	t.Cleanup(func() {
 		tearDownFundingManagers(t, alice, bob)
@@ -3416,9 +3422,8 @@ func TestFundingManagerRestartHistoricalMissClearsStaleConfirmation(
 	}
 	assertConfirmationHeight(t, bob, chanID, deadlineHeight)
 
-	// Simulate shutdown winning before the old registration consumes the
-	// reorg notification. The replacement historical scan returns no event.
 	bob.mockNotifier.holdHistoricalConf.Store(true)
+	bob.mockNotifier.holdEpochRegistration.Store(true)
 	recreateAliceFundingManager(t, bob)
 
 	var historicalDone chan struct{}
@@ -3426,17 +3431,38 @@ func TestFundingManagerRestartHistoricalMissClearsStaleConfirmation(
 	case historicalDone = <-bob.mockNotifier.
 		historicalConfRegistrations:
 	case <-time.After(5 * time.Second):
-		t.Fatal("historical confirmation registration not received")
+		require.FailNow(
+			t, "historical confirmation registration not received",
+		)
 	}
+
+	// Act: complete the historical scan without queuing any confirmation or
+	// partial update, wait for the restarted confirmation loop to reach
+	// block-epoch registration (proving historical-miss processing has
+	// finished), release that registration, and advance the chain past the
+	// responder's funding confirmation deadline.
 	historicalDone <- struct{}{}
 
-	assertConfirmationHeight(t, bob, chanID, 0)
+	var releaseEpochRegistration chan struct{}
+	select {
+	case releaseEpochRegistration = <-bob.mockNotifier.epochRegistrations:
+	case <-time.After(5 * time.Second):
+		require.FailNow(
+			t, "block epoch registration not received",
+		)
+	}
+	close(releaseEpochRegistration)
+
 	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
 		Height: int32(deadlineHeight + 1),
 	}
 
-	assertErrorSent(t, bob.msgChan)
-	assertNumPendingChannelsBecomes(t, bob, 0)
+	// Assert: after both historical-miss completion and post-deadline
+	// epoch handling, the channel remains pending, no timeout error is sent
+	// to the peer, and the persisted confirmation height survives intact.
+	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
+	assertConfirmationHeight(t, bob, chanID, deadlineHeight)
 }
 
 // TestFundingManagerReceiveChannelReadyTwice checks that the fundingManager

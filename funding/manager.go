@@ -3423,7 +3423,6 @@ func (f *Manager) waitForFundingConfirmation(
 	}
 
 	historicalDone := confNtfn.HistoricalScanDone
-	historicalFound := false
 
 	// Wait until the specified number of confirmations has been reached,
 	// we get a cancel signal, or the wallet signals a shutdown.
@@ -3481,37 +3480,25 @@ func (f *Manager) waitForFundingConfirmation(
 
 					return
 				}
-				historicalFound = true
 
 			default:
 			}
 
-			// A clean historical miss supersedes a persisted first-
-			// confirmation height. This covers a reorg followed by
-			// shutdown
-			// before the prior registration consumed NegativeConf.
-			if !historicalFound &&
-				completeChan.ConfirmationHeight != 0 {
-
-				fundingSeen = false
-				err := completeChan.MarkConfirmationHeight(0)
-				if err != nil {
-					log.Errorf(
-						"failed to clear stale "+
-							"confirmed state "+
-							"for channel %v: %v",
-						completeChan.FundingOutpoint,
-						err,
-					)
-
-					return
-				}
-			}
-
+			// Do not clear a persisted ConfirmationHeight when
+			// HistoricalScanDone arrives without an update:
+			// TxNotifier.RegisterConf advances startHeight to an
+			// unhashed cached confirmHint (rewound only on live
+			// DisconnectTip) and skips historical scanning when
+			// startHeight > currentHeight, so an empty scan result
+			// does not prove absence over BroadcastHeight..tip.
+			//
 			// Register for deadline epochs only after the
 			// historical scan has completed. This loop remains the
-			// sole owner of both the confirmation events and the
-			// terminal timeout decision.
+			// sole owner of both confirmation events and the
+			// terminal timeout decision, failing safe for confirmed
+			// channels if an unretried backend scan
+			// error leaves HistoricalScanDone unsignaled
+			// until restart.
 			if epochClient == nil && !completeChan.IsInitiator &&
 				!completeChan.IsZeroConf() {
 
@@ -3543,10 +3530,6 @@ func (f *Manager) waitForFundingConfirmation(
 					completeChan.FundingOutpoint)
 
 				return
-			}
-
-			if historicalDone != nil {
-				historicalFound = true
 			}
 
 			if err := handleUpdate(updDetails); err != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
+	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -880,54 +881,154 @@ func TestAddWalletInputsCompactSizeBoundary(t *testing.T) {
 	))
 }
 
-// TestAddWalletInputsWeightLimit checks that the standardness bound remains a
-// hard limit even when a candidate would improve the affordable fee rate.
+// TestAddWalletInputsWeightLimit checks that both the standardness bound and
+// the CPFP child weight bound remain hard limits even when a candidate would
+// improve the affordable fee rate.
 func TestAddWalletInputsWeightLimit(t *testing.T) {
 	t.Parallel()
 
 	const inputValue = btcutil.Amount(1_000)
-	maxWeight := maxStandardTxWeight - sweepTxWeightMargin
 
-	var estimator input.TxWeightEstimator
-	estimator.AddP2TROutput()
-	inputs := make([]*SweeperInput, 0, 1_500)
-	for {
-		inp := createP2WKHInput(inputValue)
-		trial := estimator
-		require.NoError(t,
-			inp.WitnessType().AddWeightEstimation(&trial))
-		if trial.Weight() > maxWeight {
-			break
+	t.Run("standard weight limit", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange confirmed swept inputs until one additional
+		// WitnessKeyHash input would push the tx past the 400k-wu
+		// standard weight margin, plus a 50k-sat wallet UTXO.
+		maxWeight := maxStandardTxWeight - sweepTxWeightMargin
+
+		var estimator input.TxWeightEstimator
+		estimator.AddP2TROutput()
+		inputs := make([]*SweeperInput, 0, 1_500)
+		for {
+			inp := createP2WKHInput(inputValue)
+			trial := estimator
+			err := inp.WitnessType().AddWeightEstimation(&trial)
+			require.NoError(t, err)
+			if trial.Weight() > maxWeight {
+				break
+			}
+
+			inputs = append(inputs, &SweeperInput{
+				Input:  inp,
+				params: Params{Budget: inputValue * 2},
+			})
+			estimator = trial
 		}
 
-		inputs = append(inputs, &SweeperInput{
-			Input:  inp,
-			params: Params{Budget: inputValue * 2},
-		})
-		estimator = trial
-	}
+		wallet := &MockWallet{}
+		t.Cleanup(func() { wallet.AssertExpectations(t) })
+		wallet.On(
+			"ListUnspentWitnessFromDefaultAccount",
+			int32(1), int32(math.MaxInt32),
+		).Return([]*lnwallet.Utxo{{
+			AddressType: lnwallet.WitnessPubKey,
+			Value:       50_000,
+		}}, nil).Once()
 
-	wallet := &MockWallet{}
-	t.Cleanup(func() { wallet.AssertExpectations(t) })
-	wallet.On(
-		"ListUnspentWitnessFromDefaultAccount",
-		int32(1), int32(math.MaxInt32),
-	).Return([]*lnwallet.Utxo{{
-		AddressType: lnwallet.WitnessPubKey,
-		Value:       50_000,
-	}}, nil).Once()
+		// Act by running AddWalletInputs at the standard weight limit.
+		set := BudgetInputSet{inputs: inputs}
+		err := set.AddWalletInputs(
+			wallet, chainfee.FeePerKwFloor,
+			fn.NewSet[wire.OutPoint](),
+		)
 
-	set := BudgetInputSet{inputs: inputs}
-	require.NoError(t, set.AddWalletInputs(
-		wallet, chainfee.FeePerKwFloor, fn.NewSet[wire.OutPoint](),
-	))
-	require.Len(t, set.inputs, len(inputs))
-	require.LessOrEqual(t, estimator.Weight(), maxWeight)
+		// Assert selection succeeds without adding the wallet UTXO
+		// because the existing weight is at the standard-tx ceiling.
+		require.NoError(t, err)
+		require.Len(t, set.inputs, len(inputs))
+		require.LessOrEqual(t, estimator.Weight(), maxWeight)
 
-	trial := estimator
-	require.NoError(t,
-		input.WitnessKeyHash.AddWeightEstimation(&trial))
-	require.Greater(t, trial.Weight(), maxWeight)
+		trial := estimator
+		require.NoError(
+			t, input.WitnessKeyHash.AddWeightEstimation(&trial),
+		)
+		require.Greater(t, trial.Weight(), maxWeight)
+	})
+
+	t.Run("cpfp child weight limit", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange one input spending an unconfirmed parent alongside
+		// confirmed inputs until one more WitnessKeyHash input would
+		// push the child tx past the 40k-wu CPFP carve-out margin,
+		// plus a 50k-sat wallet UTXO.
+		maxWeight := maxCPFPChildWeight - sweepTxWeightMargin
+		parent := &input.TxInfo{Fee: 500, Weight: 2_000}
+
+		var estimator input.TxWeightEstimator
+		estimator.AddP2TROutput()
+		inputs := make([]SweeperInput, 0, 200)
+		for i := uint32(0); ; i++ {
+			var inp input.Input
+			if i == 0 {
+				unconf := input.MakeBaseInput(
+					&wire.OutPoint{
+						Hash:  chainhash.Hash{31: 1},
+						Index: 0,
+					},
+					input.WitnessKeyHash,
+					&input.SignDescriptor{
+						Output: &wire.TxOut{
+							Value: int64(
+								inputValue,
+							),
+						},
+					},
+					100, parent,
+				)
+				inp = &unconf
+			} else {
+				inp = createP2WKHInput(inputValue)
+			}
+			trial := estimator
+			err := inp.WitnessType().AddWeightEstimation(&trial)
+			require.NoError(t, err)
+			if trial.Weight() > maxWeight {
+				break
+			}
+
+			inputs = append(inputs, SweeperInput{
+				Input:  inp,
+				params: Params{Budget: inputValue * 2},
+			})
+			estimator = trial
+		}
+
+		set, err := NewBudgetInputSet(
+			inputs, testHeight, fn.None[AuxSweeper](),
+		)
+		require.NoError(t, err)
+
+		wallet := &MockWallet{}
+		t.Cleanup(func() { wallet.AssertExpectations(t) })
+		wallet.On(
+			"ListUnspentWitnessFromDefaultAccount",
+			int32(1), int32(math.MaxInt32),
+		).Return([]*lnwallet.Utxo{{
+			AddressType: lnwallet.WitnessPubKey,
+			Value:       50_000,
+		}}, nil).Once()
+
+		// Act by calling AddWalletInputs at the floor relay feerate.
+		err = set.AddWalletInputs(
+			wallet, chainfee.FeePerKwFloor,
+			fn.NewSet[wire.OutPoint](),
+		)
+
+		// Assert selection stops cleanly without adding the candidate
+		// because the existing inputs already sit just below maxWeight
+		// and adding one more input would exceed the CPFP bound.
+		require.NoError(t, err)
+		require.Len(t, set.inputs, len(inputs))
+		require.LessOrEqual(t, estimator.Weight(), maxWeight)
+
+		trial := estimator
+		require.NoError(
+			t, input.WitnessKeyHash.AddWeightEstimation(&trial),
+		)
+		require.Greater(t, trial.Weight(), maxWeight)
+	})
 }
 
 // TestAddWalletInputsSmallUtxosOnly checks that small wallet UTXOs are added
@@ -1040,6 +1141,9 @@ func TestAddWalletInputsRelayFeeBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			// Arrange a mock wallet returning one P2WKH UTXO at
+			// tc.value and a set requiring wallet funding with no
+			// unconfirmed parent.
 			wallet := &MockWallet{}
 			defer wallet.AssertExpectations(t)
 
@@ -1048,6 +1152,7 @@ func TestAddWalletInputsRelayFeeBoundary(t *testing.T) {
 			mockInput.On("WitnessType").Return(
 				input.WitnessKeyHash,
 			)
+			mockInput.On("UnconfParent").Return(nil).Once()
 			mockInput.On("SignDesc").Return(&input.SignDescriptor{
 				Output: &wire.TxOut{},
 			})
@@ -1072,10 +1177,14 @@ func TestAddWalletInputsRelayFeeBoundary(t *testing.T) {
 				int32(1), int32(math.MaxInt32),
 			).Return([]*lnwallet.Utxo{utxo}, nil).Once()
 
+			// Act by running AddWalletInputs at relayFeeRate.
 			err := set.AddWalletInputs(
 				wallet, relayFeeRate,
 				fn.NewSet[wire.OutPoint](),
 			)
+
+			// Assert the UTXO is added only when its value strictly
+			// exceeds its relay-fee cost.
 			require.ErrorIs(t, err, tc.expectedErr)
 			if tc.shouldAdd {
 				require.Len(t, set.inputs, 2)
@@ -1678,28 +1787,64 @@ func TestEffectiveBudgetIncludesRequiredOutputFee(t *testing.T) {
 	require.True(t, change.IsNone())
 }
 
-// TestAuxSweeperPreservesLegacySelection checks that sets with an auxiliary
-// output retain their configured-budget selection model. The generic sweeper
-// cannot subtract the auxiliary output's principal before construction.
+// TestAuxSweeperPreservesLegacySelection checks that plain-BTC sweeps keep
+// dilution protection even when a node-wide AuxSweeper is configured, while
+// sets with a non-empty resolution blob or positive extra budget retain
+// legacy auxiliary selection.
 func TestAuxSweeperPreservesLegacySelection(t *testing.T) {
 	t.Parallel()
 
-	const inputBudget = btcutil.Amount(1_000)
+	const inputBudget = btcutil.Amount(200_000)
 	testCases := []struct {
-		name        string
-		extraBudget btcutil.Amount
+		name              string
+		extraBudget       btcutil.Amount
+		blob              fn.Option[tlv.Blob]
+		expectedAux       bool
+		expectedFeeBudget btcutil.Amount
+		expectedInputLen  int
 	}{
 		{
-			name: "zero extra budget with output",
+			name:              "plain-BTC aux zero",
+			extraBudget:       0,
+			blob:              fn.None[tlv.Blob](),
+			expectedAux:       false,
+			expectedFeeBudget: 500,
+			expectedInputLen:  3,
 		},
 		{
-			name:        "positive extra budget with output",
-			extraBudget: 200,
+			name:              "nonempty resolution blob",
+			extraBudget:       0,
+			blob:              fn.Some(tlv.Blob{0x01}),
+			expectedAux:       true,
+			expectedFeeBudget: inputBudget,
+			expectedInputLen:  4,
+		},
+		{
+			name:              "positive extra budget",
+			extraBudget:       200,
+			blob:              fn.None[tlv.Blob](),
+			expectedAux:       true,
+			expectedFeeBudget: inputBudget + 200,
+			expectedInputLen:  4,
 		},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: build a required-output set with an
+			// optional resolution blob and extra budget, plus a
+			// wallet offering one strong funder and one diluting
+			// dust UTXO.
+			blobInput := input.NewBaseInput(
+				&wire.OutPoint{Index: 1},
+				input.WitnessKeyHash,
+				&input.SignDescriptor{
+					Output: &wire.TxOut{Value: 500},
+				},
+				100, input.WithResolutionBlob(testCase.blob),
+			)
 			inputs := []SweeperInput{
 				{
 					Input: newRequiredOutputInput(
@@ -1707,7 +1852,7 @@ func TestAuxSweeperPreservesLegacySelection(t *testing.T) {
 					),
 					params: Params{Budget: inputBudget},
 				},
-				{Input: createP2WKHInput(500)},
+				{Input: blobInput},
 			}
 			aux := &MockAuxSweeper{}
 			aux.On("ExtraBudgetForInputs").Return(
@@ -1726,13 +1871,46 @@ func TestAuxSweeperPreservesLegacySelection(t *testing.T) {
 			require.Positive(t, extraOutput.Value)
 
 			configuredBudget := inputBudget + testCase.extraBudget
-			require.True(t, set.hasAuxSweeper)
+			require.Equal(
+				t, testCase.expectedAux, set.hasAuxSweeper,
+			)
 			require.Equal(t, configuredBudget, set.Budget())
 			require.Equal(
-				t, configuredBudget,
+				t, testCase.expectedFeeBudget,
 				feeBudget(set, changePkScript.DeliveryAddress),
 			)
 			require.True(t, set.NeedWalletInput())
+
+			wallet := &MockWallet{}
+			t.Cleanup(func() { wallet.AssertExpectations(t) })
+			wallet.On(
+				"ListUnspentWitnessFromDefaultAccount",
+				int32(1), int32(math.MaxInt32),
+			).Return([]*lnwallet.Utxo{
+				{
+					AddressType: lnwallet.WitnessPubKey,
+					Value:       50_000,
+					OutPoint:    wire.OutPoint{Index: 2},
+				},
+				{
+					AddressType: lnwallet.WitnessPubKey,
+					Value:       400,
+					OutPoint:    wire.OutPoint{Index: 3},
+				},
+			}, nil).Once()
+
+			// Act: run wallet input selection under minimum relay
+			// fee rate.
+			err = set.AddWalletInputs(
+				wallet, chainfee.FeePerKwFloor,
+				fn.NewSet[wire.OutPoint](),
+			)
+
+			// Assert: plain-BTC sweeps skip the diluting 400-sat
+			// UTXO, while blob or extra-budget sets use legacy
+			// selection.
+			require.NoError(t, err)
+			require.Len(t, set.inputs, testCase.expectedInputLen)
 		})
 	}
 }
@@ -2074,4 +2252,350 @@ func TestAddWalletInputsExactDensityOrder(t *testing.T) {
 				set.inputs[1].SignDesc().Output.Value)
 		})
 	}
+}
+
+// TestAddWalletInputsAnchorCPFPPackageFeerate verifies 128-bit package-feerate
+// monotonicity for unconfirmed CPFP sets, parent txid deduplication across
+// sibling outputs, and rejection of diluting dust UTXOs.
+func TestAddWalletInputsAnchorCPFPPackageFeerate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("accepts package-improving UTXO and rejects diluting dust", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange: build a solo 330-sat exclusive-group anchor backed
+		// by an unconfirmed parent via NewBudgetInputSet, and offer
+		// three confirmed wallet UTXOs: 5,000 sats makes the child
+		// constructible, 1,200 sats lowers the standalone child rate
+		// yet raises the package feerate, and 300 sats dilutes the
+		// package.
+		parent := &input.TxInfo{
+			Fee:    1_000,
+			Weight: 4_000,
+		}
+		anchor := input.MakeBaseInput(
+			&wire.OutPoint{Hash: chainhash.Hash{31: 2}, Index: 0},
+			input.CommitmentAnchor,
+			&input.SignDescriptor{
+				Output: &wire.TxOut{
+					Value: int64(lnwallet.AnchorSize),
+				},
+			},
+			100, parent,
+		)
+		group := uint64(1)
+		set, err := NewBudgetInputSet(
+			[]SweeperInput{{
+				Input: &anchor,
+				params: Params{
+					Budget:         20_000,
+					ExclusiveGroup: &group,
+				},
+			}},
+			testHeight,
+			fn.None[AuxSweeper](),
+		)
+		require.NoError(t, err)
+
+		utxos := []*lnwallet.Utxo{
+			{
+				AddressType: lnwallet.WitnessPubKey,
+				Value:       5_000,
+				OutPoint: wire.OutPoint{
+					Hash:  chainhash.Hash{31: 10},
+					Index: 0,
+				},
+			},
+			{
+				AddressType: lnwallet.WitnessPubKey,
+				Value:       1_200,
+				OutPoint: wire.OutPoint{
+					Hash:  chainhash.Hash{31: 11},
+					Index: 0,
+				},
+			},
+			{
+				AddressType: lnwallet.WitnessPubKey,
+				Value:       300,
+				OutPoint: wire.OutPoint{
+					Hash:  chainhash.Hash{31: 12},
+					Index: 0,
+				},
+			},
+		}
+		wallet := &MockWallet{}
+		t.Cleanup(func() { wallet.AssertExpectations(t) })
+		wallet.On(
+			"ListUnspentWitnessFromDefaultAccount",
+			int32(1), int32(math.MaxInt32),
+		).Return(utxos, nil).Once()
+
+		// Act: run wallet input selection for the CPFP anchor set.
+		err = set.AddWalletInputs(
+			wallet, chainfee.FeePerKwFloor,
+			fn.NewSet[wire.OutPoint](),
+		)
+
+		// Assert: the 5,000-sat and 1,200-sat funders are selected
+		// while the 300-sat diluting UTXO is rejected.
+		require.NoError(t, err)
+		require.Len(t, set.inputs, 3)
+		require.EqualValues(
+			t, 5_000, set.inputs[1].SignDesc().Output.Value,
+		)
+		require.EqualValues(
+			t, 1_200, set.inputs[2].SignDesc().Output.Value,
+		)
+	})
+
+	t.Run("deduplicates same unconfirmed parent across outputs", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange: build two inputs spending different outputs of the
+		// same unconfirmed parent tx so parent weight is counted once
+		// and a low-density 200-sat UTXO dilutes the package feerate.
+		parentHash := chainhash.Hash{2}
+		parent := &input.TxInfo{
+			Fee:    0,
+			Weight: 4_000,
+		}
+		inp0 := input.MakeBaseInput(
+			&wire.OutPoint{Hash: parentHash, Index: 0},
+			input.WitnessKeyHash,
+			&input.SignDescriptor{
+				Output: &wire.TxOut{Value: 2_200},
+			},
+			100, parent,
+		)
+		inp1 := input.MakeBaseInput(
+			&wire.OutPoint{Hash: parentHash, Index: 1},
+			input.WitnessKeyHash,
+			&input.SignDescriptor{
+				Output: &wire.TxOut{Value: 2_200},
+			},
+			100, parent,
+		)
+		set := BudgetInputSet{
+			inputs: []*SweeperInput{
+				{
+					Input:  &inp0,
+					params: Params{Budget: 10_000},
+				},
+				{
+					Input:  &inp1,
+					params: Params{Budget: 10_000},
+				},
+			},
+		}
+
+		utxos := []*lnwallet.Utxo{
+			{
+				AddressType: lnwallet.WitnessPubKey,
+				Value:       200,
+				OutPoint:    wire.OutPoint{Index: 3},
+			},
+		}
+		wallet := &MockWallet{}
+		t.Cleanup(func() { wallet.AssertExpectations(t) })
+		wallet.On(
+			"ListUnspentWitnessFromDefaultAccount",
+			int32(1), int32(math.MaxInt32),
+		).Return(utxos, nil).Once()
+
+		// Act: evaluate the candidate against the deduplicated parent.
+		err := set.AddWalletInputs(
+			wallet, chainfee.FeePerKwFloor,
+			fn.NewSet[wire.OutPoint](),
+		)
+
+		// Assert: deduplicating the shared parent keeps the package
+		// rate above the 200-sat candidate's density, rejecting it.
+		require.NoError(t, err)
+		require.Len(t, set.inputs, 2)
+	})
+
+	t.Run("accepts funder while child sits below relay floor", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange: build an input spending a high-feerate unconfirmed
+		// parent whose own child fee (430 - 330 = 100 sats) is
+		// positive but below the 1,000 sat/kw relay floor. Adding a
+		// 750-sat UTXO passes the per-input relay check and clears the
+		// child relay floor (~760 sats) while lowering the package rate
+		// relative to the 5,000 sat/kw parent, so the relay-floor gate
+		// must bypass monotonicity to make the child relayable.
+		parent := &input.TxInfo{
+			Fee:    20_000,
+			Weight: 4_000,
+		}
+		inp := input.MakeBaseInput(
+			&wire.OutPoint{
+				Hash:  chainhash.Hash{31: 20},
+				Index: 0,
+			},
+			input.WitnessKeyHash,
+			&input.SignDescriptor{
+				Output: &wire.TxOut{Value: 430},
+			},
+			100, parent,
+		)
+		set := BudgetInputSet{
+			inputs: []*SweeperInput{
+				{
+					Input:  &inp,
+					params: Params{Budget: 10_000},
+				},
+			},
+		}
+
+		utxos := []*lnwallet.Utxo{
+			{
+				AddressType: lnwallet.WitnessPubKey,
+				Value:       750,
+				OutPoint: wire.OutPoint{
+					Hash:  chainhash.Hash{31: 21},
+					Index: 0,
+				},
+			},
+		}
+		wallet := &MockWallet{}
+		t.Cleanup(func() { wallet.AssertExpectations(t) })
+		wallet.On(
+			"ListUnspentWitnessFromDefaultAccount",
+			int32(1), int32(math.MaxInt32),
+		).Return(utxos, nil).Once()
+
+		// Act: run wallet input selection at a 1,000 sat/kw relay
+		// floor so the initial child sits below relayFeeRate.
+		relayFeeRate := chainfee.SatPerKWeight(1_000)
+		err := set.AddWalletInputs(
+			wallet, relayFeeRate,
+			fn.NewSet[wire.OutPoint](),
+		)
+
+		// Assert: the 750-sat UTXO is accepted because the child had
+		// not yet cleared the relay floor, and the resulting funded
+		// child clears the relay floor.
+		require.NoError(t, err)
+		require.Len(t, set.inputs, 2)
+		require.EqualValues(
+			t, 750, set.inputs[1].SignDesc().Output.Value,
+		)
+
+		var estimator input.TxWeightEstimator
+		for _, selected := range set.inputs {
+			require.NoError(
+				t, selected.WitnessType().AddWeightEstimation(
+					&estimator,
+				),
+			)
+		}
+		feeCapacity, hasRequired := set.feeCapacity()
+		fee, weight, ok := set.childFeeRateState(
+			estimator, dummyChangePkScript, feeCapacity,
+			hasRequired,
+		)
+		require.True(t, ok)
+		require.GreaterOrEqual(
+			t, fee, relayFeeRate.FeeForWeight(weight),
+		)
+	})
+
+	t.Run("accounts for unconfirmed parent fee in package rate", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange: build an input spending a 5,000 sat/kw unconfirmed
+		// parent whose own child fee (1,330 - 330 = 1,000 sats)
+		// already clears the floor relay rate. A 700-sat UTXO
+		// (~2,573 sat/kw) would raise a zero-parent-fee package rate
+		// (~223 sat/kw) but lowers the true 4,680 sat/kw package rate.
+		parent := &input.TxInfo{
+			Fee:    20_000,
+			Weight: 4_000,
+		}
+		inp := input.MakeBaseInput(
+			&wire.OutPoint{
+				Hash:  chainhash.Hash{31: 22},
+				Index: 0,
+			},
+			input.WitnessKeyHash,
+			&input.SignDescriptor{
+				Output: &wire.TxOut{Value: 1_330},
+			},
+			100, parent,
+		)
+		set := BudgetInputSet{
+			inputs: []*SweeperInput{
+				{
+					Input:  &inp,
+					params: Params{Budget: 10_000},
+				},
+			},
+		}
+
+		utxos := []*lnwallet.Utxo{
+			{
+				AddressType: lnwallet.WitnessPubKey,
+				Value:       700,
+				OutPoint: wire.OutPoint{
+					Hash:  chainhash.Hash{31: 23},
+					Index: 0,
+				},
+			},
+		}
+		wallet := &MockWallet{}
+		t.Cleanup(func() { wallet.AssertExpectations(t) })
+		wallet.On(
+			"ListUnspentWitnessFromDefaultAccount",
+			int32(1), int32(math.MaxInt32),
+		).Return(utxos, nil).Once()
+
+		// Act: run wallet input selection at the floor relay rate.
+		err := set.AddWalletInputs(
+			wallet, chainfee.FeePerKwFloor,
+			fn.NewSet[wire.OutPoint](),
+		)
+
+		// Assert: accounting for the parent fee keeps the package rate
+		// above the 700-sat UTXO's density, rejecting it.
+		require.NoError(t, err)
+		require.Len(t, set.inputs, 1)
+	})
+
+	t.Run("handles 128-bit product crossing uint64 boundary", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange: choose 64-bit operands whose exact 128-bit product
+		// a*b = 2^64 + 2^32 wraps past 2^64 to 2^32 while c*d =
+		// 2^64 - 2^32 stays below 2^64, reversing any naive uint64
+		// comparison in both directions.
+		const (
+			a uint64 = (1 << 32) + 1
+			b uint64 = 1 << 32
+			c uint64 = 1 << 32
+			d uint64 = (1 << 32) - 1
+		)
+
+		// Act: compare both directions and exact equality above 2^64
+		// through productGreaterOrEqual.
+		greater := productGreaterOrEqual(a, b, c, d)
+		less := productGreaterOrEqual(c, d, a, b)
+		equal := productGreaterOrEqual(a, b, a, b)
+
+		// Assert: 128-bit comparison preserves exact ordering without
+		// 64-bit wrap-around.
+		require.True(t, greater)
+		require.False(t, less)
+		require.True(t, equal)
+	})
 }

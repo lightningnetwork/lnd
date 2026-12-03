@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -14,6 +15,7 @@ import (
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
+	"github.com/lightningnetwork/lnd/tlv"
 )
 
 // productGreaterOrEqual compares a*b and c*d without overflowing 64 bits.
@@ -191,6 +193,11 @@ const (
 	// It mirrors btcd's unexported maxStandardTxWeight.
 	maxStandardTxWeight = lntypes.WeightUnit(400_000)
 
+	// maxCPFPChildWeight is the maximum weight allowed for a child tx
+	// spending unconfirmed parents under Bitcoin Core's CPFP carve-out
+	// package limit (10,000 vB), which cluster mempool removes.
+	maxCPFPChildWeight = lntypes.WeightUnit(40_000)
+
 	// sweepTxWeightMargin is the weight reserved for transaction outputs
 	// that are not yet known when wallet inputs are selected, such as
 	// extra outputs added by the aux sweeper.
@@ -259,7 +266,6 @@ func NewBudgetInputSet(inputs []SweeperInput, deadlineHeight int32,
 	bi := &BudgetInputSet{
 		deadlineHeight: deadlineHeight,
 		inputs:         make([]*SweeperInput, 0, len(inputs)),
-		hasAuxSweeper:  auxSweeper.IsSome(),
 	}
 
 	for _, input := range inputs {
@@ -272,6 +278,24 @@ func NewBudgetInputSet(inputs []SweeperInput, deadlineHeight int32,
 	// is not set.
 	if err := bi.attachExtraBudget(auxSweeper); err != nil {
 		return nil, err
+	}
+
+	// Scope the legacy AuxSweeper selection bypass to sets that carry a
+	// non-empty resolution blob or receive positive extra budget. A
+	// node-wide AuxSweeper registration alone must not disable rate
+	// dilution protection on plain-BTC sweeps, while custom
+	// channel sweeps whose value is off-chain retain legacyNeedWalletInput
+	// and normal anchors retain the self-funded fast-path in
+	// NeedWalletInput.
+	if auxSweeper.IsSome() {
+		hasBlobs := fn.Any(bi.inputs, func(i *SweeperInput) bool {
+			return fn.MapOptionZ(
+				i.ResolutionBlob(), func(b tlv.Blob) bool {
+					return len(b) > 0
+				},
+			)
+		})
+		bi.hasAuxSweeper = hasBlobs || bi.extraBudget > 0
 	}
 
 	return bi, nil
@@ -699,6 +723,39 @@ func (c walletCandidate) denserThan(other walletCandidate) bool {
 	)
 }
 
+// unconfParentsTotal returns the deduplicated fee and weight of all
+// unconfirmed parent txns referenced by the set's inputs. Unlike
+// weightEstimator.tryAddParent, it does not skip parents by feerate so
+// AddWalletInputs evaluates true CPFP package-feerate monotonicity.
+func (b *BudgetInputSet) unconfParentsTotal() (btcutil.Amount,
+	lntypes.WeightUnit) {
+
+	var (
+		totalFee    btcutil.Amount
+		totalWeight lntypes.WeightUnit
+		seen        = make(map[chainhash.Hash]struct{})
+	)
+	for _, inp := range b.inputs {
+		parent := inp.UnconfParent()
+		if parent == nil {
+			continue
+		}
+
+		// Multiple outputs from the same unconfirmed parent tx share
+		// one parent fee and weight contribution.
+		txHash := inp.OutPoint().Hash
+		if _, ok := seen[txHash]; ok {
+			continue
+		}
+		seen[txHash] = struct{}{}
+
+		totalFee += parent.Fee
+		totalWeight += parent.Weight
+	}
+
+	return totalFee, totalWeight
+}
+
 // AddWalletInputs adds wallet inputs to the set until the specified budget is
 // met. When sweeping inputs with required outputs, although there's budget
 // specified, it cannot be directly spent from these required outputs. Instead,
@@ -789,7 +846,11 @@ func (b *BudgetInputSet) AddWalletInputs(wallet Wallet,
 		return candidates[i].denserThan(candidates[j])
 	})
 
+	parentsFee, parentsWeight := b.unconfParentsTotal()
 	maxWeight := maxStandardTxWeight - sweepTxWeightMargin
+	if parentsWeight > 0 {
+		maxWeight = maxCPFPChildWeight - sweepTxWeightMargin
+	}
 	var (
 		feeCapacity   btcutil.Amount
 		hasRequired   bool
@@ -845,11 +906,14 @@ func (b *BudgetInputSet) AddWalletInputs(wallet Wallet,
 			continue
 		}
 
-		// A wallet input must not lower the fee rate of the child that
-		// the current funded value can actually publish. This
-		// comparison also
-		// accounts for a required-output sweep adding or dropping its
-		// optional change output at the fee ceiling.
+		// A wallet input must not lower the package fee rate of the
+		// child (including any unconfirmed parents) that the current
+		// funded value can publish. Wait until the current child clears
+		// the relay floor so sub-relay initial states can still accept
+		// a relay-viable wallet funder. Evaluating the combined package
+		// rate is intentionally looser than a child-only check for
+		// underfunded anchors so healthy funders can raise the package
+		// rate up to MaxFeeRateAllowed.
 		trialCapacity := feeCapacity + c.utxo.Value
 		var (
 			trialFee           btcutil.Amount
@@ -866,18 +930,24 @@ func (b *BudgetInputSet) AddWalletInputs(wallet Wallet,
 		if rateFilter && constructible && !trialConstructible {
 			continue
 		}
-		if rateFilter && constructible && currentFee > 0 {
+		if rateFilter && constructible &&
+			currentFee >= relayFeeRate.FeeForWeight(currentWeight) {
+
 			if !productGreaterOrEqual(
-				uint64(trialFee), uint64(currentWeight),
-				uint64(currentFee), uint64(trialWeight),
+				uint64(parentsFee+trialFee),
+				uint64(parentsWeight+currentWeight),
+				uint64(parentsFee+currentFee),
+				uint64(parentsWeight+trialWeight),
 			) {
 
 				log.Debugf("Skipped wallet input %v: adding "+
-					"value=%v would lower the child fee "+
+					"value=%v would lower package fee "+
 					"rate from fee=%v, weight=%v to "+
-					"fee=%v, weight=%v", c.utxo.OutPoint,
+					"fee=%v, weight=%v (parentsFee=%v, "+
+					"parentsWeight=%v)", c.utxo.OutPoint,
 					c.utxo.Value, currentFee, currentWeight,
-					trialFee, trialWeight)
+					trialFee, trialWeight, parentsFee,
+					parentsWeight)
 
 				continue
 			}

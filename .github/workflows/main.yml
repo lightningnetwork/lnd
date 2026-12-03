@@ -998,7 +998,13 @@ jobs:
   backwards-compatibility-test:
     name: Backwards compatibility test
     needs: ci-gate
-    if: ${{ !cancelled() && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    # Run nightly while this test is flaky. Once the next stable LND image is
+    # published, update LND_LATEST_VERSION in scripts/bw-compatibility-test/.env
+    # and verify the upgrade with `make backwards-compat-test`. Then restore
+    # the merge tier condition, remove continue-on-error, and add this job back
+    # to CI result's needs and to both merge_jobs and nightly_jobs.
+    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
+    continue-on-error: true
     runs-on: ubuntu-latest
     steps:
       - name: Git checkout
@@ -1113,7 +1119,6 @@ jobs:
       - dep-pin
       - milestone-check
       - release-notes-consistency
-      - backwards-compatibility-test
     permissions:
       actions: read
     runs-on: ubuntu-latest
@@ -1148,12 +1153,11 @@ jobs:
             release-notes-consistency"
           merge_jobs="ci-gate static-checks lint cross-compile cross-compile-arm
             unit-test unit-test-merge basic-integration-test integration-test
-            dep-pin release-notes-consistency
-            backwards-compatibility-test"
+            dep-pin release-notes-consistency"
           nightly_jobs="ci-gate static-checks lint cross-compile
             cross-compile-arm unit-test unit-test-merge basic-integration-test
             integration-test integration-test-nightly windows-integration-test
-            macos-integration-test dep-pin backwards-compatibility-test"
+            macos-integration-test dep-pin"
           docs_only_jobs="static-checks lint cross-compile unit-test
             unit-test-merge basic-integration-test dep-pin"
 

@@ -742,11 +742,16 @@ func TestSweepPendingInputs(t *testing.T) {
 	// Assert the publication and funding calls through fixture cleanup.
 }
 
-// TestSweepPendingInputsReservesWalletInputs checks that asynchronously
-// published sets cannot select the same wallet input within one sweep round.
+// TestSweepPendingInputsReservesWalletInputs checks that wallet inputs
+// selected by earlier queued or unpublished sets stay excluded for later sets
+// within the same round and across subsequent rounds until TxPublished lifts
+// the pre-publication reservation.
 func TestSweepPendingInputsReservesWalletInputs(t *testing.T) {
 	t.Parallel()
 
+	// Arrange four sequential sets across three sweep rounds alongside a
+	// mock store so initial TxPublished can clear only the first attempt's
+	// wallet-UTXO reservation while keeping its active attempt record.
 	wallet := &MockWallet{}
 	defer wallet.AssertExpectations(t)
 	aggregator := &mockUtxoAggregator{}
@@ -755,16 +760,19 @@ func TestSweepPendingInputsReservesWalletInputs(t *testing.T) {
 	defer publisher.AssertExpectations(t)
 	estimator := &chainfee.MockEstimator{}
 	defer estimator.AssertExpectations(t)
+	store := &MockSweeperStore{}
+	defer store.AssertExpectations(t)
 
 	const relayFeeRate = chainfee.SatPerKWeight(5_000)
-	estimator.On("RelayFeePerKW").Return(relayFeeRate).Twice()
-	wallet.On("WithCoinSelectLock", mock.Anything).Return(nil).Twice()
+	estimator.On("RelayFeePerKW").Return(relayFeeRate).Times(4)
+	wallet.On("WithCoinSelectLock", mock.Anything).Return(nil).Times(4)
 
 	s := New(&UtxoSweeperConfig{
 		Wallet:       wallet,
 		Aggregator:   aggregator,
 		Publisher:    publisher,
 		FeeEstimator: estimator,
+		Store:        store,
 		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
 			address := testPubKey.SerializeCompressed()
 			desc := lnwallet.AddrWithKey{DeliveryAddress: address}
@@ -773,26 +781,45 @@ func TestSweepPendingInputsReservesWalletInputs(t *testing.T) {
 		},
 		MaxFeeRate: DefaultMaxFeeRate,
 	})
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+	})
 
 	firstWalletInput := wire.OutPoint{Hash: chainhash.Hash{1}}
 	secondWalletInput := wire.OutPoint{Hash: chainhash.Hash{2}}
-	first := &MockInputSet{walletInputs: []wire.OutPoint{firstWalletInput}}
+	thirdWalletInput := wire.OutPoint{Hash: chainhash.Hash{3}}
+	fourthWalletInput := wire.OutPoint{Hash: chainhash.Hash{4}}
+	first := &MockInputSet{
+		walletInputs: []wire.OutPoint{firstWalletInput},
+	}
 	defer first.AssertExpectations(t)
-	second :=
-		&MockInputSet{walletInputs: []wire.OutPoint{secondWalletInput}}
+	second := &MockInputSet{
+		walletInputs: []wire.OutPoint{secondWalletInput},
+	}
 	defer second.AssertExpectations(t)
+	third := &MockInputSet{
+		walletInputs: []wire.OutPoint{thirdWalletInput},
+	}
+	defer third.AssertExpectations(t)
+	fourth := &MockInputSet{
+		walletInputs: []wire.OutPoint{fourthWalletInput},
+	}
+	defer fourth.AssertExpectations(t)
 
-	configureSet := func(set *MockInputSet) {
+	configureSet := func(set *MockInputSet, inputsCalls int) {
 		set.On("NeedWalletInput").Return(true).Once()
-		set.On("Inputs").Return(nil).Times(2)
+		set.On("Inputs").Return(nil).Times(inputsCalls)
 		set.On("DeadlineHeight").Return(testHeight).Once()
 		set.On("Budget").Return(btcutil.Amount(1)).Once()
 		set.On("StartingFeeRate").Return(
-			fn.None[chainfee.SatPerKWeight]()).Once()
+			fn.None[chainfee.SatPerKWeight](),
+		).Once()
 		set.On("Immediate").Return(false).Once()
 	}
-	configureSet(first)
-	configureSet(second)
+	configureSet(first, 3)
+	configureSet(second, 2)
+	configureSet(third, 2)
+	configureSet(fourth, 2)
 
 	first.On(
 		"AddWalletInputs", wallet, relayFeeRate,
@@ -807,12 +834,57 @@ func TestSweepPendingInputsReservesWalletInputs(t *testing.T) {
 				!excluded.Contains(secondWalletInput)
 		}),
 	).Return(nil).Once()
+	third.On(
+		"AddWalletInputs", wallet, relayFeeRate,
+		mock.MatchedBy(func(excluded fn.Set[wire.OutPoint]) bool {
+			return excluded.Contains(firstWalletInput) &&
+				excluded.Contains(secondWalletInput) &&
+				!excluded.Contains(thirdWalletInput)
+		}),
+	).Return(nil).Once()
+	fourth.On(
+		"AddWalletInputs", wallet, relayFeeRate,
+		mock.MatchedBy(func(excluded fn.Set[wire.OutPoint]) bool {
+			return !excluded.Contains(firstWalletInput) &&
+				excluded.Contains(secondWalletInput) &&
+				excluded.Contains(thirdWalletInput) &&
+				!excluded.Contains(fourthWalletInput)
+		}),
+	).Return(nil).Once()
 
 	pis := make(InputsMap)
 	aggregator.On("ClusterInputs", pis).Return([]InputSet{
 		first, second,
 	}).Once()
-	publisher.On("Broadcast", mock.Anything).Return(nil).Twice()
+	aggregator.On("ClusterInputs", pis).Return([]InputSet{
+		third,
+	}).Once()
+	aggregator.On("ClusterInputs", pis).Return([]InputSet{
+		fourth,
+	}).Once()
+	publisher.On("Broadcast", mock.Anything).Return(nil).Times(4)
+	store.On("StoreTx", mock.Anything).Return(nil).Once()
+
+	// Act by running two sweep rounds before any BumpResult, delivering
+	// TxPublished for the first attempt, and running a third round.
+	s.sweepPendingInputs(pis, nil)
+	s.sweepPendingInputs(pis, nil)
+
+	err := s.handleBumpEvent(&bumpResp{
+		attemptID: 1,
+		set:       first,
+		result: &BumpResult{
+			Event: TxPublished,
+			Tx:    &wire.MsgTx{},
+		},
+	})
+
+	// Assert first attempt stays tracked after TxPublished with initialDone
+	// set so fourth releases firstWalletInput while keeping second and
+	// third reserved.
+	require.NoError(t, err)
+	require.Contains(t, s.inFlightAttempts, uint64(1))
+	require.True(t, s.inFlightAttempts[1].initialDone)
 
 	s.sweepPendingInputs(pis, nil)
 }
@@ -874,17 +946,18 @@ func TestSweepPendingInputsExclusiveGroupWalletSharing(t *testing.T) {
 		groupA := uint64(1)
 		setA1 := makeAnchorSet(t, &groupA)
 		setA2 := makeAnchorSet(t, &groupA)
+		setA3 := makeAnchorSet(t, &groupA)
 
 		utxoA := makeUtxo(1, 100_000)
 		utxos := []*lnwallet.Utxo{utxoA}
 
-		estimator.On("RelayFeePerKW").Return(relayFeeRate).Twice()
+		estimator.On("RelayFeePerKW").Return(relayFeeRate).Times(3)
 		wallet.On("WithCoinSelectLock", mock.Anything).
-			Return(nil).Twice()
+			Return(nil).Times(3)
 		wallet.On(
 			"ListUnspentWitnessFromDefaultAccount",
 			int32(1), int32(math.MaxInt32),
-		).Return(utxos, nil).Twice()
+		).Return(utxos, nil).Times(3)
 
 		s := New(&UtxoSweeperConfig{
 			Wallet:       wallet,
@@ -899,15 +972,26 @@ func TestSweepPendingInputsExclusiveGroupWalletSharing(t *testing.T) {
 			},
 			MaxFeeRate: DefaultMaxFeeRate,
 		})
+		t.Cleanup(func() {
+			require.NoError(t, s.Stop())
+		})
 
 		pis := make(InputsMap)
 		aggregator.On("ClusterInputs", pis).Return([]InputSet{
 			setA1, setA2,
 		}).Once()
-		publisher.On("Broadcast", mock.Anything).Return(nil).Twice()
+		aggregator.On("ClusterInputs", pis).Return([]InputSet{
+			setA3,
+		}).Once()
+		publisher.On("Broadcast", mock.Anything).Return(nil).Times(3)
 
+		// Act by sweeping two rounds in the same ExclusiveGroup while
+		// earlier attempts have not yet reported TxPublished.
+		s.sweepPendingInputs(pis, nil)
 		s.sweepPendingInputs(pis, nil)
 
+		// Assert all three sets in groupA share utxoA within the same
+		// round and across rounds.
 		require.Equal(
 			t, []wire.OutPoint{utxoA.OutPoint},
 			setA1.WalletInputOutpoints(),
@@ -916,11 +1000,18 @@ func TestSweepPendingInputsExclusiveGroupWalletSharing(t *testing.T) {
 			t, []wire.OutPoint{utxoA.OutPoint},
 			setA2.WalletInputOutpoints(),
 		)
+		require.Equal(
+			t, []wire.OutPoint{utxoA.OutPoint},
+			setA3.WalletInputOutpoints(),
+		)
 	})
 
 	t.Run("different groups and non-exclusive sets stay isolated", func(
 		t *testing.T) {
 
+		// Arrange non-exclusive sets alongside distinct exclusive
+		// groups across two beats so cross-round isolation for groupC
+		// is verified without repeating same-group cross-round sharing.
 		wallet := &MockWallet{}
 		defer wallet.AssertExpectations(t)
 		aggregator := &mockUtxoAggregator{}
@@ -932,27 +1023,30 @@ func TestSweepPendingInputsExclusiveGroupWalletSharing(t *testing.T) {
 
 		groupA := uint64(1)
 		groupB := uint64(2)
+		groupC := uint64(3)
 		setNonExclFirst := makeAnchorSet(t, nil)
 		setA1 := makeAnchorSet(t, &groupA)
 		setA2 := makeAnchorSet(t, &groupA)
 		setB := makeAnchorSet(t, &groupB)
 		setNonExclLast := makeAnchorSet(t, nil)
+		setC := makeAnchorSet(t, &groupC)
 
 		// Descending values ensure deterministic value-density
-		// selection order: utxo1 -> utxo2 -> utxo3 -> utxo4.
+		// selection order: utxo1 -> utxo2 -> utxo3 -> utxo4 -> utxo5.
 		utxo1 := makeUtxo(1, 100_000)
 		utxo2 := makeUtxo(2, 90_000)
 		utxo3 := makeUtxo(3, 80_000)
 		utxo4 := makeUtxo(4, 70_000)
-		utxos := []*lnwallet.Utxo{utxo1, utxo2, utxo3, utxo4}
+		utxo5 := makeUtxo(5, 60_000)
+		utxos := []*lnwallet.Utxo{utxo1, utxo2, utxo3, utxo4, utxo5}
 
-		estimator.On("RelayFeePerKW").Return(relayFeeRate).Times(5)
+		estimator.On("RelayFeePerKW").Return(relayFeeRate).Times(6)
 		wallet.On("WithCoinSelectLock", mock.Anything).
-			Return(nil).Times(5)
+			Return(nil).Times(6)
 		wallet.On(
 			"ListUnspentWitnessFromDefaultAccount",
 			int32(1), int32(math.MaxInt32),
-		).Return(utxos, nil).Times(5)
+		).Return(utxos, nil).Times(6)
 
 		s := New(&UtxoSweeperConfig{
 			Wallet:       wallet,
@@ -967,22 +1061,29 @@ func TestSweepPendingInputsExclusiveGroupWalletSharing(t *testing.T) {
 			},
 			MaxFeeRate: DefaultMaxFeeRate,
 		})
+		t.Cleanup(func() {
+			require.NoError(t, s.Stop())
+		})
 
 		pis := make(InputsMap)
 		aggregator.On("ClusterInputs", pis).Return([]InputSet{
 			setNonExclFirst, setA1, setA2, setB, setNonExclLast,
 		}).Once()
-		publisher.On("Broadcast", mock.Anything).Return(nil).Times(5)
+		aggregator.On("ClusterInputs", pis).Return([]InputSet{
+			setC,
+		}).Once()
+		publisher.On("Broadcast", mock.Anything).Return(nil).Times(6)
 
+		// Act by sweeping two beats before TxPublished completes.
+		s.sweepPendingInputs(pis, nil)
 		s.sweepPendingInputs(pis, nil)
 
-		// The first non-exclusive set reserves utxo1 for everyone.
+		// Assert each distinct group and non-exclusive set receives its
+		// own isolated UTXO while same-round groupA sets share utxo2.
 		require.Equal(
 			t, []wire.OutPoint{utxo1.OutPoint},
 			setNonExclFirst.WalletInputOutpoints(),
 		)
-
-		// Both sets in groupA exclude utxo1 and share utxo2.
 		require.Equal(
 			t, []wire.OutPoint{utxo2.OutPoint},
 			setA1.WalletInputOutpoints(),
@@ -991,18 +1092,17 @@ func TestSweepPendingInputsExclusiveGroupWalletSharing(t *testing.T) {
 			t, []wire.OutPoint{utxo2.OutPoint},
 			setA2.WalletInputOutpoints(),
 		)
-
-		// groupB excludes both utxo1 and utxo2 and selects utxo3.
 		require.Equal(
 			t, []wire.OutPoint{utxo3.OutPoint},
 			setB.WalletInputOutpoints(),
 		)
-
-		// A later non-exclusive set excludes utxo1, utxo2, and utxo3,
-		// selecting utxo4.
 		require.Equal(
 			t, []wire.OutPoint{utxo4.OutPoint},
 			setNonExclLast.WalletInputOutpoints(),
+		)
+		require.Equal(
+			t, []wire.OutPoint{utxo5.OutPoint},
+			setC.WalletInputOutpoints(),
 		)
 	})
 }
@@ -1392,8 +1492,8 @@ func TestForeignConflictFunderRelease(t *testing.T) {
 		).Twice()
 		liveSet.On("Inputs").Return([]input.Input{liveInp}).Once()
 		s.nextAttemptID = 2
-		s.inFlightAttempts[1] = failedSet
-		s.inFlightAttempts[2] = liveSet
+		s.inFlightAttempts[1] = &inFlightAttempt{set: failedSet}
+		s.inFlightAttempts[2] = &inFlightAttempt{set: liveSet}
 
 		var ops []string
 		store.On("ListSweeps").Return([]chainhash.Hash{
@@ -2795,6 +2895,7 @@ func pendingPublishFixture(t *testing.T) (*UtxoSweeper, *SweeperInput,
 		DeadlineHeight: 110,
 	}
 	s.inputs[op] = pi
+	s.inFlightAttempts[0] = &inFlightAttempt{set: set}
 	s.currentHeight = 100
 	set.On("Inputs").Return([]input.Input{&inp})
 

@@ -63,18 +63,21 @@ type clusterGroup map[int32][]SweeperInput
 // 5. optionally split a cluster if it exceeds the max input limit.
 // 6. create input sets from each of the clusters.
 // 7. create an input set for each input that must be swept separately.
+//
+// Inputs stay strictly partitioned by exact policy deadline rather than being
+// batched across deadlines: BudgetInputSet validates a uniform deadline per
+// set, NewLinearFeeFunction prices sets with confTarget <= 1 immediately at
+// maxFeeRate (which would overcharge later-deadline claims if mixed into an
+// urgent batch), and StartingFeeRate persists on surviving inputs across failed
+// or replaced attempts. This intentionally trades off potential multi-block
+// thin-wallet lockup when all confirmed wallet UTXOs are already committed to
+// unconfirmed sweeps.
 func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 	// Filter out inputs that have a budget below min relay fee.
 	filteredInputs := b.filterInputs(inputs)
 
 	// Create clusters to group inputs based on their deadline height.
 	clusters := make(clusterGroup, len(filteredInputs))
-
-	// successInputs holds second-level HTLC success inputs. Their signed
-	// transactions all require locktime zero, so they can share a sweep
-	// across policy deadlines. The resulting set uses its earliest
-	// deadline.
-	successInputs := make([]SweeperInput, 0)
 
 	// separateInputs is a set of inputs that are not to be included in any
 	// cluster. An input is swept separately either because it belongs to an
@@ -101,11 +104,6 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 				height: []SweeperInput{*input},
 			}
 
-			continue
-		}
-
-		if canBatchAcrossDeadlines(input.Input) {
-			successInputs = append(successInputs, *input)
 			continue
 		}
 
@@ -137,10 +135,6 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 		}
 	}
 
-	inputSets = append(
-		inputSets, b.createCrossDeadlineInputSets(successInputs)...,
-	)
-
 	// Create input sets from inputs that must be swept separately.
 	for _, cluster := range separateInputs {
 		for height, input := range cluster {
@@ -149,10 +143,17 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 		}
 	}
 
-	// The nearest deadline must get first access to scarce wallet inputs.
-	// At
-	// an equal deadline, immediate sets retain precedence over budget.
+	// Order healthy sets ahead of isolated outgoing Stage 1 timeouts so
+	// disputed timeout claims cannot starve healthy sweeps of scarce
+	// wallet UTXOs. Within each tier, order by nearest deadline, immediate
+	// flag, and descending budget.
 	sort.SliceStable(inputSets, func(i, j int) bool {
+		leftIsolated := isIsolatedOutgoingTimeout(inputSets[i])
+		rightIsolated := isIsolatedOutgoingTimeout(inputSets[j])
+		if leftIsolated != rightIsolated {
+			return !leftIsolated
+		}
+
 		leftDeadline := inputSets[i].DeadlineHeight()
 		rightDeadline := inputSets[j].DeadlineHeight()
 		if leftDeadline != rightDeadline {
@@ -171,81 +172,34 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 	return inputSets
 }
 
-// canBatchAcrossDeadlines returns true for inputs whose consensus transaction
-// requirements are compatible even when their policy deadlines differ. Only
-// second-level HTLC inputs have required outputs, and locktime zero identifies
-// their success path. Timeout paths retain their distinct consensus locktimes.
-func canBatchAcrossDeadlines(inp input.Input) bool {
-	if inp.RequiredTxOut() == nil {
+// isOutgoingTimeout reports whether inp uses a Stage 1 outgoing HTLC timeout
+// witness type whose spend competes directly with the counterparty preimage.
+func isOutgoingTimeout(inp input.Input) bool {
+	wt, ok := inp.WitnessType().(input.StandardWitnessType)
+	if !ok {
 		return false
 	}
 
-	locktime, required := inp.RequiredLockTime()
+	switch wt {
+	case input.HtlcOfferedTimeoutSecondLevelInputConfirmed,
+		input.TaprootHtlcLocalOfferedTimeout,
+		input.HtlcOfferedRemoteTimeout,
+		input.TaprootHtlcOfferedRemoteTimeout,
+		input.TaprootHtlcOfferedRemoteTimeoutFinal:
 
-	return required && locktime == 0
+		return true
+	default:
+		return false
+	}
 }
 
-// createCrossDeadlineInputSets batches compatible inputs in deadline order.
-// Each max-sized batch takes its earliest deadline, which preserves the most
-// urgent fee curve without imposing that deadline on later batches.
-func (b *BudgetAggregator) createCrossDeadlineInputSets(
-	inputs []SweeperInput) []InputSet {
+// isIsolatedOutgoingTimeout reports whether set is a singleton non-batchable
+// Stage 1 outgoing HTLC timeout isolated after a foreign mempool conflict.
+func isIsolatedOutgoingTimeout(set InputSet) bool {
+	bs, ok := set.(*BudgetInputSet)
 
-	if len(inputs) == 0 {
-		return nil
-	}
-
-	sort.SliceStable(inputs, func(i, j int) bool {
-		if inputs[i].DeadlineHeight == inputs[j].DeadlineHeight {
-			left, right := inputs[i].params, inputs[j].params
-			if left.Immediate != right.Immediate {
-				return inputs[i].params.Immediate
-			}
-
-			return inputs[i].params.Budget > inputs[j].params.Budget
-		}
-
-		return inputs[i].DeadlineHeight < inputs[j].DeadlineHeight
-	})
-
-	sets := make([]InputSet, 0)
-	for len(inputs) > 0 {
-		count := len(inputs)
-		if b.maxInputs > 0 && uint32(count) > b.maxInputs {
-			count = int(b.maxInputs)
-		}
-
-		batch := append([]SweeperInput(nil), inputs[:count]...)
-		inputs = inputs[count:]
-		deadline := batch[0].DeadlineHeight
-
-		// NewBudgetInputSet ordinarily rejects mixed deadlines.
-		// Normalize these ephemeral copies to the earliest compatible
-		// deadline; the
-		// original pending-input policy remains unchanged.
-		for i := range batch {
-			batch[i].DeadlineHeight = deadline
-			if batch[i].params.DeadlineHeight.IsSome() {
-				batch[i].params.DeadlineHeight = fn.Some(
-					deadline,
-				)
-			}
-		}
-
-		set, err := NewBudgetInputSet(batch, deadline, b.auxSweeper)
-		if err != nil {
-			log.Errorf(
-				"unable to create cross-deadline input set: %v",
-				err,
-			)
-
-			continue
-		}
-
-		sets = append(sets, set)
-	}
-
-	return sets
+	return ok && len(bs.inputs) == 1 && bs.inputs[0].params.NoInputBatch &&
+		isOutgoingTimeout(bs.inputs[0].Input)
 }
 
 // createInputSet takes a set of inputs which share the same deadline height

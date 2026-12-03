@@ -65,6 +65,13 @@ type Params struct {
 	// inputs. Wallet inputs may still be added to fund the sweep. Unlike an
 	// exclusive group, this does not create a relationship with any other
 	// input, so spending it never excludes another input.
+	//
+	// Note: BudgetAggregator ranks single-input NoInputBatch Stage 1
+	// outgoing HTLC timeouts behind healthy sets when ordering scarce
+	// wallet funding, because the sweeper sets this flag on foreign
+	// mempool conflicts. Callers must not set NoInputBatch on unconflicted
+	// Stage 1 outgoing HTLC timeouts if they require normal deadline
+	// funding priority.
 	NoInputBatch bool
 
 	// DeadlineHeight specifies an absolute block height that this input
@@ -418,9 +425,11 @@ type UtxoSweeper struct {
 	// preSigned tracks the pre-signed transactions whose lifecycle the
 	// sweeper currently owns, keyed by txid.
 	preSigned map[chainhash.Hash]*preSignedTxState
+
 	// inFlightAttempts tracks active publisher requests keyed by attemptID
-	// so foreign-conflict funder release skips still-live sweeps.
-	inFlightAttempts map[uint64]InputSet
+	// so foreign-conflict funder release skips still-live sweeps and queued
+	// wallet UTXOs stay reserved until initial publication completes.
+	inFlightAttempts map[uint64]*inFlightAttempt
 
 	// nextAttemptID assigns unique IDs to active publisher attempts.
 	nextAttemptID uint64
@@ -500,6 +509,18 @@ type sweepInputMessage struct {
 	resultChan chan Result
 }
 
+// inFlightAttempt tracks an active publisher request and whether its initial
+// broadcast attempt has completed.
+type inFlightAttempt struct {
+	// set is the input set submitted to the publisher.
+	set InputSet
+
+	// initialDone reports whether the publisher has emitted a non-terminal
+	// result (TxPublished or TxReplaced), meaning selected wallet UTXOs are
+	// now reflected in wallet state rather than only queued in flight.
+	initialDone bool
+}
+
 // New returns a new Sweeper instance.
 func New(cfg *UtxoSweeperConfig) *UtxoSweeper {
 	s := &UtxoSweeper{
@@ -518,7 +539,7 @@ func New(cfg *UtxoSweeperConfig) *UtxoSweeper {
 		),
 		preSignedSpends:  make(chan *preSignedSpend, 100),
 		preSigned:        make(map[chainhash.Hash]*preSignedTxState),
-		inFlightAttempts: make(map[uint64]InputSet),
+		inFlightAttempts: make(map[uint64]*inFlightAttempt),
 	}
 
 	// Mount the block consumer.
@@ -625,8 +646,8 @@ func (s *UtxoSweeper) SweepInput(inp input.Input,
 // publisher attempts tracked by the collector.
 func (s *UtxoSweeper) activeAttemptInputs() fn.Set[wire.OutPoint] {
 	live := fn.NewSet[wire.OutPoint]()
-	for _, set := range s.inFlightAttempts {
-		for _, inp := range set.Inputs() {
+	for _, attempt := range s.inFlightAttempts {
+		for _, inp := range attempt.set.Inputs() {
 			live.Add(inp.OutPoint())
 		}
 	}
@@ -1044,11 +1065,11 @@ func (s *UtxoSweeper) sweep(set InputSet,
 	// publish attempts and rescue them in the next sweep.
 	s.markInputsPendingPublish(set)
 
-	// Record the attempt before Broadcast so activeAttemptInputs covers it
-	// for the full lifetime of the publisher call and its monitor.
+	// Record the attempt before Broadcast so activeAttemptInputs and queued
+	// wallet-UTXO reservations cover it for the publisher call lifetime.
 	s.nextAttemptID++
 	attemptID := s.nextAttemptID
-	s.inFlightAttempts[attemptID] = set
+	s.inFlightAttempts[attemptID] = &inFlightAttempt{set: set}
 
 	// Broadcast will return a read-only chan that we will listen to for
 	// this publish result and future RBF attempt.
@@ -1853,74 +1874,49 @@ func (s *UtxoSweeper) updateSweeperInputs() InputsMap {
 	return inputs
 }
 
-// roundWalletReservations tracks wallet inputs selected by earlier sets within
-// a single sweep round. Mutually exclusive sets belonging to the same exclusive
-// group (such as local and remote commitment anchors for the same channel)
-// cannot co-confirm, so they may share wallet funders with each other while
-// remaining isolated from non-exclusive sets and other exclusive groups.
-type roundWalletReservations struct {
-	nonExclusive fn.Set[wire.OutPoint]
-	byGroup      map[uint64]fn.Set[wire.OutPoint]
-}
-
-// newRoundWalletReservations returns an empty per-round wallet reservation
-// tracker.
-func newRoundWalletReservations() *roundWalletReservations {
-	return &roundWalletReservations{
-		nonExclusive: fn.NewSet[wire.OutPoint](),
-		byGroup:      make(map[uint64]fn.Set[wire.OutPoint]),
-	}
-}
-
-// excluded returns base unioned with every wallet input reserved this round
-// that cannot be shared with set.
-func (r *roundWalletReservations) excluded(base fn.Set[wire.OutPoint],
-	set InputSet) fn.Set[wire.OutPoint] {
-
-	excluded := base.Union(r.nonExclusive)
+// reservedWalletOutpoints adds to excluded every wallet input held by queued
+// attempts whose initial broadcast has not yet reported TxPublished or
+// TxReplaced, unless both sets belong to the same ExclusiveGroup. Callers must
+// pass a freshly allocated excluded set.
+func (s *UtxoSweeper) reservedWalletOutpoints(excluded fn.Set[wire.OutPoint],
+	current InputSet) fn.Set[wire.OutPoint] {
 
 	var ownGroup fn.Option[uint64]
-	if budgetSet, ok := set.(*BudgetInputSet); ok {
+	if budgetSet, ok := current.(*BudgetInputSet); ok {
 		ownGroup = budgetSet.exclusiveGroup()
 	}
 
-	for group, outpoints := range r.byGroup {
-		if ownGroup.IsSome() && ownGroup.UnwrapOr(0) == group {
+	for _, attempt := range s.inFlightAttempts {
+		if attempt.initialDone {
 			continue
 		}
-		excluded = excluded.Union(outpoints)
+
+		walletSet, ok := attempt.set.(interface {
+			WalletInputOutpoints() []wire.OutPoint
+		})
+		if !ok {
+			continue
+		}
+
+		if ownGroup.IsSome() {
+			otherSet, ok := attempt.set.(*BudgetInputSet)
+			if ok {
+				otherGroup := otherSet.exclusiveGroup()
+				if otherGroup.IsSome() &&
+					otherGroup.UnwrapOr(0) ==
+						ownGroup.UnwrapOr(0) {
+
+					continue
+				}
+			}
+		}
+
+		for _, op := range walletSet.WalletInputOutpoints() {
+			excluded.Add(op)
+		}
 	}
 
 	return excluded
-}
-
-// reserve records wallet outpoints selected for set so later incompatible sets
-// in the same round will exclude them.
-func (r *roundWalletReservations) reserve(set InputSet,
-	outpoints []wire.OutPoint) {
-
-	if len(outpoints) == 0 {
-		return
-	}
-
-	if budgetSet, ok := set.(*BudgetInputSet); ok {
-		ownGroup := budgetSet.exclusiveGroup()
-		if ownGroup.IsSome() {
-			group := ownGroup.UnwrapOr(0)
-			if r.byGroup[group] == nil {
-				r.byGroup[group] = fn.NewSet[wire.OutPoint]()
-			}
-			for _, op := range outpoints {
-				r.byGroup[group].Add(op)
-			}
-
-			return
-		}
-	}
-
-	for _, op := range outpoints {
-		r.nonExclusive.Add(op)
-	}
 }
 
 // foreignConflictedOutpoints returns the subset of outpoints currently spent
@@ -1989,11 +1985,6 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 	// Cluster all of our inputs based on the specific Aggregator.
 	sets := s.cfg.Aggregator.ClusterInputs(inputs)
 
-	// Reserve wallet inputs selected by earlier sets for the rest of this
-	// round. Publication is asynchronous, so the wallet may still report a
-	// selected input as unspent while the next set is being funded.
-	reservations := newRoundWalletReservations()
-
 	// sweepWithLock is a helper closure that executes the sweep within a
 	// coin select lock to prevent the coins being selected for other
 	// transactions like funding of a channel.
@@ -2006,25 +1997,18 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 		relayFeeRate := s.cfg.FeeEstimator.RelayFeePerKW()
 
 		return s.cfg.Wallet.WithCoinSelectLock(func() error {
-			// Combine permanent quarantine with this retry chain's
-			// temporary conflicts and this round's reservations
-			// without changing any source set.
+			// Combine permanent quarantine, retry-chain conflicts,
+			// and queued pre-publication reservations without
+			// mutating any source set.
 			baseExcluded := s.excludedWalletInputs.Union(
 				walletConflicts,
 			)
 			err := set.AddWalletInputs(
 				s.cfg.Wallet, relayFeeRate,
-				reservations.excluded(baseExcluded, set),
+				s.reservedWalletOutpoints(baseExcluded, set),
 			)
 			if err != nil {
 				return err
-			}
-
-			if walletSet, ok := set.(interface {
-				WalletInputOutpoints() []wire.OutPoint
-			}); ok {
-				outpoints := walletSet.WalletInputOutpoints()
-				reservations.reserve(set, outpoints)
 			}
 
 			// Create sweeping transaction for each set.
@@ -2443,10 +2427,14 @@ func (s *UtxoSweeper) markInputsFatal(set InputSet, err error) {
 func (s *UtxoSweeper) handleBumpEvent(r *bumpResp) error {
 	log.Debugf("Received bump result %v", r.result)
 
-	// Clear the live attempt before terminal handlers run so any follow-up
-	// conflict recovery only protects other still-live attempts.
+	// Update inFlightAttempts before dispatching handlers: terminal results
+	// clear the live attempt, while non-terminal publication results lift
+	// the pre-publication wallet-UTXO reservation while keeping the set
+	// protected as active.
 	if isTerminalBumpEvent(r.result.Event) {
 		delete(s.inFlightAttempts, r.attemptID)
+	} else {
+		s.inFlightAttempts[r.attemptID].initialDone = true
 	}
 
 	switch r.result.Event {

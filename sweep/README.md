@@ -85,7 +85,12 @@ grouped, inputs in each batch are sorted based on their budgets. Inputs with an
 `ExclusiveGroup` or the `NoInputBatch` flag set are instead placed in their own
 input set. `ExclusiveGroup` models mutually exclusive alternatives, while
 `NoInputBatch` isolates an independent sweep input without excluding any other
-input. Wallet inputs may still be added to either type of set to fund its fee.
+input. When ordering sets for scarce wallet funding, `BudgetAggregator` ranks
+single-input `NoInputBatch` Stage 1 outgoing HTLC timeouts behind healthy sets
+so foreign-conflicted timeouts isolated by the sweeper do not starve uncontested
+sweeps; callers should not set `NoInputBatch` on unconflicted Stage 1 outgoing
+HTLC timeouts if they require normal deadline priority. Wallet inputs may still
+be added to either type of set to fund its fee.
 
 Once the batching is finished, an `InputSet` is returned, which is an interface
 used to decide whether a wallet UTXO is needed or not when creating the

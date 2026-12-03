@@ -98,6 +98,9 @@ jobs:
       # True when the PR only touches files under docs/ or markdown files.
       # Merge group and nightly runs never set this.
       docs-only: ${{ steps.docs-only.outputs.docs-only }}
+      # True only for nightly runs on the default branch so feature-branch
+      # manual dispatches restore caches without saving branch-scoped entries.
+      write-caches: ${{ steps.tier.outputs.write-caches }}
     steps:
       # The labels are read from the API rather than the event payload, so
       # that re-running the workflow after adding the full-ci label or
@@ -122,6 +125,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
           INPUT_TIER: ${{ inputs.tier }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HOLD_LABEL: ci-hold
         run: |
@@ -167,8 +171,18 @@ jobs:
             exit 1
           fi
 
-          echo "Selected tier: ${tier}"
+          # Only nightly runs on the default branch publish shared snapshots;
+          # manually dispatched nightly runs on feature branches stay
+          # restore-only so branch-scoped caches do not churn shared storage.
+          write_caches=false
+          if [[ "$tier" == "nightly" && \
+            "$GITHUB_REF" == "refs/heads/${DEFAULT_BRANCH:-master}" ]]; then
+            write_caches=true
+          fi
+
+          echo "Selected tier: ${tier} (write-caches=${write_caches})"
           echo "tier=${tier}" >> "$GITHUB_OUTPUT"
+          echo "write-caches=${write_caches}" >> "$GITHUB_OUTPUT"
 
       # Anything that isn't under docs/ or a markdown file counts as code and
       # runs full CI. Renamed files are checked under both their old and new
@@ -239,7 +253,8 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version: '${{ env.GO_VERSION }}'
-          use-build-cache: 'no'
+          key-prefix: static-checks
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && 'yes' || 'no' }}
 
       ########################
       # sample configuration check
@@ -400,7 +415,7 @@ jobs:
       # Save after both lint steps, including on a failure, so the
       # analysis that did run isn't lost. A cancelled run is left alone.
       - name: Save golangci-lint analysis cache
-        if: ${{ !cancelled() && inputs.tier == 'nightly' }}
+        if: ${{ !cancelled() && needs.ci-gate.outputs.write-caches == 'true' }}
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/golangci-lint
@@ -437,8 +452,8 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version: '${{ env.GO_VERSION }}'
-          key-prefix: cross-compile
-          use-build-cache: 'no'
+          key-prefix: cross-compile-${{ matrix.name }}
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && 'yes' || 'no' }}
 
       - name: Build release for all architectures
         run: make release sys="${{ matrix.sys }}"
@@ -505,6 +520,7 @@ jobs:
         with:
           go-version: '${{ env.GO_VERSION }}'
           key-prefix: unit-test
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && matrix.unit_type == 'unit-cover' && 'yes' || 'no' }}
 
       - name: Install bitcoind
         run: ./scripts/install_bitcoind.sh $BITCOIN_VERSION
@@ -638,6 +654,7 @@ jobs:
         with:
           go-version: '${{ env.GO_VERSION }}'
           key-prefix: integration-test
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && matrix.name == 'btcd' && 'yes' || 'no' }}
 
       - name: Install bitcoind
         if: steps.check-label.outputs.skip != 'true'
@@ -805,6 +822,7 @@ jobs:
         with:
           go-version: '${{ env.GO_VERSION }}'
           key-prefix: integration-test
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && 'yes' || 'no' }}
 
       - name: Run itest
         if: steps.check-label.outputs.skip != 'true'
@@ -860,6 +878,7 @@ jobs:
         with:
           go-version: '${{ env.GO_VERSION }}'
           key-prefix: integration-test
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && 'yes' || 'no' }}
 
       - name: Run itest
         if: steps.check-label.outputs.skip != 'true'
@@ -1005,28 +1024,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Delete caches older than 12 hours
+      - name: Delete caches older than 48 hours
         continue-on-error: true
         env:
           # GITHUB_TOKEN is required for the gh CLI.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "Finding caches not used in the last 12 hours..."
+          # Keep a 48-hour window so 24-hour nightly caches (including Windows
+          # and macOS snapshots) are not evicted between scheduled runs.
+          echo "Finding caches not used in the last 48 hours..."
 
-          # Get the current time and the cutoff time (12 hours ago) in Unix
+          # Get the current time and the cutoff time (48 hours ago) in Unix
           # timestamp format.
-          cutoff_timestamp=$(date -d "12 hours ago" +%s)
+          cutoff_timestamp=$(date -d "48 hours ago" +%s)
 
-          # Use gh and jq to parse caches. Delete any cache last accessed
-          # before the cutoff time.
-          gh cache list --json key,lastAccessedAt | jq -r '.[] |
-          select(.lastAccessedAt != null) | "\(.lastAccessedAt) \(.key)"' |
-          while read -r last_accessed_at key; do
+          # Sort ascending by last_accessed_at with a high limit because gh
+          # cache list defaults to the 30 most-recently-accessed entries, which
+          # would skip stale >48h caches once active entries exceed 30. Delete
+          # by exact cache id so duplicate keys across refs are not ambiguous.
+          gh cache list --sort last_accessed_at --order asc --limit 1000 \
+            --json id,key,lastAccessedAt | jq -r '.[] |
+            select(.lastAccessedAt != null) |
+            "\(.id) \(.lastAccessedAt) \(.key)"' |
+          while read -r id last_accessed_at key; do
             last_accessed_timestamp=$(date -d "$last_accessed_at" +%s)
 
             if (( last_accessed_timestamp < cutoff_timestamp )); then
-              echo "Deleting old cache. Key: $key, Last Used: $last_accessed_at"
-              gh cache delete "$key"
+              echo "Deleting old cache. ID: $id, Key: $key, Last Used: $last_accessed_at"
+              gh cache delete "$id"
             fi
           done
 

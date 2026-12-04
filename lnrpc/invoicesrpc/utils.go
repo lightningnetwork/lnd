@@ -47,19 +47,17 @@ func ParseAuxDataOrKeepRaw(parse func(proto.Message) error,
 // is no payment request present, a dummy request will be returned. This can
 // happen with just-in-time inserted keysend invoices. A BOLT 12 invoice also
 // gets the dummy request, because zpay32 cannot decode its lni1 string.
+//
+// A payment request that no longer decodes also gets the dummy request, built
+// from the stored payment hash. An invoice created by an earlier version can
+// carry a description that the current decoder rejects. The invoice must stay
+// readable so that it can be listed and looked up.
 func decodePayReq(invoice *invoices.Invoice,
 	activeNetParams *chaincfg.Params) (*zpay32.Invoice, error) {
 
 	paymentRequest := string(invoice.PaymentRequest)
 	if paymentRequest == "" || invoice.IsBolt12 {
-		preimage := invoice.Terms.PaymentPreimage
-		if preimage == nil {
-			return &zpay32.Invoice{}, nil
-		}
-		hash := [32]byte(preimage.Hash())
-		return &zpay32.Invoice{
-			PaymentHash: &hash,
-		}, nil
+		return dummyPayReq(invoice), nil
 	}
 
 	var err error
@@ -67,10 +65,29 @@ func decodePayReq(invoice *invoices.Invoice,
 		paymentRequest, activeNetParams,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("unable to decode payment "+
-			"request: %v", err)
+		log.Debugf("Stored payment request for invoice with add "+
+			"index %d does not decode, returning stored "+
+			"fields only: %v", invoice.AddIndex, err)
+
+		return dummyPayReq(invoice), nil
 	}
+
 	return decoded, nil
+}
+
+// dummyPayReq returns a payment request that carries only the payment hash
+// derivable from the invoice, for invoices that have no decodable request.
+// The hash is available only when the preimage is known, as an invoice
+// without one does not carry its payment hash on its own fields.
+func dummyPayReq(invoice *invoices.Invoice) *zpay32.Invoice {
+	preimage := invoice.Terms.PaymentPreimage
+	if preimage == nil {
+		return &zpay32.Invoice{}
+	}
+	hash := [32]byte(preimage.Hash())
+	return &zpay32.Invoice{
+		PaymentHash: &hash,
+	}
 }
 
 // CreateRPCInvoice creates an *lnrpc.Invoice from the *invoices.Invoice.

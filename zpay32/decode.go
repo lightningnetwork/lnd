@@ -368,17 +368,15 @@ func validateSignatureBoundary(hrp string, netPrefixLength int,
 	return nil
 }
 
-// candidateValidAmount reports whether an HRP amount has bounded syntax that
-// an lnd reader accepts. The longest uint64 decimal amount has 20 digits, plus
-// an optional multiplier.
+// candidateValidAmount reports whether an HRP amount is one that Decode
+// accepts, including an empty amount. It is at least as permissive as the
+// amount parse in Decode, so that every reading Decode would accept is tried as
+// an alternate reading, whether or not lnd would write it.
 func candidateValidAmount(amount string) bool {
 	if amount == "" {
 		return true
 	}
 	if len(amount) > maxWriterAmountLength {
-		return false
-	}
-	if len(amount) > 1 && amount[0] == '0' {
 		return false
 	}
 

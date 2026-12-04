@@ -1495,3 +1495,40 @@ func compareRouteHints(a, b []HopHint) error {
 
 	return nil
 }
+
+// TestCandidateValidAmountMatchesDecodeAmount verifies that the amount check
+// used by the signature boundary search accepts every amount that the amount
+// parse in Decode accepts. A reading that Decode would accept must be tried as
+// an alternate reading, including zero-padded amounts that lnd would not write.
+func TestCandidateValidAmountMatchesDecodeAmount(t *testing.T) {
+	t.Parallel()
+
+	accepted := []string{
+		"", "1", "0", "01500n", "0001", "12m", "12u", "12n", "10p",
+		"1500n", "21m",
+	}
+	for _, amount := range accepted {
+		require.True(t, candidateValidAmount(amount),
+			"amount %q should be a candidate", amount)
+
+		if amount == "" {
+			continue
+		}
+
+		_, err := decodeAmount(amount)
+		require.NoError(t, err, "amount %q", amount)
+	}
+
+	rejected := []string{"1x", "abc", "x", "1 x", "1.5", "12p"}
+	for _, amount := range rejected {
+		_, err := decodeAmount(amount)
+		require.Error(t, err, "amount %q", amount)
+
+		require.False(t, candidateValidAmount(amount),
+			"amount %q does not decode but is a candidate", amount)
+	}
+
+	// An amount longer than any lnd writer produces is not tried, even
+	// though the amount parse accepts it.
+	require.False(t, candidateValidAmount("0000000000000000000001"))
+}

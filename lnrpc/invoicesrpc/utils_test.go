@@ -221,3 +221,65 @@ func TestCreateRPCInvoiceLegacyDescription(t *testing.T) {
 	hash := [32]byte{7}
 	require.Equal(t, hash[:], rpcInvoice.RHash)
 }
+
+// TestCreateRPCInvoiceUndecodableRequest verifies that an invoice whose stored
+// payment request no longer decodes still converts to an RPC invoice. A request
+// written by an earlier binary can fail the current decoder, for example
+// when it has a description that is not valid UTF-8, which this version no
+// longer writes. The stored preimage supplies the payment hash, and no error
+// is raised.
+func TestCreateRPCInvoiceUndecodableRequest(t *testing.T) {
+	t.Parallel()
+
+	// The stored request fails to decode. Its exact content does not
+	// matter for the fallback, so a truncated request stands in for one
+	// the current decoder rejects.
+	const payReq = "lnbc1"
+
+	_, err := zpay32.Decode(payReq, &chaincfg.MainNetParams)
+	require.Error(t, err)
+
+	var preimage lntypes.Preimage
+	preimage[0] = 0x42
+
+	stored := &invoices.Invoice{
+		PaymentRequest: []byte(payReq),
+		Terms: invoices.ContractTerm{
+			PaymentPreimage: &preimage,
+			Value:           lnwire.MilliSatoshi(1000),
+		},
+	}
+
+	rpcInvoice, err := CreateRPCInvoice(stored, &chaincfg.MainNetParams)
+	require.NoError(t, err)
+
+	hash := preimage.Hash()
+	require.Equal(t, hash[:], rpcInvoice.RHash)
+	require.EqualValues(t, 1000, rpcInvoice.ValueMsat)
+	require.Equal(t, payReq, rpcInvoice.PaymentRequest)
+}
+
+// TestCreateRPCInvoiceUndecodableHoldInvoice verifies the same fallback for a
+// hold invoice, which stores a payment hash and no preimage. The hash is not
+// on any field the decoder can reach, so the invoice is returned without one
+// rather than failing the call.
+func TestCreateRPCInvoiceUndecodableHoldInvoice(t *testing.T) {
+	t.Parallel()
+
+	const payReq = "lnbc1"
+
+	_, err := zpay32.Decode(payReq, &chaincfg.MainNetParams)
+	require.Error(t, err)
+
+	stored := &invoices.Invoice{
+		PaymentRequest: []byte(payReq),
+		Terms: invoices.ContractTerm{
+			Value: lnwire.MilliSatoshi(1000),
+		},
+	}
+
+	rpcInvoice, err := CreateRPCInvoice(stored, &chaincfg.MainNetParams)
+	require.NoError(t, err)
+	require.Empty(t, rpcInvoice.RHash)
+	require.EqualValues(t, 1000, rpcInvoice.ValueMsat)
+}

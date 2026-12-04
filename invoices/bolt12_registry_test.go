@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1103,4 +1104,94 @@ func TestBolt12ReplayAfterExpiry(t *testing.T) {
 			requireNoInvoice(t, ctx, preimage.Hash())
 		})
 	}
+}
+
+// TestBolt12CancelWritesCanceledRow verifies that CancelInvoice on a memory set
+// writes a canceled row with canceled HTLCs, and fails the held HTLC. A client
+// gets the Open event of the row and then its Canceled event, with the same
+// add index. A later HTLC fails on the canceled row. With the on-the-fly GC,
+// the canceled row stays, so no later HTLC can rebuild the invoice.
+func TestBolt12CancelWritesCanceledRow(t *testing.T) {
+	t.Parallel()
+
+	// With gc, the registry tries to delete the invoice when it is
+	// canceled.
+	for _, gc := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gc=%v", gc), func(t *testing.T) {
+			t.Parallel()
+
+			ctx, _, preimage, pathID := newBolt12RegistryContext(
+				t, func(cfg *invpkg.RegistryConfig) {
+					cfg.GcCanceledInvoicesOnTheFly = gc
+				},
+			)
+			testBolt12CancelWritesCanceledRow(
+				t, ctx, preimage, pathID,
+			)
+		})
+	}
+}
+
+// testBolt12CancelWritesCanceledRow runs TestBolt12CancelWritesCanceledRow on
+// one registry.
+func testBolt12CancelWritesCanceledRow(t *testing.T, ctx *testContext,
+	preimage lntypes.Preimage, pathID chainhash.Hash) {
+
+	hash := preimage.Hash()
+	subscription := subscribeAll(t, ctx)
+	single, err := ctx.registry.SubscribeSingleInvoice(t.Context(), hash)
+	require.NoError(t, err)
+	t.Cleanup(single.Cancel)
+
+	// The link gives part 1 to the registry, which holds it in a memory
+	// set.
+	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	// The operator cancels the invoice. The held part fails.
+	require.NoError(t, ctx.registry.CancelInvoice(t.Context(), hash))
+	checkFailResolution(
+		t, receiveResolution(t, hodlChan), invpkg.ResultCanceled,
+	)
+
+	// The store has a canceled BOLT 12 row with the canceled part 1. With
+	// the GC, this also proves that the GC kept the row.
+	stored, err := ctx.registry.LookupInvoice(t.Context(), hash)
+	require.NoError(t, err)
+	require.True(t, stored.IsBolt12)
+	require.Equal(t, invpkg.ContractCanceled, stored.State)
+	require.Len(t, stored.Htlcs, 1)
+	htlc := stored.Htlcs[getCircuitKey(1)]
+	require.NotNil(t, htlc)
+	require.Equal(t, invpkg.HtlcStateCanceled, htlc.State)
+
+	// The write of the row sends the Open event. The single invoice
+	// subscription then gets the Canceled event with the same add index.
+	opened := receiveEvent(t, subscription.NewInvoices)
+	require.True(t, opened.IsBolt12)
+	require.Equal(t, stored.AddIndex, opened.AddIndex)
+
+	singleOpen := receiveEvent(t, single.Updates)
+	require.Equal(t, invpkg.ContractOpen, singleOpen.State)
+	require.Equal(t, stored.AddIndex, singleOpen.AddIndex)
+
+	canceled := receiveEvent(t, single.Updates)
+	require.Equal(t, invpkg.ContractCanceled, canceled.State)
+	require.Equal(t, stored.AddIndex, canceled.AddIndex)
+
+	// Part 2 finds the canceled row and fails. A rebuild would start a
+	// new memory set and hold the part.
+	resolution, _ = notifyBolt12Shard(t, ctx, preimage, pathID, 2)
+	checkFailResolution(t, resolution, invpkg.ResultInvoiceNotOpen)
+}
+
+// TestBolt12CancelUnknownHash verifies that CancelInvoice for a hash without
+// a row and without a memory set returns not found.
+func TestBolt12CancelUnknownHash(t *testing.T) {
+	t.Parallel()
+
+	ctx, _, preimage, _ := newBolt12RegistryContext(t)
+
+	err := ctx.registry.CancelInvoice(t.Context(), preimage.Hash())
+	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
 }

@@ -7168,6 +7168,11 @@ func (r *rpcServer) DeleteCanceledInvoice(ctx context.Context,
 		return nil, invoices.ErrInvoiceNotCanceled
 	}
 
+	err = invoices.CheckCanceledDelete(&invoice)
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+
 	// Cancellation after release is a collection failure, not evidence the
 	// secret stayed private. Keep the record even when nothing was paid.
 	if !invoice.IsAMP() {

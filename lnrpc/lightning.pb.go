@@ -13028,7 +13028,8 @@ type Invoice struct {
 	//and it does not keep the signed lni1... invoice. So payment_request is
 	//empty, and no RPC returns the lni1... invoice. SubscribeInvoices sends
 	//the Open event when the node stores the invoice, and the Settled event
-	//when its HTLCs are final. The node does not store an unpaid invoice.
+	//when its HTLCs are final. The node stores an unpaid invoice only when
+	//CancelInvoice cancels it.
 	//Note: Output only, don't specify for creating an invoice.
 	Bolt12Detail  *OfferInvoiceDetail `protobuf:"bytes,32,opt,name=bolt12_detail,json=bolt12Detail,proto3" json:"bolt12_detail,omitempty"`
 	unknownFields protoimpl.UnknownFields

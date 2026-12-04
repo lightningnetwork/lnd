@@ -5,6 +5,7 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil/v2/gcs"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
@@ -94,6 +95,19 @@ func (m *MockChain) IsCurrent() bool {
 	return args.Bool(0)
 }
 
+// GetCFilter returns the mocked compact filter for hash and filterType.
+func (m *MockChain) GetCFilter(hash *chainhash.Hash,
+	filterType wire.FilterType) (*gcs.Filter, error) {
+
+	args := m.Called(hash, filterType)
+
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).(*gcs.Filter), args.Error(1)
+}
+
 func (m *MockChain) FilterBlocks(req *chain.FilterBlocksRequest) (
 	*chain.FilterBlocksResponse, error) {
 
@@ -138,6 +152,22 @@ func (m *MockChain) Rescan(startHash *chainhash.Hash, addrs []address.Address,
 
 func (m *MockChain) NotifyReceived(addrs []address.Address) error {
 	args := m.Called(addrs)
+
+	return args.Error(0)
+}
+
+// NotifySpent records the mocked outpoint watch registration.
+func (m *MockChain) NotifySpent(outPoints []*wire.OutPoint) error {
+	args := m.Called(outPoints)
+
+	return args.Error(0)
+}
+
+// WatchAddrsFromTip records the mocked live address watch registration.
+func (m *MockChain) WatchAddrsFromTip(ctx context.Context,
+	addrs []address.Address) error {
+
+	args := m.Called(ctx, addrs)
 
 	return args.Error(0)
 }
@@ -189,4 +219,56 @@ func (m *MockChain) MapRPCErr(err error) error {
 	args := m.Called(err)
 
 	return args.Error(0)
+}
+
+// GetBlockHashes returns the mocked block hashes in the inclusive height range.
+func (m *MockChain) GetBlockHashes(startHeight,
+	endHeight int64) ([]chainhash.Hash, error) {
+
+	args := m.Called(startHeight, endHeight)
+
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).([]chainhash.Hash), args.Error(1)
+}
+
+// GetCFilters returns the mocked compact filters for hashes.
+func (m *MockChain) GetCFilters(hashes []chainhash.Hash,
+	filterType wire.FilterType) ([]*gcs.Filter, error) {
+
+	args := m.Called(hashes, filterType)
+
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).([]*gcs.Filter), args.Error(1)
+}
+
+// GetBlocks returns the mocked full blocks for hashes.
+func (m *MockChain) GetBlocks(
+	hashes []chainhash.Hash) ([]*wire.MsgBlock, error) {
+
+	args := m.Called(hashes)
+
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).([]*wire.MsgBlock), args.Error(1)
+}
+
+// GetBlockHeaders returns the mocked block headers for hashes.
+func (m *MockChain) GetBlockHeaders(
+	hashes []chainhash.Hash) ([]*wire.BlockHeader, error) {
+
+	args := m.Called(hashes)
+
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).([]*wire.BlockHeader), args.Error(1)
 }

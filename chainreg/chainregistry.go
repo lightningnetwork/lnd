@@ -672,6 +672,7 @@ func NewPartialChainControl(cfg *Config) (*PartialChainControl, func(), error) {
 		backend := &NoChainBackend{}
 		source := &NoChainSource{
 			BestBlockTime: time.Now(),
+			GenesisHash:   cfg.ActiveNetParams.GenesisHash,
 		}
 
 		cc.ChainNotifier = backend

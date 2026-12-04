@@ -335,13 +335,14 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 	grpcListeners []*ListenerWithSignal) (*chainreg.PartialChainControl,
 	*btcwallet.Config, func(), error) {
 
-	// Keep track of our various cleanup functions. We use a defer function
-	// as well to not repeat ourselves with every return statement.
+	// Keep track of our various cleanup functions in LIFO order so managed
+	// wallet workers always stop before their backing chain source.
 	var (
 		cleanUpTasks []func()
 		earlyExit    = true
 		cleanUp      = func() {
-			for _, fn := range cleanUpTasks {
+			for i := len(cleanUpTasks) - 1; i >= 0; i-- {
+				fn := cleanUpTasks[i]
 				if fn == nil {
 					continue
 				}

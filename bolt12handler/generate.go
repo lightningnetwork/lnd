@@ -178,9 +178,8 @@ func GenerateInvoice(ctx context.Context, cfg *InvoiceConfig,
 	// hop, so it keeps only a capped prefix. The invoice that the payer
 	// gets mirrors the full note, but the node rebuilds its invoice from
 	// the envelope, so the rest of a longer note is lost at settlement.
-	//
-	// TODO: Add a policy that answers a note over the cap with an
-	// invoice_error once the handler sends invoice errors.
+	// BOLT 12 sets no cap on the note, so GenerateInvoice cuts it and does
+	// not reject the request.
 	payerNote := truncatePayerNote(
 		ir.InvreqPayerNote.ValOpt().UnwrapOr(nil),
 	)
@@ -588,6 +587,8 @@ func truncatePayerNote(note []byte) []byte {
 	for cut > 0 && !utf8.RuneStart(note[cut]) {
 		cut--
 	}
+
+	log.Debugf("Truncated payer note from %d to %d bytes", len(note), cut)
 
 	return note[:cut]
 }

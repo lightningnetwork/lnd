@@ -42,6 +42,7 @@ import (
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/labels"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
+	"github.com/lightningnetwork/lnd/lntest/wait"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
@@ -1266,10 +1267,30 @@ func testListTransactionDetails(miner *rpctest.Harness,
 	// transactions from the last block.
 	err = waitForWalletSync(miner, alice)
 	require.NoError(t, err, "Couldn't sync Alice's wallet")
-	txDetails, _, _, err = alice.ListTransactionDetails(
-		chainTip, chainTip, "", 0, 1000,
-	)
-	require.NoError(t, err, "unable to fetch tx details")
+
+	// The wallet records a transaction asynchronously: with neutrino the
+	// sync height can advance before the transaction is stored, so a single
+	// read can miss a transaction that is about to be listed. Read until it
+	// appears, the way assertTxInWallet does for the same reason.
+	err = wait.Predicate(func() bool {
+		details, _, _, listErr := alice.ListTransactionDetails(
+			chainTip, chainTip, "", 0, 1000,
+		)
+		if listErr != nil {
+			return false
+		}
+
+		txDetails = details
+		for _, detail := range details {
+			if bytes.Equal(detail.Hash[:], burnTXID[:]) {
+				return true
+			}
+		}
+
+		return false
+	}, 10*time.Second)
+	require.NoError(t, err, "unable to fetch tx details for block %d",
+		chainTip)
 	var burnTxFound bool
 	for _, txDetail := range txDetails {
 		if !bytes.Equal(txDetail.Hash[:], burnTXID[:]) {

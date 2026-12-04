@@ -67,6 +67,7 @@ func TestDeleteCanceledInvoiceReleaseHistory(t *testing.T) {
 		name        string
 		htlcStates  []invoices.HtlcState
 		amtPaid     lnwire.MilliSatoshi
+		isBolt12    bool
 		allowDelete bool
 	}{
 		{
@@ -90,6 +91,13 @@ func TestDeleteCanceledInvoiceReleaseHistory(t *testing.T) {
 			},
 			amtPaid: 500,
 		},
+		{
+			name: "canceled BOLT 12 set",
+			htlcStates: []invoices.HtlcState{
+				invoices.HtlcStateCanceled,
+			},
+			isBolt12: true,
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,7 +117,8 @@ func TestDeleteCanceledInvoiceReleaseHistory(t *testing.T) {
 				Terms: invoices.ContractTerm{
 					PaymentPreimage: &preimage,
 				},
-				Htlcs: htlcs,
+				Htlcs:    htlcs,
+				IsBolt12: tc.isBolt12,
 			}
 			for n, state := range tc.htlcStates {
 				invoice.Htlcs[models.CircuitKey{

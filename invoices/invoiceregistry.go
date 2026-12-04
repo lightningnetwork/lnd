@@ -1727,17 +1727,13 @@ func (i *InvoiceRegistry) cancelInvoiceImpl(ctx context.Context,
 		)
 	}
 
-	// A memory set has no row, so it gets no event and has nothing to
-	// delete.
-	if invoice.AddIndex == 0 {
-		return nil
-	}
-
 	i.notifyClients(payHash, invoice, nil)
 
 	// Attempt to also delete the invoice if requested through the registry
-	// config.
-	if i.cfg.GcCanceledInvoicesOnTheFly {
+	// config. A BOLT 12 invoice keeps its canceled row.
+	if i.cfg.GcCanceledInvoicesOnTheFly &&
+		CheckCanceledDelete(invoice) == nil {
+
 		// Assemble the delete reference and attempt to delete through
 		// the invocice from the DB.
 		deleteRef := InvoiceDeleteRef{

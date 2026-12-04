@@ -10,6 +10,21 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 )
 
+// ErrCanceledBolt12Kept refuses the delete of a canceled BOLT 12 invoice.
+var ErrCanceledBolt12Kept = errors.New("a canceled BOLT 12 invoice is kept, " +
+	"so that no later HTLC can rebuild it")
+
+// CheckCanceledDelete returns ErrCanceledBolt12Kept for a BOLT 12 invoice. The
+// canceled row is the only record that refuses a later HTLC, because an HTLC
+// without a row rebuilds the invoice from its envelope.
+func CheckCanceledDelete(invoice *Invoice) error {
+	if invoice.IsBolt12 {
+		return ErrCanceledBolt12Kept
+	}
+
+	return nil
+}
+
 // memoryInvoiceUpdater is an InvoiceUpdater that writes nothing. UpdateInvoice
 // changes the invoice itself, so this updater lets the update logic run on a
 // memory set.
@@ -121,7 +136,8 @@ func (i *InvoiceRegistry) lookupInvoice(ctx context.Context,
 
 // updateInvoice updates the invoice of the reference. It is the one place that
 // updates a memory set. A memory set that releases the preimage gets its row
-// here, before the caller can give out the preimage.
+// here, before the caller can give out the preimage. A canceled memory set also
+// gets its row here.
 func (i *InvoiceRegistry) updateInvoice(ctx context.Context, ref InvoiceRef,
 	setID *SetID, rebuilt *Invoice,
 	callback InvoiceUpdateCallback) (*Invoice, error) {
@@ -152,9 +168,9 @@ func (i *InvoiceRegistry) updateInvoice(ctx context.Context, ref InvoiceRef,
 
 // updateBolt12Set runs the update logic on a copy of the memory set of the
 // hash, or of the rebuilt invoice when no memory set exists. It reports
-// whether either exists. A result that released the preimage goes to the
-// invoice database. The returned opened invoice is the content of the Open
-// event of the new row. On an error, the memory set does not change.
+// whether either exists. A result that released the preimage or is canceled
+// goes to the invoice database. The returned opened invoice is the content of
+// the Open event of the new row. On an error, the memory set does not change.
 func (i *InvoiceRegistry) updateBolt12Set(ctx context.Context,
 	hash lntypes.Hash, rebuilt *Invoice,
 	callback InvoiceUpdateCallback) (*Invoice, *Invoice, bool, error) {
@@ -185,7 +201,11 @@ func (i *InvoiceRegistry) updateBolt12Set(ctx context.Context,
 	}
 
 	switch {
-	case invoice.State.PreimageReleased():
+	// A canceled set gets a canceled row, so that no later HTLC can
+	// rebuild the invoice.
+	case invoice.State.PreimageReleased(),
+		invoice.State == ContractCanceled:
+
 		_, err := i.idb.AddInvoice(ctx, invoice, hash)
 		if err != nil {
 			return nil, nil, true, fmt.Errorf("unable to write "+

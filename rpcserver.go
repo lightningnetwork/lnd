@@ -6093,6 +6093,13 @@ func (r *rpcServer) LookupInvoice(ctx context.Context,
 		return nil, err
 	}
 
+	// A stored payment request that no longer decodes leaves the
+	// payment hash empty. The invoice was found by this hash, so fill
+	// it in.
+	if len(rpcInvoice.RHash) == 0 {
+		rpcInvoice.RHash = payHash[:]
+	}
+
 	// Give the aux data parser a chance to format the custom data in the
 	// invoice HTLCs.
 	rpcInvoice = invoicesrpc.ParseAuxDataOrKeepRaw(

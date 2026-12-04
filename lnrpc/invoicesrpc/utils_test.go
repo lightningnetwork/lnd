@@ -224,10 +224,12 @@ func TestCreateRPCInvoiceLegacyDescription(t *testing.T) {
 
 // TestCreateRPCInvoiceUndecodableRequest verifies that an invoice whose stored
 // payment request no longer decodes still converts to an RPC invoice. A request
-// written by an earlier binary can fail the current decoder, for example
-// when it has a description that is not valid UTF-8, which this version no
-// longer writes. The stored preimage supplies the payment hash, and no error
-// is raised.
+// written by an earlier version can fail the current decoder, for example
+// when it has a description that is not valid UTF-8. This version no longer
+// writes such a request, and building one needs the package's unexported
+// encoder, so this test covers the fallback branch with a request that fails
+// to decode rather than a historically stored one. The stored preimage
+// supplies the payment hash, and no error is raised.
 func TestCreateRPCInvoiceUndecodableRequest(t *testing.T) {
 	t.Parallel()
 
@@ -260,9 +262,10 @@ func TestCreateRPCInvoiceUndecodableRequest(t *testing.T) {
 }
 
 // TestCreateRPCInvoiceUndecodableHoldInvoice verifies the same fallback for a
-// hold invoice, which stores a payment hash and no preimage. The hash is not
-// on any field the decoder can reach, so the invoice is returned without one
-// rather than failing the call.
+// hold invoice, which stores a payment hash and no preimage. The hash is not on
+// any field the decoder can reach, so the invoice is returned without one.
+// A lookup by payment hash fills it in at the call site; a list call has no
+// hash to fill, so a hold invoice there is listed with an empty hash.
 func TestCreateRPCInvoiceUndecodableHoldInvoice(t *testing.T) {
 	t.Parallel()
 

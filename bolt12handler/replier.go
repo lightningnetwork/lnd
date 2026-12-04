@@ -12,6 +12,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/lightningnetwork/lnd/tlv"
 )
 
 // OnionMessageSender sends an onion message to a peer.
@@ -66,6 +67,14 @@ func NewServerOnionReplier(sender OnionMessageSender,
 func (r *ServerOnionReplier) SendInvoiceReply(ctx context.Context,
 	invoiceBytes []byte, replyPath *sphinx.BlindedPath) error {
 
+	return r.sendReply(
+		ctx, lnwire.InvoiceNamespaceType, invoiceBytes, replyPath,
+	)
+}
+
+func (r *ServerOnionReplier) sendReply(ctx context.Context, tlvType tlv.Type,
+	payload []byte, replyPath *sphinx.BlindedPath) error {
+
 	if replyPath == nil {
 		return fmt.Errorf("no reply path provided")
 	}
@@ -80,8 +89,8 @@ func (r *ServerOnionReplier) SendInvoiceReply(ctx context.Context,
 
 	finalHopTLVs := []*lnwire.FinalHopTLV{
 		{
-			TLVType: lnwire.InvoiceNamespaceType,
-			Value:   invoiceBytes,
+			TLVType: tlvType,
+			Value:   payload,
 		},
 	}
 

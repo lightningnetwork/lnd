@@ -141,65 +141,15 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 		return fmt.Errorf("decode invoice request: %w", err)
 	}
 
-	if err := bolt12.ValidateInvoiceRequestRead(
-		ir, h.activeChain, bolt12.Bolt12Features,
-	); err != nil {
-		return fmt.Errorf("validate invoice request: %w", err)
-	}
-
-	offer, err := h.lookupOffer(ctx, ir)
-	if err != nil {
-		return fmt.Errorf("lookup offer: %w", err)
-	}
-
-	// Only an offer with offer_paths needs the key behind the blinded node
-	// id of the arrival path. It costs an ECDH with the node key, which
-	// can be a remote signer call, so the handler derives it once.
-	arrivalKey := fn.None[KeyRef]()
-	if ir.OfferPaths.IsSome() && pathKey != nil {
-		key, err := blindedKeyRef(h.signer, pathKey)
-		if err != nil {
-			return fmt.Errorf("derive blinded node key: %w", err)
-		}
-
-		arrivalKey = fn.Some(key)
-	}
-
-	// An offer with offer_paths answers only requests that arrived on one
-	// of those paths, and an offer without them only requests that did not
-	// arrive on a path of this node. The check runs before the offer
-	// state check, so a prober cannot use the state of a blinded offer to
-	// link the offer to this node.
-	err = CheckArrivalPath(ir, h.signer, h.pathIDKey, arrivalKey, pathID)
+	result, invoiceBytes, offer, err := h.issueInvoice(
+		ctx, ir, pathKey, pathID,
+	)
 	if err != nil {
 		return err
 	}
 
-	now := uint64(h.clock.Now().Unix())
-	if err := validateInvoiceRequestForOffer(
-		ir, offer, now,
-	); err != nil {
-		return fmt.Errorf("validate against offer: %w", err)
-	}
-
-	result, err := GenerateInvoice(ctx, &InvoiceConfig{
-		Signer:         h.signer,
-		PathIDKey:      h.pathIDKey,
-		PathBuilder:    h.paymentPathBuilder,
-		Clock:          h.clock,
-		FinalCLTVDelta: h.finalCLTVDelta,
-	}, ir, offer.Hash, arrivalKey)
-	if err != nil {
-		return fmt.Errorf("generate invoice: %w", err)
-	}
-
 	// Send the invoice before the log line, so that it does not announce
 	// an invoice that never left this node.
-	invoiceBytes, err := result.Invoice.EncodeSigned()
-	if err != nil {
-		return fmt.Errorf("encode reply: %w", err)
-	}
-
 	err = h.replier.SendInvoiceReply(ctx, invoiceBytes, replyPath)
 	if err != nil {
 		return fmt.Errorf("send reply: %w", err)
@@ -218,6 +168,73 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 	// issued state on SubscribeInvoices.
 
 	return nil
+}
+
+// issueInvoice validates the decoded invoice request and generates its invoice.
+func (h *Handler) issueInvoice(ctx context.Context, ir *bolt12.InvoiceRequest,
+	pathKey *btcec.PublicKey, pathID []byte) (*InvoiceResult, []byte,
+	*offers.Offer, error) {
+
+	if err := bolt12.ValidateInvoiceRequestRead(
+		ir, h.activeChain, bolt12.Bolt12Features,
+	); err != nil {
+		return nil, nil, nil, fmt.Errorf("validate invoice request: %w",
+			err)
+	}
+
+	offer, err := h.lookupOffer(ctx, ir)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("lookup offer: %w", err)
+	}
+
+	// Only an offer with offer_paths needs the key behind the blinded node
+	// id of the arrival path. It costs an ECDH with the node key, which
+	// can be a remote signer call, so the handler derives it once.
+	arrivalKey := fn.None[KeyRef]()
+	if ir.OfferPaths.IsSome() && pathKey != nil {
+		key, err := blindedKeyRef(h.signer, pathKey)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("derive blinded "+
+				"node key: %w", err)
+		}
+
+		arrivalKey = fn.Some(key)
+	}
+
+	// An offer with offer_paths answers only requests that arrived on one
+	// of those paths, and an offer without them only requests that did not
+	// arrive on a path of this node. The check runs before the offer
+	// state check, so a prober cannot use the state of a blinded offer to
+	// link the offer to this node.
+	err = CheckArrivalPath(ir, h.signer, h.pathIDKey, arrivalKey, pathID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	now := uint64(h.clock.Now().Unix())
+	err = validateInvoiceRequestForOffer(ir, offer, now)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("validate against offer: %w",
+			err)
+	}
+
+	result, err := GenerateInvoice(ctx, &InvoiceConfig{
+		Signer:         h.signer,
+		PathIDKey:      h.pathIDKey,
+		PathBuilder:    h.paymentPathBuilder,
+		Clock:          h.clock,
+		FinalCLTVDelta: h.finalCLTVDelta,
+	}, ir, offer.Hash, arrivalKey)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("generate invoice: %w", err)
+	}
+
+	invoiceBytes, err := result.Invoice.EncodeSigned()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("encode reply: %w", err)
+	}
+
+	return result, invoiceBytes, offer, nil
 }
 
 // lookupOffer finds the stored offer that matches the invoice request's offer

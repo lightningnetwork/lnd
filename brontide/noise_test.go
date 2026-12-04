@@ -707,8 +707,8 @@ type writeRecorder struct {
 	writes [][]byte
 }
 
+// Write records a copy of the bytes before their buffers can be reused.
 func (w *writeRecorder) Write(p []byte) (int, error) {
-	// Make a copy of the data to avoid issues with buffer reuse.
 	w.writes = append(w.writes, append([]byte{}, p...))
 
 	return len(p), nil
@@ -831,4 +831,32 @@ func TestFlushPartialWriteRecovery(t *testing.T) {
 	_, err = io.ReadFull(remoteConn, buf)
 	require.NoError(t, err)
 	require.Equal(t, payload, buf)
+}
+
+// TestFlushFullWriteWithError verifies that a writer returning all bytes and
+// an error still releases the completed message's pooled buffers.
+func TestFlushFullWriteWithError(t *testing.T) {
+	t.Parallel()
+
+	local, remote, err := establishTestConnection(t)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = local.Close()
+		_ = remote.Close()
+	})
+	machine := local.(*Conn).noise
+	payload := []byte("hello world")
+	require.NoError(t, machine.WriteMessage(payload))
+
+	var output bytes.Buffer
+	writer := NewTimeoutWriter(&output, int64(encHeaderSize+len(payload)+macSize))
+	n, err := machine.Flush(writer)
+	require.ErrorIs(t, err, iotest.ErrTimeout)
+	require.Equal(t, len(payload), n)
+	require.Nil(t, machine.pooledHeaderBuf)
+	require.Nil(t, machine.pooledBodyBuf)
+
+	n, err = machine.Flush(writer)
+	require.NoError(t, err)
+	require.Zero(t, n)
 }

@@ -834,11 +834,8 @@ func (b *Machine) Flush(w io.Writer) (int, error) {
 	// buffer was written in case of a partial write.
 	headerLen := len(b.nextHeaderSend)
 
-	// Use net.Buffers to perform a vectored write (writev syscall) that
-	// combines both header and body into a single TCP segment. This avoids
-	// the inefficiency of sending two separate TCP packets for each
-	// brontide message. The WriteTo method will use writev on supported
-	// platforms, falling back to sequential writes otherwise.
+	// Use a vectored write for the header and body when the writer
+	// supports it. Other writers receive separate Write calls.
 	buffers := net.Buffers{b.nextHeaderSend, b.nextBodySend}
 	n64, err := buffers.WriteTo(w)
 
@@ -901,21 +898,13 @@ func (b *Machine) Flush(w io.Writer) (int, error) {
 		}
 	}
 
-	// If there was an error, return with what we've calculated so far. The
-	// caller can retry and we'll continue from where we left off.
-	if err != nil {
-		return nn, err
-	}
-
-	// If both header and body have been fully flushed, release the pooled
-	// buffers back to their pools.
-	//
-	// TODO(roasbeef): move above again?
+	// Release the buffers once all bytes were written, even if the writer
+	// also returned an error. Retain any unwritten bytes for a retry.
 	if len(b.nextHeaderSend) == 0 && len(b.nextBodySend) == 0 {
 		b.releaseBuffers()
 	}
 
-	return nn, nil
+	return nn, err
 }
 
 // releaseBuffers returns the pooled buffers back to their respective pools

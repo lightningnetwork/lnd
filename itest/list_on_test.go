@@ -632,6 +632,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testBolt12ReceiveBlindedOffer,
 	},
 	{
+		Name:     "bolt12 offer management",
+		TestFunc: testBolt12OfferManagement,
+	},
+	{
 		Name:     "sign verify message with addr",
 		TestFunc: testSignVerifyMessageWithAddr,
 	},

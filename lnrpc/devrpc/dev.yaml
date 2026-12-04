@@ -12,3 +12,13 @@ http:
     - selector: devrpc.Dev.CreateOffer
       post: "/v2/dev/createoffer"
       body: "*"
+    - selector: devrpc.Dev.DecodeOffer
+      get: "/v2/dev/decodeoffer/{offer}"
+    - selector: devrpc.Dev.ListOffers
+      get: "/v2/dev/offers"
+    - selector: devrpc.Dev.DisableOffer
+      post: "/v2/dev/disableoffer"
+      body: "*"
+    - selector: devrpc.Dev.EnableOffer
+      post: "/v2/dev/enableoffer"
+      body: "*"

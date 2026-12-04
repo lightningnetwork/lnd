@@ -54,4 +54,22 @@ type Store interface {
 	// GetOfferByHash retrieves an offer by its 32-byte offer hash. It
 	// returns ErrOfferNotFound if no offer has that hash.
 	GetOfferByHash(ctx context.Context, offerHash [32]byte) (*Offer, error)
+
+	// ListOffers returns at most limit offers whose ID is greater than
+	// afterID, in ascending ID order. An afterID of zero starts at the
+	// first offer.
+	ListOffers(ctx context.Context, afterID int64,
+		limit uint32) ([]*Offer, error)
+
+	// DisableOffer disables the offer with the given offer hash, so that
+	// it takes no new invoice requests and no new payments. Disabling a
+	// disabled offer succeeds. It returns ErrOfferNotFound if no offer has
+	// that hash.
+	DisableOffer(ctx context.Context, offerHash [32]byte) error
+
+	// EnableOffer enables the offer with the given offer hash, so that it
+	// takes new invoice requests and new payments again. Enabling an
+	// enabled offer succeeds. It returns ErrOfferNotFound if no offer has
+	// that hash.
+	EnableOffer(ctx context.Context, offerHash [32]byte) error
 }

@@ -33,6 +33,26 @@ type DevClient interface {
 	//offer store and the encoded offer string (lno1...) is returned. The node
 	//must run with --protocol.bolt12-offers.
 	CreateOffer(ctx context.Context, in *CreateOfferRequest, opts ...grpc.CallOption) (*CreateOfferResponse, error)
+	// lncli: `decodeoffer`
+	//DecodeOffer takes a bech32-encoded BOLT 12 offer string (lno1...) and
+	//returns the decoded fields. This is a stateless utility analogous to
+	//DecodePayReq for BOLT 11. It needs no offer store.
+	DecodeOffer(ctx context.Context, in *DecodeOfferRequest, opts ...grpc.CallOption) (*DecodeOfferResponse, error)
+	// lncli: `listoffers`
+	//ListOffers returns the offers of this node in creation order. The node
+	//must run with --protocol.bolt12-offers.
+	ListOffers(ctx context.Context, in *ListOffersRequest, opts ...grpc.CallOption) (*ListOffersResponse, error)
+	// lncli: `disableoffer`
+	//DisableOffer disables an offer of this node. A disabled offer takes no
+	//new invoice requests and no new payments. It also takes no payments for
+	//the invoices it already issued. Disabling a disabled offer succeeds. The
+	//node must run with --protocol.bolt12-offers.
+	DisableOffer(ctx context.Context, in *DisableOfferRequest, opts ...grpc.CallOption) (*DisableOfferResponse, error)
+	// lncli: `enableoffer`
+	//EnableOffer enables an offer of this node again. An enabled offer takes
+	//new invoice requests and new payments. Enabling an enabled offer
+	//succeeds. The node must run with --protocol.bolt12-offers.
+	EnableOffer(ctx context.Context, in *EnableOfferRequest, opts ...grpc.CallOption) (*EnableOfferResponse, error)
 }
 
 type devClient struct {
@@ -70,6 +90,42 @@ func (c *devClient) CreateOffer(ctx context.Context, in *CreateOfferRequest, opt
 	return out, nil
 }
 
+func (c *devClient) DecodeOffer(ctx context.Context, in *DecodeOfferRequest, opts ...grpc.CallOption) (*DecodeOfferResponse, error) {
+	out := new(DecodeOfferResponse)
+	err := c.cc.Invoke(ctx, "/devrpc.Dev/DecodeOffer", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *devClient) ListOffers(ctx context.Context, in *ListOffersRequest, opts ...grpc.CallOption) (*ListOffersResponse, error) {
+	out := new(ListOffersResponse)
+	err := c.cc.Invoke(ctx, "/devrpc.Dev/ListOffers", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *devClient) DisableOffer(ctx context.Context, in *DisableOfferRequest, opts ...grpc.CallOption) (*DisableOfferResponse, error) {
+	out := new(DisableOfferResponse)
+	err := c.cc.Invoke(ctx, "/devrpc.Dev/DisableOffer", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *devClient) EnableOffer(ctx context.Context, in *EnableOfferRequest, opts ...grpc.CallOption) (*EnableOfferResponse, error) {
+	out := new(EnableOfferResponse)
+	err := c.cc.Invoke(ctx, "/devrpc.Dev/EnableOffer", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DevServer is the server API for Dev service.
 // All implementations must embed UnimplementedDevServer
 // for forward compatibility
@@ -88,6 +144,26 @@ type DevServer interface {
 	//offer store and the encoded offer string (lno1...) is returned. The node
 	//must run with --protocol.bolt12-offers.
 	CreateOffer(context.Context, *CreateOfferRequest) (*CreateOfferResponse, error)
+	// lncli: `decodeoffer`
+	//DecodeOffer takes a bech32-encoded BOLT 12 offer string (lno1...) and
+	//returns the decoded fields. This is a stateless utility analogous to
+	//DecodePayReq for BOLT 11. It needs no offer store.
+	DecodeOffer(context.Context, *DecodeOfferRequest) (*DecodeOfferResponse, error)
+	// lncli: `listoffers`
+	//ListOffers returns the offers of this node in creation order. The node
+	//must run with --protocol.bolt12-offers.
+	ListOffers(context.Context, *ListOffersRequest) (*ListOffersResponse, error)
+	// lncli: `disableoffer`
+	//DisableOffer disables an offer of this node. A disabled offer takes no
+	//new invoice requests and no new payments. It also takes no payments for
+	//the invoices it already issued. Disabling a disabled offer succeeds. The
+	//node must run with --protocol.bolt12-offers.
+	DisableOffer(context.Context, *DisableOfferRequest) (*DisableOfferResponse, error)
+	// lncli: `enableoffer`
+	//EnableOffer enables an offer of this node again. An enabled offer takes
+	//new invoice requests and new payments. Enabling an enabled offer
+	//succeeds. The node must run with --protocol.bolt12-offers.
+	EnableOffer(context.Context, *EnableOfferRequest) (*EnableOfferResponse, error)
 	mustEmbedUnimplementedDevServer()
 }
 
@@ -103,6 +179,18 @@ func (UnimplementedDevServer) Quiesce(context.Context, *QuiescenceRequest) (*Qui
 }
 func (UnimplementedDevServer) CreateOffer(context.Context, *CreateOfferRequest) (*CreateOfferResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CreateOffer not implemented")
+}
+func (UnimplementedDevServer) DecodeOffer(context.Context, *DecodeOfferRequest) (*DecodeOfferResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DecodeOffer not implemented")
+}
+func (UnimplementedDevServer) ListOffers(context.Context, *ListOffersRequest) (*ListOffersResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListOffers not implemented")
+}
+func (UnimplementedDevServer) DisableOffer(context.Context, *DisableOfferRequest) (*DisableOfferResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DisableOffer not implemented")
+}
+func (UnimplementedDevServer) EnableOffer(context.Context, *EnableOfferRequest) (*EnableOfferResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method EnableOffer not implemented")
 }
 func (UnimplementedDevServer) mustEmbedUnimplementedDevServer() {}
 
@@ -171,6 +259,78 @@ func _Dev_CreateOffer_Handler(srv interface{}, ctx context.Context, dec func(int
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Dev_DecodeOffer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DecodeOfferRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DevServer).DecodeOffer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/devrpc.Dev/DecodeOffer",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DevServer).DecodeOffer(ctx, req.(*DecodeOfferRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Dev_ListOffers_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListOffersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DevServer).ListOffers(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/devrpc.Dev/ListOffers",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DevServer).ListOffers(ctx, req.(*ListOffersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Dev_DisableOffer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DisableOfferRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DevServer).DisableOffer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/devrpc.Dev/DisableOffer",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DevServer).DisableOffer(ctx, req.(*DisableOfferRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Dev_EnableOffer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EnableOfferRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DevServer).EnableOffer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/devrpc.Dev/EnableOffer",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DevServer).EnableOffer(ctx, req.(*EnableOfferRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Dev_ServiceDesc is the grpc.ServiceDesc for Dev service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -189,6 +349,22 @@ var Dev_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CreateOffer",
 			Handler:    _Dev_CreateOffer_Handler,
+		},
+		{
+			MethodName: "DecodeOffer",
+			Handler:    _Dev_DecodeOffer_Handler,
+		},
+		{
+			MethodName: "ListOffers",
+			Handler:    _Dev_ListOffers_Handler,
+		},
+		{
+			MethodName: "DisableOffer",
+			Handler:    _Dev_DisableOffer_Handler,
+		},
+		{
+			MethodName: "EnableOffer",
+			Handler:    _Dev_EnableOffer_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

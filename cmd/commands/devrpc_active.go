@@ -25,6 +25,10 @@ func devCommands() []cli.Command {
 			Action:      actionDecorator(importGraph),
 		},
 		CreateOfferCommand,
+		DecodeOfferCommand,
+		ListOffersCommand,
+		DisableOfferCommand,
+		EnableOfferCommand,
 	}
 }
 

@@ -1825,6 +1825,8 @@ func (i *SQLStore) DeleteInvoice(ctx context.Context,
 
 // DeleteCanceledInvoices removes canceled invoices, preserving ordinary
 // invoices with settled or failed released HTLCs and their release history.
+// It also keeps every canceled BOLT 12 invoice, so that no later HTLC can
+// rebuild it.
 func (i *SQLStore) DeleteCanceledInvoices(ctx context.Context) error {
 	writeTxOpt := sqldb.WriteTxOpt()
 	err := i.db.ExecTx(ctx, writeTxOpt, func(db SQLInvoiceQueries) error {

@@ -220,3 +220,22 @@ go 1.26.10
 godebug multipathtcp=0
 
 retract v0.0.2
+<<<<<<< HEAD
+=======
+
+replace github.com/lightningnetwork/lnd/actor => ./actor
+
+replace github.com/lightningnetwork/lnd/cert => ./cert
+
+replace github.com/lightningnetwork/lnd/clock => ./clock
+
+replace github.com/lightningnetwork/lnd/healthcheck => ./healthcheck
+
+replace github.com/lightningnetwork/lnd/kvdb => ./kvdb
+
+replace github.com/lightningnetwork/lnd/queue => ./queue
+
+replace github.com/lightningnetwork/lnd/ticker => ./ticker
+
+replace github.com/lightningnetwork/lnd/tor => ./tor
+>>>>>>> e6538f350 (tor: resolve clearnet hosts directly when skipping the proxy)

@@ -3883,7 +3883,6 @@ func (s *server) prunePersistentPeerConnection(compressedPubKey [33]byte) {
 
 	srvrLog.Infof("Pruned peer %x from persistent connections, "+
 		"peer has no open channels", compressedPubKey)
-
 }
 
 // bannedPersistentPeerConnection does not actually "ban" a persistent peer. It

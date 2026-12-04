@@ -47,3 +47,13 @@ func NewMigrationBackend(ctx context.Context, config *Config, prefix string) (
 		ctx, newSQLBaseConfig(config, prefix),
 	)
 }
+
+// HasRootBucket reports whether the PostgreSQL KV table for prefix exists and
+// contains the given top-level bucket without creating schemas or tables.
+func HasRootBucket(ctx context.Context, config *Config, prefix string,
+	bucketKey []byte) (bool, error) {
+
+	return sqlbase.HasRootBucket(
+		ctx, newSQLBaseConfig(config, prefix), bucketKey,
+	)
+}

@@ -3,10 +3,12 @@
 package kvdb
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 
 	"github.com/btcsuite/btcwallet/walletdb"
+	"github.com/lightningnetwork/lnd/kvdb/sqlite"
 )
 
 var errSqliteNotAvailable = fmt.Errorf("sqlite backend not available either "+
@@ -22,4 +24,12 @@ const SqliteBackend = false
 // error.
 func StartSqliteTestBackend(path, name, table string) (walletdb.DB, error) {
 	return nil, errSqliteNotAvailable
+}
+
+// HasSqliteRootBucket is a stub returning an error when the SQLite KV backend
+// is unavailable in the current build.
+func HasSqliteRootBucket(_ context.Context, _ *sqlite.Config, _, _,
+	_ string, _ []byte) (bool, error) {
+
+	return false, errSqliteNotAvailable
 }

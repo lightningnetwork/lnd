@@ -38,8 +38,9 @@ func testCreateOffer(ht *lntest.HarnessTest) {
 
 	resp, err := alice.RPC.Dev.CreateOffer(
 		ctxt, &devrpc.CreateOfferRequest{
-			Description: "integration test coffee",
-			AmountMsat:  10000,
+			Description:  "integration test coffee",
+			AmountMsat:   10000,
+			PublicNodeId: true,
 		},
 	)
 	require.NoError(ht, err, "CreateOffer")
@@ -71,7 +72,8 @@ func testCreateOffer(ht *lntest.HarnessTest) {
 	// Second offer without amount.
 	resp2 := alice.RPC.CreateOffer(
 		&devrpc.CreateOfferRequest{
-			Description: "tips welcome",
+			Description:  "tips welcome",
+			PublicNodeId: true,
 		},
 	)
 	require.NotEqual(ht, resp.OfferHash, resp2.OfferHash)
@@ -88,6 +90,15 @@ func testCreateOffer(ht *lntest.HarnessTest) {
 		},
 	)
 	require.False(ht, hasAmount)
+
+	// By default an offer reaches the node over blinded paths. Alice has
+	// no channel peer to start such a path at, so she cannot create one.
+	_, err = alice.RPC.Dev.CreateOffer(
+		ctxt, &devrpc.CreateOfferRequest{
+			Description: "no paths",
+		},
+	)
+	require.Error(ht, err)
 }
 
 // testBolt12InvoiceRequest tests that a node answers an invoice request for
@@ -116,12 +127,21 @@ func testBolt12InvoiceRequest(ht *lntest.HarnessTest) {
 
 	offerResp, err := alice.RPC.Dev.CreateOffer(
 		ctxt, &devrpc.CreateOfferRequest{
-			Description: "e2e test coffee",
-			AmountMsat:  50000,
+			Description:  "e2e test coffee",
+			AmountMsat:   50000,
+			PublicNodeId: true,
 		},
 	)
 	require.NoError(ht, err, "CreateOffer")
 	ht.Logf("Alice offer: %s", offerResp.Offer)
+
+	// The opt-in of zero real hops applies only to invoices. Bob is not
+	// an introduction node, and a path that starts at Alice names her, so
+	// she cannot create a blinded offer.
+	_, err = alice.RPC.Dev.CreateOffer(
+		ctxt, &devrpc.CreateOfferRequest{Description: "no paths"},
+	)
+	require.Error(ht, err)
 
 	// Step 2: Bob subscribes to onion messages for the reply.
 	bobMessages := subscribeOnionMessages(ht, bob)
@@ -190,8 +210,9 @@ func testBolt12ReceiveSettle(ht *lntest.HarnessTest) {
 	const amtMsat = 50_000
 
 	offerResp := alice.RPC.CreateOffer(&devrpc.CreateOfferRequest{
-		Description: "settle test",
-		AmountMsat:  amtMsat,
+		Description:  "settle test",
+		AmountMsat:   amtMsat,
+		PublicNodeId: true,
 	})
 
 	// Subscribe early, because the stream sends no backlog without an

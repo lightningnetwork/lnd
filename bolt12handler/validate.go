@@ -2,14 +2,107 @@ package bolt12handler
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/lightningnetwork/lnd/bolt12"
+	"github.com/lightningnetwork/lnd/fn/v2"
+	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/offers"
 )
 
-// ErrOfferDisabled is returned when the offer has been administratively
-// disabled.
-var ErrOfferDisabled = errors.New("offer is disabled")
+var (
+	// ErrOfferDisabled is returned when the offer has been administratively
+	// disabled.
+	ErrOfferDisabled = errors.New("offer is disabled")
+
+	// ErrWrongArrivalPath is returned when an invoice request for an offer
+	// with offer_paths did not arrive on one of them. The reader must
+	// ignore such a request, so a node never reveals that it also created
+	// another offer.
+	ErrWrongArrivalPath = errors.New("invoice request did not arrive " +
+		"on one of the offer's paths")
+
+	// ErrArrivedOnBlindedPath is returned when an invoice request for an
+	// offer without offer_paths arrived on a blinded path that this node
+	// made. The reader must ignore such a request, so a node never reveals
+	// that its node id and one of its blinded paths belong together.
+	ErrArrivedOnBlindedPath = errors.New("invoice request for an offer " +
+		"without offer_paths arrived on a blinded path")
+)
+
+// CheckArrivalPath enforces the reader rules on the path that an invoice
+// request arrived on. arrivalKey is the key behind the blinded node id that
+// the request arrived at, if it arrived on a blinded path, and pathID is the
+// path_id of its final hop, if any.
+//
+// For an offer with offer_paths, the request must arrive on one of those
+// paths. The final hop of each offer path names this node by a blinded node id,
+// and the node derives the same id from the path key only when the message came
+// along that path. The path id must also be the one this node made for this
+// offer.
+//
+// For an offer without offer_paths, the request must not arrive on a blinded
+// path. The node can only see this for a path it made, through its path id. A
+// path that someone else made to this node tells nothing about this node, so
+// the request counts as direct.
+//
+// Both checks need no state.
+func CheckArrivalPath(ir *bolt12.InvoiceRequest, signer Signer,
+	key PathIDKey, arrivalKey fn.Option[KeyRef], pathID []byte) error {
+
+	if !ir.OfferPaths.IsSome() {
+		if isOwnPath(key, pathID) {
+			return ErrArrivedOnBlindedPath
+		}
+
+		return nil
+	}
+	paths := ir.OfferPaths.ValOpt().UnwrapOr(lnwire.BlindedPaths{})
+
+	arrivalKeyRef, err := arrivalKey.UnwrapOrErr(ErrWrongArrivalPath)
+	if err != nil {
+		return err
+	}
+
+	arrivalID, err := signer.PubKey(arrivalKeyRef)
+	if err != nil {
+		return fmt.Errorf("derive arrival blinded node id: %w", err)
+	}
+
+	found := false
+	for _, path := range paths.Paths {
+		if len(path.Hops) == 0 {
+			continue
+		}
+
+		final := path.Hops[len(path.Hops)-1].BlindedNodeID
+		if final != nil && final.IsEqual(arrivalID) {
+			found = true
+
+			break
+		}
+	}
+	if !found {
+		return ErrWrongArrivalPath
+	}
+
+	offerHash, err := bolt12.OfferHashWithoutPaths(ir)
+	if err != nil {
+		return err
+	}
+	if !key.matches(PathIDOffer, pathID, offerHash) {
+		return ErrWrongArrivalPath
+	}
+
+	return nil
+}
+
+// isOwnPath reports whether pathID belongs to any kind of blinded path that
+// this node makes.
+func isOwnPath(key PathIDKey, pathID []byte) bool {
+	return key.isOurs(PathIDOffer, pathID) ||
+		key.isOurs(PathIDReply, pathID)
+}
 
 // validateInvoiceRequestForOffer performs the offer-specific validation of an
 // invoice request that ValidateInvoiceRequestRead does not cover. It checks

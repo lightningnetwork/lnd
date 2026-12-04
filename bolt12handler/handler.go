@@ -10,6 +10,7 @@ import (
 	"math"
 	"sync/atomic"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/clock"
@@ -26,7 +27,7 @@ import (
 type Handler struct {
 	offerStore         offers.Store
 	replier            OnionReplier
-	signer             NodeSigner
+	signer             Signer
 	pathIDKey          PathIDKey
 	paymentPathBuilder PaymentPathBuilder
 	clock              clock.Clock
@@ -68,7 +69,7 @@ type Handler struct {
 // must be at least routing.MinCLTVDelta. It must also leave room for
 // routing.BlockPadding in a uint16.
 func NewHandler(offerStore offers.Store, replier OnionReplier,
-	signer NodeSigner, pathIDKey PathIDKey,
+	signer Signer, pathIDKey PathIDKey,
 	paymentPathBuilder PaymentPathBuilder, clk clock.Clock,
 	activeChain [32]byte, finalCLTVDelta uint16) (*Handler, error) {
 
@@ -119,8 +120,15 @@ var errNoReplyPath = errors.New("invoice request has no reply path")
 
 // HandleInvoiceRequest is the top-level entry point called when an onion
 // message with TLV type 64 (invoice request) arrives.
+//
+// pathKey is the route-blinding ephemeral key the request arrived under, or
+// nil when it reached us unblinded. The invoice for an offer that published
+// offer_paths is signed under the blinded identity that this key gives, which
+// is the identity the payer expects. pathID is the path_id of the final hop, if
+// the request arrived on a path that has one.
 func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
-	replyPath *sphinx.BlindedPath) error {
+	replyPath *sphinx.BlindedPath, pathKey *btcec.PublicKey,
+	pathID []byte) error {
 
 	// Check the reply path first, so that a request without one costs no
 	// decode and no signature.
@@ -151,13 +159,34 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 		return fmt.Errorf("validate against offer: %w", err)
 	}
 
+	// Only an offer with offer_paths needs the key behind the blinded node
+	// id of the arrival path. It costs an ECDH with the node key, which
+	// can be a remote signer call, so the handler derives it once.
+	arrivalKey := fn.None[KeyRef]()
+	if ir.OfferPaths.IsSome() && pathKey != nil {
+		key, err := blindedKeyRef(h.signer, pathKey)
+		if err != nil {
+			return fmt.Errorf("derive blinded node key: %w", err)
+		}
+
+		arrivalKey = fn.Some(key)
+	}
+
+	// An offer with offer_paths answers only requests that arrived on one
+	// of those paths, and an offer without them only requests that did not
+	// arrive on a path of this node.
+	err = CheckArrivalPath(ir, h.signer, h.pathIDKey, arrivalKey, pathID)
+	if err != nil {
+		return err
+	}
+
 	result, err := GenerateInvoice(ctx, &InvoiceConfig{
 		Signer:         h.signer,
 		PathIDKey:      h.pathIDKey,
 		PathBuilder:    h.paymentPathBuilder,
 		Clock:          h.clock,
 		FinalCLTVDelta: h.finalCLTVDelta,
-	}, ir, offer.Hash)
+	}, ir, offer.Hash, arrivalKey)
 	if err != nil {
 		return fmt.Errorf("generate invoice: %w", err)
 	}

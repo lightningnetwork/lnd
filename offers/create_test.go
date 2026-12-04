@@ -3,6 +3,7 @@
 package offers
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -18,9 +19,16 @@ import (
 
 // issuerIdentity wraps a pubkey as a Left Either for CreateOfferParams.
 func issuerIdentity(key *btcec.PublicKey) fn.Either[*btcec.PublicKey,
-	[]lnwire.BlindedPath] {
+	PathsBuilder] {
 
-	return fn.NewLeft[*btcec.PublicKey, []lnwire.BlindedPath](key)
+	return fn.NewLeft[*btcec.PublicKey, PathsBuilder](key)
+}
+
+// fixedPaths returns a paths builder that ignores the offer hash.
+func fixedPaths(paths ...lnwire.BlindedPath) PathsBuilder {
+	return func([32]byte) ([]lnwire.BlindedPath, error) {
+		return paths, nil
+	}
 }
 
 // testIssuerKey generates a deterministic private key for testing.
@@ -143,7 +151,7 @@ func TestCreateOffer(t *testing.T) {
 		name: "empty offer paths",
 		params: CreateOfferParams{
 			Identity: fn.NewRight[*btcec.PublicKey](
-				[]lnwire.BlindedPath{},
+				fixedPaths(),
 			),
 			Description: "test",
 		},
@@ -152,7 +160,7 @@ func TestCreateOffer(t *testing.T) {
 		name: "blinded paths",
 		params: CreateOfferParams{
 			Identity: fn.NewRight[*btcec.PublicKey](
-				[]lnwire.BlindedPath{path},
+				fixedPaths(path),
 			),
 			Description: "private",
 		},
@@ -320,4 +328,65 @@ func TestCreateOfferDuplicate(t *testing.T) {
 	// The same parameters produce the same offer hash.
 	_, err = CreateOffer(ctx, store, testClock, params)
 	require.ErrorIs(t, err, ErrOfferExists)
+}
+
+// TestCreateOfferBindsPaths verifies that the paths builder gets the offer
+// hash without offer_paths of the offer it builds paths for, so the node can
+// compute the same value again from a request for the offer.
+func TestCreateOfferBindsPaths(t *testing.T) {
+	t.Parallel()
+
+	store := newTestSQLStore(t, newTestFixture(t))
+	privKey := testIssuerKey(t)
+
+	intro, err := lnwire.NewPubkeyIntro(privKey.PubKey())
+	require.NoError(t, err)
+	path := lnwire.BlindedPath{
+		IntroductionNode: intro,
+		BlindingPoint:    privKey.PubKey(),
+		Hops: []lnwire.BlindedHop{{
+			BlindedNodeID: privKey.PubKey(),
+			EncryptedData: []byte{1, 2, 3},
+		}},
+	}
+
+	var gotHash [32]byte
+	var build PathsBuilder = func(offerHash [32]byte) ([]lnwire.BlindedPath,
+		error) {
+
+		gotHash = offerHash
+
+		return []lnwire.BlindedPath{path}, nil
+	}
+
+	result, err := CreateOffer(
+		t.Context(), store, testClock, CreateOfferParams{
+			Identity:    fn.NewRight[*btcec.PublicKey](build),
+			Description: "private",
+		},
+	)
+	require.NoError(t, err)
+
+	offer := decodeStoredOffer(t, store, result.Hash)
+	wantHash, err := bolt12.OfferHashWithoutPaths(offer)
+	require.NoError(t, err)
+	require.Equal(t, wantHash, gotHash)
+}
+
+// TestCreateOfferPathsBuilderError verifies that CreateOffer fails with the
+// error of the paths builder.
+func TestCreateOfferPathsBuilderError(t *testing.T) {
+	t.Parallel()
+
+	store := newTestSQLStore(t, newTestFixture(t))
+	errBuild := errors.New("no path")
+	var build PathsBuilder = func([32]byte) ([]lnwire.BlindedPath, error) {
+		return nil, errBuild
+	}
+
+	_, err := CreateOffer(t.Context(), store, testClock, CreateOfferParams{
+		Identity:    fn.NewRight[*btcec.PublicKey](build),
+		Description: "private",
+	})
+	require.ErrorIs(t, err, errBuild)
 }

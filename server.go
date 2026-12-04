@@ -62,6 +62,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnencrypt"
 	"github.com/lightningnetwork/lnd/lnpeer"
 	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -385,6 +386,10 @@ type server struct {
 	chanRouter *routing.ChannelRouter
 
 	controlTower routing.ControlTower
+
+	// bolt12PathIDKey computes the path ids of the blinded paths that this
+	// node makes to itself.
+	bolt12PathIDKey bolt12handler.PathIDKey
 
 	authGossiper *discovery.AuthenticatedGossiper
 
@@ -979,15 +984,17 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			s, s.findReplyRoute,
 		)
 
-		var pathIDKey bolt12handler.PathIDKey
-		pathIDKey, err = bolt12handler.DerivePathIDKey(nodeKeyECDH)
+		s.bolt12PathIDKey, err = bolt12handler.DerivePathIDKey(
+			nodeKeyECDH,
+		)
 		if err != nil {
 			return nil, err
 		}
 
 		// Use the final CLTV delta of BOLT 11 invoices.
 		s.bolt12Handler, err = bolt12handler.NewHandler(
-			s.offerStore, s.bolt12Replier, signer, pathIDKey,
+			s.offerStore, s.bolt12Replier, signer,
+			s.bolt12PathIDKey,
 			s,
 			clock.NewDefaultClock(),
 			*s.cfg.ActiveNetParams.GenesisHash,
@@ -1001,7 +1008,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		// envelope of its first HTLC.
 		registryConfig.Bolt12Reconstructor =
 			bolt12handler.NewReconstructor(
-				pathIDKey, s.offerStore,
+				s.bolt12PathIDKey, s.offerStore,
 				*s.cfg.ActiveNetParams.GenesisHash,
 				uint16(cfg.Bitcoin.TimeLockDelta),
 				registryConfig.Clock,
@@ -2804,8 +2811,13 @@ func (s *server) Start(ctx context.Context) error {
 			resolver := onionmessage.NewGraphNodeResolver(
 				s.graphDB, s.identityECDH.PubKey(),
 			)
+			var ownPubKey [33]byte
+			copy(
+				ownPubKey[:],
+				s.identityECDH.PubKey().SerializeCompressed(),
+			)
 			s.onionActorFactory = onionmessage.NewOnionActorFactory(
-				s.sphinxOnionMsg, resolver, s,
+				ownPubKey, s.sphinxOnionMsg, resolver, s,
 				s.onionMessageServer,
 			)
 
@@ -4778,16 +4790,64 @@ func offerChains(genesisHash chainhash.Hash) [][32]byte {
 }
 
 // CreateOffer creates a new BOLT 12 offer, persists it in the offer
-// store, and returns the encoded offer string and offer hash. The caller
-// checks that the offer store is set.
+// store, and returns the encoded offer string and offer hash. The offer
+// reaches the node over blinded message paths in offer_paths, and pathCfg
+// overrides the routing.blinding defaults for them. If publicNodeID is set,
+// the offer names the node in offer_issuer_id instead. The caller checks
+// that the offer store is set.
 func (s *server) CreateOffer(ctx context.Context,
 	description string, amountMsat uint64,
-	absoluteExpiry uint64,
-	quantityMax fn.Option[uint64]) (*offers.CreateOfferResult, error) {
+	absoluteExpiry uint64, quantityMax fn.Option[uint64],
+	publicNodeID bool,
+	pathCfg *lnrpc.BlindedPathConfig) (*offers.CreateOfferResult, error) {
 
-	identity := fn.NewLeft[
-		*btcec.PublicKey, []lnwire.BlindedPath,
-	](s.identityECDH.PubKey())
+	identity := fn.NewLeft[*btcec.PublicKey, offers.PathsBuilder](
+		s.identityECDH.PubKey(),
+	)
+	if !publicNodeID {
+		restrictions, err := devrpc.OfferPathRestrictions(
+			s.cfg.Routing.BlindedPaths, pathCfg,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		findRoutes := func() ([]*route.Route, error) {
+			source, err := s.v1Graph.SourceNode(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("get source node: %w",
+					err)
+			}
+
+			routes, err := s.chanRouter.FindBlindedMessagePaths(
+				source.PubKeyBytes, restrictions,
+			)
+			if err != nil {
+				return nil, fmt.Errorf("find message paths: %w",
+					err)
+			}
+
+			return routes, nil
+		}
+
+		// The path id of an offer path binds it to the offer, so the
+		// handler can tell a request on it from one on any other path.
+		build := func(offerHash [32]byte) ([]lnwire.BlindedPath,
+			error) {
+
+			pathID := s.bolt12PathIDKey.New(
+				bolt12handler.PathIDOffer, offerHash,
+			)
+
+			return blindedpath.BuildOfferPaths(
+				findRoutes, pathID[:], restrictions.NumHops,
+			)
+		}
+
+		identity = fn.NewRight[*btcec.PublicKey, offers.PathsBuilder](
+			build,
+		)
+	}
 
 	chains := offerChains(*s.cfg.ActiveNetParams.GenesisHash)
 

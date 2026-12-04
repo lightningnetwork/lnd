@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
@@ -57,8 +58,9 @@ func testBolt12ReceiveMultiHop(ht *lntest.HarnessTest) {
 	const amtMsat = 50_000
 
 	offerResp := alice.RPC.CreateOffer(&devrpc.CreateOfferRequest{
-		Description: "multi-hop test",
-		AmountMsat:  amtMsat,
+		Description:  "multi-hop test",
+		AmountMsat:   amtMsat,
+		PublicNodeId: true,
 	})
 
 	carolMessages := subscribeOnionMessages(ht, carol)
@@ -136,6 +138,150 @@ func testBolt12ReceiveMultiHop(ht *lntest.HarnessTest) {
 	invoice = expectInvoiceReply(ht, carolMessages, ir, alicePubKey)
 	require.NotNil(ht, invoice)
 	ht.AssertNotConnected(alice, carol)
+}
+
+// testBolt12ReceiveBlindedOffer checks that a receiver hides behind a blinded
+// offer. Alice's offer names no node. It reaches her over a blinded path that
+// starts at her peer Bob. Carol sends the invoice request into that path, and
+// Alice signs the invoice with the blinded node ID of the path, which Carol
+// checks. Carol then pays over a payment path that starts at Bob.
+func testBolt12ReceiveBlindedOffer(ht *lntest.HarnessTest) {
+	alice := ht.NewNode("Alice", bolt12NodeArgs(ht))
+	bob := ht.NewNode("Bob", bolt12NodeArgs(ht))
+	carol := ht.NewNode("Carol", bolt12NodeArgs(ht))
+
+	ht.EnsureConnected(alice, bob)
+	ht.EnsureConnected(bob, carol)
+	ht.FundCoins(btcutil.SatoshiPerBitcoin, bob)
+	ht.FundCoins(btcutil.SatoshiPerBitcoin, carol)
+
+	bobAlice := ht.OpenChannel(
+		bob, alice, lntest.OpenChannelParams{Amt: 500_000},
+	)
+	defer ht.CloseChannel(bob, bobAlice)
+
+	carolBob := ht.OpenChannel(
+		carol, bob, lntest.OpenChannelParams{Amt: 500_000},
+	)
+	defer ht.CloseChannel(carol, carolBob)
+
+	ht.AssertChannelInGraph(alice, bobAlice)
+	ht.AssertChannelInGraph(alice, carolBob)
+	ht.AssertChannelInGraph(carol, bobAlice)
+	ht.AssertChannelInGraph(carol, carolBob)
+
+	const amtMsat = 50_000
+
+	// An offer reaches its node over blinded paths by default.
+	offerResp := alice.RPC.CreateOffer(&devrpc.CreateOfferRequest{
+		Description: "blinded offer test",
+		AmountMsat:  amtMsat,
+	})
+
+	// The offer names no node, and no path starts at Alice. With the
+	// default of two hops after the introduction node, the path from Bob
+	// has a dummy hop between Bob and Alice.
+	offer, err := bolt12.DecodeOfferString(
+		offerResp.Offer, time.Now(), *harnessNetParams.GenesisHash,
+	)
+	require.NoError(ht, err)
+	require.True(ht, offer.OfferIssuerID.IsNone())
+
+	offerPaths := offer.OfferPaths.ValOpt().UnwrapOr(
+		lnwire.BlindedPaths{},
+	).Paths
+	require.NotEmpty(ht, offerPaths, "offer paths")
+
+	var offerPath *lnwire.BlindedPath
+	for i, path := range offerPaths {
+		intro := path.IntroductionNode.Bytes()
+		require.NotEqual(ht, alice.PubKey[:], intro)
+		require.Len(ht, path.Hops, 3)
+
+		if bytes.Equal(intro, bob.PubKey[:]) {
+			offerPath = &offerPaths[i]
+		}
+	}
+	require.NotNil(ht, offerPath, "no offer path from Bob")
+
+	carolMessages := subscribeOnionMessages(ht, carol)
+	ir, signedIRBytes, payerKey := buildInvoiceRequest(
+		ht, offerResp.Offer, amtMsat,
+	)
+
+	sendInvoiceRequestOnPath(
+		ht, carol, bob, sphinxPathFromOffer(ht, *offerPath),
+		signedIRBytes, []*sphinx.HopInfo{finalMessageHop(ht, carol)},
+	)
+
+	// Alice signs with the blinded node ID of the last hop of the path,
+	// not with her node key.
+	blindedID := offerPath.Hops[len(offerPath.Hops)-1].BlindedNodeID
+	invoice := expectInvoiceReply(ht, carolMessages, ir, blindedID)
+	require.NotNil(ht, invoice)
+
+	nodeID := invoice.InvoiceNodeID.ValOpt().UnwrapOr(nil)
+	require.NotNil(ht, nodeID)
+	require.NotEqual(ht, alice.PubKey[:], nodeID.SerializeCompressed())
+
+	// A blinded offer's invoice has no path that starts at Alice.
+	viaBob := bolt12PathFrom(ht, invoice, bob)
+	paths := invoice.InvoicePaths.ValOpt().UnwrapOr(
+		lnwire.BlindedPaths{},
+	).Paths
+	for _, path := range paths {
+		require.NotEqual(
+			ht, alice.PubKey[:], path.IntroductionNode.Bytes(),
+		)
+	}
+
+	hash := payBolt12Invoice(ht, carol, invoice, viaBob, amtMsat)
+
+	inv := alice.RPC.LookupInvoice(hash[:])
+	ht.AssertInvoiceSettled(alice, inv.PaymentAddr)
+	inv = alice.RPC.LookupInvoice(hash[:])
+
+	// As in testBolt12ReceiveMultiHop, Alice also keeps the fee of the
+	// dummy hop, and the path fee of the pay info bounds the amount.
+	payInfo := invoice.InvoiceBlindedPay.ValOpt().UnwrapOr(
+		bolt12.BlindedPayInfos{},
+	).Infos[viaBob]
+	pathFee := uint64(payInfo.FeeBaseMsat) +
+		(amtMsat*uint64(payInfo.FeeProportionalMillionths)+
+			999_999)/1_000_000
+	require.Greater(ht, inv.AmtPaidMsat, int64(amtMsat))
+	require.LessOrEqual(ht, inv.AmtPaidMsat, int64(amtMsat+pathFee))
+	require.NotNil(ht, inv.Bolt12Detail)
+	require.Equal(ht, offerResp.OfferHash, inv.Bolt12Detail.OfferHash)
+	require.Equal(
+		ht, payerKey.PubKey().SerializeCompressed(),
+		inv.Bolt12Detail.InvreqPayerId,
+	)
+}
+
+// sphinxPathFromOffer converts an offer path whose introduction node is a
+// public key into a sphinx blinded path.
+func sphinxPathFromOffer(ht *lntest.HarnessTest,
+	path lnwire.BlindedPath) *sphinx.BlindedPathInfo {
+
+	intro, err := btcec.ParsePubKey(path.IntroductionNode.Bytes())
+	require.NoError(ht, err)
+
+	hops := make([]*sphinx.BlindedHopInfo, len(path.Hops))
+	for i, hop := range path.Hops {
+		hops[i] = &sphinx.BlindedHopInfo{
+			BlindedNodePub: hop.BlindedNodeID,
+			CipherText:     hop.EncryptedData,
+		}
+	}
+
+	return &sphinx.BlindedPathInfo{
+		Path: &sphinx.BlindedPath{
+			IntroductionPoint: intro,
+			BlindingPoint:     path.BlindingPoint,
+			BlindedHops:       hops,
+		},
+	}
 }
 
 // buildMessagePath returns a blinded path with one relay hop, which forwards

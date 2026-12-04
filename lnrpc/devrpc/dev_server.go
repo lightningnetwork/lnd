@@ -418,12 +418,20 @@ func (s *Server) CreateOffer(ctx context.Context,
 			"with an amount requires a description")
 	}
 
+	if req.PublicNodeId && req.BlindedPathConfig != nil {
+		return nil, status.Error(codes.InvalidArgument, "an offer "+
+			"with public_node_id has no blinded paths to configure")
+	}
+
 	result, err := s.cfg.OfferCreator.CreateOffer(
 		ctx, req.Description, req.AmountMsat, req.AbsoluteExpiry,
-		fn.OptionFromPtr(req.QuantityMax),
+		fn.OptionFromPtr(req.QuantityMax), req.PublicNodeId,
+		req.BlindedPathConfig,
 	)
 	switch {
-	case errors.Is(err, offers.ErrExpiryNotInFuture):
+	case errors.Is(err, offers.ErrExpiryNotInFuture),
+		errors.Is(err, ErrInvalidPathConfig):
+
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 
 	case errors.Is(err, offers.ErrOfferExists):

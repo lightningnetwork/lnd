@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/clock"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
@@ -40,17 +41,6 @@ func testInvoiceConfig(key *btcec.PrivateKey) *InvoiceConfig {
 	}
 }
 
-// testPathIDKey returns the path id key of the node with the given key. It
-// panics when the derivation fails.
-func testPathIDKey(key *btcec.PrivateKey) PathIDKey {
-	pathIDKey, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: key})
-	if err != nil {
-		panic(err)
-	}
-
-	return pathIDKey
-}
-
 // testKey returns a deterministic private key for testing.
 func testKey(t *testing.T) *btcec.PrivateKey {
 	t.Helper()
@@ -63,6 +53,20 @@ func testKey(t *testing.T) *btcec.PrivateKey {
 	privKey, _ := btcec.PrivKeyFromBytes(seed[:])
 
 	return privKey
+}
+
+// testKey2 returns a second deterministic test key distinct from testKey.
+func testKey2(t *testing.T) *btcec.PrivateKey {
+	t.Helper()
+
+	var seed [32]byte
+	for i := range seed {
+		seed[i] = byte(i + 100)
+	}
+
+	key, _ := btcec.PrivKeyFromBytes(seed[:])
+
+	return key
 }
 
 // testOffer creates a codec offer from the test issuer key with a
@@ -130,35 +134,111 @@ func testInvoiceRequest(t *testing.T, offer *bolt12.Offer,
 	return ir
 }
 
-// privKeySigner implements NodeSigner with a raw private key for tests.
+// testPathIDKey returns the path id key of the node with the given key. It
+// panics when the derivation fails.
+func testPathIDKey(key *btcec.PrivateKey) PathIDKey {
+	pathIDKey, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: key})
+	if err != nil {
+		panic(err)
+	}
+
+	return pathIDKey
+}
+
+// privKeySigner implements Signer with a raw private key for tests.
 type privKeySigner struct {
 	privKey *btcec.PrivateKey
 }
 
-// newPrivKeySigner creates a NodeSigner backed by a raw private key.
+// newPrivKeySigner creates a Signer backed by a raw private key.
 func newPrivKeySigner(privKey *btcec.PrivateKey) *privKeySigner {
 	return &privKeySigner{privKey: privKey}
 }
 
-// NodePubKey returns the node's identity public key.
+// NodePubKey returns the node identity public key.
 //
-// NOTE: This is part of the NodeSigner interface.
+// NOTE: This is part of the Signer interface.
 func (s *privKeySigner) NodePubKey() *btcec.PublicKey {
 	return s.privKey.PubKey()
 }
 
-// SignInvoiceRoot signs an invoice Merkle root with the wrapped private key.
+// PubKey returns the public key of key.
 //
-// NOTE: This is part of the NodeSigner interface.
-func (s *privKeySigner) SignInvoiceRoot(root [32]byte) ([64]byte, error) {
-	digest := chainhash.TaggedHash(
-		[]byte(bolt12.InvoiceSignatureTag), root[:],
-	)
+// NOTE: This is part of the Signer interface.
+func (s *privKeySigner) PubKey(key KeyRef) (*btcec.PublicKey, error) {
+	return tweakPubKey(s.privKey.PubKey(), key)
+}
 
-	sig, err := schnorr.Sign(s.privKey, digest[:])
+// SignSchnorr signs the tagged hash of msg with the tweaked private key.
+//
+// NOTE: This is part of the Signer interface.
+func (s *privKeySigner) SignSchnorr(key KeyRef, tag string,
+	msg []byte) ([64]byte, error) {
+
+	privKey, err := tweakPrivKey(s.privKey, key)
+	if err != nil {
+		return [64]byte{}, err
+	}
+
+	digest := chainhash.TaggedHash([]byte(tag), msg)
+	sig, err := schnorr.Sign(privKey, digest[:])
 	if err != nil {
 		return [64]byte{}, err
 	}
 
 	return [64]byte(sig.Serialize()), nil
+}
+
+// ECDH returns the shared secret of the private key and pub.
+//
+// NOTE: This is part of the Signer interface.
+func (s *privKeySigner) ECDH(pub *btcec.PublicKey) ([32]byte, error) {
+	return (&keychain.PrivKeyECDH{PrivKey: s.privKey}).ECDH(pub)
+}
+
+// tweakPrivKey applies the tweaks of key to the node private key, in the
+// same order as the key ring does.
+func tweakPrivKey(nodeKey *btcec.PrivateKey,
+	key KeyRef) (*btcec.PrivateKey, error) {
+
+	privKey := nodeKey
+
+	if len(key.MulTweak) > 0 {
+		var err error
+		privKey, err = keychain.MulTweakPrivKey(privKey, key.MulTweak)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return privKey, nil
+}
+
+// blindedNodeID returns the blinded_node_id of this node for pathKey.
+func blindedNodeID(signer Signer,
+	pathKey *btcec.PublicKey) (*btcec.PublicKey, error) {
+
+	key, err := blindedKeyRef(signer, pathKey)
+	if err != nil {
+		return nil, err
+	}
+
+	return signer.PubKey(key)
+}
+
+// arrivalKeyRef returns the arrival key of a request that arrived under
+// pathKey, or none for a nil pathKey.
+func arrivalKeyRef(t *testing.T, signer Signer,
+	pathKey *btcec.PublicKey) fn.Option[KeyRef] {
+
+	t.Helper()
+
+	if pathKey == nil {
+		return fn.None[KeyRef]()
+	}
+
+	key, err := blindedKeyRef(signer, pathKey)
+	require.NoError(t, err)
+
+	return fn.Some(key)
 }

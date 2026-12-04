@@ -628,6 +628,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testBolt12ReceiveMultiHop,
 	},
 	{
+		Name:     "bolt12 receive with a blinded offer",
+		TestFunc: testBolt12ReceiveBlindedOffer,
+	},
+	{
 		Name:     "sign verify message with addr",
 		TestFunc: testSignVerifyMessageWithAddr,
 	},

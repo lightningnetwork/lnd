@@ -162,6 +162,14 @@ func createRoutingAction(ctx context.Context, resolver NodeIDResolver,
 		}), nil
 	}
 
+	// The final hop of a blinded payment path carries payment data. A
+	// message that ends there tries to link that payment path to the
+	// messages that this node answers, for example an offer without
+	// offer_paths, so the node drops it.
+	if isPaymentPathData(routeData) {
+		return routingAction{}, ErrPaymentPathMessage
+	}
+
 	var pathID []byte
 	routeData.PathID.WhenSome(func(r tlv.RecordT[tlv.TlvType6, []byte]) {
 		pathID = r.Val
@@ -221,4 +229,13 @@ func deriveNextPathKey(router OnionRouter, currentPathKey *btcec.PublicKey,
 // isForwarding checks if the packet is to be forwarded or delivered.
 func isForwarding(packet *sphinx.ProcessedPacket) bool {
 	return packet.Action != sphinx.ExitNode
+}
+
+// isPaymentPathData reports whether route data of a final hop belongs to a
+// blinded payment path: it carries payment_relay, payment_constraints or an
+// invoice envelope.
+func isPaymentPathData(routeData *record.BlindedRouteData) bool {
+	return routeData.RelayInfo.IsSome() ||
+		routeData.Constraints.IsSome() ||
+		routeData.InvoiceEnvelope.IsSome()
 }

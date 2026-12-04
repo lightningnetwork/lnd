@@ -61,7 +61,9 @@ func TestHandleInvoiceRequest_FullFlow(t *testing.T) {
 
 	// Handle the request.
 	ctx := t.Context()
-	err = handler.HandleInvoiceRequest(ctx, invreqBytes, replyPath)
+	err = handler.HandleInvoiceRequest(
+		ctx, invreqBytes, replyPath, nil, nil,
+	)
 	require.NoError(t, err)
 
 	require.Len(t, replier.replies, 1)
@@ -327,7 +329,7 @@ func TestHandleInvoiceRequestErrors(t *testing.T) {
 				replyPath = nil
 			}
 			err = handler.HandleInvoiceRequest(
-				t.Context(), buf.Bytes(), replyPath,
+				t.Context(), buf.Bytes(), replyPath, nil, nil,
 			)
 			require.ErrorIs(t, err, tc.wantErr)
 
@@ -350,4 +352,192 @@ func TestNewHandlerZeroPathIDKey(t *testing.T) {
 		clock.NewDefaultClock(), testChainHash(), testFinalCLTVDelta,
 	)
 	require.ErrorContains(t, err, "no path id key")
+}
+
+// ecdhCountingSigner counts the ECDH calls, which a remote signer serves with
+// one RPC each.
+type ecdhCountingSigner struct {
+	*privKeySigner
+
+	ecdhCalls int
+}
+
+// ECDH counts the call and returns the shared secret.
+func (s *ecdhCountingSigner) ECDH(pub *btcec.PublicKey) ([32]byte, error) {
+	s.ecdhCalls++
+
+	return s.privKeySigner.ECDH(pub)
+}
+
+// requestSetup is a handler with a stored offer and a request for it that
+// arrived under pathKey.
+type requestSetup struct {
+	handler *Handler
+	signer  *ecdhCountingSigner
+	replier *mockReplier
+
+	invreq    []byte
+	replyPath *sphinx.BlindedPath
+	pathKey   *btcec.PublicKey
+
+	// arrivalID is the blinded node id of the offer path that the request
+	// arrived on, and pathID is the path id of that path, if the offer has
+	// paths.
+	arrivalID *btcec.PublicKey
+	pathID    []byte
+}
+
+// newRequestSetup returns a setup for an offer. The offer names the node only
+// by the blinded node id of its path if withPaths is set, and by its node key
+// otherwise.
+func newRequestSetup(t *testing.T, withPaths bool) *requestSetup {
+	t.Helper()
+
+	nodeKey := testKey(t)
+	signer := &ecdhCountingSigner{privKeySigner: newPrivKeySigner(nodeKey)}
+	pathIDKey := testPathIDKey(nodeKey)
+
+	pathKey := newPathKey(t)
+	arrivalID, err := blindedNodeID(signer.privKeySigner, pathKey)
+	require.NoError(t, err)
+
+	offer := testOffer(t, nodeKey, 10000)
+	if withPaths {
+		introNode, err := lnwire.NewPubkeyIntro(testKey2(t).PubKey())
+		require.NoError(t, err)
+
+		offer.OfferIssuerID = tlv.OptionalRecordT[
+			tlv.TlvType22, *btcec.PublicKey,
+		]{}
+		offer.OfferPaths = tlv.SomeRecordT(
+			tlv.NewRecordT[tlv.TlvType16](lnwire.BlindedPaths{
+				Paths: []lnwire.BlindedPath{{
+					IntroductionNode: introNode,
+					BlindingPoint:    newPathKey(t),
+					Hops: []lnwire.BlindedHop{{
+						BlindedNodeID: arrivalID,
+					}},
+				}},
+			}),
+		)
+	}
+	store := newMockOfferStore()
+	storeOffer(t, store, offer)
+
+	offerHash, err := bolt12.OfferHashWithoutPaths(offer)
+	require.NoError(t, err)
+	pathID := pathIDKey.New(PathIDOffer, offerHash)
+
+	// The payment path starts at a peer, so the invoice does not name the
+	// node.
+	peerPath, err := buildSingleHopBlindedPath(
+		testKey2(t).PubKey(), []byte{1}, nil,
+	)
+	require.NoError(t, err)
+	builder := &fakePathBuilder{result: &PaymentPathResult{
+		Paths: []lnwire.BlindedPath{peerPath},
+		PayInfos: []bolt12.BlindedPayInfo{{
+			HtlcMaximumMsat: 10000,
+		}},
+	}}
+
+	replier := &mockReplier{}
+	handler, err := NewHandler(
+		store, replier, signer, pathIDKey, builder,
+		clock.NewDefaultClock(), testChainHash(), testFinalCLTVDelta,
+	)
+	require.NoError(t, err)
+
+	payerKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	// An offer without offer_paths is requested without a path id.
+	var arrivalPathID []byte
+	if withPaths {
+		arrivalPathID = pathID[:]
+	}
+
+	return &requestSetup{
+		handler: handler,
+		signer:  signer,
+		replier: replier,
+		invreq:  buildSignedInvreqBytes(t, offer, payerKey, 0),
+		replyPath: &sphinx.BlindedPath{
+			IntroductionPoint: payerKey.PubKey(),
+		},
+		pathKey:   pathKey,
+		arrivalID: arrivalID,
+		pathID:    arrivalPathID,
+	}
+}
+
+// handle passes the request to the handler under the given path id.
+func (r *requestSetup) handle(t *testing.T, pathID []byte) error {
+	t.Helper()
+
+	return r.handler.HandleInvoiceRequest(
+		t.Context(), r.invreq, r.replyPath, r.pathKey, pathID,
+	)
+}
+
+// TestHandleInvoiceRequestOneECDH verifies that the handler derives the key of
+// the arrival path with one ECDH call for an offer with offer_paths, and with
+// none for an offer without them.
+func TestHandleInvoiceRequestOneECDH(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		withPaths bool
+		wantCalls int
+	}{
+		{
+			name:      "offer paths",
+			withPaths: true,
+			wantCalls: 1,
+		},
+		{
+			name: "no offer paths",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newRequestSetup(t, tc.withPaths)
+			require.NoError(t, r.handle(t, r.pathID))
+			require.Equal(t, tc.wantCalls, r.signer.ecdhCalls)
+		})
+	}
+}
+
+// TestHandleInvoiceRequestBlindedIdentity verifies that the handler signs the
+// invoice of an offer with offer_paths under the blinded node id of the path
+// that the request arrived on.
+func TestHandleInvoiceRequestBlindedIdentity(t *testing.T) {
+	t.Parallel()
+
+	r := newRequestSetup(t, true)
+	require.NoError(t, r.handle(t, r.pathID))
+
+	require.Len(t, r.replier.replies, 1)
+	invoice, err := bolt12.DecodeInvoice(r.replier.replies[0])
+	require.NoError(t, err)
+	require.True(t, r.arrivalID.IsEqual(
+		invoice.InvoiceNodeID.UnwrapOrFailV(t),
+	))
+}
+
+// TestHandleInvoiceRequestWrongPathID verifies that the handler sends no
+// invoice for an offer with offer_paths when the request arrived with the path
+// id of another offer.
+func TestHandleInvoiceRequestWrongPathID(t *testing.T) {
+	t.Parallel()
+
+	r := newRequestSetup(t, true)
+	other := testPathIDKey(testKey(t)).New(PathIDOffer, [32]byte{9})
+
+	require.ErrorIs(t, r.handle(t, other[:]), ErrWrongArrivalPath)
+	require.Empty(t, r.replier.replies)
 }

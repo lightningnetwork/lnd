@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/onionmessage"
@@ -112,7 +113,7 @@ func (h *Handler) dispatch(ctx context.Context, client *subscribe.Client) {
 				return
 			}
 
-			invreqBytes, replyPath, ok := invoiceRequest(update)
+			req, ok := invoiceRequest(update)
 			if !ok {
 				continue
 			}
@@ -135,7 +136,7 @@ func (h *Handler) dispatch(ctx context.Context, client *subscribe.Client) {
 				defer func() { <-slots }()
 
 				h.answerInvoiceRequest(
-					ctx, invreqBytes, replyPath,
+					ctx, req,
 				)
 			})
 			if !started {
@@ -155,34 +156,38 @@ func (h *Handler) dispatch(ctx context.Context, client *subscribe.Client) {
 	}
 }
 
+// incomingRequest is an invoice request that arrived in an onion message.
+type incomingRequest struct {
+	// invreq is the encoded invoice request.
+	invreq []byte
+
+	// replyPath is the path for the reply.
+	replyPath *lnwire.BlindedPath
+
+	// pathKey is the route-blinding key the message arrived under. An
+	// invoice for an offer published as offer_paths is signed under the
+	// blinded identity that this key gives.
+	pathKey *btcec.PublicKey
+
+	// pathID is the path_id of the final hop, if the message arrived on a
+	// blinded path that has one.
+	pathID []byte
+}
+
 // invoiceRequest returns the invoice request and the reply path of an onion
 // message update. It returns false when this node must not answer the
 // update, for example when the node only forwards the message.
-func invoiceRequest(update any) ([]byte, *lnwire.BlindedPath, bool) {
+func invoiceRequest(update any) (*incomingRequest, bool) {
 	msg, ok := update.(*onionmessage.OnionMessageUpdate)
 	if !ok || !msg.Delivered {
-		return nil, nil, false
-	}
-
-	// BOLT 12 says to ignore a request for an offer without offer_paths
-	// when it arrives on a blinded path, so that an answer does not link
-	// such a path to this node. Every offer of this node has no
-	// offer_paths, and a path that this node made carries a path_id.
-	//
-	// TODO: Move this check into HandleInvoiceRequest, where the offer is
-	// known, when offers can have offer_paths.
-	if len(msg.PathID) > 0 {
-		log.Debugf("Skipping invoice request that arrived on a " +
-			"blinded path")
-
-		return nil, nil, false
+		return nil, false
 	}
 
 	invreq, ok := msg.CustomRecords[uint64(
 		lnwire.InvoiceRequestNamespaceType,
 	)]
 	if !ok {
-		return nil, nil, false
+		return nil, false
 	}
 
 	// The handler answers only through the reply path. A request without
@@ -191,10 +196,23 @@ func invoiceRequest(update any) ([]byte, *lnwire.BlindedPath, bool) {
 	if msg.ReplyPath == nil {
 		log.Debugf("Skipping invoice request without a reply path")
 
-		return nil, nil, false
+		return nil, false
 	}
 
-	return invreq, msg.ReplyPath, true
+	pathKey, err := btcec.ParsePubKey(msg.PathKey[:])
+	if err != nil {
+		log.Debugf("Skipping invoice request with an invalid path "+
+			"key: %v", err)
+
+		return nil, false
+	}
+
+	return &incomingRequest{
+		invreq:    invreq,
+		replyPath: msg.ReplyPath,
+		pathKey:   pathKey,
+		pathID:    msg.PathID,
+	}, true
 }
 
 // acquireSlot takes a slot from slots without blocking. It returns false
@@ -211,11 +229,11 @@ func acquireSlot(slots chan struct{}) bool {
 
 // answerInvoiceRequest answers one invoice request over its reply path.
 func (h *Handler) answerInvoiceRequest(ctx context.Context,
-	invreqBytes []byte, replyPath *lnwire.BlindedPath) {
+	req *incomingRequest) {
 
 	// A payer can name the introduction node by a channel to keep the
 	// reply path short.
-	replyPath, err := resolveIntroNode(ctx, replyPath, h.introResolver)
+	replyPath, err := resolveIntroNode(ctx, req.replyPath, h.introResolver)
 	if err != nil {
 		log.Debugf("Failed to resolve reply path: %v", err)
 
@@ -240,7 +258,9 @@ func (h *Handler) answerInvoiceRequest(ctx context.Context,
 		return
 	}
 
-	err = h.HandleInvoiceRequest(ctx, invreqBytes, sphinxReplyPath)
+	err = h.HandleInvoiceRequest(
+		ctx, req.invreq, sphinxReplyPath, req.pathKey, req.pathID,
+	)
 	if err != nil {
 		log.Debugf("Failed to handle invoice request: %v", err)
 	}

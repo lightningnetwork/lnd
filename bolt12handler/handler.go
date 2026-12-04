@@ -152,13 +152,6 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 		return fmt.Errorf("lookup offer: %w", err)
 	}
 
-	now := uint64(h.clock.Now().Unix())
-	if err := validateInvoiceRequestForOffer(
-		ir, offer, now,
-	); err != nil {
-		return fmt.Errorf("validate against offer: %w", err)
-	}
-
 	// Only an offer with offer_paths needs the key behind the blinded node
 	// id of the arrival path. It costs an ECDH with the node key, which
 	// can be a remote signer call, so the handler derives it once.
@@ -174,10 +167,19 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 
 	// An offer with offer_paths answers only requests that arrived on one
 	// of those paths, and an offer without them only requests that did not
-	// arrive on a path of this node.
+	// arrive on a path of this node. The check runs before the offer
+	// state check, so a prober cannot use the state of a blinded offer to
+	// link the offer to this node.
 	err = CheckArrivalPath(ir, h.signer, h.pathIDKey, arrivalKey, pathID)
 	if err != nil {
 		return err
+	}
+
+	now := uint64(h.clock.Now().Unix())
+	if err := validateInvoiceRequestForOffer(
+		ir, offer, now,
+	); err != nil {
+		return fmt.Errorf("validate against offer: %w", err)
 	}
 
 	result, err := GenerateInvoice(ctx, &InvoiceConfig{

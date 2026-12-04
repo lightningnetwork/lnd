@@ -416,6 +416,9 @@ type requestSetup struct {
 	// paths.
 	arrivalID *btcec.PublicKey
 	pathID    []byte
+
+	// stored is the store record of the offer.
+	stored *offers.Offer
 }
 
 // newRequestSetup returns a setup for an offer. The offer names the node only
@@ -453,7 +456,7 @@ func newRequestSetup(t *testing.T, withPaths bool) *requestSetup {
 		)
 	}
 	store := newMockOfferStore()
-	storeOffer(t, store, offer)
+	stored := storeOffer(t, store, offer)
 
 	offerHash, err := bolt12.OfferHashWithoutPaths(offer)
 	require.NoError(t, err)
@@ -499,6 +502,7 @@ func newRequestSetup(t *testing.T, withPaths bool) *requestSetup {
 		pathKey:   pathKey,
 		arrivalID: arrivalID,
 		pathID:    arrivalPathID,
+		stored:    stored,
 	}
 }
 
@@ -570,5 +574,21 @@ func TestHandleInvoiceRequestWrongPathID(t *testing.T) {
 	other := testPathIDKey(testKey(t)).New(PathIDOffer, [32]byte{9})
 
 	require.ErrorIs(t, r.handle(t, other[:]), ErrWrongArrivalPath)
+	require.Empty(t, r.replier.replies)
+}
+
+// TestHandleInvoiceRequestWrongPathDisabled verifies that the handler checks
+// the arrival path before the offer state. Otherwise the disabled state of a
+// blinded offer tells a prober that this node issued the offer.
+func TestHandleInvoiceRequestWrongPathDisabled(t *testing.T) {
+	t.Parallel()
+
+	r := newRequestSetup(t, true)
+	r.stored.IsDisabled = true
+	other := testPathIDKey(testKey(t)).New(PathIDOffer, [32]byte{9})
+
+	err := r.handle(t, other[:])
+	require.ErrorIs(t, err, ErrWrongArrivalPath)
+	require.NotErrorIs(t, err, ErrOfferDisabled)
 	require.Empty(t, r.replier.replies)
 }

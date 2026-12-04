@@ -789,14 +789,55 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 		return applied, err
 	}
 
+<<<<<<< HEAD
 	// Notify registry that we are potentially resolving as an exit hop
 	// on-chain. If this HTLC indeed pays to an existing invoice, the
 	// invoice registry will tell us what to do with the HTLC. This is
 	// identical to HTLC resolution in the link.
+=======
+	// Non-AMP invoices store their preimage on the invoice itself, so check
+	// whether this specific HTLC already has a released settlement
+	// recorded. This pure read lets Launch offer already-settled HTLC
+	// claims to the sweeper before its block pass, while leaving all
+	// mutating invoice processing to Resolve.
+	return h.applyRecordedInvoicePreimage()
+}
+
+// applyRecordedInvoicePreimage checks whether the invoice registry has already
+// released the preimage for this specific incoming HTLC (settled or pending
+// settlement). Unlike NotifyExitHopHtlc, this is a pure read without any side
+// effects on invoice state.
+func (h *htlcIncomingContestResolver) applyRecordedInvoicePreimage() (bool,
+	error) {
+
+	invoice, err := h.Registry.LookupInvoice(
+		context.Background(), h.htlc.RHash,
+	)
+	switch {
+	case errors.Is(err, invoices.ErrInvoiceNotFound) ||
+		errors.Is(err, invoices.ErrNoInvoicesCreated):
+
+		return false, nil
+
+	case err != nil:
+		return false, err
+	}
+
+	// AMP child preimages are handled separately by applyAMPPreimage.
+	if invoice.IsAMP() {
+		return false, nil
+	}
+
+	// Only apply the preimage when this exact HTLC already has a released
+	// settlement recorded on the invoice. This mirrors resolveReplayedHtlc
+	// without settling open invoices or claiming canceled or fresh
+	// duplicate HTLCs that Resolve would reject.
+>>>>>>> 4da12bf41 (contractcourt: apply recorded invoice preimages during launch)
 	circuitKey := models.CircuitKey{
 		ChanID: h.ShortChanID,
 		HtlcID: h.htlc.HtlcIndex,
 	}
+<<<<<<< HEAD
 
 	// Try get the resolution - if it doesn't give us a resolution
 	// immediately, we'll assume we don't know it yet and let the `Resolve`
@@ -825,6 +866,19 @@ func (h *htlcIncomingContestResolver) findAndapplyPreimage() (bool, error) {
 	// Otherwise we have a settle resolution, apply the preimage.
 	err = h.applyPreimage(res.Preimage)
 	if err != nil {
+=======
+	invHTLC, ok := invoice.Htlcs[circuitKey]
+	if !ok || !invHTLC.State.PreimageReleased() {
+		return false, nil
+	}
+
+	preimage := invoice.Terms.PaymentPreimage
+	if preimage == nil {
+		return false, nil
+	}
+
+	if err := h.applyPreimage(*preimage); err != nil {
+>>>>>>> 4da12bf41 (contractcourt: apply recorded invoice preimages during launch)
 		return false, err
 	}
 

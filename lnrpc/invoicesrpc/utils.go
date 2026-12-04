@@ -85,6 +85,7 @@ func dummyPayReq(invoice *invoices.Invoice) *zpay32.Invoice {
 		return &zpay32.Invoice{}
 	}
 	hash := [32]byte(preimage.Hash())
+
 	return &zpay32.Invoice{
 		PaymentHash: &hash,
 	}

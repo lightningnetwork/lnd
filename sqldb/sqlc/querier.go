@@ -19,6 +19,9 @@ type Querier interface {
 	CountZombieChannels(ctx context.Context, version int16) (int64, error)
 	CreateChannel(ctx context.Context, arg CreateChannelParams) (int64, error)
 	DeleteCanceledInvoices(ctx context.Context) (sql.Result, error)
+	// DeleteCanceledInvoices for a store with BOLT 12 on. It keeps canceled BOLT
+	// 12 invoices, so that no later HTLC can rebuild them.
+	DeleteCanceledNonBolt12Invoices(ctx context.Context) (sql.Result, error)
 	DeleteChannelPolicyExtraTypes(ctx context.Context, channelPolicyID int64) error
 	DeleteChannels(ctx context.Context, ids []int64) error
 	DeleteExtraNodeType(ctx context.Context, arg DeleteExtraNodeTypeParams) error

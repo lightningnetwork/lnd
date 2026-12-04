@@ -88,10 +88,7 @@ func TestBolt12SQLStore(t *testing.T) {
 		{"ListPaths", testBolt12InvoiceListPaths},
 		{"AddWithHtlcs", testBolt12InvoiceAddWithHtlcs},
 		{"AddHtlcRollback", testBolt12InvoiceAddHtlcRollback},
-		{
-			"DeleteCanceledCascades",
-			testBolt12InvoiceDeleteCanceledCascades,
-		},
+		{"DeleteCanceledKeepsBolt12", testDeleteCanceledKeepsBolt12},
 	}
 
 	for _, backend := range backends {
@@ -516,22 +513,24 @@ func testBolt12InvoiceListPaths(t *testing.T, newDB bolt12DBMaker) {
 	requireFields(settledSince[0])
 }
 
-// testBolt12InvoiceDeleteCanceledCascades verifies that deleting the canceled
-// invoices also deletes their side table rows.
-func testBolt12InvoiceDeleteCanceledCascades(t *testing.T,
-	newDB bolt12DBMaker) {
-
+// testDeleteCanceledKeepsBolt12 verifies that the canceled-invoice GC of a
+// BOLT 12 store deletes a canceled BOLT 11 invoice and keeps a canceled BOLT
+// 12 invoice. Without its row, a later HTLC could rebuild the invoice.
+func testDeleteCanceledKeepsBolt12(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 
 	db := newDB(t, invpkg.WithBolt12())
 	ctx := t.Context()
 
 	offerID, offerHash := insertTestOffer(t, db)
-	invoice, payHash := newBolt12Invoice(
+	bolt12, bolt12Hash := newBolt12Invoice(
 		t, fn.Some(offerID), testEnvelope(fn.Some(offerHash)),
 	)
+	bolt12Index, err := db.store.AddInvoice(ctx, bolt12, bolt12Hash)
+	require.NoError(t, err)
 
-	addIndex, err := db.store.AddInvoice(ctx, invoice, payHash)
+	bolt11 := newInvoice(t, false, false)
+	_, err = db.store.AddInvoice(ctx, bolt11, testInvoicePaymentHash)
 	require.NoError(t, err)
 
 	cancel := func(*invpkg.Invoice) (*invpkg.InvoiceUpdateDesc, error) {
@@ -542,18 +541,29 @@ func testBolt12InvoiceDeleteCanceledCascades(t *testing.T,
 			},
 		}, nil
 	}
-	_, err = db.store.UpdateInvoice(
-		ctx, invpkg.InvoiceRefByHash(payHash), nil, cancel,
-	)
-	require.NoError(t, err)
-
-	_, err = db.queries.FetchBolt12Invoice(ctx, int64(addIndex))
-	require.NoError(t, err)
+	hashes := []lntypes.Hash{bolt12Hash, testInvoicePaymentHash}
+	for _, hash := range hashes {
+		_, err = db.store.UpdateInvoice(
+			ctx, invpkg.InvoiceRefByHash(hash), nil, cancel,
+		)
+		require.NoError(t, err)
+	}
 
 	require.NoError(t, db.store.DeleteCanceledInvoices(ctx))
 
-	_, err = db.queries.FetchBolt12Invoice(ctx, int64(addIndex))
-	require.ErrorIs(t, err, sql.ErrNoRows)
+	_, err = db.store.LookupInvoice(
+		ctx, invpkg.InvoiceRefByHash(testInvoicePaymentHash),
+	)
+	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
+
+	stored, err := db.store.LookupInvoice(
+		ctx, invpkg.InvoiceRefByHash(bolt12Hash),
+	)
+	require.NoError(t, err)
+	require.Equal(t, invpkg.ContractCanceled, stored.State)
+
+	_, err = db.queries.FetchBolt12Invoice(ctx, int64(bolt12Index))
+	require.NoError(t, err)
 }
 
 // pendingSettleBolt12Invoice returns a BOLT 12 invoice whose HTLC set of two

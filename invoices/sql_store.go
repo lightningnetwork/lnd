@@ -152,6 +152,11 @@ type SQLInvoiceQueries interface { //nolint:interfacebloat
 
 	DeleteCanceledInvoices(ctx context.Context) (sql.Result, error)
 
+	// DeleteCanceledNonBolt12Invoices is DeleteCanceledInvoices, but it
+	// keeps canceled BOLT 12 invoices. It needs the BOLT 12 side table.
+	DeleteCanceledNonBolt12Invoices(ctx context.Context) (sql.Result,
+		error)
+
 	// AMP sub invoice specific methods.
 	UpsertAMPSubInvoice(ctx context.Context,
 		arg sqlc.UpsertAMPSubInvoiceParams) (sql.Result, error)
@@ -1848,10 +1853,17 @@ func (i *SQLStore) DeleteInvoice(ctx context.Context,
 
 // DeleteCanceledInvoices removes canceled invoices, preserving ordinary
 // invoices with settled or failed released HTLCs and their release history.
+// With BOLT 12 on, it also keeps canceled BOLT 12 invoices, so that no later
+// HTLC can rebuild them.
 func (i *SQLStore) DeleteCanceledInvoices(ctx context.Context) error {
 	writeTxOpt := sqldb.WriteTxOpt()
 	err := i.db.ExecTx(ctx, writeTxOpt, func(db SQLInvoiceQueries) error {
-		_, err := db.DeleteCanceledInvoices(ctx)
+		deleteCanceled := db.DeleteCanceledInvoices
+		if i.opts.bolt12 {
+			deleteCanceled = db.DeleteCanceledNonBolt12Invoices
+		}
+
+		_, err := deleteCanceled(ctx)
 		if err != nil {
 			return fmt.Errorf("unable to delete canceled "+
 				"invoices: %w", err)

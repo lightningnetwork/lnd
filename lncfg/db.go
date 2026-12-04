@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btclog/v2"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/kvdb/etcd"
@@ -750,6 +751,17 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		),
 		CloseFuncs: closeFuncs,
 	}, nil
+}
+
+// SignetChallengeDigest computes the 32-byte Signet challenge digest
+// DoubleSHA256(byte(len(challenge)) || challenge). The single length-byte
+// prefix matches chaincfg.CustomSignetParams across all challenge lengths.
+func SignetChallengeDigest(challenge []byte) []byte {
+	buf := make([]byte, 1+len(challenge))
+	buf[0] = byte(len(challenge))
+	copy(buf[1:], challenge)
+
+	return chainhash.DoubleHashB(buf)
 }
 
 // warnExistingBoltDBs checks if there is an existing bbolt database in the

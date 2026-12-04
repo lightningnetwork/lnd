@@ -1438,6 +1438,8 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 			sigNetChallenge, sigNetSeeds,
 		)
 		cfg.ActiveNetParams.Params = &chainParams
+		cfg.ActiveNetParams.SignetChallengeDigest = lncfg.
+			SignetChallengeDigest(sigNetChallenge)
 	}
 	if numNets > 1 {
 		str := "The mainnet, testnet, testnet4, regtest, simnet and " +

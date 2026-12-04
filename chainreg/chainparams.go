@@ -12,6 +12,11 @@ type BitcoinNetParams struct {
 	*bitcoinCfg.Params
 	RPCPort  string
 	CoinType uint32
+
+	// SignetChallengeDigest stores the 32-byte Signet challenge digest
+	// DoubleSHA256(byte(len(challenge)) || challenge) when SigNet is
+	// active.
+	SignetChallengeDigest []byte
 }
 
 // BitcoinTestNetParams contains parameters specific to the 3rd version of the

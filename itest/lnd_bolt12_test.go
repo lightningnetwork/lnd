@@ -532,6 +532,33 @@ func expectInvoiceReply(ht *lntest.HarnessTest,
 	return nil
 }
 
+// expectInvoiceError waits for an invoice_error on the payer's onion message
+// subscription and returns its error text.
+func expectInvoiceError(ht *lntest.HarnessTest,
+	messages <-chan *lnrpc.OnionMessageUpdate) string {
+
+	select {
+	case msg := <-messages:
+		errBytes, ok := msg.CustomRecords[uint64(
+			lnwire.InvoiceErrorNamespaceType,
+		)]
+		require.True(
+			ht, ok, "reply should contain invoice_error (type 68)",
+		)
+
+		invoiceErr, err := bolt12.DecodeInvoiceError(errBytes)
+		require.NoError(ht, err, "decode invoice_error")
+		require.NoError(ht, bolt12.ValidateInvoiceErrorRead(invoiceErr))
+
+		return invoiceErr.ErrorMessage()
+
+	case <-time.After(lntest.DefaultTimeout):
+		ht.Fatal("payer did not receive the invoice_error reply")
+	}
+
+	return ""
+}
+
 // bolt12NodeArgs returns the node arguments that enable BOLT 12 offers. It
 // skips the test when this build or the database backend cannot run them.
 // BOLT 12 needs native SQL and the development migrations. Only a build with

@@ -18,7 +18,7 @@ import (
 
 // TestServerOnionReplierPathChecks verifies that the replier refuses a reply
 // path that it cannot send to. Otherwise it sends the invoice as a type-66
-// payload to the introduction node.
+// payload and the invoice_error as a type-68 payload to the introduction node.
 func TestServerOnionReplierPathChecks(t *testing.T) {
 	t.Parallel()
 
@@ -50,6 +50,7 @@ func TestServerOnionReplierPathChecks(t *testing.T) {
 	tests := []struct {
 		name    string
 		path    *sphinx.BlindedPath
+		isError bool
 		wantErr string
 	}{
 		{name: "nil path", wantErr: "no reply path"},
@@ -60,6 +61,11 @@ func TestServerOnionReplierPathChecks(t *testing.T) {
 			wantErr: "no introduction node key",
 		},
 		{name: "valid path", path: newPath()},
+		{
+			name:    "invoice error",
+			path:    newPath(),
+			isError: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -69,9 +75,14 @@ func TestServerOnionReplierPathChecks(t *testing.T) {
 			sender := &mockOnionSender{}
 			replier := NewServerOnionReplier(sender, nil)
 
-			err := replier.SendInvoiceReply(
-				t.Context(), invoiceBytes, tc.path,
-			)
+			send := replier.SendInvoiceReply
+			wantType := lnwire.InvoiceNamespaceType
+			if tc.isError {
+				send = replier.SendInvoiceError
+				wantType = lnwire.InvoiceErrorNamespaceType
+			}
+
+			err := send(t.Context(), invoiceBytes, tc.path)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				require.Empty(t, sender.peers)
@@ -96,7 +107,7 @@ func TestServerOnionReplierPathChecks(t *testing.T) {
 			)
 			require.Len(t, hops, 1)
 			require.Equal(t, []*lnwire.FinalHopTLV{{
-				TLVType: lnwire.InvoiceNamespaceType,
+				TLVType: wantType,
 				Value:   invoiceBytes,
 			}}, hops[0].Payload.FinalHopTLVs)
 		})

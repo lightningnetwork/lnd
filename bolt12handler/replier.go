@@ -23,12 +23,17 @@ type OnionMessageSender interface {
 		pathKey *btcec.PublicKey, onion []byte) error
 }
 
-// OnionReplier sends an onion message containing an invoice back to the payer
-// via the provided reply path.
+// OnionReplier sends an onion message containing an invoice or an
+// invoice_error back to the payer via the provided reply path.
 type OnionReplier interface {
 	// SendInvoiceReply sends the encoded invoice bytes as a type-66 TLV
 	// payload via the reply path.
 	SendInvoiceReply(ctx context.Context, invoiceBytes []byte,
+		replyPath *sphinx.BlindedPath) error
+
+	// SendInvoiceError sends the encoded invoice_error bytes as a type-68
+	// TLV payload via the reply path.
+	SendInvoiceError(ctx context.Context, errBytes []byte,
 		replyPath *sphinx.BlindedPath) error
 }
 
@@ -69,6 +74,18 @@ func (r *ServerOnionReplier) SendInvoiceReply(ctx context.Context,
 
 	return r.sendReply(
 		ctx, lnwire.InvoiceNamespaceType, invoiceBytes, replyPath,
+	)
+}
+
+// SendInvoiceError sends the encoded invoice_error bytes as a type-68 TLV
+// payload via the reply path.
+//
+// NOTE: This is part of the OnionReplier interface.
+func (r *ServerOnionReplier) SendInvoiceError(ctx context.Context,
+	errBytes []byte, replyPath *sphinx.BlindedPath) error {
+
+	return r.sendReply(
+		ctx, lnwire.InvoiceErrorNamespaceType, errBytes, replyPath,
 	)
 }
 

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
@@ -23,7 +22,8 @@ import (
 )
 
 // testBolt12OfferManagement checks that disabling an offer over RPC stops the
-// receiver from issuing invoices for it. It also rejects payment for an
+// receiver from issuing invoices for it, and that the receiver answers a
+// request for it with an invoice_error. It also rejects payment for an
 // invoice the receiver issued before the disable. After the enable, that
 // invoice settles and new invoice requests succeed.
 func testBolt12OfferManagement(ht *lntest.HarnessTest) {
@@ -176,24 +176,18 @@ func testBolt12OfferManagement(ht *lntest.HarnessTest) {
 	)
 	require.Equal(ht, codes.NotFound, status.Code(err))
 
-	// Bob requests an invoice for the disabled offer, and then one for
-	// the open offer. Alice answers only the second request, so the first
-	// reply Bob gets is the invoice for the open offer.
+	// Bob requests an invoice for the disabled offer and gets an
+	// invoice_error. A request for the open offer still gets an invoice.
 	_, disabledIR, _ := buildInvoiceRequest(ht, fixed.Offer, amtMsat)
 	sendInvoiceRequest(ht, alice, bob, disabledIR, replyHops)
+	require.Equal(
+		ht, "offer is disabled", expectInvoiceError(ht, bobMessages),
+	)
 
 	openIR, openIRBytes, _ := buildInvoiceRequest(ht, open.Offer, amtMsat)
 	sendInvoiceRequest(ht, alice, bob, openIRBytes, replyHops)
 
 	expectInvoiceReply(ht, bobMessages, openIR, alicePubKey)
-
-	// No invoice for the disabled offer follows.
-	select {
-	case <-bobMessages:
-		ht.Fatal("Alice answered a request for a disabled offer")
-
-	case <-time.After(5 * time.Second):
-	}
 
 	// Carol pays the invoice that Alice issued before the disable. Alice
 	// rejects it while the offer is disabled.

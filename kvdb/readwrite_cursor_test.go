@@ -314,3 +314,116 @@ func testReadWriteCursorWithBucketAndValue(t *testing.T, db walletdb.DB) {
 
 	require.NoError(t, err)
 }
+
+// testReadWriteCursorPrevAfterMissedSeek verifies that seeking past the last
+// key in a bucket returns nil for both Seek and Next while a subsequent Prev
+// returns the greatest predecessor key visible in the transaction on both fresh
+// and previously positioned cursors, and that Delete after a missed seek is a
+// safe no-op that leaves existing keys and empty buckets intact.
+func testReadWriteCursorPrevAfterMissedSeek(t *testing.T, db walletdb.DB) {
+	// Arrange: Persist two ordered block records in a top-level bucket and
+	// an empty top-level bucket, and define missed seek keys covering
+	// value-key prefix overlap, a 0xFF-terminated seek, and an empty-bucket
+	// seek.
+	bucketKey := []byte("blocks")
+	emptyBucketKey := []byte("empty")
+	firstKey := []byte{0x00, 0x00, 0x00, 0x01}
+	firstValue := []byte("first block")
+	secondKey := []byte{0x00, 0x00, 0x00, 0x03}
+	secondValue := []byte("second block")
+	prefixOverlapSeek := []byte{0x00, 0x00, 0x00, 0x03, 'z'}
+	pastEndSeek := []byte{0xff, 0xff, 0xff, 0xff}
+
+	err := Update(db, func(tx walletdb.ReadWriteTx) error {
+		b, err := tx.CreateTopLevelBucket(bucketKey)
+		if err != nil {
+			return err
+		}
+
+		if err := b.Put(firstKey, firstValue); err != nil {
+			return err
+		}
+
+		if err := b.Put(secondKey, secondValue); err != nil {
+			return err
+		}
+
+		_, err = tx.CreateTopLevelBucket(emptyBucketKey)
+
+		return err
+	}, func() {})
+	require.NoError(t, err)
+
+	// Open a read-write tx on the buckets so cursors inspect the entries
+	// visible to the transaction independently.
+	err = Update(db, func(tx walletdb.ReadWriteTx) error {
+		b := tx.ReadWriteBucket(bucketKey)
+		require.NotNil(t, b)
+		emptyBucket := tx.ReadWriteBucket(emptyBucketKey)
+		require.NotNil(t, emptyBucket)
+
+		freshCursor := b.ReadWriteCursor()
+		positionedCursor := b.ReadWriteCursor()
+		emptyCursor := emptyBucket.ReadWriteCursor()
+
+		// Act: Seek past the largest key on the fresh cursor, verify
+		// forward iteration stays exhausted, then re-seek past the end
+		// and step backward with Prev.
+		freshSeekKey, freshSeekVal := freshCursor.Seek(pastEndSeek)
+		freshNextKey, freshNextVal := freshCursor.Next()
+		_, _ = freshCursor.Seek(pastEndSeek)
+		freshPrevKey, freshPrevVal := freshCursor.Prev()
+
+		// Act: Position the second cursor at the first key before
+		// running the same missed-seek Next and Prev sequence so prior
+		// cursor state cannot mask a stale position.
+		posStartKey, _ := positionedCursor.First()
+		require.Equal(t, firstKey, posStartKey)
+		posSeekKey, posSeekVal := positionedCursor.Seek(pastEndSeek)
+		posNextKey, posNextVal := positionedCursor.Next()
+		_, _ = positionedCursor.Seek(pastEndSeek)
+		posPrevKey, posPrevVal := positionedCursor.Prev()
+
+		// Act: Call Delete after missed seeks whose truncated prefix
+		// matches secondKey, whose trailing byte is 0xFF, and on an
+		// empty bucket with an empty seek key.
+		overlapSeekKey, overlapSeekVal := freshCursor.Seek(
+			prefixOverlapSeek,
+		)
+		overlapDelErr := freshCursor.Delete()
+		_, _ = freshCursor.Seek(pastEndSeek)
+		pastEndDelErr := freshCursor.Delete()
+		emptySeekKey, emptySeekVal := emptyCursor.Seek([]byte{})
+		emptyDelErr := emptyCursor.Delete()
+
+		// Assert: Confirm Seek and Next return nil while Prev returns
+		// the greatest predecessor key visible in the transaction on
+		// both cursors, and missed-seek Delete leaves existing keys
+		// untouched.
+		require.Nil(t, freshSeekKey)
+		require.Nil(t, freshSeekVal)
+		require.Nil(t, freshNextKey)
+		require.Nil(t, freshNextVal)
+		require.Equal(t, secondKey, freshPrevKey)
+		require.Equal(t, secondValue, freshPrevVal)
+
+		require.Nil(t, posSeekKey)
+		require.Nil(t, posSeekVal)
+		require.Nil(t, posNextKey)
+		require.Nil(t, posNextVal)
+		require.Equal(t, secondKey, posPrevKey)
+		require.Equal(t, secondValue, posPrevVal)
+
+		require.Nil(t, overlapSeekKey)
+		require.Nil(t, overlapSeekVal)
+		require.NoError(t, overlapDelErr)
+		require.NoError(t, pastEndDelErr)
+		require.Nil(t, emptySeekKey)
+		require.Nil(t, emptySeekVal)
+		require.NoError(t, emptyDelErr)
+		require.Equal(t, secondValue, b.Get(secondKey))
+
+		return nil
+	}, func() {})
+	require.NoError(t, err)
+}

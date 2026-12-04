@@ -59,6 +59,10 @@ func TestPostgres(t *testing.T) {
 			},
 		},
 		{
+			name: "read write cursor prev after missed seek",
+			test: testReadWriteCursorPrevAfterMissedSeek,
+		},
+		{
 			name: "bucket creation",
 			test: testBucketCreation,
 			expectedDb: m{

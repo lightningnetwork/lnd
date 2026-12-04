@@ -35,15 +35,7 @@ func (b *BtcWallet) FetchOutpointInfo(prevOut *wire.OutPoint) (*lnwallet.Utxo,
 	}
 
 	// Then, we'll populate all of the information required by the struct.
-	addressType := lnwallet.UnknownAddressType
-	switch {
-	case txscript.IsPayToWitnessPubKeyHash(txOut.PkScript):
-		addressType = lnwallet.WitnessPubKey
-	case txscript.IsPayToScriptHash(txOut.PkScript):
-		addressType = lnwallet.NestedWitnessPubKey
-	case txscript.IsPayToTaproot(txOut.PkScript):
-		addressType = lnwallet.TaprootPubkey
-	}
+	addressType := witnessAddressType(txOut.PkScript)
 
 	return &lnwallet.Utxo{
 		AddressType:   addressType,

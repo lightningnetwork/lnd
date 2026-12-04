@@ -1205,6 +1205,21 @@ func (b *BtcWallet) ReleaseOutput(id wtxmgr.LockID, op wire.OutPoint) error {
 	return b.wallet.ReleaseOutput(id, op)
 }
 
+// witnessAddressType maps a standard witness output script to its
+// lnwallet.AddressType or UnknownAddressType.
+func witnessAddressType(pkScript []byte) lnwallet.AddressType {
+	switch {
+	case txscript.IsPayToWitnessPubKeyHash(pkScript):
+		return lnwallet.WitnessPubKey
+	case txscript.IsPayToScriptHash(pkScript):
+		return lnwallet.NestedWitnessPubKey
+	case txscript.IsPayToTaproot(pkScript):
+		return lnwallet.TaprootPubkey
+	default:
+		return lnwallet.UnknownAddressType
+	}
+}
+
 // ListUnspentWitness returns all unspent outputs which are version 0 witness
 // programs. The 'minConfs' and 'maxConfs' parameters indicate the minimum
 // and maximum number of confirmations an output needs in order to be returned
@@ -1237,17 +1252,9 @@ func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 			return nil, err
 		}
 
-		addressType := lnwallet.UnknownAddressType
-		if txscript.IsPayToWitnessPubKeyHash(pkScript) {
-			addressType = lnwallet.WitnessPubKey
-		} else if txscript.IsPayToScriptHash(pkScript) {
-			// TODO(roasbeef): This assumes all p2sh outputs returned by the
-			// wallet are nested p2pkh. We can't check the redeem script because
-			// the btcwallet service does not include it.
-			addressType = lnwallet.NestedWitnessPubKey
-		} else if txscript.IsPayToTaproot(pkScript) {
-			addressType = lnwallet.TaprootPubkey
-		}
+		// The wallet does not expose the redeem script for P2SH
+		// outputs, so preserve their nested witness mapping.
+		addressType := witnessAddressType(pkScript)
 
 		if addressType == lnwallet.WitnessPubKey ||
 			addressType == lnwallet.NestedWitnessPubKey ||

@@ -48,9 +48,8 @@ func (ie *InvoiceError) allRecordProducers() []tlv.RecordProducer {
 // signatures valid).
 //
 // NOTE: One writer rule stays unchecked: a suggested_value is not verified
-// against the type of the field erroneous_field names. Emitting a value the
-// peer cannot decode is therefore possible, see the TODO in
-// validateInvoiceErrorWrite.
+// against the type of the field erroneous_field names. The caller must check
+// it.
 func (ie *InvoiceError) Encode() ([]byte, error) {
 	if err := validateInvoiceErrorWrite(ie); err != nil {
 		return nil, fmt.Errorf("validate invoice error: %w", err)

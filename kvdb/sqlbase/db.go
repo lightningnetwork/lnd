@@ -157,7 +157,10 @@ func NewSqlBackend(ctx context.Context, cfg *Config) (*db, error) {
 // HasRootBucket reports whether the SQL KV table for cfg.TableNamePrefix
 // already exists and contains a top-level bucket with bucketKey. It performs
 // catalog and row lookups without executing schema-creation DDL so probing a
-// fresh database leaves no empty KV table behind.
+// fresh database leaves no empty KV table behind. On PostgreSQL, table
+// existence is checked via pg_catalog.pg_tables so an existing table whose
+// SELECT privilege was revoked fails the row lookup with a permission error
+// rather than reporting the namespace absent.
 func HasRootBucket(ctx context.Context, cfg *Config,
 	bucketKey []byte) (bool, error) {
 
@@ -196,11 +199,15 @@ func HasRootBucket(ctx context.Context, cfg *Config,
 			table,
 		).Scan(&tableExists)
 	} else {
+		// Query pg_catalog.pg_tables rather than
+		// information_schema.tables so an existing table remains
+		// visible even if SELECT privileges were revoked, allowing the
+		// subsequent row lookup to surface a permission error instead
+		// of falsely reporting the namespace absent.
 		err = dbConn.QueryRowContext(
 			queryCtx,
-			"SELECT EXISTS (SELECT 1 FROM "+
-				"information_schema.tables "+
-				"WHERE table_schema = $1 AND table_name = $2)",
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables "+
+				"WHERE schemaname = $1 AND tablename = $2)",
 			cfg.Schema, table,
 		).Scan(&tableExists)
 	}

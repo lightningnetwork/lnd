@@ -4,11 +4,13 @@ package postgres
 
 import (
 	"database/sql"
+	"net/url"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/walletdb/walletdbtest"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/lightningnetwork/lnd/kvdb/sqlbase"
 	"github.com/stretchr/testify/require"
 )
@@ -146,4 +148,74 @@ func TestHasRootBucketSuccess(t *testing.T) {
 	require.False(t, walletTableCreated)
 	require.False(t, otherBucketOnly)
 	require.True(t, presentExists)
+}
+
+// TestHasRootBucketError verifies that probing an existing PostgreSQL KV table
+// with a role lacking SELECT privileges fails with SQLSTATE 42501 instead of
+// falsely reporting the namespace absent.
+func TestHasRootBucketError(t *testing.T) {
+	// Arrange: Start embedded PostgreSQL, populate wallet_kv with the
+	// target root bucket as admin, then create a restricted login role
+	// with no table privileges on public.wallet_kv.
+	stop, err := StartEmbeddedPostgres()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, stop())
+	})
+
+	f, err := newFixture("", "wallet", false, newPostgresBackend)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, f.Db.Close())
+	})
+
+	ctx := t.Context()
+	targetBucket := []byte("waddrmgr")
+
+	err = f.Db.Update(func(tx walletdb.ReadWriteTx) error {
+		_, err := tx.CreateTopLevelBucket(targetBucket)
+
+		return err
+	}, func() {})
+	require.NoError(t, err)
+
+	adminConn, err := sql.Open("pgx", f.Dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, adminConn.Close())
+	})
+
+	_, err = adminConn.ExecContext(
+		ctx,
+		"CREATE ROLE probe_restricted LOGIN PASSWORD 'probe_pass'",
+	)
+	require.NoError(t, err)
+
+	_, err = adminConn.ExecContext(
+		ctx,
+		"REVOKE ALL ON TABLE public.wallet_kv FROM PUBLIC, "+
+			"probe_restricted",
+	)
+	require.NoError(t, err)
+
+	dsnURL, err := url.Parse(f.Dsn)
+	require.NoError(t, err)
+	dsnURL.User = url.UserPassword("probe_restricted", "probe_pass")
+
+	restrictedCfg := &Config{
+		Dsn: dsnURL.String(),
+	}
+
+	// Act: Probe the existing wallet_kv namespace using the restricted
+	// role that cannot read rows from public.wallet_kv.
+	exists, err := HasRootBucket(ctx, restrictedCfg, "wallet", targetBucket)
+
+	// Assert: Verify the probe fails loudly with PostgreSQL insufficient
+	// privilege (SQLSTATE 42501) rather than returning (false, nil).
+	require.False(t, exists)
+	require.Error(t, err)
+
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "42501", pgErr.Code)
 }

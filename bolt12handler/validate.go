@@ -16,16 +16,17 @@ var (
 	ErrOfferDisabled = errors.New("offer is disabled")
 
 	// ErrWrongArrivalPath is returned when an invoice request for an offer
-	// with offer_paths did not arrive on one of them. The reader must
-	// ignore such a request, so a node never reveals that it also created
+	// with offer_paths did not arrive on one of them. The handler answers
+	// it as an unknown offer, so a node never reveals that it also created
 	// another offer.
 	ErrWrongArrivalPath = errors.New("invoice request did not arrive " +
 		"on one of the offer's paths")
 
 	// ErrArrivedOnBlindedPath is returned when an invoice request for an
 	// offer without offer_paths arrived on a blinded path that this node
-	// made. The reader must ignore such a request, so a node never reveals
-	// that its node id and one of its blinded paths belong together.
+	// made. The handler answers it as an unknown offer, so a node never
+	// reveals that its node id and one of its blinded paths belong
+	// together.
 	ErrArrivedOnBlindedPath = errors.New("invoice request for an offer " +
 		"without offer_paths arrived on a blinded path")
 )

@@ -312,10 +312,7 @@ func validateInvoiceErrorWrite(ie *InvoiceError) error {
 	//   - if it sets suggested_value:
 	//     - MUST set suggested_value to a valid field for that
 	//       tlv_fieldnum.
-	// TODO(bitromortac): enforce this once we send invoice_error. It needs
-	// a field-number to type table for the invoice_request and invoice
-	// fields, so a tu64 field rejects a non-minimal value, type 80
-	// requires 32 bytes and type 88 a compressed point.
+	// The caller must check this rule.
 
 	return nil
 }

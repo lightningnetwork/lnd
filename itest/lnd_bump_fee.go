@@ -494,8 +494,18 @@ func runBumpFee(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 	// initial broadcast always succeeds.
 	assertFeeRateGreater(testFeeRate)
 
-	// Sixth bump request - we test the behavior of `Immediate` - every
-	// time it's called, the fee function will keep increasing the fee rate
+	// An outpoint-only update preserves the existing fee preferences and
+	// leaves the current sweep in the mempool until the next attempt.
+	alice.RPC.BumpFee(&walletrpc.BumpFeeRequest{Outpoint: op})
+	pendingSweep := ht.AssertNumPendingSweeps(alice, 1)[0]
+	require.False(ht, pendingSweep.Immediate)
+	require.EqualValues(ht, 5, pendingSweep.BroadcastAttempts)
+	require.Equal(ht, testBudget, pendingSweep.Budget)
+	require.Equal(ht, deadlineHeight, pendingSweep.DeadlineHeight)
+	require.Equal(ht, testFeeRate, pendingSweep.RequestedSatPerVbyte)
+	ht.AssertTxInMempool(sweepTx5.TxHash())
+
+	// With Immediate set, the fee function keeps increasing the fee rate
 	// until the broadcast can succeed. The fee func that has,
 	// - starting fee rate: 100 sat/vbyte, stays unchanged.
 	// - deadline: 100, stays unchanged.

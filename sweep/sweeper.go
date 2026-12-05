@@ -1335,6 +1335,9 @@ func (s *UtxoSweeper) handlePendingSweepsReq(
 // transaction, if any. The input grouping policy (`ExclusiveGroup` and
 // `NoInputBatch`) is left unchanged.
 //
+// A zero budget or an absent deadline or starting fee rate preserves the
+// current value. Manual updates apply Immediate as supplied.
+//
 // A successful StrengthenOnly update returns a nil result channel, even if
 // it strengthens the limits. Other successful updates return a buffered
 // listener channel for the sweep result.
@@ -1416,16 +1419,18 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 		return nil, sweepNow, nil
 	}
 
-	// Create the updated parameters struct. Leave the input grouping policy
-	// unchanged. Group membership and batching isolation are properties of
-	// the input, not fee-bump preferences.
-	newParams := Params{
-		StartingFeeRate: req.params.StartingFeeRate,
-		Immediate:       req.params.Immediate,
-		Budget:          req.params.Budget,
-		DeadlineHeight:  req.params.DeadlineHeight,
-		ExclusiveGroup:  sweeperInput.params.ExclusiveGroup,
-		NoInputBatch:    sweeperInput.params.NoInputBatch,
+	// Merge the supplied preferences with the current values in the
+	// collector so concurrent updates cannot restore stale preferences.
+	newParams := sweeperInput.params
+	newParams.Immediate = req.params.Immediate
+	if req.params.Budget != 0 {
+		newParams.Budget = req.params.Budget
+	}
+	if req.params.DeadlineHeight.IsSome() {
+		newParams.DeadlineHeight = req.params.DeadlineHeight
+	}
+	if req.params.StartingFeeRate.IsSome() {
+		newParams.StartingFeeRate = req.params.StartingFeeRate
 	}
 
 	log.Debugf("Updating parameters for %v(state=%v) from (%v) to (%v)",

@@ -3879,6 +3879,59 @@ func TestUpdateParamsWaitsForPendingPublish(t *testing.T) {
 	}
 }
 
+// TestUpdateParamsPreservesUnspecified covers a manual fee-rate update
+// prepared before a concurrent automatic refresh.
+func TestUpdateParamsPreservesUnspecified(t *testing.T) {
+	t.Parallel()
+
+	s := New(&UtxoSweeperConfig{})
+	op := createMockInput(t, s, Init).OutPoint()
+	pi := s.inputs[op]
+	pi.params.Budget = 10_000
+	pi.params.DeadlineHeight = fn.Some[int32](120)
+	pi.DeadlineHeight = 120
+
+	rate := fn.Some(chainfee.SatPerKWeight(2_500))
+	manual := &updateReq{
+		input: op,
+		params: Params{
+			StartingFeeRate: rate,
+		},
+	}
+
+	_, _, err := s.handleUpdateReq(&updateReq{
+		input: op,
+		params: Params{
+			StrengthenOnly: true,
+			Budget:         25_000,
+			DeadlineHeight: fn.Some[int32](110),
+		},
+	})
+	require.NoError(t, err)
+
+	_, _, err = s.handleUpdateReq(manual)
+	require.NoError(t, err)
+	require.EqualValues(t, 25_000, pi.params.Budget)
+	require.Equal(t, fn.Some[int32](110), pi.params.DeadlineHeight)
+	require.EqualValues(t, 110, pi.DeadlineHeight)
+	require.Equal(t, rate, pi.params.StartingFeeRate)
+
+	// A later manual update can explicitly override both limits and leave
+	// the previously selected starting rate intact.
+	_, _, err = s.handleUpdateReq(&updateReq{
+		input: op,
+		params: Params{
+			Budget:         15_000,
+			DeadlineHeight: fn.Some[int32](115),
+		},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 15_000, pi.params.Budget)
+	require.Equal(t, fn.Some[int32](115), pi.params.DeadlineHeight)
+	require.EqualValues(t, 115, pi.DeadlineHeight)
+	require.Equal(t, rate, pi.params.StartingFeeRate)
+}
+
 // TestRaiseAnchorParamsRetriesPublishedSweep checks that
 // StrengthenOnly makes a published input eligible for another sweep when its
 // limits strengthen, while leaving a published input untouched on a no-op.

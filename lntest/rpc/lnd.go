@@ -6,6 +6,7 @@ import (
 
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -766,70 +767,67 @@ func (h *HarnessRPC) SubscribeOnionMessages() (OnionMessageClient,
 	return stream, cancel
 }
 
-// CreateOffer makes a RPC call to the node's dev CreateOffer and asserts.
+// CreateOffer makes a RPC call to the node's CreateOffer and asserts.
 func (h *HarnessRPC) CreateOffer(
-	req *devrpc.CreateOfferRequest) *devrpc.CreateOfferResponse {
+	req *invoicesrpc.CreateOfferRequest) *invoicesrpc.CreateOfferResponse {
 
 	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
 	defer cancel()
 
-	resp, err := h.Dev.CreateOffer(ctxt, req)
+	resp, err := h.Invoice.CreateOffer(ctxt, req)
 	h.NoError(err, "CreateOffer")
 
 	return resp
 }
 
-// DecodeOffer makes an RPC call to the node's dev DecodeOffer and returns
-// the response.
+// DecodeOffer makes an RPC call to the node's DecodeOffer and asserts.
 func (h *HarnessRPC) DecodeOffer(
-	req *devrpc.DecodeOfferRequest) *devrpc.DecodeOfferResponse {
+	req *invoicesrpc.DecodeOfferRequest) *invoicesrpc.DecodeOfferResponse {
 
 	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
 	defer cancel()
 
-	resp, err := h.Dev.DecodeOffer(ctxt, req)
+	resp, err := h.Invoice.DecodeOffer(ctxt, req)
 	h.NoError(err, "DecodeOffer")
 
 	return resp
 }
 
-// ListOffers makes an RPC call to the node's dev ListOffers and returns the
-// response.
+// ListOffers makes an RPC call to the node's ListOffers and asserts.
 func (h *HarnessRPC) ListOffers(
-	req *devrpc.ListOffersRequest) *devrpc.ListOffersResponse {
+	req *invoicesrpc.ListOffersRequest) *invoicesrpc.ListOffersResponse {
 
 	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
 	defer cancel()
 
-	resp, err := h.Dev.ListOffers(ctxt, req)
+	resp, err := h.Invoice.ListOffers(ctxt, req)
 	h.NoError(err, "ListOffers")
 
 	return resp
 }
 
-// DisableOffer makes an RPC call to the node's dev DisableOffer and returns
-// the response.
+// DisableOffer makes an RPC call to the node's DisableOffer and asserts.
 func (h *HarnessRPC) DisableOffer(
-	req *devrpc.DisableOfferRequest) *devrpc.DisableOfferResponse {
+	req *invoicesrpc.DisableOfferRequest,
+) *invoicesrpc.DisableOfferResponse {
 
 	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
 	defer cancel()
 
-	resp, err := h.Dev.DisableOffer(ctxt, req)
+	resp, err := h.Invoice.DisableOffer(ctxt, req)
 	h.NoError(err, "DisableOffer")
 
 	return resp
 }
 
-// EnableOffer makes an RPC call to the node's dev EnableOffer and returns
-// the response.
+// EnableOffer makes an RPC call to the node's EnableOffer and asserts.
 func (h *HarnessRPC) EnableOffer(
-	req *devrpc.EnableOfferRequest) *devrpc.EnableOfferResponse {
+	req *invoicesrpc.EnableOfferRequest) *invoicesrpc.EnableOfferResponse {
 
 	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
 	defer cancel()
 
-	resp, err := h.Dev.EnableOffer(ctxt, req)
+	resp, err := h.Invoice.EnableOffer(ctxt, req)
 	h.NoError(err, "EnableOffer")
 
 	return resp

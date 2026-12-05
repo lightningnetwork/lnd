@@ -1,4 +1,4 @@
-package devrpc
+package invoicesrpc
 
 import (
 	"errors"

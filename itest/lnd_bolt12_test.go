@@ -14,7 +14,7 @@ import (
 	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnrpc"
-	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lntest"
 	"github.com/lightningnetwork/lnd/lntest/node"
@@ -36,8 +36,8 @@ func testCreateOffer(ht *lntest.HarnessTest) {
 	)
 	defer cancel()
 
-	resp, err := alice.RPC.Dev.CreateOffer(
-		ctxt, &devrpc.CreateOfferRequest{
+	resp, err := alice.RPC.Invoice.CreateOffer(
+		ctxt, &invoicesrpc.CreateOfferRequest{
 			Description:  "integration test coffee",
 			AmountMsat:   10000,
 			PublicNodeId: true,
@@ -71,7 +71,7 @@ func testCreateOffer(ht *lntest.HarnessTest) {
 
 	// Second offer without amount.
 	resp2 := alice.RPC.CreateOffer(
-		&devrpc.CreateOfferRequest{
+		&invoicesrpc.CreateOfferRequest{
 			Description:  "tips welcome",
 			PublicNodeId: true,
 		},
@@ -93,8 +93,8 @@ func testCreateOffer(ht *lntest.HarnessTest) {
 
 	// By default an offer reaches the node over blinded paths. Alice has
 	// no channel peer to start such a path at, so she cannot create one.
-	_, err = alice.RPC.Dev.CreateOffer(
-		ctxt, &devrpc.CreateOfferRequest{
+	_, err = alice.RPC.Invoice.CreateOffer(
+		ctxt, &invoicesrpc.CreateOfferRequest{
 			Description: "no paths",
 		},
 	)
@@ -125,8 +125,8 @@ func testBolt12InvoiceRequest(ht *lntest.HarnessTest) {
 	)
 	defer cancel()
 
-	offerResp, err := alice.RPC.Dev.CreateOffer(
-		ctxt, &devrpc.CreateOfferRequest{
+	offerResp, err := alice.RPC.Invoice.CreateOffer(
+		ctxt, &invoicesrpc.CreateOfferRequest{
 			Description:  "e2e test coffee",
 			AmountMsat:   50000,
 			PublicNodeId: true,
@@ -138,8 +138,8 @@ func testBolt12InvoiceRequest(ht *lntest.HarnessTest) {
 	// The opt-in of zero real hops applies only to invoices. Bob is not
 	// an introduction node, and a path that starts at Alice names her, so
 	// she cannot create a blinded offer.
-	_, err = alice.RPC.Dev.CreateOffer(
-		ctxt, &devrpc.CreateOfferRequest{Description: "no paths"},
+	_, err = alice.RPC.Invoice.CreateOffer(
+		ctxt, &invoicesrpc.CreateOfferRequest{Description: "no paths"},
 	)
 	require.Error(ht, err)
 
@@ -209,7 +209,7 @@ func testBolt12ReceiveSettle(ht *lntest.HarnessTest) {
 
 	const amtMsat = 50_000
 
-	offerResp := alice.RPC.CreateOffer(&devrpc.CreateOfferRequest{
+	offerResp := alice.RPC.CreateOffer(&invoicesrpc.CreateOfferRequest{
 		Description:  "settle test",
 		AmountMsat:   amtMsat,
 		PublicNodeId: true,

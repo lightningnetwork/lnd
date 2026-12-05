@@ -49,6 +49,137 @@
         ]
       }
     },
+    "/v2/invoices/createoffer": {
+      "post": {
+        "summary": "lncli: `createoffer`\nCreateOffer creates a new BOLT 12 offer. The offer is persisted in the\noffer store and the encoded offer string (lno1...) is returned. The node\nmust run with --protocol.bolt12-offers.",
+        "operationId": "Invoices_CreateOffer",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/invoicesrpcCreateOfferResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/invoicesrpcCreateOfferRequest"
+            }
+          }
+        ],
+        "tags": [
+          "Invoices"
+        ]
+      }
+    },
+    "/v2/invoices/decodeoffer/{offer}": {
+      "get": {
+        "summary": "lncli: `decodeoffer`\nDecodeOffer takes a bech32-encoded BOLT 12 offer string (lno1...) and\nreturns the decoded fields. This is a stateless utility analogous to\nDecodePayReq for BOLT 11. It needs no offer store.",
+        "operationId": "Invoices_DecodeOffer",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/invoicesrpcDecodeOfferResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "offer",
+            "description": "The bech32-encoded offer string (lno1...).",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "Invoices"
+        ]
+      }
+    },
+    "/v2/invoices/disableoffer": {
+      "post": {
+        "summary": "lncli: `disableoffer`\nDisableOffer disables an offer of this node. A disabled offer takes no\nnew invoice requests and no new payments. It also takes no payments for\nthe invoices it already issued. Disabling a disabled offer succeeds. The\nnode must run with --protocol.bolt12-offers.",
+        "operationId": "Invoices_DisableOffer",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/invoicesrpcDisableOfferResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/invoicesrpcDisableOfferRequest"
+            }
+          }
+        ],
+        "tags": [
+          "Invoices"
+        ]
+      }
+    },
+    "/v2/invoices/enableoffer": {
+      "post": {
+        "summary": "lncli: `enableoffer`\nEnableOffer enables an offer of this node again. An enabled offer takes\nnew invoice requests and new payments. Enabling an enabled offer\nsucceeds. The node must run with --protocol.bolt12-offers.",
+        "operationId": "Invoices_EnableOffer",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/invoicesrpcEnableOfferResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/invoicesrpcEnableOfferRequest"
+            }
+          }
+        ],
+        "tags": [
+          "Invoices"
+        ]
+      }
+    },
     "/v2/invoices/hodl": {
       "post": {
         "summary": "lncli: `addholdinvoice`\nAddHoldInvoice creates a hold invoice. It ties the invoice to the hash\nsupplied in the request.",
@@ -178,6 +309,47 @@
               "HTLC_SET_BLANK"
             ],
             "default": "DEFAULT"
+          }
+        ],
+        "tags": [
+          "Invoices"
+        ]
+      }
+    },
+    "/v2/invoices/offers": {
+      "get": {
+        "summary": "lncli: `listoffers`\nListOffers returns the offers of this node in creation order. The node\nmust run with --protocol.bolt12-offers.",
+        "operationId": "Invoices_ListOffers",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/invoicesrpcListOffersResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "index_offset",
+            "description": "The index of the offer after which the list starts. Zero starts at the\nfirst offer.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "uint64"
+          },
+          {
+            "name": "num_max_offers",
+            "description": "The maximum number of offers to return. Zero means 100.",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int64"
           }
         ],
         "tags": [
@@ -379,6 +551,140 @@
       },
       "description": "CircuitKey is a unique identifier for an HTLC."
     },
+    "invoicesrpcCreateOfferRequest": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string",
+          "description": "A UTF-8 description of the purpose of the payment. Required when\namount_msat is set."
+        },
+        "amount_msat": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The amount expected per item in millisatoshis. Zero or unset means\nthe payer chooses the amount."
+        },
+        "absolute_expiry": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Seconds since epoch after which the offer expires. Zero or unset\nmeans no expiry."
+        },
+        "quantity_max": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Maximum number of items that can be requested in a single invoice.\nZero means unlimited. If not set, quantity selection is not\nsupported."
+        },
+        "public_node_id": {
+          "type": "boolean",
+          "description": "When true, the offer names the node's identity in offer_issuer_id and\nhas no offer_paths. By default, the offer reaches the node over blinded\nmessage paths in offer_paths, so a payer does not learn the node's\nidentity from it."
+        },
+        "blinded_path_config": {
+          "$ref": "#/definitions/lnrpcBlindedPathConfig",
+          "description": "Overrides the routing.blinding defaults for the blinded message paths\nof the offer. A path is padded with dummy hops up to num_hops. A path has\nat least one real hop, also when the default is 0, because a path that\nstarts at the node names it. The incoming_channel_list is not supported.\nMust be unset when public_node_id is set."
+        }
+      }
+    },
+    "invoicesrpcCreateOfferResponse": {
+      "type": "object",
+      "properties": {
+        "offer": {
+          "type": "string",
+          "description": "The bech32-encoded offer string (lno1...)."
+        },
+        "offer_hash": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 32-byte offer hash: the SHA256 of the offer's TLV records."
+        }
+      }
+    },
+    "invoicesrpcDecodeOfferResponse": {
+      "type": "object",
+      "properties": {
+        "offer_hash": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 32-byte offer hash: the SHA256 of the offer's TLV records."
+        },
+        "description": {
+          "type": "string",
+          "description": "The UTF-8 description of the purpose of the payment."
+        },
+        "amount": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The amount per item. It is in millisatoshis when currency is empty,\notherwise in the currency unit adjusted by its ISO 4217 exponent.\nUnset when the payer chooses."
+        },
+        "issuer": {
+          "type": "string",
+          "description": "The offer issuer's free-form name or identifier."
+        },
+        "absolute_expiry": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Seconds since epoch after which the offer expires. Unset when the\noffer has no expiry."
+        },
+        "quantity_max": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Maximum number of items per invoice. Zero means unlimited. Unset\nwhen the offer does not support quantity selection."
+        },
+        "offer_issuer_id": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 33-byte compressed pubkey of the offer issuer, if the offer\nnames one. An offer may carry this together with offer_paths."
+        },
+        "offer_paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/lnrpcBlindedPath"
+          },
+          "description": "Blinded paths for reaching the offer issuer, if the offer has them.\nThey are used even when offer_issuer_id is also set."
+        },
+        "features": {
+          "type": "string",
+          "format": "byte",
+          "description": "The raw feature bits advertised by the offer."
+        },
+        "chains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The chains this offer is valid for, as hex-encoded 32-byte\nchain hashes. Empty implies bitcoin only."
+        },
+        "currency": {
+          "type": "string",
+          "description": "The currency for offer_amount (e.g. \"USD\"). Empty means the\namount is denominated in the chain's native unit (msat for\nbitcoin)."
+        }
+      }
+    },
+    "invoicesrpcDisableOfferRequest": {
+      "type": "object",
+      "properties": {
+        "offer_hash": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 32-byte offer hash of the offer to disable."
+        }
+      }
+    },
+    "invoicesrpcDisableOfferResponse": {
+      "type": "object"
+    },
+    "invoicesrpcEnableOfferRequest": {
+      "type": "object",
+      "properties": {
+        "offer_hash": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 32-byte offer hash of the offer to enable."
+        }
+      }
+    },
+    "invoicesrpcEnableOfferResponse": {
+      "type": "object"
+    },
     "invoicesrpcHtlcModifyRequest": {
       "type": "object",
       "properties": {
@@ -433,6 +739,24 @@
         }
       }
     },
+    "invoicesrpcListOffersResponse": {
+      "type": "object",
+      "properties": {
+        "offers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/invoicesrpcOffer"
+          },
+          "description": "The offers in creation order."
+        },
+        "last_index_offset": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The index of the last offer in the list. Pass it as index_offset to\nget the next page. Zero if the list is empty."
+        }
+      }
+    },
     "invoicesrpcLookupModifier": {
       "type": "string",
       "enum": [
@@ -442,6 +766,34 @@
       ],
       "default": "DEFAULT",
       "description": " - DEFAULT: The default look up modifier, no look up behavior is changed.\n - HTLC_SET_ONLY: Indicates that when a look up is done based on a set_id, then only that set\nof HTLCs related to that set ID should be returned.\n - HTLC_SET_BLANK: Indicates that when a look up is done using a payment_addr, then no HTLCs\nrelated to the payment_addr should be returned. This is useful when one\nwants to be able to obtain the set of associated setIDs with a given\ninvoice, then look up the sub-invoices \"projected\" by that set ID."
+    },
+    "invoicesrpcOffer": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The index of the offer. The offers of a node have increasing indices\nin creation order."
+        },
+        "offer": {
+          "type": "string",
+          "description": "The bech32-encoded offer string (lno1...)."
+        },
+        "offer_hash": {
+          "type": "string",
+          "format": "byte",
+          "description": "The 32-byte offer hash: the SHA256 of the offer's TLV records."
+        },
+        "disabled": {
+          "type": "boolean",
+          "description": "Whether the offer is disabled. A disabled offer takes no new invoice\nrequests and no new payments."
+        },
+        "creation_date": {
+          "type": "string",
+          "format": "int64",
+          "description": "The time the offer was created, in seconds since epoch."
+        }
+      }
     },
     "invoicesrpcSettleInvoiceMsg": {
       "type": "object",
@@ -508,6 +860,44 @@
           "type": "string",
           "format": "int64",
           "description": "The total amount paid for the sub-invoice expressed in milli satoshis."
+        }
+      }
+    },
+    "lnrpcBlindedHop": {
+      "type": "object",
+      "properties": {
+        "blinded_node": {
+          "type": "string",
+          "format": "byte",
+          "description": "The blinded public key of the node."
+        },
+        "encrypted_data": {
+          "type": "string",
+          "format": "byte",
+          "description": "An encrypted blob of data provided to the blinded node."
+        }
+      }
+    },
+    "lnrpcBlindedPath": {
+      "type": "object",
+      "properties": {
+        "introduction_node": {
+          "type": "string",
+          "format": "byte",
+          "description": "The unblinded pubkey of the introduction node for the route."
+        },
+        "blinding_point": {
+          "type": "string",
+          "format": "byte",
+          "description": "The ephemeral pubkey used by nodes in the blinded route."
+        },
+        "blinded_hops": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/lnrpcBlindedHop"
+          },
+          "description": "A set of blinded node keys and data blobs for the blinded portion of the\nroute. Note that the first hop is expected to be the introduction node,\nso the route is always expected to have at least one hop."
         }
       }
     },

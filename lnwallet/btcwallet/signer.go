@@ -1,6 +1,7 @@
 package btcwallet
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/address/v2"
@@ -433,6 +434,51 @@ func (b *BtcWallet) SignMessage(keyLoc keychain.KeyLocator,
 		msgDigest = chainhash.HashB(msg)
 	}
 	return ecdsa.Sign(privKey, msgDigest), nil
+}
+
+// SignCompactWithAddr signs a 32-byte message digest using Bitcoin's
+// recoverable ECDSA signature format for a wallet-owned address. Callers must
+// supply a valid concrete address.Address and an exact 32-byte digest; as an
+// exported btcwallet API taking an unconstrained []byte slice, this method
+// rejects a nil address interface before wallet lookup and rejects non-32-byte
+// digests rather than relying on walletrpc callers.
+func (b *BtcWallet) SignCompactWithAddr(addr address.Address,
+	digest []byte) ([]byte, error) {
+
+	// Validate inputs at the exported package boundary: reject a nil
+	// address interface before calling into waddrmgr, and require an exact
+	// 32-byte digest so ecdsa.SignCompact cannot silently truncate or pad
+	// a wrong-length input into a valid signature over a different digest.
+	if addr == nil {
+		return nil, errors.New("address cannot be nil")
+	}
+	if len(digest) != chainhash.HashSize {
+		return nil, fmt.Errorf("invalid digest length %d, expected %d",
+			len(digest), chainhash.HashSize)
+	}
+
+	// Resolve the address record from the wallet database and verify the
+	// wallet manages the corresponding public/private key pair.
+	managedAddr, err := b.AddressInfo(addr)
+	if err != nil {
+		return nil, fmt.Errorf("address could not be found in the "+
+			"wallet database: %w", err)
+	}
+
+	pubKey, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
+	if !ok {
+		return nil, errors.New("private key to address is unknown")
+	}
+
+	// Fetch the address private key and produce a recoverable compact
+	// ECDSA signature preserving the address key compression flag.
+	privKey, err := pubKey.PrivKey()
+	if err != nil {
+		return nil, fmt.Errorf("no private key could be "+
+			"fetched from wallet database: %w", err)
+	}
+
+	return ecdsa.SignCompact(privKey, digest, pubKey.Compressed()), nil
 }
 
 // A compile time check to ensure that BtcWallet implements the MessageSigner

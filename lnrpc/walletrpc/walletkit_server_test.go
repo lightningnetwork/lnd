@@ -5,19 +5,25 @@ package walletrpc
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/input"
@@ -1110,4 +1116,541 @@ func TestFundPsbtCoinSelect(t *testing.T) {
 			}
 		})
 	}
+}
+
+// walletAccountMock mocks account import and address listing calls on
+// lnwallet.WalletController for public WalletKit RPC unit tests.
+type walletAccountMock struct {
+	lnwallet.WalletController
+	testifymock.Mock
+}
+
+// ImportAccount records an account import invocation on the mock wallet.
+func (w *walletAccountMock) ImportAccount(name string,
+	accountPubKey *hdkeychain.ExtendedKey, masterKeyFingerprint uint32,
+	addrType *waddrmgr.AddressType, dryRun bool) (
+	*waddrmgr.AccountProperties, []address.Address,
+	[]address.Address, error) {
+
+	args := w.Called(
+		name, accountPubKey, masterKeyFingerprint, addrType, dryRun,
+	)
+	props, _ := args.Get(0).(*waddrmgr.AccountProperties)
+	extAddrs, _ := args.Get(1).([]address.Address)
+	intAddrs, _ := args.Get(2).([]address.Address)
+
+	return props, extAddrs, intAddrs, args.Error(3)
+}
+
+// ListAddresses records an address-listing invocation on the mock wallet.
+func (w *walletAccountMock) ListAddresses(accountName string,
+	showCustomAccounts bool) (lnwallet.AccountAddressMap, error) {
+
+	args := w.Called(accountName, showCustomAccounts)
+	addrs, _ := args.Get(0).(lnwallet.AccountAddressMap)
+
+	return addrs, args.Error(1)
+}
+
+// cloneKeyWithHDVersion clones an extended key with the supplied HD version.
+func cloneKeyWithHDVersion(t *testing.T, key *hdkeychain.ExtendedKey,
+	ver waddrmgr.HDVersion) *hdkeychain.ExtendedKey {
+
+	t.Helper()
+
+	var verBytes [4]byte
+	binary.BigEndian.PutUint32(verBytes[:], uint32(ver))
+	cloned, err := key.CloneWithVersion(verBytes[:])
+	require.NoError(t, err)
+
+	return cloned
+}
+
+// TestImportAccountHybridBIP49Normalization verifies that WalletKit's public
+// ImportAccount RPC normalizes network-matching BIP-0044 extended public keys
+// to SLIP-0132 BIP-0049 versions for hybrid nested-SegWit imports while
+// leaving SLIP-0132 BIP-0049/BIP-0084 keys and non-hybrid imports untouched.
+func TestImportAccountHybridBIP49Normalization(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a hardened account-level key (m/49'/0'/0') and its
+	// neutered extended public key so each test case supplies a realistic
+	// account key string with a distinct HD version prefix.
+	seed := bytes.Repeat([]byte{0x01}, 32)
+	masterKey, err := hdkeychain.NewMaster(seed, &chaincfg.MainNetParams)
+	require.NoError(t, err)
+
+	purposeKey, err := masterKey.Derive(hdkeychain.HardenedKeyStart + 49)
+	require.NoError(t, err)
+	coinKey, err := purposeKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctPrivKey, err := coinKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctPubKey, err := acctPrivKey.Neuter()
+	require.NoError(t, err)
+
+	hybridAddrType := AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH
+
+	testCases := []struct {
+		name        string
+		chainParams *chaincfg.Params
+		addrType    AddressType
+		inputKey    *hdkeychain.ExtendedKey
+		expVersion  uint32
+		expScope    waddrmgr.KeyScope
+	}{
+		{
+			name:        "mainnet bip44 xpub maps to bip49",
+			chainParams: &chaincfg.MainNetParams,
+			addrType:    hybridAddrType,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionMainNetBIP0044,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0049),
+			expScope:   waddrmgr.KeyScopeBIP0049Plus,
+		},
+		{
+			name:        "simnet bip44 spub maps to mainnet bip49",
+			chainParams: &chaincfg.SimNetParams,
+			addrType:    hybridAddrType,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionSimNetBIP0044,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0049),
+			expScope:   waddrmgr.KeyScopeBIP0049Plus,
+		},
+		{
+			name:        "testnet bip44 tpub maps to testnet bip49",
+			chainParams: &chaincfg.TestNet3Params,
+			addrType:    hybridAddrType,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionTestNetBIP0044,
+			),
+			expVersion: uint32(waddrmgr.HDVersionTestNetBIP0049),
+			expScope:   waddrmgr.KeyScopeBIP0049Plus,
+		},
+		{
+			name:        "bip49 ypub stays unchanged",
+			chainParams: &chaincfg.MainNetParams,
+			addrType:    hybridAddrType,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionMainNetBIP0049,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0049),
+			expScope:   waddrmgr.KeyScopeBIP0049Plus,
+		},
+		{
+			name:        "bip84 zpub stays unchanged",
+			chainParams: &chaincfg.MainNetParams,
+			addrType:    hybridAddrType,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionMainNetBIP0084,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0084),
+			expScope:   waddrmgr.KeyScopeBIP0084,
+		},
+		{
+			name:        "non-hybrid witness import keeps xpub",
+			chainParams: &chaincfg.MainNetParams,
+			addrType:    AddressType_WITNESS_PUBKEY_HASH,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionMainNetBIP0044,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0044),
+			expScope:   waddrmgr.KeyScopeBIP0084,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Configure a mock wallet controller on the
+			// case's network that asserts the exact normalized HD
+			// version prefix forwarded by WalletKit.ImportAccount.
+			walletMock := &walletAccountMock{}
+			defer walletMock.AssertExpectations(t)
+
+			expKey := cloneKeyWithHDVersion(
+				t, tc.inputKey,
+				waddrmgr.HDVersion(tc.expVersion),
+			)
+			expAddrType := waddrmgr.WitnessPubKey
+			expProps := &waddrmgr.AccountProperties{
+				KeyScope:      tc.expScope,
+				AccountName:   "watchonly",
+				AccountPubKey: expKey,
+				IsWatchOnly:   true,
+			}
+
+			keyMatches := testifymock.MatchedBy(
+				func(key *hdkeychain.ExtendedKey) bool {
+					return key.String() == expKey.String()
+				},
+			)
+			walletMock.On(
+				"ImportAccount", "watchonly", keyMatches,
+				uint32(0), &expAddrType, false,
+			).Return(expProps, nil, nil, nil).Once()
+
+			server := &WalletKit{
+				cfg: &Config{
+					Wallet:      walletMock,
+					ChainParams: tc.chainParams,
+				},
+			}
+
+			// Act: Call the public ImportAccount RPC handler with
+			// the encoded extended key and target address type.
+			resp, rpcErr := server.ImportAccount(
+				t.Context(),
+				&ImportAccountRequest{
+					Name:              "watchonly",
+					ExtendedPublicKey: tc.inputKey.String(),
+					AddressType:       tc.addrType,
+				},
+			)
+
+			// Assert: Confirm the RPC succeeds and returns the
+			// watch-only account with the expected normalized key
+			// while deferred mock verification checks the exact
+			// forwarded extended public key.
+			require.NoError(t, rpcErr)
+			require.Equal(t, "watchonly", resp.Account.Name)
+			require.True(t, resp.Account.WatchOnly)
+			require.Equal(
+				t, expKey.String(),
+				resp.Account.ExtendedPublicKey,
+			)
+		})
+	}
+}
+
+// TestImportAccountHybridBIP49Error verifies that WalletKit.ImportAccount
+// leaves extended private keys and wrong-network BIP-0044 keys unmodified so
+// the wallet rejects them with its original validation errors.
+func TestImportAccountHybridBIP49Error(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a realistic hardened account key pair and prepare
+	// private-key and cross-network BIP-0044 inputs that must bypass
+	// version rewriting so btcwallet rejects them.
+	seed := bytes.Repeat([]byte{0x03}, 32)
+	masterKey, err := hdkeychain.NewMaster(seed, &chaincfg.MainNetParams)
+	require.NoError(t, err)
+
+	purposeKey, err := masterKey.Derive(hdkeychain.HardenedKeyStart + 49)
+	require.NoError(t, err)
+	coinKey, err := purposeKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctPrivKey, err := coinKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctPubKey, err := acctPrivKey.Neuter()
+	require.NoError(t, err)
+
+	privateVer := binary.BigEndian.Uint32(
+		chaincfg.MainNetParams.HDPrivateKeyID[:],
+	)
+	hybridAddrType := AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH
+	privKeyErr := errors.New("private keys cannot be imported")
+	wrongNetErr := errors.New("expected extended public key for network")
+
+	testCases := []struct {
+		name        string
+		chainParams *chaincfg.Params
+		inputKey    *hdkeychain.ExtendedKey
+		expVersion  uint32
+		walletErr   error
+	}{
+		{
+			name:        "extended private key stays unchanged",
+			chainParams: &chaincfg.MainNetParams,
+			inputKey:    acctPrivKey,
+			expVersion:  privateVer,
+			walletErr:   privKeyErr,
+		},
+		{
+			name:        "mainnet xpub on simnet stays unchanged",
+			chainParams: &chaincfg.SimNetParams,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionMainNetBIP0044,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0044),
+			walletErr:  wrongNetErr,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Configure the mock wallet to verify the
+			// unmodified key prefix arrives and return the
+			// realistic wallet validation error.
+			walletMock := &walletAccountMock{}
+			defer walletMock.AssertExpectations(t)
+
+			expAddrType := waddrmgr.WitnessPubKey
+			keyMatches := testifymock.MatchedBy(
+				func(key *hdkeychain.ExtendedKey) bool {
+					gotVer := binary.BigEndian.Uint32(
+						key.Version(),
+					)
+
+					return gotVer == tc.expVersion
+				},
+			)
+			walletMock.On(
+				"ImportAccount", "watchonly", keyMatches,
+				uint32(0), &expAddrType, false,
+			).Return(nil, nil, nil, tc.walletErr).Once()
+
+			server := &WalletKit{
+				cfg: &Config{
+					Wallet:      walletMock,
+					ChainParams: tc.chainParams,
+				},
+			}
+
+			// Act: Call ImportAccount for a hybrid BIP-0049 import
+			// with the rejected key input.
+			resp, rpcErr := server.ImportAccount(
+				t.Context(),
+				&ImportAccountRequest{
+					Name:              "watchonly",
+					ExtendedPublicKey: tc.inputKey.String(),
+					AddressType:       hybridAddrType,
+				},
+			)
+
+			// Assert: Confirm the RPC returns nil and propagates
+			// the wallet's validation error without rewriting the
+			// rejected key.
+			require.Nil(t, resp)
+			require.ErrorIs(t, rpcErr, tc.walletErr)
+		})
+	}
+}
+
+// TestListAddressesSortsEqualAccountNumbersByName verifies that
+// WalletKit.ListAddresses breaks ties deterministically by AccountName when
+// multiple accounts share the same key scope and account number.
+func TestListAddressesSortsEqualAccountNumbersByName(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build two accounts with identical KeyScope and
+	// AccountNumber but distinct names, and configure the mock wallet to
+	// return both entries from ListAddresses.
+	walletMock := &walletAccountMock{}
+	defer walletMock.AssertExpectations(t)
+
+	seed := bytes.Repeat([]byte{0x02}, 32)
+	masterKey, err := hdkeychain.NewMaster(seed, &chaincfg.MainNetParams)
+	require.NoError(t, err)
+	acctPrivKey, err := masterKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctPubKey, err := acctPrivKey.Neuter()
+	require.NoError(t, err)
+
+	zetaAccount := &waddrmgr.AccountProperties{
+		KeyScope:      waddrmgr.KeyScopeBIP0049Plus,
+		AccountNumber: 0,
+		AccountName:   "zeta",
+		AccountPubKey: acctPubKey,
+	}
+	alphaAccount := &waddrmgr.AccountProperties{
+		KeyScope:      waddrmgr.KeyScopeBIP0049Plus,
+		AccountNumber: 0,
+		AccountName:   "alpha",
+		AccountPubKey: acctPubKey,
+	}
+
+	addrMap := lnwallet.AccountAddressMap{
+		zetaAccount:  nil,
+		alphaAccount: nil,
+	}
+	walletMock.On("ListAddresses", "", true).Return(addrMap, nil).Once()
+
+	server := &WalletKit{
+		cfg: &Config{
+			Wallet:      walletMock,
+			ChainParams: &chaincfg.MainNetParams,
+		},
+	}
+
+	// Act: Call the public ListAddresses RPC handler across all accounts.
+	resp, rpcErr := server.ListAddresses(
+		t.Context(),
+		&ListAddressesRequest{
+			ShowCustomAccounts: true,
+		},
+	)
+
+	// Assert: Verify the returned accounts are sorted alphabetically by
+	// AccountName when their KeyScope and AccountNumber are equal.
+	require.NoError(t, rpcErr)
+	require.Len(t, resp.AccountWithAddresses, 2)
+	require.Equal(t, "alpha", resp.AccountWithAddresses[0].Name)
+	require.Equal(t, "zeta", resp.AccountWithAddresses[1].Name)
+}
+
+// compactMessageSignerMock mocks the optional addressMessageSigner capability
+// on a WalletController for SignMessageWithAddr unit tests.
+type compactMessageSignerMock struct {
+	lnwallet.WalletController
+	testifymock.Mock
+}
+
+// Compile-time assertion ensuring compactMessageSignerMock stays aligned with
+// addressMessageSigner.
+var _ addressMessageSigner = (*compactMessageSignerMock)(nil)
+
+// SignCompactWithAddr records a compact address signing call on the mock.
+func (m *compactMessageSignerMock) SignCompactWithAddr(addr address.Address,
+	digest []byte) ([]byte, error) {
+
+	args := m.Called(addr, digest)
+	sig, _ := args.Get(0).([]byte)
+
+	return sig, args.Error(1)
+}
+
+// TestSignMessageWithAddrSuccess verifies that WalletKit.SignMessageWithAddr
+// resolves the compact address signing capability through a
+// WalletControllerWrapper, forwards the Bitcoin Signed Message double-SHA256
+// digest, and returns the base64-encoded signature.
+func TestSignMessageWithAddrSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Construct a valid mainnet P2WKH address, message payload,
+	// expected Bitcoin Signed Message digest, deterministic signature
+	// bytes, and a LightningWallet adapter wrapping the compact signer mock
+	// so ResolveWalletCapability must unwrap WalletControllerWrapper.
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x11}, 20), &chaincfg.MainNetParams,
+	)
+	require.NoError(t, err)
+
+	msg := []byte("hello lightning")
+	expDigest, err := doubleHashMessage(msgSignaturePrefix, string(msg))
+	require.NoError(t, err)
+
+	rawSig := bytes.Repeat([]byte{0x22}, 65)
+	expSig := base64.StdEncoding.EncodeToString(rawSig)
+
+	signerMock := &compactMessageSignerMock{}
+	defer signerMock.AssertExpectations(t)
+
+	signerMock.On(
+		"SignCompactWithAddr", addr, expDigest,
+	).Return(rawSig, nil).Once()
+
+	wrapped := &lnwallet.LightningWallet{
+		WalletController: signerMock,
+	}
+	server := &WalletKit{
+		cfg: &Config{
+			Wallet:      wrapped,
+			ChainParams: &chaincfg.MainNetParams,
+		},
+	}
+
+	// Act: Invoke SignMessageWithAddr through the wrapped wallet adapter.
+	resp, rpcErr := server.SignMessageWithAddr(
+		t.Context(),
+		&SignMessageWithAddrRequest{
+			Msg:  msg,
+			Addr: addr.EncodeAddress(),
+		},
+	)
+
+	// Assert: Verify capability resolution succeeded across the wrapper
+	// and produced the expected base64 signature while deferred mock
+	// verification checks the exact address and digest arguments.
+	require.NoError(t, rpcErr)
+	require.Equal(t, expSig, resp.Signature)
+}
+
+// TestSignMessageWithAddrError verifies that WalletKit.SignMessageWithAddr
+// returns an error when the wallet does not implement addressMessageSigner and
+// propagates errors returned by SignCompactWithAddr.
+func TestSignMessageWithAddrError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a valid mainnet P2WKH address, message payload, and
+	// expected digest shared by the capability-missing and signer-failure
+	// error subtests.
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x33}, 20), &chaincfg.MainNetParams,
+	)
+	require.NoError(t, err)
+
+	msg := []byte("error test")
+	expDigest, err := doubleHashMessage(msgSignaturePrefix, string(msg))
+	require.NoError(t, err)
+
+	t.Run("unsupported wallet capability", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Configure WalletKit with a controller that does not
+		// implement addressMessageSigner or WalletControllerWrapper.
+		walletMock := &walletAccountMock{}
+		defer walletMock.AssertExpectations(t)
+
+		server := &WalletKit{
+			cfg: &Config{
+				Wallet:      walletMock,
+				ChainParams: &chaincfg.MainNetParams,
+			},
+		}
+
+		// Act: Invoke SignMessageWithAddr on the unsupported wallet.
+		resp, rpcErr := server.SignMessageWithAddr(
+			t.Context(),
+			&SignMessageWithAddrRequest{
+				Msg:  msg,
+				Addr: addr.EncodeAddress(),
+			},
+		)
+
+		// Assert: Verify nil response and the unsupported-capability
+		// sentinel error.
+		require.Nil(t, resp)
+		require.ErrorIs(t, rpcErr, errAddressMessageSigningUnsupported)
+	})
+
+	t.Run("signer error propagated", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Configure compactMessageSignerMock to fail with a
+		// sentinel error on the single expected signing call.
+		signerMock := &compactMessageSignerMock{}
+		defer signerMock.AssertExpectations(t)
+
+		signErr := errors.New("key unavailable")
+		signerMock.On(
+			"SignCompactWithAddr", addr, expDigest,
+		).Return(nil, signErr).Once()
+
+		server := &WalletKit{
+			cfg: &Config{
+				Wallet:      signerMock,
+				ChainParams: &chaincfg.MainNetParams,
+			},
+		}
+
+		// Act: Invoke SignMessageWithAddr when the signer fails.
+		resp, rpcErr := server.SignMessageWithAddr(
+			t.Context(),
+			&SignMessageWithAddrRequest{
+				Msg:  msg,
+				Addr: addr.EncodeAddress(),
+			},
+		)
+
+		// Assert: Confirm the underlying signer error is propagated
+		// verbatim with a nil response.
+		require.Nil(t, resp)
+		require.ErrorIs(t, rpcErr, signErr)
+	})
 }

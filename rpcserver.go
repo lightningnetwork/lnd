@@ -3801,6 +3801,39 @@ func (r *rpcServer) SubscribePeerEvents(req *lnrpc.PeerEventSubscription,
 	}
 }
 
+// listWalletBalanceAccounts returns the wallet accounts needed to compute
+// WalletBalance. When no account name filter is specified, only the default
+// on-chain key scopes are queried because WalletBalance ignores internal
+// BIP0043 channel-key accounts.
+func (r *rpcServer) listWalletBalanceAccounts(
+	account string) ([]*waddrmgr.AccountProperties, error) {
+
+	// Preserve direct name-filtered lookup without constraining the key
+	// scope when the caller requests a specific account.
+	if account != "" {
+		return r.server.cc.Wallet.ListAccounts(account, nil)
+	}
+
+	// Enumerate only the default on-chain scopes so internal BIP0043
+	// channel-key scopes are never loaded during balance queries.
+	var accounts []*waddrmgr.AccountProperties
+	for _, scope := range waddrmgr.DefaultKeyScopes {
+		scopeAccounts, err := r.server.cc.Wallet.ListAccounts(
+			"", &scope,
+		)
+		if waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		accounts = append(accounts, scopeAccounts...)
+	}
+
+	return accounts, nil
+}
+
 // WalletBalance returns total unspent outputs(confirmed and unconfirmed), all
 // confirmed unspent outputs and all unconfirmed unspent outputs under control
 // by the wallet. This method can be modified by having the request specify
@@ -3809,9 +3842,10 @@ func (r *rpcServer) SubscribePeerEvents(req *lnrpc.PeerEventSubscription,
 func (r *rpcServer) WalletBalance(ctx context.Context,
 	in *lnrpc.WalletBalanceRequest) (*lnrpc.WalletBalanceResponse, error) {
 
-	// Retrieve all existing wallet accounts. We'll compute the confirmed
-	// and unconfirmed balance for each and tally them up.
-	accounts, err := r.server.cc.Wallet.ListAccounts(in.Account, nil)
+	// Retrieve the wallet accounts needed for balance calculation. When no
+	// account filter is specified, only default on-chain scopes are queried
+	// since internal BIP0043 channel-key accounts carry no direct balance.
+	accounts, err := r.listWalletBalanceAccounts(in.Account)
 	if err != nil {
 		return nil, err
 	}

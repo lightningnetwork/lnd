@@ -2,16 +2,22 @@ package lnd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcwallet/waddrmgr"
+	base "github.com/btcsuite/btcwallet/wallet"
+	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lntypes"
+	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/routing"
 	"github.com/lightningnetwork/lnd/signal"
@@ -573,6 +579,336 @@ func TestChannelPolicyFromRequest(t *testing.T) {
 			// Inbound fees aren't under test here.
 			tc.want.InboundFee = fn.None[models.InboundFee]()
 			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// walletBalanceMock mocks the subset of lnwallet.WalletController exercised by
+// rpcServer.WalletBalance so tests verify scope enumeration, default/imported
+// deduplication, balance tallying, and error propagation.
+type walletBalanceMock struct {
+	lnwallet.WalletController
+	mock.Mock
+}
+
+// Compile-time assertion ensuring walletBalanceMock satisfies
+// lnwallet.WalletController.
+var _ lnwallet.WalletController = (*walletBalanceMock)(nil)
+
+// ListAccounts records an account listing call on the mock wallet.
+func (m *walletBalanceMock) ListAccounts(name string,
+	keyScope *waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+
+	args := m.Called(name, keyScope)
+	accounts, _ := args.Get(0).([]*waddrmgr.AccountProperties)
+
+	return accounts, args.Error(1)
+}
+
+// ConfirmedBalance records a confirmed or unconfirmed balance query for an
+// account on the mock wallet.
+func (m *walletBalanceMock) ConfirmedBalance(confs int32,
+	accountFilter string) (btcutil.Amount, error) {
+
+	args := m.Called(confs, accountFilter)
+	bal, _ := args.Get(0).(btcutil.Amount)
+
+	return bal, args.Error(1)
+}
+
+// ListLeasedOutputs records a leased-output lookup on the mock wallet.
+func (m *walletBalanceMock) ListLeasedOutputs() (
+	[]*base.ListLeasedOutputResult, error) {
+
+	args := m.Called()
+	leases, _ := args.Get(0).([]*base.ListLeasedOutputResult)
+
+	return leases, args.Error(1)
+}
+
+// RequiredReserve records an anchor reserve calculation on the mock wallet.
+func (m *walletBalanceMock) RequiredReserve(
+	numAnchorChans uint32) btcutil.Amount {
+
+	args := m.Called(numAnchorChans)
+	reserve, _ := args.Get(0).(btcutil.Amount)
+
+	return reserve
+}
+
+// newWalletBalanceTestServer wires an rpcServer with a LightningWallet backed
+// by walletMock and a temporary channel DB for CurrentNumAnchorChans.
+func newWalletBalanceTestServer(t *testing.T,
+	walletMock *walletBalanceMock) *rpcServer {
+
+	t.Helper()
+
+	chanDB := channeldb.OpenForTesting(t, t.TempDir()).ChannelStateDB()
+
+	return &rpcServer{
+		server: &server{
+			cc: &chainreg.ChainControl{
+				Wallet: &lnwallet.LightningWallet{
+					WalletController: walletMock,
+					Cfg: lnwallet.Config{
+						Database: chanDB,
+					},
+				},
+			},
+		},
+	}
+}
+
+// TestWalletBalanceDefaultScopesSuccess verifies that unfiltered WalletBalance
+// queries only waddrmgr.DefaultKeyScopes, skips absent scopes returning
+// ErrScopeNotFound (such as BIP-0044 on a started watch-only wallet),
+// deduplicates default and imported accounts across scopes, and tallies
+// per-account and total balances.
+func TestWalletBalanceDefaultScopesSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Configure mock expectations matching a started watch-only
+	// wallet layout across waddrmgr.DefaultKeyScopes: duplicated default
+	// and populated imported accounts in BIP-0049Plus and BIP-0084, a
+	// custom account in BIP-0084, the zero-key imported account in
+	// BIP-0086 created by wallet startup, and ErrScopeNotFound for
+	// BIP-0044. Single-call ConfirmedBalance expectations verify account
+	// deduplication.
+	walletMock := &walletBalanceMock{}
+	defer walletMock.AssertExpectations(t)
+
+	bip49Scope := waddrmgr.KeyScopeBIP0049Plus
+	bip84Scope := waddrmgr.KeyScopeBIP0084
+	bip86Scope := waddrmgr.KeyScopeBIP0086
+	bip44Scope := waddrmgr.KeyScopeBIP0044
+
+	scopeErrMissing := waddrmgr.ManagerError{
+		ErrorCode: waddrmgr.ErrScopeNotFound,
+	}
+	bip49Accounts := []*waddrmgr.AccountProperties{
+		{
+			KeyScope:      bip49Scope,
+			AccountNumber: waddrmgr.DefaultAccountNum,
+			AccountName:   lnwallet.DefaultAccountName,
+			IsWatchOnly:   true,
+		},
+		{
+			KeyScope:         bip49Scope,
+			AccountNumber:    waddrmgr.ImportedAddrAccount,
+			AccountName:      waddrmgr.ImportedAddrAccountName,
+			ImportedKeyCount: 1,
+			IsWatchOnly:      true,
+		},
+	}
+	bip84Accounts := []*waddrmgr.AccountProperties{
+		{
+			KeyScope:      bip84Scope,
+			AccountNumber: waddrmgr.DefaultAccountNum,
+			AccountName:   lnwallet.DefaultAccountName,
+			IsWatchOnly:   true,
+		},
+		{
+			KeyScope:         bip84Scope,
+			AccountNumber:    waddrmgr.ImportedAddrAccount,
+			AccountName:      waddrmgr.ImportedAddrAccountName,
+			ImportedKeyCount: 1,
+			IsWatchOnly:      true,
+		},
+		{
+			KeyScope:      bip84Scope,
+			AccountNumber: 1,
+			AccountName:   "custom",
+			IsWatchOnly:   true,
+		},
+	}
+	bip86Accounts := []*waddrmgr.AccountProperties{
+		{
+			KeyScope:         bip86Scope,
+			AccountNumber:    waddrmgr.ImportedAddrAccount,
+			AccountName:      waddrmgr.ImportedAddrAccountName,
+			ImportedKeyCount: 0,
+			IsWatchOnly:      true,
+		},
+	}
+
+	walletMock.On(
+		"ListAccounts", "", &bip49Scope,
+	).Return(bip49Accounts, nil).Once()
+	walletMock.On(
+		"ListAccounts", "", &bip84Scope,
+	).Return(bip84Accounts, nil).Once()
+	walletMock.On(
+		"ListAccounts", "", &bip86Scope,
+	).Return(bip86Accounts, nil).Once()
+	walletMock.On(
+		"ListAccounts", "", &bip44Scope,
+	).Return(nil, scopeErrMissing).Once()
+
+	walletMock.On(
+		"ConfirmedBalance", int32(0), lnwallet.DefaultAccountName,
+	).Return(btcutil.Amount(1500), nil).Once()
+	walletMock.On(
+		"ConfirmedBalance", int32(1), lnwallet.DefaultAccountName,
+	).Return(btcutil.Amount(1000), nil).Once()
+	walletMock.On(
+		"ConfirmedBalance", int32(0), waddrmgr.ImportedAddrAccountName,
+	).Return(btcutil.Amount(400), nil).Once()
+	walletMock.On(
+		"ConfirmedBalance", int32(1), waddrmgr.ImportedAddrAccountName,
+	).Return(btcutil.Amount(400), nil).Once()
+	walletMock.On(
+		"ConfirmedBalance", int32(0), "custom",
+	).Return(btcutil.Amount(700), nil).Once()
+	walletMock.On(
+		"ConfirmedBalance", int32(1), "custom",
+	).Return(btcutil.Amount(500), nil).Once()
+
+	walletMock.On("ListLeasedOutputs").Return(nil, nil).Once()
+	walletMock.On("RequiredReserve", uint32(0)).Return(
+		btcutil.Amount(0),
+	).Once()
+
+	rpcSrv := newWalletBalanceTestServer(t, walletMock)
+
+	// Act: Call WalletBalance without an account filter.
+	resp, err := rpcSrv.WalletBalance(
+		t.Context(), &lnrpc.WalletBalanceRequest{},
+	)
+
+	// Assert: Confirm response totals and per-account balances match the
+	// deduplicated default, imported, and custom accounts while deferred
+	// mock verification proves only default scopes and each unique account
+	// were queried once.
+	require.NoError(t, err)
+	require.Equal(t, int64(2600), resp.TotalBalance)
+	require.Equal(t, int64(1900), resp.ConfirmedBalance)
+	require.Equal(t, int64(700), resp.UnconfirmedBalance)
+	require.Equal(t, map[string]*lnrpc.WalletAccountBalance{
+		lnwallet.DefaultAccountName: {
+			ConfirmedBalance:   1000,
+			UnconfirmedBalance: 500,
+		},
+		waddrmgr.ImportedAddrAccountName: {
+			ConfirmedBalance:   400,
+			UnconfirmedBalance: 0,
+		},
+		"custom": {
+			ConfirmedBalance:   500,
+			UnconfirmedBalance: 200,
+		},
+	}, resp.AccountBalance)
+}
+
+// TestWalletBalanceNamedFilterSuccess verifies that a non-empty account filter
+// delegates directly to ListAccounts with a nil key scope and tallies only
+// that account's balance.
+func TestWalletBalanceNamedFilterSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Configure a single nil-scope ListAccounts expectation for
+	// the named custom account and its corresponding balance queries.
+	walletMock := &walletBalanceMock{}
+	defer walletMock.AssertExpectations(t)
+
+	customAccounts := []*waddrmgr.AccountProperties{
+		{
+			KeyScope:      waddrmgr.KeyScopeBIP0084,
+			AccountNumber: 1,
+			AccountName:   "custom",
+		},
+	}
+	var nilScope *waddrmgr.KeyScope
+
+	walletMock.On(
+		"ListAccounts", "custom", nilScope,
+	).Return(customAccounts, nil).Once()
+	walletMock.On(
+		"ConfirmedBalance", int32(0), "custom",
+	).Return(btcutil.Amount(900), nil).Once()
+	walletMock.On(
+		"ConfirmedBalance", int32(1), "custom",
+	).Return(btcutil.Amount(600), nil).Once()
+	walletMock.On("ListLeasedOutputs").Return(nil, nil).Once()
+	walletMock.On("RequiredReserve", uint32(0)).Return(
+		btcutil.Amount(0),
+	).Once()
+
+	rpcSrv := newWalletBalanceTestServer(t, walletMock)
+
+	// Act: Call WalletBalance filtered to the custom account.
+	resp, err := rpcSrv.WalletBalance(
+		t.Context(), &lnrpc.WalletBalanceRequest{
+			Account: "custom",
+		},
+	)
+
+	// Assert: Verify the returned balance reflects only the custom account
+	// while deferred mock verification confirms a single nil-scope lookup.
+	require.NoError(t, err)
+	require.Equal(t, int64(900), resp.TotalBalance)
+	require.Equal(t, int64(600), resp.ConfirmedBalance)
+	require.Equal(t, int64(300), resp.UnconfirmedBalance)
+	require.Equal(t, map[string]*lnrpc.WalletAccountBalance{
+		"custom": {
+			ConfirmedBalance:   600,
+			UnconfirmedBalance: 300,
+		},
+	}, resp.AccountBalance)
+}
+
+// TestWalletBalanceError verifies that WalletBalance propagates both untyped
+// backend errors and typed non-ErrScopeNotFound manager errors during
+// unfiltered scope enumeration instead of silently skipping the scope.
+func TestWalletBalanceError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Prepare distinct reachable non-ErrScopeNotFound errors
+	// injected on the first default scope enumeration.
+	dbErr := errors.New("wallet db failure")
+	mgrDBErr := waddrmgr.ManagerError{
+		ErrorCode: waddrmgr.ErrDatabase,
+	}
+	firstScope := waddrmgr.DefaultKeyScopes[0]
+
+	testCases := []struct {
+		name      string
+		lookupErr error
+	}{
+		{
+			name:      "unexpected wallet db error propagated",
+			lookupErr: dbErr,
+		},
+		{
+			name:      "typed manager db error not swallowed",
+			lookupErr: mgrDBErr,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Wire a mock wallet whose first default-scope
+			// ListAccounts call fails with the case's error.
+			walletMock := &walletBalanceMock{}
+			defer walletMock.AssertExpectations(t)
+
+			scopeCopy := firstScope
+			walletMock.On(
+				"ListAccounts", "", &scopeCopy,
+			).Return(nil, tc.lookupErr).Once()
+
+			rpcSrv := newWalletBalanceTestServer(t, walletMock)
+
+			// Act: Call WalletBalance without an account filter.
+			resp, err := rpcSrv.WalletBalance(
+				t.Context(), &lnrpc.WalletBalanceRequest{},
+			)
+
+			// Assert: Confirm the error is propagated verbatim
+			// with a nil response and no further wallet queries.
+			require.Nil(t, resp)
+			require.ErrorIs(t, err, tc.lookupErr)
 		})
 	}
 }

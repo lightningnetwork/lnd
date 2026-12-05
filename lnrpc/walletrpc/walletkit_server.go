@@ -24,6 +24,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -3018,6 +3019,16 @@ func (w *WalletKit) ListAddresses(ctx context.Context,
 			if scopeI.Coin == scopeJ.Coin {
 				acntNumI := accounts[i].AccountNumber
 				acntNumJ := accounts[j].AccountNumber
+
+				// Break ties by account name so accounts that
+				// share a key scope and account number are
+				// ordered deterministically instead of
+				// depending on Go map iteration order.
+				if acntNumI == acntNumJ {
+					return accounts[i].AccountName <
+						accounts[j].AccountName
+				}
+
 				return acntNumI < acntNumJ
 			}
 
@@ -3084,6 +3095,23 @@ func parseAddrType(addrType AddressType,
 // follows the same standard as bitcoin core and btcd.
 const msgSignaturePrefix = "Bitcoin Signed Message:\n"
 
+// errAddressMessageSigningUnsupported is returned when the underlying wallet
+// controller does not expose the compact address-signing capability.
+var errAddressMessageSigningUnsupported = errors.New(
+	"wallet does not support signing messages with addresses",
+)
+
+// addressMessageSigner is an optional wallet capability for signing a 32-byte
+// digest in compact recoverable ECDSA format using the private key backing a
+// wallet-managed address.
+type addressMessageSigner interface {
+	SignCompactWithAddr(addr address.Address, digest []byte) ([]byte, error)
+}
+
+// Compile-time assertion ensuring BtcWallet satisfies addressMessageSigner so
+// signature drift cannot silently disable SignMessageWithAddr.
+var _ addressMessageSigner = (*btcwallet.BtcWallet)(nil)
+
 // SignMessageWithAddr signs a message with the private key of the provided
 // address. The address needs to belong to the lnd wallet.
 func (w *WalletKit) SignMessageWithAddr(_ context.Context,
@@ -3099,39 +3127,28 @@ func (w *WalletKit) SignMessageWithAddr(_ context.Context,
 			"the wrong network %s", req.Addr)
 	}
 
-	// Fetch address infos from own wallet and check whether it belongs
-	// to the lnd wallet.
-	managedAddr, err := w.cfg.Wallet.AddressInfo(addr)
-	if err != nil {
-		return nil, fmt.Errorf("address could not be found in the "+
-			"wallet database: %w", err)
-	}
-
-	// Verifying by checking the interface type that the wallet knows about
-	// the public and private keys so it can sign the message with the
-	// private key of this address.
-	pubKey, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		return nil, fmt.Errorf("private key to address is unknown")
-	}
-
+	// Compute the Bitcoin Signed Message double-SHA256 digest before
+	// delegating compact ECDSA signing to the wallet capability.
 	digest, err := doubleHashMessage(msgSignaturePrefix, string(req.Msg))
 	if err != nil {
 		return nil, err
 	}
 
-	// For all address types (P2WKH, NP2WKH,P2TR) the ECDSA compact signing
-	// algorithm is used. For P2TR addresses this represents a special case.
-	// ECDSA is used to create a compact signature which makes the public
-	// key of the signature recoverable. For Schnorr no known compact
-	// signing algorithm exists yet.
-	privKey, err := pubKey.PrivKey()
-	if err != nil {
-		return nil, fmt.Errorf("no private key could be "+
-			"fetched from wallet database: %w", err)
+	// Resolve the optional compact-signing capability across any wallet
+	// wrapper adapters so WalletKit never casts managed addresses directly.
+	msgSigner, ok := lnwallet.ResolveWalletCapability[addressMessageSigner](
+		w.cfg.Wallet,
+	)
+	if !ok {
+		return nil, errAddressMessageSigningUnsupported
 	}
 
-	sigBytes := ecdsa.SignCompact(privKey, digest, pubKey.Compressed())
+	// For all address types (P2WKH, NP2WKH, P2TR) the ECDSA compact
+	// signing algorithm is used so that the public key is recoverable.
+	sigBytes, err := msgSigner.SignCompactWithAddr(addr, digest)
+	if err != nil {
+		return nil, err
+	}
 
 	// Bitcoin signatures are base64 encoded (being compatible with
 	// bitcoin-core and btcd).
@@ -3252,6 +3269,44 @@ func (w *WalletKit) VerifyMessageWithAddr(_ context.Context,
 	}, nil
 }
 
+// normalizeHybridBIP49PubKey rewrites a BIP-0044-versioned extended public key
+// onto its network's SLIP-0132 BIP-0049 version when importing a hybrid
+// BIP-0049Plus account so ImportAccount selects KeyScopeBIP0049Plus.
+func normalizeHybridBIP49PubKey(pubKey *hdkeychain.ExtendedKey,
+	chainParams *chaincfg.Params) (*hdkeychain.ExtendedKey, error) {
+
+	// Leave extended private keys and keys whose BIP-0044 version does not
+	// match the configured network untouched so btcwallet preserves its
+	// own private-key and network-mismatch rejection errors.
+	if pubKey.IsPrivate() || !pubKey.IsForNet(chainParams) {
+		return pubKey, nil
+	}
+
+	// Map each network's BIP-0044 extended public key version to its
+	// corresponding SLIP-0132 BIP-0049 version (simnet shares mainnet
+	// BIP-0049 version bytes in btcwallet).
+	var targetVersion waddrmgr.HDVersion
+	switch waddrmgr.HDVersion(binary.BigEndian.Uint32(pubKey.Version())) {
+	case waddrmgr.HDVersionMainNetBIP0044,
+		waddrmgr.HDVersionSimNetBIP0044:
+
+		targetVersion = waddrmgr.HDVersionMainNetBIP0049
+
+	case waddrmgr.HDVersionTestNetBIP0044:
+		targetVersion = waddrmgr.HDVersionTestNetBIP0049
+
+	default:
+		return pubKey, nil
+	}
+
+	// Encode the target HD version in big-endian and clone the extended
+	// key with that prefix while preserving all key material and depth.
+	var verBytes [4]byte
+	binary.BigEndian.PutUint32(verBytes[:], uint32(targetVersion))
+
+	return pubKey.CloneWithVersion(verBytes[:])
+}
+
 // ImportAccount imports an account backed by an account extended public key.
 // The master key fingerprint denotes the fingerprint of the root key
 // corresponding to the account public key (also known as the key with
@@ -3295,6 +3350,19 @@ func (w *WalletKit) ImportAccount(_ context.Context,
 	addrType, err := parseAddrType(req.AddressType, false)
 	if err != nil {
 		return nil, err
+	}
+
+	// Normalize BIP-0044 public keys matching the configured network to
+	// SLIP-0132 BIP-0049 for hybrid imports because parseAddrType maps
+	// hybrid BIP-0049 to WitnessPubKey, which btcwallet otherwise resolves
+	// to KeyScopeBIP0084 on BIP-0044 prefixes.
+	if req.AddressType == AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH {
+		accountPubKey, err = normalizeHybridBIP49PubKey(
+			accountPubKey, w.cfg.ChainParams,
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	accountProps, extAddrs, intAddrs, err := w.cfg.Wallet.ImportAccount(

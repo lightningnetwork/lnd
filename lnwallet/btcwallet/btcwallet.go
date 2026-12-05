@@ -1550,33 +1550,38 @@ func getPreviousOutpoints(wireTx *wire.MsgTx,
 func (b *BtcWallet) GetTransactionDetails(
 	txHash *chainhash.Hash) (*lnwallet.TransactionDetail, error) {
 
-	// Grab the best block the wallet knows of, we'll use this to calculate
-	// # of confirmations shortly below.
-	bestBlock := b.wallet.SyncedTo()
-	currentHeight := bestBlock.Height
 	tx, err := b.wallet.GetTransaction(*txHash)
 	if err != nil {
 		return nil, err
 	}
 
-	// For both confirmed and unconfirmed transactions, create a
+	// For both mined and unconfirmed transactions, create a
 	// TransactionDetail which re-packages the data returned by the base
-	// wallet.
-	if tx.Confirmations > 0 {
+	// wallet. Branch on BlockHash != nil rather than Confirmations > 0 so
+	// a transaction committed in FilteredBlockConnected one or more blocks
+	// ahead of SyncedTo() before BlockConnected advances the tip still
+	// preserves its mined BlockHash and BlockHeight.
+	if tx.BlockHash != nil {
 		txDetails, err := minedTransactionsToDetails(
-			currentHeight,
+			tx.Height,
 			base.Block{
 				Transactions: []base.TransactionSummary{
 					tx.Summary,
 				},
 				Hash:      tx.BlockHash,
 				Height:    tx.Height,
-				Timestamp: tx.Summary.Timestamp},
+				Timestamp: tx.Summary.Timestamp,
+			},
 			b.netParams,
 		)
 		if err != nil {
 			return nil, err
 		}
+
+		// Reuse the base wallet's clamped confirmation count rather
+		// than recomputing from a separate SyncedTo() snapshot so tip
+		// lag cannot produce negative confirmations.
+		txDetails[0].NumConfirmations = tx.Confirmations
 
 		return txDetails[0], nil
 	}
@@ -2079,6 +2084,13 @@ func (b *BtcWallet) GetRecoveryInfo() (bool, float64, error) {
 func (b *BtcWallet) FetchTx(txHash chainhash.Hash) (*wire.MsgTx, error) {
 	tx, err := b.wallet.GetTransaction(txHash)
 	if err != nil {
+		// Honor the WalletController.FetchTx contract by mapping a
+		// missing wallet tx record to (nil, nil) instead of surfacing
+		// btcwallet's ErrNoTx sentinel.
+		if errors.Is(err, base.ErrNoTx) {
+			return nil, nil
+		}
+
 		return nil, err
 	}
 

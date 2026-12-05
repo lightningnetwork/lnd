@@ -1,11 +1,15 @@
 package btcwallet
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -438,4 +442,232 @@ func TestCheckMempoolAcceptance(t *testing.T) {
 	// Now call the method under test.
 	err = wallet.CheckMempoolAcceptance(tx)
 	rt.NoError(err)
+}
+
+// txLookupWalletMock mocks btcwallet.Interface transaction lookup methods for
+// unit-testing BtcWallet.FetchTx and BtcWallet.GetTransactionDetails.
+type txLookupWalletMock struct {
+	wallet.Interface
+	mock.Mock
+}
+
+// Compile-time check that txLookupWalletMock implements wallet.Interface.
+var _ wallet.Interface = (*txLookupWalletMock)(nil)
+
+// GetTransaction returns the mocked transaction lookup result for txHash.
+func (m *txLookupWalletMock) GetTransaction(
+	txHash chainhash.Hash) (*wallet.GetTransactionResult, error) {
+
+	args := m.Called(txHash)
+	res, _ := args.Get(0).(*wallet.GetTransactionResult)
+
+	return res, args.Error(1)
+}
+
+// TestFetchTxSuccess verifies that BtcWallet.FetchTx maps wrapped
+// wallet.ErrNoTx errors to (nil, nil) per the WalletController.FetchTx
+// contract and returns the underlying transaction when found.
+func TestFetchTxSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Prepare a missing tx hash with a wrapped ErrNoTx sentinel
+	// and a decodable existing wallet tx keyed by its actual tx hash.
+	missingHash := chainhash.Hash{0xaa}
+	existingTx := wire.NewMsgTx(2)
+	existingTx.AddTxIn(wire.NewTxIn(
+		&wire.OutPoint{
+			Hash:  chainhash.Hash{0x01},
+			Index: 0,
+		},
+		nil, nil,
+	))
+	p2wpkhScript := make([]byte, 22)
+	p2wpkhScript[0] = 0x00
+	p2wpkhScript[1] = 0x14
+	existingTx.AddTxOut(wire.NewTxOut(1000, p2wpkhScript))
+	existingHash := existingTx.TxHash()
+	missingErr := fmt.Errorf("%w: txid %v", wallet.ErrNoTx, missingHash)
+
+	testCases := []struct {
+		name   string
+		txHash chainhash.Hash
+		result *wallet.GetTransactionResult
+		err    error
+		expTx  *wire.MsgTx
+	}{
+		{
+			name:   "missing tx maps ErrNoTx to nil",
+			txHash: missingHash,
+			result: nil,
+			err:    missingErr,
+			expTx:  nil,
+		},
+		{
+			name:   "found tx returns summary tx",
+			txHash: existingHash,
+			result: &wallet.GetTransactionResult{
+				Summary: wallet.TransactionSummary{
+					Tx: existingTx,
+				},
+			},
+			err:   nil,
+			expTx: existingTx,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Wire BtcWallet with a mock expecting one
+			// GetTransaction lookup for the test case's tx hash.
+			mockWallet := &txLookupWalletMock{}
+			defer mockWallet.AssertExpectations(t)
+
+			mockWallet.On("GetTransaction", tc.txHash).Return(
+				tc.result, tc.err,
+			).Once()
+
+			w := &BtcWallet{
+				wallet: mockWallet,
+			}
+
+			// Act: Fetch the transaction through BtcWallet.FetchTx.
+			gotTx, err := w.FetchTx(tc.txHash)
+
+			// Assert: Confirm FetchTx succeeds with the expected
+			// nil or non-nil transaction.
+			require.NoError(t, err)
+			require.Equal(t, tc.expTx, gotTx)
+		})
+	}
+}
+
+// TestFetchTxError verifies that BtcWallet.FetchTx propagates unexpected
+// backend lookup errors unchanged.
+func TestFetchTxError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Configure the wallet mock to return a non-ErrNoTx database
+	// error on GetTransaction.
+	txHash := chainhash.Hash{0xbb}
+	dbErr := errors.New("wallet database unavailable")
+
+	mockWallet := &txLookupWalletMock{}
+	defer mockWallet.AssertExpectations(t)
+
+	mockWallet.On("GetTransaction", txHash).Return(
+		nil, dbErr,
+	).Once()
+
+	w := &BtcWallet{
+		wallet: mockWallet,
+	}
+
+	// Act: Fetch the transaction hash while the backend lookup fails.
+	gotTx, err := w.FetchTx(txHash)
+
+	// Assert: Verify the unexpected backend error is returned with a nil
+	// transaction.
+	require.Nil(t, gotTx)
+	require.ErrorIs(t, err, dbErr)
+}
+
+// TestGetTransactionDetailsPreservesMinedBlockHash verifies that
+// BtcWallet.GetTransactionDetails preserves mined BlockHash, BlockHeight, and
+// the base wallet's non-negative confirmation count both when a mined tx is
+// recorded ahead of the wallet's synced tip and when it has positive
+// confirmations.
+func TestGetTransactionDetailsPreservesMinedBlockHash(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Serialize a valid mined transaction with a standard P2WPKH
+	// output so minedTransactionsToDetails can decode it cleanly.
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(
+		&wire.OutPoint{
+			Hash:  chainhash.Hash{0x01},
+			Index: 0,
+		},
+		nil, nil,
+	))
+
+	p2wpkhScript := make([]byte, 22)
+	p2wpkhScript[0] = 0x00
+	p2wpkhScript[1] = 0x14
+	tx.AddTxOut(wire.NewTxOut(1000, p2wpkhScript))
+
+	var rawTx bytes.Buffer
+	require.NoError(t, tx.Serialize(&rawTx))
+
+	txHash := tx.TxHash()
+	blockHash := chainhash.Hash{0x02}
+
+	testCases := []struct {
+		name             string
+		height           int32
+		confirmations    int32
+		expHeight        int32
+		expConfirmations int32
+	}{
+		{
+			name:             "mined two heights ahead of tip",
+			height:           202,
+			confirmations:    0,
+			expHeight:        202,
+			expConfirmations: 0,
+		},
+		{
+			name:             "confirmed transaction",
+			height:           200,
+			confirmations:    6,
+			expHeight:        200,
+			expConfirmations: 6,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Configure the wallet mock to return the
+			// mined GetTransactionResult for this confirmation
+			// state.
+			mockWallet := &txLookupWalletMock{}
+			defer mockWallet.AssertExpectations(t)
+
+			result := &wallet.GetTransactionResult{
+				Summary: wallet.TransactionSummary{
+					Hash:        &txHash,
+					Tx:          tx,
+					Transaction: rawTx.Bytes(),
+				},
+				Height:        tc.height,
+				BlockHash:     &blockHash,
+				Confirmations: tc.confirmations,
+			}
+
+			mockWallet.On("GetTransaction", txHash).Return(
+				result, nil,
+			).Once()
+
+			w := &BtcWallet{
+				wallet:    mockWallet,
+				netParams: &chaincfg.RegressionNetParams,
+			}
+
+			// Act: Fetch transaction details for the mined tx.
+			detail, err := w.GetTransactionDetails(&txHash)
+
+			// Assert: Confirm mined block metadata and the base
+			// wallet's non-negative confirmation count are
+			// preserved.
+			require.NoError(t, err)
+			require.Equal(t, &blockHash, detail.BlockHash)
+			require.Equal(t, tc.expHeight, detail.BlockHeight)
+			require.Equal(
+				t, tc.expConfirmations, detail.NumConfirmations,
+			)
+		})
+	}
 }

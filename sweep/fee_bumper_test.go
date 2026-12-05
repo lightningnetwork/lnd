@@ -14,7 +14,6 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
-	btcwallet "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
@@ -1642,7 +1641,9 @@ func TestReplacementRejectionKeepsOldTx(t *testing.T) {
 					).Once()
 					m.wallet.On("FetchTx", staleTx).Return(
 						(*wire.MsgTx)(nil),
-						btcwallet.ErrNoTx,
+						errors.New(
+							"wallet lookup failed",
+						),
 					).Once()
 				}
 				if !testCase.winner {

@@ -127,9 +127,7 @@ func newBolt12RegistryContext(t *testing.T,
 			},
 		)
 
-		store := invpkg.NewSQLStore(
-			executor, testClock, invpkg.WithBolt12(),
-		)
+		store := invpkg.NewSQLStore(executor, testClock)
 
 		return store, testClock
 	}

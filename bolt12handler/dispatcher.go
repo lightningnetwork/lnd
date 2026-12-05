@@ -121,6 +121,7 @@ func (h *Handler) dispatch(ctx context.Context, client *subscribe.Client) {
 			if !h.requestLimiter.Allow() {
 				log.Debugf("Dropping invoice request: rate " +
 					"limit reached")
+				h.warnDrop()
 
 				continue
 			}
@@ -128,6 +129,7 @@ func (h *Handler) dispatch(ctx context.Context, client *subscribe.Client) {
 			if !acquireSlot(slots) {
 				log.Debugf("Dropping invoice request: too " +
 					"many requests in flight")
+				h.warnDrop()
 
 				continue
 			}
@@ -264,4 +266,13 @@ func (h *Handler) answerInvoiceRequest(ctx context.Context,
 	if err != nil {
 		log.Debugf("Failed to handle invoice request: %v", err)
 	}
+}
+
+// warnDrop logs at most one warning per minute about dropped invoice requests.
+// A payer whose request is dropped gets no invoice.
+func (h *Handler) warnDrop() {
+	h.dropWarning.Do(func() {
+		log.Warnf("Dropping invoice requests above the node-wide " +
+			"limit, so some payers get no invoice")
+	})
 }

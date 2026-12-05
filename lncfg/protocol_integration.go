@@ -112,6 +112,10 @@ type ProtocolOptions struct {
 	// limiter pipeline, at the cost of that Sybil-resistance property.
 	OnionMsgRelayAll bool `long:"onion-msg-relay-all" description:"accept incoming onion messages from peers with no fully open channel; by default only peers with at least one active channel are admitted to the onion message ingress path"`
 
+	// Bolt12Offers turns on BOLT 12 receive. The node opens the offer store
+	// and answers invoice requests for its own offers.
+	Bolt12Offers bool `long:"bolt12-offers" description:"receive BOLT 12 payments to offers of this node. Needs db.use-native-sql, onion messages and route blinding"`
+
 	// NoExperimentalAccountabilityOption disables experimental accountability.
 	NoExperimentalAccountabilityOption bool `long:"no-experimental-accountability" description:"do not forward experimental accountability signals"`
 
@@ -183,6 +187,11 @@ func (l *ProtocolOptions) NoRouteBlinding() bool {
 // NoOnionMessages returns true if onion messaging is disabled.
 func (l *ProtocolOptions) NoOnionMessages() bool {
 	return l.NoOnionMessagesOption
+}
+
+// Bolt12OffersEnabled reports whether BOLT 12 offers are enabled.
+func (l *ProtocolOptions) Bolt12OffersEnabled() bool {
+	return l.Bolt12Offers
 }
 
 // NoExpAccountability returns true if experimental accountability should be

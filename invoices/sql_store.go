@@ -235,10 +235,6 @@ type SQLStore struct {
 // SQLStoreOptions holds the options for the SQL store.
 type SQLStoreOptions struct {
 	paginationLimit int
-
-	// bolt12 enables the BOLT 12 side table. A store without this
-	// option never queries it.
-	bolt12 bool
 }
 
 // defaultSQLStoreOptions returns the default options for the SQL store.
@@ -257,15 +253,6 @@ type SQLStoreOption func(*SQLStoreOptions)
 func WithPaginationLimit(limit int) SQLStoreOption {
 	return func(o *SQLStoreOptions) {
 		o.paginationLimit = limit
-	}
-}
-
-// WithBolt12 lets the store read and write the BOLT 12 side table. The
-// caller sets it only when BOLT 12 is enabled, which also guarantees that the
-// table exists.
-func WithBolt12() SQLStoreOption {
-	return func(o *SQLStoreOptions) {
-		o.bolt12 = true
 	}
 }
 
@@ -359,10 +346,6 @@ func (i *SQLStore) AddInvoice(ctx context.Context,
 	// DB.
 	if err := ValidateInvoice(newInvoice, paymentHash); err != nil {
 		return 0, err
-	}
-
-	if newInvoice.IsBolt12 && !i.opts.bolt12 {
-		return 0, ErrBolt12Disabled
 	}
 
 	// The read path does not load the BOLT 12 data of an AMP invoice, so
@@ -562,7 +545,8 @@ func getInvoiceByRef(ctx context.Context,
 
 // fetchInvoice fetches the common invoice data and the AMP state for the
 // invoice with the given reference. If bolt12 is true, it also reads the
-// BOLT 12 side table.
+// BOLT 12 side table. The KV invoice migration passes false, because it runs
+// before the migration that adds the table.
 func fetchInvoice(ctx context.Context, db SQLInvoiceQueries, ref InvoiceRef,
 	bolt12 bool) (*Invoice, error) {
 
@@ -841,7 +825,7 @@ func (i *SQLStore) LookupInvoice(ctx context.Context,
 
 	readTxOpt := sqldb.ReadTxOpt()
 	txErr := i.db.ExecTx(ctx, readTxOpt, func(db SQLInvoiceQueries) error {
-		invoice, err = fetchInvoice(ctx, db, ref, i.opts.bolt12)
+		invoice, err = fetchInvoice(ctx, db, ref, true)
 
 		return err
 	}, sqldb.NoOpReset)
@@ -878,8 +862,7 @@ func (i *SQLStore) FetchPendingInvoices(ctx context.Context) (
 			// Load all the information for the invoices.
 			for _, row := range rows {
 				hash, invoice, err := fetchInvoiceData(
-					ctx, db, row, nil, true,
-					i.opts.bolt12,
+					ctx, db, row, nil, true, true,
 				)
 				if err != nil {
 					return err
@@ -929,8 +912,7 @@ func (i *SQLStore) FetchPendingSettleInvoices(ctx context.Context) (
 
 			for _, row := range rows {
 				hash, invoice, err := fetchInvoiceData(
-					ctx, db, row, nil, true,
-					i.opts.bolt12,
+					ctx, db, row, nil, true, true,
 				)
 				if err != nil {
 					return err
@@ -997,8 +979,7 @@ func (i *SQLStore) InvoicesSettledSince(ctx context.Context, idx uint64) (
 			// Load all the information for the invoices.
 			for _, row := range rows {
 				_, invoice, err := fetchInvoiceData(
-					ctx, db, row, nil, true,
-					i.opts.bolt12,
+					ctx, db, row, nil, true, true,
 				)
 				if err != nil {
 					return fmt.Errorf("unable to fetch "+
@@ -1064,8 +1045,7 @@ func (i *SQLStore) InvoicesSettledSince(ctx context.Context, idx uint64) (
 			// Fetch the state and HTLCs for this AMP sub invoice.
 			_, invoice, err := fetchInvoiceData(
 				ctx, db, sqlInvoice,
-				(*[32]byte)(ampInvoice.SetID), true,
-				i.opts.bolt12,
+				(*[32]byte)(ampInvoice.SetID), true, true,
 			)
 			if err != nil {
 				return fmt.Errorf("unable to fetch "+
@@ -1149,8 +1129,7 @@ func (i *SQLStore) InvoicesAddedSince(ctx context.Context, idx uint64) (
 			// Load all the information for the invoices.
 			for _, row := range rows {
 				_, invoice, err := fetchInvoiceData(
-					ctx, db, row, nil, true,
-					i.opts.bolt12,
+					ctx, db, row, nil, true, true,
 				)
 				if err != nil {
 					return err
@@ -1283,8 +1262,7 @@ func (i *SQLStore) QueryInvoices(ctx context.Context,
 			// Load all the information for the invoices.
 			for _, row := range rows {
 				_, invoice, err := fetchInvoiceData(
-					ctx, db, row, nil, true,
-					i.opts.bolt12,
+					ctx, db, row, nil, true, true,
 				)
 				if err != nil {
 					return err
@@ -1709,7 +1687,7 @@ func (i *SQLStore) UpdateInvoice(ctx context.Context, ref InvoiceRef,
 			ref.refModifier = HtlcSetOnlyModifier
 		}
 
-		invoice, err := fetchInvoice(ctx, db, ref, i.opts.bolt12)
+		invoice, err := fetchInvoice(ctx, db, ref, true)
 		if err != nil {
 			return err
 		}

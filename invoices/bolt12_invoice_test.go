@@ -25,16 +25,11 @@ type bolt12TestDB struct {
 	queries *sqlc.Queries
 }
 
-// bolt12DBMaker creates an invoice store with the given options on one SQL
-// backend.
-type bolt12DBMaker func(t *testing.T,
-	opts ...invpkg.SQLStoreOption) *bolt12TestDB
+// bolt12DBMaker creates an invoice store on one SQL backend.
+type bolt12DBMaker func(t *testing.T) *bolt12TestDB
 
-// newBolt12TestDB creates an invoice store on the given database. The BOLT 12
-// side table exists whatever the options are.
-func newBolt12TestDB(db *sqldb.BaseDB,
-	opts ...invpkg.SQLStoreOption) *bolt12TestDB {
-
+// newBolt12TestDB creates an invoice store on the given database.
+func newBolt12TestDB(db *sqldb.BaseDB) *bolt12TestDB {
 	executor := sqldb.NewTransactionExecutor(
 		db,
 		func(tx *sql.Tx) invpkg.SQLInvoiceQueries {
@@ -45,7 +40,7 @@ func newBolt12TestDB(db *sqldb.BaseDB,
 	testClock := clock.NewTestClock(time.Unix(1, 0))
 
 	return &bolt12TestDB{
-		store:   invpkg.NewSQLStore(executor, testClock, opts...),
+		store:   invpkg.NewSQLStore(executor, testClock),
 		queries: db.Queries,
 	}
 }
@@ -73,8 +68,7 @@ func TestBolt12SQLStore(t *testing.T) {
 		test func(t *testing.T, newDB bolt12DBMaker)
 	}{
 		{"RoundTrip", testBolt12InvoiceRoundTrip},
-		{"Bolt11Invoice", testBolt11InvoiceWithBolt12Store},
-		{"StoreDisabled", testBolt12InvoiceStoreDisabled},
+		{"Bolt11Invoice", testBolt11InvoiceInStore},
 		{"DeleteCascades", testBolt12InvoiceDeleteCascades},
 		{"RejectsAMP", testBolt12InvoiceRejectsAMP},
 		{"EnvelopeChecks", testBolt12InvoiceEnvelopeChecks},
@@ -98,10 +92,8 @@ func TestBolt12SQLStore(t *testing.T) {
 }
 
 // sqliteBolt12DB creates an invoice store on a new SQLite database.
-func sqliteBolt12DB(t *testing.T,
-	opts ...invpkg.SQLStoreOption) *bolt12TestDB {
-
-	return newBolt12TestDB(sqldb.NewTestSqliteDB(t).BaseDB, opts...)
+func sqliteBolt12DB(t *testing.T) *bolt12TestDB {
+	return newBolt12TestDB(sqldb.NewTestSqliteDB(t).BaseDB)
 }
 
 // postgresBolt12DBMaker starts one Postgres instance for all tests of the
@@ -115,12 +107,10 @@ func postgresBolt12DBMaker(t *testing.T) bolt12DBMaker {
 		fixture.TearDown(t)
 	})
 
-	return func(t *testing.T,
-		opts ...invpkg.SQLStoreOption) *bolt12TestDB {
-
+	return func(t *testing.T) *bolt12TestDB {
 		db := sqldb.NewTestPostgresDB(t, fixture)
 
-		return newBolt12TestDB(db.BaseDB, opts...)
+		return newBolt12TestDB(db.BaseDB)
 	}
 }
 
@@ -253,7 +243,7 @@ func testBolt12InvoiceRoundTrip(t *testing.T, newDB bolt12DBMaker) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			db := newDB(t, invpkg.WithBolt12())
+			db := newDB(t)
 			ctx := t.Context()
 
 			offerID := fn.None[int64]()
@@ -282,12 +272,12 @@ func testBolt12InvoiceRoundTrip(t *testing.T, newDB bolt12DBMaker) {
 	}
 }
 
-// testBolt11InvoiceWithBolt12Store verifies that a BOLT 11 invoice has no side
+// testBolt11InvoiceInStore verifies that a BOLT 11 invoice has no side
 // table row and reads back without BOLT 12 data.
-func testBolt11InvoiceWithBolt12Store(t *testing.T, newDB bolt12DBMaker) {
+func testBolt11InvoiceInStore(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 
-	db := newDB(t, invpkg.WithBolt12())
+	db := newDB(t)
 	ctx := t.Context()
 
 	invoice, err := randInvoice(lnwire.MilliSatoshi(5000))
@@ -314,33 +304,13 @@ func testBolt11InvoiceWithBolt12Store(t *testing.T, newDB bolt12DBMaker) {
 	require.ErrorIs(t, err, sql.ErrNoRows)
 }
 
-// testBolt12InvoiceStoreDisabled verifies that a store without BOLT 12 refuses
-// a BOLT 12 invoice and stores nothing.
-func testBolt12InvoiceStoreDisabled(t *testing.T, newDB bolt12DBMaker) {
-	t.Parallel()
-
-	ctx := t.Context()
-
-	db := newDB(t)
-	offerID, offerHash := insertTestOffer(t, db)
-	invoice, payHash := newBolt12Invoice(
-		t, fn.Some(offerID), testEnvelope(fn.Some(offerHash)),
-	)
-
-	_, err := db.store.AddInvoice(ctx, invoice, payHash)
-	require.ErrorIs(t, err, invpkg.ErrBolt12Disabled)
-
-	_, err = db.store.LookupInvoice(ctx, invpkg.InvoiceRefByHash(payHash))
-	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
-}
-
 // testBolt12InvoiceDeleteCascades verifies that deleting a BOLT 12 invoice also
 // deletes its side table row. The registry does this for an open BOLT 12
 // invoice whose HTLCs all failed.
 func testBolt12InvoiceDeleteCascades(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 
-	db := newDB(t, invpkg.WithBolt12())
+	db := newDB(t)
 	ctx := t.Context()
 
 	offerID, offerHash := insertTestOffer(t, db)
@@ -372,7 +342,7 @@ func testBolt12InvoiceDeleteCascades(t *testing.T, newDB bolt12DBMaker) {
 func testBolt12InvoiceRejectsAMP(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 
-	db := newDB(t, invpkg.WithBolt12())
+	db := newDB(t)
 	ctx := t.Context()
 
 	invoice, payHash := newBolt12Invoice(
@@ -411,7 +381,7 @@ func testBolt12InvoiceEnvelopeChecks(t *testing.T, newDB bolt12DBMaker) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			db := newDB(t, invpkg.WithBolt12())
+			db := newDB(t)
 			invoice, payHash := newBolt12Invoice(
 				t, fn.None[int64](),
 				testEnvelope(fn.None[[32]byte]()),
@@ -431,7 +401,7 @@ func testBolt12InvoiceEnvelopeChecks(t *testing.T, newDB bolt12DBMaker) {
 func testBolt12InvoiceListPaths(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 
-	db := newDB(t, invpkg.WithBolt12())
+	db := newDB(t)
 	ctx := t.Context()
 
 	// The calls with an index return the invoices after it, so a BOLT 11
@@ -514,7 +484,7 @@ func testBolt12InvoiceDeleteCanceledCascades(t *testing.T,
 
 	t.Parallel()
 
-	db := newDB(t, invpkg.WithBolt12())
+	db := newDB(t)
 	ctx := t.Context()
 
 	offerID, offerHash := insertTestOffer(t, db)

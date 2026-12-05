@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"sync/atomic"
+	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
@@ -46,6 +47,10 @@ type Handler struct {
 
 	// requestLimiter limits the rate of the answered invoice requests.
 	requestLimiter *rate.Limiter
+
+	// dropWarning limits the warnings about dropped invoice requests, so
+	// that a flood of requests does not flood the log.
+	dropWarning rate.Sometimes
 
 	// introResolver resolves a sciddir introduction node of a reply path.
 	// Start sets it before the dispatch starts.
@@ -110,6 +115,7 @@ func NewHandler(offerStore offers.Store, replier OnionReplier,
 		finalCLTVDelta:     finalCLTVDelta,
 		maxInflight:        maxInflightRequests,
 		requestLimiter:     rate.NewLimiter(requestRate, requestBurst),
+		dropWarning:        rate.Sometimes{Interval: time.Minute},
 		gm:                 fn.NewGoroutineManager(),
 	}, nil
 }

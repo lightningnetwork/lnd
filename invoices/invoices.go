@@ -551,9 +551,6 @@ func (i *Invoice) IsKeysend() bool {
 	//
 	// A settled BOLT 12 invoice also has no payment request, because the
 	// signed lni1... string is not kept after it is sent to the payer.
-	// A store without BOLT 12 enabled does not read the side table, so
-	// IsBolt12 is false and such an invoice reads back as keysend. The
-	// stored is_keysend column stays false.
 	return len(i.PaymentRequest) == 0 && !i.IsAMP() && !i.IsBolt12
 }
 

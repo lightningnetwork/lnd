@@ -199,9 +199,7 @@
   `offers` package with a SQL-backed store for BOLT 12 offers. The store
   keeps the encoded offer, a disabled flag and the creation time. It finds
   an offer by its hash. `CreateOffer` validates the parameters, encodes the
-  offer and stores it. The `offers` table migration is a development
-  migration for now, so a normal build does not change the database
-  schema.
+  offer and stores it.
 
 * [BOLT 12 invoice request
   handler](https://github.com/lightningnetwork/lnd/pull/11340): add the

@@ -30,8 +30,7 @@ type bolt12TestDB struct {
 type bolt12DBMaker func(t *testing.T,
 	opts ...invpkg.SQLStoreOption) *bolt12TestDB
 
-// newBolt12TestDB creates an invoice store on the given database. The build
-// constraint of this file matches the development migrations, so the BOLT 12
+// newBolt12TestDB creates an invoice store on the given database. The BOLT 12
 // side table exists whatever the options are.
 func newBolt12TestDB(db *sqldb.BaseDB,
 	opts ...invpkg.SQLStoreOption) *bolt12TestDB {

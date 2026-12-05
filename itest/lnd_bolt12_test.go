@@ -560,15 +560,9 @@ func expectInvoiceError(ht *lntest.HarnessTest,
 }
 
 // bolt12NodeArgs returns the node arguments that enable BOLT 12 offers. It
-// skips the test when this build or the database backend cannot run them.
-// BOLT 12 needs native SQL and the development migrations. Only a build with
-// a SQL test tag such as test_native_sql applies them.
+// skips the test when the database backend cannot run them, because BOLT 12
+// needs native SQL.
 func bolt12NodeArgs(ht *lntest.HarnessTest) []string {
-	if !bolt12DevMigrations {
-		ht.Skipf("BOLT 12 needs the development migrations: build " +
-			"the itests with tags=test_native_sql")
-	}
-
 	if !ht.NativeSQLEnabled() {
 		ht.Skipf("BOLT 12 needs --dbbackend=sqlite or postgres " +
 			"with --nativesql")

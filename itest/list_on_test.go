@@ -612,7 +612,7 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testOnionMessageForwarding,
 	},
 	{
-		Name:     "create offer",
+		Name:     "bolt12 create offer",
 		TestFunc: testCreateOffer,
 	},
 	{

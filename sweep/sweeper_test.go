@@ -3724,7 +3724,7 @@ func TestRaiseAnchorParams(t *testing.T) {
 	require.ErrorIs(t, err, lnwallet.ErrNotMine)
 }
 
-func TestStrengthenOnlyRejectsTerminalInputs(t *testing.T) {
+func TestUpdateParamsRejectsTerminalInputs(t *testing.T) {
 	t.Parallel()
 
 	for _, state := range []SweepState{Swept, Excluded, Fatal} {
@@ -3734,32 +3734,36 @@ func TestStrengthenOnlyRejectsTerminalInputs(t *testing.T) {
 			pi := s.inputs[op]
 			pi.params.Budget = 330
 
-			listener, sweepNow, err := s.handleUpdateReq(&updateReq{
-				input: op,
-				params: Params{
-					Budget:         25_330,
-					StrengthenOnly: true,
-					Immediate:      true,
-				},
-			})
-			require.ErrorIs(t, err, lnwallet.ErrNotMine)
-			require.Nil(t, listener)
-			require.False(t, sweepNow)
-			require.Equal(t, state, pi.state)
-			require.EqualValues(t, 330, pi.params.Budget)
+			for _, strengthenOnly := range []bool{false, true} {
+				req := &updateReq{
+					input: op,
+					params: Params{
+						Budget:         25_330,
+						StrengthenOnly: strengthenOnly,
+						Immediate:      true,
+					},
+				}
+				listener, now, err := s.handleUpdateReq(req)
+				require.ErrorIs(t, err, lnwallet.ErrNotMine)
+				require.Nil(t, listener)
+				require.False(t, now)
+				require.Equal(t, state, pi.state)
+				require.EqualValues(t, 330, pi.params.Budget)
+			}
 			require.NotContains(t, s.updateSweeperInputs(), op)
 			require.NotContains(t, s.inputs, op)
 		})
 	}
 }
 
-func TestStrengthenOnlyWaitsForPendingPublish(t *testing.T) {
+func TestUpdateParamsWaitsForPendingPublish(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name      string
 		event     BumpEvent
 		immediate bool
+		manual    bool
 		wantState SweepState
 	}{
 		{
@@ -3767,6 +3771,14 @@ func TestStrengthenOnlyWaitsForPendingPublish(t *testing.T) {
 			wantState: Init,
 		},
 		{name: "failed", event: TxFailed, wantState: PublishFailed},
+		{
+			name: "manual published", event: TxPublished,
+			immediate: true, manual: true, wantState: Init,
+		},
+		{
+			name: "manual failed", event: TxFailed, immediate: true,
+			manual: true, wantState: PublishFailed,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &MockSweeperStore{}
@@ -3792,16 +3804,27 @@ func TestStrengthenOnlyWaitsForPendingPublish(t *testing.T) {
 			s.currentHeight = 100
 			set.On("Inputs").Return([]input.Input{&inp})
 
+			params := Params{
+				Budget:         25_330,
+				StrengthenOnly: !tc.manual,
+				Immediate:      tc.immediate,
+			}
+			if tc.manual {
+				params.StartingFeeRate = fn.Some(
+					chainfee.SatPerKWeight(2_500),
+				)
+			}
 			listener, sweepNow, err := s.handleUpdateReq(&updateReq{
-				input: op,
-				params: Params{
-					Budget:         25_330,
-					StrengthenOnly: true,
-					Immediate:      tc.immediate,
-				},
+				input: op, params: params,
 			})
 			require.NoError(t, err)
-			require.Nil(t, listener)
+			if tc.manual {
+				require.NotNil(t, listener)
+				require.Len(t, pi.listeners, 1)
+				require.Equal(t, listener, pi.listeners[0])
+			} else {
+				require.Nil(t, listener)
+			}
 			require.False(t, sweepNow)
 			require.Equal(t, PendingPublish, pi.state)
 			require.NotContains(t, s.updateSweeperInputs(), op)
@@ -3831,7 +3854,7 @@ func TestStrengthenOnlyWaitsForPendingPublish(t *testing.T) {
 					Inputs:    []wire.OutPoint{op},
 				}).Return(nil).Once()
 			} else {
-				result.Err = errSpendCheckFailed
+				result.Err = errStartingFeeRateTooHigh
 			}
 			if tc.immediate {
 				aggregator.On(
@@ -3848,6 +3871,9 @@ func TestStrengthenOnlyWaitsForPendingPublish(t *testing.T) {
 			require.EqualValues(t, 105, pi.DeadlineHeight)
 			require.False(t, pi.refreshAfterPublish)
 			require.False(t, pi.refreshImmediately)
+			require.False(t, pi.manualUpdatePending)
+			rate := pi.params.StartingFeeRate
+			require.Equal(t, params.StartingFeeRate, rate)
 			require.Contains(t, s.updateSweeperInputs(), op)
 		})
 	}

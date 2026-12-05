@@ -200,12 +200,16 @@ type SweeperInput struct {
 	// state tracks the current state of the input.
 	state SweepState
 
-	// refreshAfterPublish records limits that changed after the current
+	// refreshAfterPublish records parameters that changed after the current
 	// publication request was sent.
 	refreshAfterPublish bool
 
 	// refreshImmediately schedules that follow-up between blockbeats.
 	refreshImmediately bool
+
+	// manualUpdatePending protects a new fee preference from the result
+	// of a publication that used the previous one.
+	manualUpdatePending bool
 
 	// listeners is a list of channels over which the final outcome of the
 	// sweep needs to be broadcasted.
@@ -1082,6 +1086,7 @@ func (s *UtxoSweeper) markInputsPendingPublish(set InputSet) {
 		pi.state = PendingPublish
 		pi.refreshAfterPublish = false
 		pi.refreshImmediately = false
+		pi.manualUpdatePending = false
 
 		// Record another publish attempt.
 		pi.publishAttempts++
@@ -1168,7 +1173,7 @@ func (s *UtxoSweeper) markInputStatesPublished(tr *TxRecord, set InputSet) {
 
 		// Update the input's latest fee rate.
 		pi.lastFeeRate = chainfee.SatPerKWeight(tr.FeeRate)
-		s.retryStrengthenedInput(pi, true)
+		s.retryUpdatedInput(pi, true)
 	}
 }
 
@@ -1207,13 +1212,14 @@ func (s *UtxoSweeper) markInputsPublishFailed(set InputSet,
 
 		// An absent update preserves the rate. A present update may
 		// clear it so that the next attempt uses the estimator.
-		feeRate.WhenSome(func(rate fn.Option[chainfee.SatPerKWeight]) {
+		if feeRate.IsSome() && !pi.manualUpdatePending {
+			rate := feeRate.UnsafeFromSome()
 			log.Debugf("Input(%v): updating starting fee rate "+
 				"[%v -> %v]", op,
 				pi.params.StartingFeeRate, rate)
 			pi.params.StartingFeeRate = rate
-		})
-		s.retryStrengthenedInput(pi, allowImmediate)
+		}
+		s.retryUpdatedInput(pi, allowImmediate)
 	}
 }
 
@@ -1379,15 +1385,11 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 	// higher fee rate transaction that replaces the original input's
 	// sweeping transaction.
 	sweeperInput, ok := s.inputs[req.input]
-	if !ok {
+	if !ok || sweeperInput.terminated() {
 		return nil, false, lnwallet.ErrNotMine
 	}
 
 	if req.params.StrengthenOnly {
-		if sweeperInput.terminated() {
-			return nil, false, lnwallet.ErrNotMine
-		}
-
 		budget := max(sweeperInput.params.Budget, req.params.Budget)
 		currentDeadline := sweeperInput.DeadlineHeight
 		deadline := min(
@@ -1409,28 +1411,9 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 			sweeperInput.params.Immediate = true
 		}
 
-		// The publisher already has a snapshot of the previous limits.
-		// Wait for its result before submitting another request.
-		if sweeperInput.state == PendingPublish {
-			sweeperInput.refreshAfterPublish = true
-			if req.params.Immediate {
-				sweeperInput.refreshImmediately = true
-			}
+		sweepNow := sweeperInput.scheduleUpdate(req.params.Immediate)
 
-			return nil, false, nil
-		}
-
-		// Reset state so the next sweep attempt (either the immediate
-		// single-input sweep or the regular blockbeat) retries this
-		// input with the stronger limits.
-		//
-		// NOTE: If an anchor child is already published in the mempool,
-		// this relies on another confirmed wallet UTXO being available
-		// for replacement and will temporarily lock both wallet UTXOs
-		// until confirmation.
-		sweeperInput.state = Init
-
-		return nil, req.params.Immediate, nil
+		return nil, sweepNow, nil
 	}
 
 	// Create the updated parameters struct. Leave the input grouping policy
@@ -1449,14 +1432,8 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 		req.input, sweeperInput.state, sweeperInput.params, newParams)
 
 	sweeperInput.params = newParams
-	sweeperInput.refreshAfterPublish = false
 	sweeperInput.refreshImmediately = false
-
-	// We need to reset the state so this input will be attempted again by
-	// our sweeper.
-	//
-	// TODO(yy): a dedicated state?
-	sweeperInput.state = Init
+	sweeperInput.manualUpdatePending = sweeperInput.state == PendingPublish
 
 	// If the new input specifies a deadline, update the deadline height.
 	sweeperInput.DeadlineHeight = req.params.DeadlineHeight.UnwrapOr(
@@ -1466,7 +1443,26 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 	resultChan := make(chan Result, 1)
 	sweeperInput.listeners = append(sweeperInput.listeners, resultChan)
 
-	return resultChan, req.params.Immediate, nil
+	sweepNow := sweeperInput.scheduleUpdate(req.params.Immediate)
+
+	return resultChan, sweepNow, nil
+}
+
+// scheduleUpdate makes the input eligible for a new sweep with its updated
+// parameters. A pending publisher request already has a snapshot of the old
+// parameters, so defer the new attempt until that request reports its result.
+func (p *SweeperInput) scheduleUpdate(immediate bool) bool {
+	if p.state == PendingPublish {
+		p.refreshAfterPublish = true
+		p.refreshImmediately = p.refreshImmediately || immediate
+		return false
+	}
+
+	// An already published child may need a separate confirmed wallet
+	// input for the replacement.
+	p.state = Init
+
+	return immediate
 }
 
 // ListSweeps returns a list of the sweeps recorded by the sweep store.
@@ -3175,11 +3171,11 @@ func (s *UtxoSweeper) handleBumpEvent(r *bumpResp) error {
 	return nil
 }
 
-// retryStrengthenedInput makes a published input eligible for one more
-// attempt if its limits changed while publication was pending. Failed inputs
-// are already eligible. Failure handlers that choose their own retry set can
-// suppress immediate scheduling here.
-func (s *UtxoSweeper) retryStrengthenedInput(pi *SweeperInput,
+// retryUpdatedInput makes a published input eligible for one more
+// attempt if its parameters changed while publication was pending. Failed
+// inputs are already eligible. Failure handlers with their own retry set
+// can suppress immediate scheduling here.
+func (s *UtxoSweeper) retryUpdatedInput(pi *SweeperInput,
 	allowImmediate bool) {
 
 	if !pi.refreshAfterPublish {
@@ -3189,6 +3185,7 @@ func (s *UtxoSweeper) retryStrengthenedInput(pi *SweeperInput,
 	immediate := allowImmediate && pi.refreshImmediately
 	pi.refreshAfterPublish = false
 	pi.refreshImmediately = false
+	pi.manualUpdatePending = false
 	if pi.state == Published {
 		pi.state = Init
 	}

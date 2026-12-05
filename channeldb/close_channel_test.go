@@ -6,7 +6,9 @@ import (
 
 	"github.com/btcsuite/btcd/wire/v2"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
+	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/kvdb"
+	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
@@ -187,6 +189,64 @@ func closeChannelForTest(t *testing.T, cdb *ChannelStateDB, ch *OpenChannel) {
 		CloseType:   CooperativeClose,
 	}
 	require.NoError(t, cdb.CloseChannel(ch, summary))
+}
+
+// TestCloseChannelRemovesOpeningState checks that both close paths remove the
+// temporary funding records and reject stale writes from the funding manager.
+func TestCloseChannelRemovesOpeningState(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name      string
+		tombstone bool
+	}{
+		{name: "synchronous"},
+		{name: "tombstone", tombstone: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			option := OptionTombstoneClosedChannels(test.tombstone)
+			db, err := MakeTestDB(t, option)
+			require.NoError(t, err)
+
+			cdb := db.ChannelStateDB()
+			ch := createTestChannel(t, cdb, openChannelOption())
+			outPoint := ch.FundingOutpoint
+			chanID := lnwire.NewChanIDFromOutPoint(outPoint)
+			policy := &models.ForwardingPolicy{TimeLockDelta: 40}
+			state := []byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}
+
+			require.NoError(t, cdb.SaveInitialForwardingPolicy(
+				outPoint, policy,
+			))
+			require.NoError(t, cdb.SaveChannelOpeningState(
+				outPoint, state,
+			))
+
+			gotPolicy, err := cdb.GetInitialForwardingPolicy(chanID)
+			require.NoError(t, err)
+			require.Equal(t, policy, gotPolicy)
+
+			savedState, err := cdb.GetChannelOpeningState(outPoint)
+			require.NoError(t, err)
+			require.Equal(t, state, savedState)
+
+			closeChannelForTest(t, cdb, ch)
+
+			_, err = cdb.GetInitialForwardingPolicy(chanID)
+			require.ErrorIs(t, err, ErrChannelNotFound)
+			_, err = cdb.GetChannelOpeningState(outPoint)
+			require.ErrorIs(t, err, ErrChannelNotFound)
+
+			require.ErrorIs(t, cdb.SaveInitialForwardingPolicy(
+				outPoint, policy,
+			), ErrChannelNotFound)
+			require.ErrorIs(t, cdb.SaveChannelOpeningState(
+				outPoint, state,
+			), ErrChannelNotFound)
+		})
+	}
 }
 
 // TestCloseChannelTombstoneWritePath verifies the on-disk artefacts the

@@ -2696,6 +2696,109 @@ func TestFundingManagerFundingTimeout(t *testing.T) {
 	require.Error(t, stateErr, "channel opening state row leaked")
 }
 
+// TestFundingManagerDiscardsInvalidConfirmation checks that a definitive
+// validation failure closes the pending channel and notifies its consumers.
+func TestFundingManagerDiscardsInvalidConfirmation(t *testing.T) {
+	t.Parallel()
+
+	canceled := make(chan wire.OutPoint, 1)
+	alice, bob := setupFundingManagers(t, func(cfg *Config) {
+		cfg.NotifyFundingTimeout = func(outPoint wire.OutPoint,
+			_ *btcec.PublicKey) {
+
+			canceled <- outPoint
+		}
+	})
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updates := make(chan *lnrpc.OpenStatusUpdate)
+	outPoint, _ := openChannel(t, alice, bob, 500000, 0, 1, updates,
+		true, nil,
+	)
+	assertNumPendingChannelsRemains(t, bob, 1)
+
+	chanID := lnwire.NewChanIDFromOutPoint(*outPoint)
+	_, err := bob.fundingMgr.getInitialForwardingPolicy(chanID)
+	require.NoError(t, err)
+
+	bob.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          wire.NewMsgTx(2),
+		BlockHeight: fundingBroadcastHeight + 1,
+	}
+
+	select {
+	case canceledPoint := <-canceled:
+		require.Equal(t, *outPoint, canceledPoint)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "funding cancellation was not notified")
+	}
+
+	db := bob.fundingMgr.cfg.Wallet.Cfg.Database
+	pending, err := db.FetchPendingChannels()
+	require.NoError(t, err)
+	require.Empty(t, pending)
+
+	summary, err := db.FetchClosedChannel(outPoint)
+	require.NoError(t, err)
+	require.Equal(t, channeldb.FundingCanceled, summary.CloseType)
+
+	_, ok := bob.fundingMgr.localDiscoverySignals.Load(chanID)
+	require.False(t, ok)
+	_, err = bob.fundingMgr.getInitialForwardingPolicy(chanID)
+	require.ErrorIs(t, err, channeldb.ErrChannelNotFound)
+}
+
+// TestFundingManagerRetainsInvalidInitiatorConfirmation checks that when the
+// channel initiator receives a confirmed funding transaction that fails
+// validation, the channel is left pending for operator intervention rather
+// than being discarded automatically.
+func TestFundingManagerRetainsInvalidInitiatorConfirmation(t *testing.T) {
+	t.Parallel()
+
+	canceled := make(chan wire.OutPoint, 1)
+	alice, bob := setupFundingManagers(t, func(cfg *Config) {
+		cfg.NotifyFundingTimeout = func(outPoint wire.OutPoint,
+			_ *btcec.PublicKey) {
+
+			canceled <- outPoint
+		}
+	})
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updates := make(chan *lnrpc.OpenStatusUpdate)
+	outPoint, _ := openChannel(t, alice, bob, 500000, 0, 1, updates,
+		true, nil,
+	)
+	assertNumPendingChannelsRemains(t, alice, 1)
+
+	alice.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          wire.NewMsgTx(2),
+		BlockHeight: fundingBroadcastHeight + 1,
+	}
+
+	require.Eventually(t, func() bool {
+		return len(alice.mockNotifier.oneConfChannel) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	assertNumPendingChannelsRemains(t, alice, 1)
+
+	select {
+	case canceledPoint := <-canceled:
+		require.FailNowf(t, "unexpected cancellation",
+			"initiator channel %v should not be discarded",
+			canceledPoint)
+	default:
+	}
+
+	db := alice.fundingMgr.cfg.Wallet.Cfg.Database
+	_, err := db.FetchClosedChannel(outPoint)
+	require.ErrorIs(t, err, channeldb.ErrClosedChannelNotFound)
+}
+
 // TestFundingManagerFundingNotTimeoutInitiator checks that if the user was
 // the channel initiator, that it does not timeout when the lnd restarts.
 func TestFundingManagerFundingNotTimeoutInitiator(t *testing.T) {

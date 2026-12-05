@@ -1142,12 +1142,16 @@ func (PendingChannelsResponse_ForceClosedChannel_AnchorState) EnumDescriptor() (
 type ChannelEventUpdate_UpdateType int32
 
 const (
-	ChannelEventUpdate_OPEN_CHANNEL            ChannelEventUpdate_UpdateType = 0
-	ChannelEventUpdate_CLOSED_CHANNEL          ChannelEventUpdate_UpdateType = 1
-	ChannelEventUpdate_ACTIVE_CHANNEL          ChannelEventUpdate_UpdateType = 2
-	ChannelEventUpdate_INACTIVE_CHANNEL        ChannelEventUpdate_UpdateType = 3
-	ChannelEventUpdate_PENDING_OPEN_CHANNEL    ChannelEventUpdate_UpdateType = 4
-	ChannelEventUpdate_FULLY_RESOLVED_CHANNEL  ChannelEventUpdate_UpdateType = 5
+	ChannelEventUpdate_OPEN_CHANNEL           ChannelEventUpdate_UpdateType = 0
+	ChannelEventUpdate_CLOSED_CHANNEL         ChannelEventUpdate_UpdateType = 1
+	ChannelEventUpdate_ACTIVE_CHANNEL         ChannelEventUpdate_UpdateType = 2
+	ChannelEventUpdate_INACTIVE_CHANNEL       ChannelEventUpdate_UpdateType = 3
+	ChannelEventUpdate_PENDING_OPEN_CHANNEL   ChannelEventUpdate_UpdateType = 4
+	ChannelEventUpdate_FULLY_RESOLVED_CHANNEL ChannelEventUpdate_UpdateType = 5
+	//
+	//Emitted when a pending responder channel is canceled before opening,
+	//either because its funding transaction did not confirm in time or
+	//because the confirmed funding transaction failed validation.
 	ChannelEventUpdate_CHANNEL_FUNDING_TIMEOUT ChannelEventUpdate_UpdateType = 6
 	ChannelEventUpdate_CHANNEL_UPDATE          ChannelEventUpdate_UpdateType = 7
 )
@@ -9464,6 +9468,10 @@ type ChannelEventUpdate_FullyResolvedChannel struct {
 }
 
 type ChannelEventUpdate_ChannelFundingTimeout struct {
+	//
+	//Emitted when a pending responder channel is canceled before opening,
+	//either because its funding transaction did not confirm in time or
+	//because the confirmed funding transaction failed validation.
 	ChannelFundingTimeout *ChannelPoint `protobuf:"bytes,8,opt,name=channel_funding_timeout,json=channelFundingTimeout,proto3,oneof"`
 }
 

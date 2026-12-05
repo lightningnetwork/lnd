@@ -1867,10 +1867,24 @@ func updateClosedOutpointIndex(tx kvdb.RwTx, chanKey []byte) error {
 // archiveClosedChannel writes the immutable close-time records of the
 // channel: a copy of the open-channel state under historicalChannelBucket
 // (with the supplied close statuses OR'd into chanStatus) and the close
-// summary under closeSummaryBucket.
+// summary under closeSummaryBucket. It also deletes temporary opening records.
 func archiveClosedChannel(tx kvdb.RwTx, chanKey []byte,
 	chanState *OpenChannel, summary *ChannelCloseSummary,
 	statuses ...ChannelStatus) error {
+
+	// A channel can close before the funding manager announces it. Remove
+	// its temporary records in the same transaction as the close.
+	outPoint := chanState.FundingOutpoint
+	err := cstate.DeleteChannelOpeningState(tx, openingStateKey(outPoint))
+	if err != nil && !errors.Is(err, ErrChannelNotFound) {
+		return err
+	}
+
+	chanID := lnwire.NewChanIDFromOutPoint(outPoint)
+	err = deleteInitialForwardingPolicy(tx, chanID)
+	if err != nil && !errors.Is(err, ErrChannelNotFound) {
+		return err
+	}
 
 	historicalBucket, err := tx.CreateTopLevelBucket(
 		historicalChannelBucket,

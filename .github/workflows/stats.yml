@@ -4,20 +4,15 @@ on:
   pull_request:
     types: [opened]
 
-permissions:
-  # Required to post stats as comments.
-  actions: write
-  # Default permission for checking out code.
-  contents: read
-
 jobs:
   stats:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write # Required to post the stats comment.
 
-    # Check if the PR is from the base repo (not a fork). Only the
-    # collaborators have the permission to create a side branch from the base
-    # repo, so this implicitly restricts who can run this job.
-    if: github.event.pull_request.head.repo.fork == false
+    # Only run for PRs from branches in the base repository.
+    if: github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
       - name: Run pull request stats

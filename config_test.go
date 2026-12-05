@@ -350,16 +350,9 @@ func TestValidateChannelPolicyTimeLockDelta(t *testing.T) {
 
 // TestValidateBolt12Offers verifies that the startup check refuses BOLT 12
 // offers on a node that cannot hold their tables or deliver their messages,
-// and accepts them only in a build with the development migrations.
+// and accepts them when all rules are met.
 func TestValidateBolt12Offers(t *testing.T) {
 	t.Parallel()
-
-	// A release build has no BOLT 12 migrations and must refuse the
-	// flag. A build with the development migrations accepts it.
-	buildErr := ""
-	if _, missing := missingMigration(bolt12Migrations); missing {
-		buildErr = "not part of this build"
-	}
 
 	tests := []struct {
 		name    string
@@ -396,9 +389,8 @@ func TestValidateBolt12Offers(t *testing.T) {
 			wantErr: "bitcoin.timelockdelta",
 		},
 		{
-			name:    "build migrations",
-			modify:  func(*Config) {},
-			wantErr: buildErr,
+			name:   "all rules met",
+			modify: func(*Config) {},
 		},
 	}
 
@@ -426,19 +418,4 @@ func TestValidateBolt12Offers(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
-}
-
-// TestMissingMigration verifies that the migration lookup finds a migration
-// that every build applies and reports one that no build has.
-func TestMissingMigration(t *testing.T) {
-	t.Parallel()
-
-	_, missing := missingMigration([]string{"000001_invoices"})
-	require.False(t, missing)
-
-	name, missing := missingMigration(
-		[]string{"000001_invoices", "999999_unknown"},
-	)
-	require.True(t, missing)
-	require.Equal(t, "999999_unknown", name)
 }

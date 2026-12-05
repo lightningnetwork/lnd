@@ -11,6 +11,7 @@ import (
 	"net/textproto"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btclog/v2"
@@ -404,21 +405,61 @@ func forwardHeaders(source, target http.Header) {
 func newRequestForwardingReader() *requestForwardingReader {
 	r, w := io.Pipe()
 	return &requestForwardingReader{
-		Reader: r,
-		Writer: w,
-		pipeR:  r,
-		pipeW:  w,
+		pipeR: r,
+		pipeW: w,
 	}
 }
 
-// requestForwardingReader is a wrapper around io.Pipe that embeds both the
-// io.Reader and io.Writer interface and can be closed.
+// requestForwardingReader is a wrapper around io.Pipe that implements
+// io.Reader, io.Writer, and io.WriterTo and can be closed.
 type requestForwardingReader struct {
-	io.Reader
-	io.Writer
-
 	pipeR *io.PipeReader
 	pipeW *io.PipeWriter
+
+	// discarded is set once an upstream handler drains the request body to
+	// io.Discard, allowing unsolicited or trailing client frames to be
+	// dropped without blocking or failing the WebSocket connection.
+	discarded atomic.Bool
+}
+
+// Compile-time check that requestForwardingReader implements io.WriterTo so
+// io.Copy(io.Discard, req.Body) dispatches to WriteTo through io.NopCloser.
+var _ io.WriterTo = (*requestForwardingReader)(nil)
+
+// Read reads forwarded WebSocket payload bytes from the underlying pipe.
+func (r *requestForwardingReader) Read(p []byte) (int, error) {
+	return r.pipeR.Read(p)
+}
+
+// Write forwards WebSocket payload bytes into the underlying pipe. If a write
+// is blocked in or arrives after an upstream io.Discard drain, pipeW.Write
+// returns io.ErrClosedPipe and the payload is reported as consumed so
+// unsolicited or trailing client frames do not fail the WebSocket connection.
+func (r *requestForwardingReader) Write(p []byte) (int, error) {
+	n, err := r.pipeW.Write(p)
+	if err != nil && r.discarded.Load() {
+		return len(p), nil
+	}
+
+	return n, err
+}
+
+// WriteTo short-circuits io.Copy(io.Discard, req.Body) calls emitted by
+// grpc-gateway v2.29.0 generated handlers so bodyless endpoints across any
+// HTTP method do not block waiting for a WebSocket client frame to reach EOF.
+// Non-discard writers fall back to reading from the pipe as usual.
+func (r *requestForwardingReader) WriteTo(w io.Writer) (int64, error) {
+	if w == io.Discard {
+		// Record discard before closing the read end so any concurrent
+		// or subsequent Write observes discarded and drops the frame
+		// cleanly instead of failing with a closed-pipe error.
+		r.discarded.Store(true)
+		_ = r.pipeR.Close()
+
+		return 0, nil
+	}
+
+	return io.Copy(w, r.pipeR)
 }
 
 // CloseWriter closes the underlying pipe writer.

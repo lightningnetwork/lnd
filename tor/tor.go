@@ -50,6 +50,11 @@ func (c *proxyConn) RemoteAddr() net.Addr {
 	return c.remoteAddr
 }
 
+// WriteBuffers forwards a vectored write to the underlying connection.
+func (c *proxyConn) WriteBuffers(buffers *net.Buffers) (int64, error) {
+	return buffers.WriteTo(c.Conn)
+}
+
 // Dial is a wrapper over the non-exported dial function that returns a wrapper
 // around net.Conn in order to expose the actual remote address we're dialing,
 // rather than the proxy's address.

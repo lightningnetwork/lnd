@@ -14,6 +14,7 @@ import (
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/tor"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,7 +49,9 @@ func makeListener() (*Listener, *lnwire.NetAddress, error) {
 	return listener, netAddr, nil
 }
 
-func establishTestConnection(t testing.TB) (net.Conn, net.Conn, error) {
+func establishTestConnection(t testing.TB) (*Conn, *Conn, error) {
+	t.Helper()
+
 	listener, netAddr, err := makeListener()
 	if err != nil {
 		return nil, nil, err
@@ -57,48 +60,43 @@ func establishTestConnection(t testing.TB) (net.Conn, net.Conn, error) {
 		listener.Close()
 	})
 
-	// Nos, generate the long-term private keys remote end of the connection
-	// within our test.
+	// Generate the long-term private key for the dialing endpoint.
 	remotePriv, err := btcec.NewPrivateKey()
 	if err != nil {
 		return nil, nil, err
 	}
 	remoteKeyECDH := &keychain.PrivKeyECDH{PrivKey: remotePriv}
 
-	// Initiate a connection with a separate goroutine, and listen with our
-	// main one. If both errors are nil, then encryption+auth was
-	// successful.
-	remoteConnChan := make(chan maybeNetConn, 1)
-	go func() {
-		remoteConn, err := Dial(
-			remoteKeyECDH, netAddr,
-			tor.DefaultConnTimeout, net.DialTimeout,
-		)
-		remoteConnChan <- maybeNetConn{remoteConn, err}
-	}()
-
+	// Accept in parallel with Dial so the two endpoints can complete the
+	// handshake.
 	localConnChan := make(chan maybeNetConn, 1)
 	go func() {
 		localConn, err := listener.Accept()
 		localConnChan <- maybeNetConn{localConn, err}
 	}()
 
-	remote := <-remoteConnChan
-	if remote.err != nil {
-		return nil, nil, remote.err
+	remote, err := Dial(
+		remoteKeyECDH, netAddr, tor.DefaultConnTimeout, net.DialTimeout,
+	)
+	if err != nil {
+		return nil, nil, err
 	}
+	t.Cleanup(func() {
+		remote.Close()
+	})
 
 	local := <-localConnChan
 	if local.err != nil {
 		return nil, nil, local.err
 	}
-
 	t.Cleanup(func() {
 		local.conn.Close()
-		remote.conn.Close()
 	})
 
-	return local.conn, remote.conn, nil
+	require.IsType(t, &Conn{}, local.conn)
+	localConn, _ := local.conn.(*Conn)
+
+	return localConn, remote, nil
 }
 
 func TestConnectionCorrectness(t *testing.T) {
@@ -699,4 +697,195 @@ func assertFlush(t *testing.T, b *Machine, w io.Writer, n int64, expN int,
 	if nn != expN {
 		t.Fatalf("expected n: %d, got: %d", expN, nn)
 	}
+}
+
+// writeRecorder records all data written to it, tracking each Write call
+// separately to verify write coalescing behavior.
+type writeRecorder struct {
+	writes [][]byte
+}
+
+// Write records a copy of the bytes before their buffers can be reused.
+func (w *writeRecorder) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, append([]byte{}, p...))
+
+	return len(p), nil
+}
+
+// totalBytes returns the total number of bytes written across all Write calls.
+func (w *writeRecorder) totalBytes() int {
+	total := 0
+	for _, write := range w.writes {
+		total += len(write)
+	}
+
+	return total
+}
+
+// TestFlushCoalescedWrite verifies that the Flush method writes header and body
+// data correctly. Note: For non-TCP writers (like bytes.Buffer), net.Buffers
+// falls back to sequential writes.
+func TestFlushCoalescedWrite(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		payloadSize int
+	}{
+		{
+			name:        "small message",
+			payloadSize: 10,
+		},
+		{
+			name:        "medium message",
+			payloadSize: 500,
+		},
+		{
+			name:        "large message",
+			payloadSize: 1400,
+		},
+		{
+			name:        "max message",
+			payloadSize: math.MaxUint16,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var b Machine
+			b.split()
+
+			payload := bytes.Repeat([]byte("x"), tc.payloadSize)
+			err := b.WriteMessage(payload)
+			require.NoError(t, err)
+
+			recorder := &writeRecorder{}
+			n, err := b.Flush(recorder)
+			require.NoError(t, err)
+
+			// The returned value is the plaintext payload size.
+			require.Equal(
+				t, tc.payloadSize, n,
+				"returned byte count should match payload size",
+			)
+
+			// Total bytes written should be header + payload + MAC.
+			expectedTotal := encHeaderSize + tc.payloadSize +
+				macSize
+			require.Equal(
+				t, expectedTotal, recorder.totalBytes(),
+				"total written bytes should be "+
+					"header + payload + MAC",
+			)
+
+			// Verify that subsequent Flush is a no-op.
+			n, err = b.Flush(recorder)
+			require.NoError(t, err)
+			require.Equal(
+				t, 0, n,
+				"subsequent flush should be no-op",
+			)
+		})
+	}
+}
+
+// TestFlushPartialWriteRecovery specifically tests that partial writes
+// can be recovered by calling Flush again, and that the final result
+// is correct.
+func TestFlushPartialWriteRecovery(t *testing.T) {
+	t.Parallel()
+
+	// Create a test connection to get properly paired encrypt/decrypt
+	// machines.
+	localConn, remoteConn, err := establishTestConnection(t)
+	require.NoError(t, err)
+
+	payload := []byte("hello world")
+	err = localConn.noise.WriteMessage(payload)
+	require.NoError(t, err)
+
+	// First, write only part of the header using a timeout writer.
+	var partialOutput bytes.Buffer
+	partialWriter := NewTimeoutWriter(&partialOutput, 5)
+
+	n, err := localConn.noise.Flush(partialWriter)
+	require.ErrorIs(t, err, iotest.ErrTimeout)
+	require.Equal(t, 0, n, "no payload bytes should be reported yet")
+
+	// Now write the rest directly to the underlying connection. We need to
+	// write the partial output first, then flush the rest.
+	_, err = localConn.conn.Write(partialOutput.Bytes())
+	require.NoError(t, err)
+
+	// Flush remaining bytes to the connection.
+	n, err = localConn.noise.Flush(localConn.conn)
+	require.NoError(t, err)
+	require.Equal(t, len(payload), n)
+
+	// Read and verify the message on the remote end.
+	buf := make([]byte, len(payload))
+	_, err = io.ReadFull(remoteConn, buf)
+	require.NoError(t, err)
+	require.Equal(t, payload, buf)
+}
+
+// TestFlushFullWriteWithError verifies that a writer returning all bytes and
+// an error still releases the completed message's pooled buffers.
+func TestFlushFullWriteWithError(t *testing.T) {
+	t.Parallel()
+
+	local, _, err := establishTestConnection(t)
+	require.NoError(t, err)
+	machine := local.noise
+	payload := []byte("hello world")
+	require.NoError(t, machine.WriteMessage(payload))
+
+	var output bytes.Buffer
+	wireLen := encHeaderSize + len(payload) + macSize
+	writer := NewTimeoutWriter(&output, int64(wireLen))
+	n, err := machine.Flush(writer)
+	require.ErrorIs(t, err, iotest.ErrTimeout)
+	require.Equal(t, len(payload), n)
+	require.Nil(t, machine.pooledHeaderBuf)
+	require.Nil(t, machine.pooledBodyBuf)
+
+	n, err = machine.Flush(writer)
+	require.NoError(t, err)
+	require.Zero(t, n)
+}
+
+// mockBufferWriter models a connection wrapper that forwards vectored writes.
+type mockBufferWriter struct {
+	mock.Mock
+}
+
+func (m *mockBufferWriter) Write(p []byte) (int, error) {
+	args := m.Called(p)
+
+	return args.Int(0), args.Error(1)
+}
+
+func (m *mockBufferWriter) WriteBuffers(buffers *net.Buffers) (int64, error) {
+	args := m.Called(buffers)
+
+	return int64(args.Int(0)), args.Error(1)
+}
+
+func TestFlushWrappedConnection(t *testing.T) {
+	t.Parallel()
+
+	var machine Machine
+	machine.split()
+	payload := []byte("vectored write")
+	require.NoError(t, machine.WriteMessage(payload))
+
+	buffers := net.Buffers{machine.nextHeaderSend, machine.nextBodySend}
+	wireLen := len(machine.nextHeaderSend) + len(machine.nextBodySend)
+	writer := &mockBufferWriter{}
+	writer.On("WriteBuffers", &buffers).Return(wireLen, nil).Once()
+
+	n, err := machine.Flush(writer)
+	require.NoError(t, err)
+	require.Equal(t, len(payload), n)
+	writer.AssertExpectations(t)
 }

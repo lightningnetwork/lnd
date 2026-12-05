@@ -229,6 +229,22 @@ func (c *Conn) Flush() (int, error) {
 	return c.noise.Flush(c.conn)
 }
 
+// bufferWriter is implemented by connection wrappers that can forward
+// vectored writes to their underlying socket.
+type bufferWriter interface {
+	WriteBuffers(*net.Buffers) (int64, error)
+}
+
+// writeBuffers lets a wrapper forward the write to its socket. For other
+// writers, net.Buffers handles vectored I/O and the sequential fallback.
+func writeBuffers(w io.Writer, buffers *net.Buffers) (int64, error) {
+	if writer, ok := w.(bufferWriter); ok {
+		return writer.WriteBuffers(buffers)
+	}
+
+	return buffers.WriteTo(w)
+}
+
 // Close closes the connection. Any blocked Read or Write operations will be
 // unblocked and return errors.
 //

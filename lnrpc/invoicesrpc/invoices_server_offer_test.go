@@ -1,7 +1,7 @@
-//go:build dev
-// +build dev
+//go:build invoicesrpc
+// +build invoicesrpc
 
-package devrpc
+package invoicesrpc
 
 import (
 	"context"
@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"gopkg.in/macaroon-bakery.v2/bakery"
 )
 
 // fakeOfferHash is the offer hash that fakeOfferCreator returns.
@@ -344,5 +345,24 @@ func TestOfferPathRestrictions(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, &tc.want, restrictions)
 		})
+	}
+}
+
+// TestOfferRPCPermissions verifies the macaroon permissions of the offer RPCs.
+// DecodeOffer reads no invoice, so it needs offchain:read like DecodePayReq.
+func TestOfferRPCPermissions(t *testing.T) {
+	t.Parallel()
+
+	write := []bakery.Op{{Entity: "invoices", Action: "write"}}
+	tests := map[string][]bakery.Op{
+		"CreateOffer":  write,
+		"DisableOffer": write,
+		"EnableOffer":  write,
+		"ListOffers":   {{Entity: "invoices", Action: "read"}},
+		"DecodeOffer":  {{Entity: "offchain", Action: "read"}},
+	}
+	for method, want := range tests {
+		uri := "/invoicesrpc.Invoices/" + method
+		require.Equal(t, want, macPermissions[uri], method)
 	}
 }

@@ -18,6 +18,11 @@ func invoicesCommands() []cli.Command {
 		cancelInvoiceCommand,
 		addHoldInvoiceCommand,
 		settleInvoiceCommand,
+		CreateOfferCommand,
+		DecodeOfferCommand,
+		ListOffersCommand,
+		DisableOfferCommand,
+		EnableOfferCommand,
 	}
 }
 

@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/lightningnetwork/lnd/chainreg"
-	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -29,7 +29,7 @@ func TestDecodeOfferRejectsOversizedInput(t *testing.T) {
 	oversized := "lno1" + strings.Repeat("q", 4<<20)
 
 	_, err := rpc.DecodeOffer(
-		t.Context(), &devrpc.DecodeOfferRequest{Offer: oversized},
+		t.Context(), &invoicesrpc.DecodeOfferRequest{Offer: oversized},
 	)
 	require.Error(t, err)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
@@ -49,7 +49,8 @@ func TestDecodeOfferRejectsMalformedInput(t *testing.T) {
 	}
 
 	_, err := rpc.DecodeOffer(
-		t.Context(), &devrpc.DecodeOfferRequest{Offer: "lno1invalid"},
+		t.Context(),
+		&invoicesrpc.DecodeOfferRequest{Offer: "lno1invalid"},
 	)
 	require.Error(t, err)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))

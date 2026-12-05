@@ -1,7 +1,7 @@
-//go:build dev
-// +build dev
+//go:build invoicesrpc
+// +build invoicesrpc
 
-package devrpc
+package invoicesrpc
 
 import (
 	"context"
@@ -65,6 +65,17 @@ func TestListOffersWithoutBackend(t *testing.T) {
 
 	_, err := (&Server{cfg: &Config{}}).ListOffers(
 		t.Context(), &ListOffersRequest{},
+	)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
+// TestDecodeOfferWithoutBackend verifies that a server without a BOLT 12
+// backend fails the call and does not panic.
+func TestDecodeOfferWithoutBackend(t *testing.T) {
+	t.Parallel()
+
+	_, err := (&Server{cfg: &Config{}}).DecodeOffer(
+		t.Context(), &DecodeOfferRequest{},
 	)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 }

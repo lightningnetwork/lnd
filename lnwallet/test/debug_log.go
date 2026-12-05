@@ -103,3 +103,13 @@ func captureWalletLogs(t *testing.T) {
 		}
 	})
 }
+
+// dumpWalletLogs prints the captured neutrino and btcwallet logs. It is used
+// where a known stall is reported non-fatally, so the evidence still lands
+// in the job output even though the test does not fail.
+func dumpWalletLogs(t *testing.T) {
+	t.Helper()
+
+	t.Logf("Last %d neutrino/btcwallet log lines:\n%s",
+		numDebugLogLines, walletLogRing().String())
+}

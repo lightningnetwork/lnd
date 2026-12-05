@@ -7,8 +7,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"io"
-	prand "math/rand"
 	"net"
+	"sync/atomic"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -132,6 +132,20 @@ func CreateTestChannels(t *testing.T, chanType channeldb.ChannelType,
 	)
 }
 
+// testFundingIndex hands out a distinct funding output index to every test
+// channel this package builds. A channel db keys a channel on its funding
+// outpoint, and every test channel here shares the fixed testHdSeed hash, so
+// two channels that drew the same index collide: SyncPending then fails with
+// "channel already exists". Drawing the index from math/rand made that a
+// birthday collision with no upper bound on how many channels a test builds.
+var testFundingIndex atomic.Uint32
+
+// nextTestFundingIndex returns the next funding output index for a test
+// channel.
+func nextTestFundingIndex() uint32 {
+	return testFundingIndex.Add(1)
+}
+
 // createTestChannels creates a pair of test channels with a configurable
 // capacity, initiator balance before fees and commitment fee rate.
 func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
@@ -147,7 +161,7 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 
 	prevOut := &wire.OutPoint{
 		Hash:  chainhash.Hash(testHdSeed),
-		Index: prand.Uint32(),
+		Index: nextTestFundingIndex(),
 	}
 	fundingTxIn := wire.NewTxIn(prevOut, nil, nil)
 

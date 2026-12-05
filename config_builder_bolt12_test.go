@@ -1,4 +1,4 @@
-//go:build dev && test_db_sqlite
+//go:build test_db_sqlite
 
 package lnd
 

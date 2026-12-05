@@ -737,6 +737,8 @@ jobs:
             args: backend=bitcoind dbbackend=sqlite
           - name: bitcoind-postgres
             args: backend=bitcoind dbbackend=postgres
+          - name: bitcoind-sqlite-nativesql-release
+            args: backend=bitcoind dbbackend=sqlite nativesql=true DEV_TAGS=kvdb_sqlite icase=bolt12
     steps: &integration-test-steps
       - name: Git checkout
         uses: actions/checkout@v5

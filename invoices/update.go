@@ -36,11 +36,6 @@ type invoiceUpdateCtx struct {
 	pathID          *chainhash.Hash
 	totalAmtMsat    lnwire.MilliSatoshi
 	invoiceEnvelope []byte
-
-	// rebuiltExpiry is the expiry of a BOLT 12 invoice that this HTLC
-	// rebuilt and stored. The caller gives it to the expiry watcher
-	// outside of the registry lock.
-	rebuiltExpiry invoiceExpiry
 }
 
 // invoiceRef returns an identifier that can be used to lookup or update the

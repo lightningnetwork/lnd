@@ -1005,7 +1005,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		}
 
 		// The registry rebuilds a BOLT 12 invoice from the invoice
-		// envelope of its first HTLC.
+		// envelope of each HTLC.
 		registryConfig.Bolt12Reconstructor =
 			bolt12handler.NewReconstructor(
 				s.bolt12PathIDKey, s.offerStore,

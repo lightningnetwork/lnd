@@ -152,6 +152,11 @@ type SQLInvoiceQueries interface { //nolint:interfacebloat
 
 	DeleteCanceledInvoices(ctx context.Context) (sql.Result, error)
 
+	// DeleteCanceledNonBolt12Invoices is DeleteCanceledInvoices, but it
+	// keeps canceled BOLT 12 invoices. It needs the BOLT 12 side table.
+	DeleteCanceledNonBolt12Invoices(ctx context.Context) (sql.Result,
+		error)
+
 	// AMP sub invoice specific methods.
 	UpsertAMPSubInvoice(ctx context.Context,
 		arg sqlc.UpsertAMPSubInvoiceParams) (sql.Result, error)
@@ -427,10 +432,15 @@ func (i *SQLStore) AddInvoice(ctx context.Context,
 		}
 
 		// Finally add a new event for this invoice.
-		return db.OnInvoiceCreated(ctx, sqlc.OnInvoiceCreatedParams{
+		err = db.OnInvoiceCreated(ctx, sqlc.OnInvoiceCreatedParams{
 			AddedAt:   newInvoice.CreationDate.UTC(),
 			InvoiceID: invoiceID,
 		})
+		if err != nil {
+			return err
+		}
+
+		return insertInvoiceHtlcs(ctx, db, invoiceID, newInvoice)
 	}, sqldb.NoOpReset)
 	if err != nil {
 		mappedSQLErr := sqldb.MapSQLError(err)
@@ -447,6 +457,45 @@ func (i *SQLStore) AddInvoice(ctx context.Context,
 	newInvoice.AddIndex = uint64(invoiceID)
 
 	return newInvoice.AddIndex, nil
+}
+
+// insertInvoiceHtlcs stores the HTLCs of a new invoice. Only a BOLT 12
+// invoice has HTLCs when it is added, because its HTLC set completes in memory
+// before the invoice gets a row. The insert itself stores the state, the
+// preimage and the amount paid.
+func insertInvoiceHtlcs(ctx context.Context, db SQLInvoiceQueries,
+	invoiceID int64, invoice *Invoice) error {
+
+	// The updater writes with the add index of the new row. A copy keeps
+	// the caller's invoice unchanged if the transaction runs again.
+	stored := *invoice
+	stored.AddIndex = uint64(invoiceID)
+	updater := &sqlInvoiceUpdater{
+		db:      db,
+		ctx:     ctx,
+		invoice: &stored,
+	}
+
+	for key, htlc := range invoice.Htlcs {
+		err := updater.AddHtlc(key, htlc)
+		if err != nil {
+			return fmt.Errorf("unable to insert htlc %v: %w", key,
+				err)
+		}
+
+		// The HTLC insert has no resolve time.
+		if htlc.ResolveTime.IsZero() {
+			continue
+		}
+
+		err = updater.ResolveHtlc(key, htlc.State, htlc.ResolveTime)
+		if err != nil {
+			return fmt.Errorf("unable to resolve htlc %v: %w", key,
+				err)
+		}
+	}
+
+	return nil
 }
 
 // insertBolt12Invoice stores the BOLT 12 data of the invoice with the given ID
@@ -1804,10 +1853,17 @@ func (i *SQLStore) DeleteInvoice(ctx context.Context,
 
 // DeleteCanceledInvoices removes canceled invoices, preserving ordinary
 // invoices with settled or failed released HTLCs and their release history.
+// With BOLT 12 on, it also keeps canceled BOLT 12 invoices, so that no later
+// HTLC can rebuild them.
 func (i *SQLStore) DeleteCanceledInvoices(ctx context.Context) error {
 	writeTxOpt := sqldb.WriteTxOpt()
 	err := i.db.ExecTx(ctx, writeTxOpt, func(db SQLInvoiceQueries) error {
-		_, err := db.DeleteCanceledInvoices(ctx)
+		deleteCanceled := db.DeleteCanceledInvoices
+		if i.opts.bolt12 {
+			deleteCanceled = db.DeleteCanceledNonBolt12Invoices
+		}
+
+		_, err := deleteCanceled(ctx)
 		if err != nil {
 			return fmt.Errorf("unable to delete canceled "+
 				"invoices: %w", err)

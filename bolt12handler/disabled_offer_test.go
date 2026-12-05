@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestReconstruct_DisabledOffer verifies that the first HTLC for an invoice of
-// a disabled offer settles nothing.
+// TestReconstruct_DisabledOffer verifies that an HTLC for an invoice of a
+// disabled offer settles nothing.
 func TestReconstruct_DisabledOffer(t *testing.T) {
 	t.Parallel()
 

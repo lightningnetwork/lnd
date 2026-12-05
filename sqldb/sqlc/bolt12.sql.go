@@ -10,6 +10,30 @@ import (
 	"database/sql"
 )
 
+const deleteCanceledNonBolt12Invoices = `-- name: DeleteCanceledNonBolt12Invoices :execresult
+DELETE
+FROM invoices
+WHERE state = 2
+  -- Keep ordinary release history even when every released HTLC failed.
+  AND (is_amp OR NOT EXISTS (
+    SELECT 1
+    FROM invoice_htlcs
+    WHERE invoice_id = invoices.id
+      AND state IN (2, 4) -- HtlcStateSettled, HtlcStateFailed
+  ))
+  AND NOT EXISTS (
+    SELECT 1
+    FROM bolt12_invoices
+    WHERE invoice_id = invoices.id
+  )
+`
+
+// DeleteCanceledInvoices for a store with BOLT 12 on. It keeps canceled BOLT
+// 12 invoices, so that no later HTLC can rebuild them.
+func (q *Queries) DeleteCanceledNonBolt12Invoices(ctx context.Context) (sql.Result, error) {
+	return q.db.ExecContext(ctx, deleteCanceledNonBolt12Invoices)
+}
+
 const fetchBolt12Invoice = `-- name: FetchBolt12Invoice :one
 SELECT offer_id, envelope
 FROM bolt12_invoices

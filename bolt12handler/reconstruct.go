@@ -52,15 +52,12 @@ type Reconstructor struct {
 	// value also applies to the invoices that are already out.
 	finalCLTVDelta uint16
 
-	// clock gives the time of the envelope expiry check. It must be the
-	// clock of the invoice registry, which checks the expiry of a later
-	// HTLC.
+	// clock gives the time of the envelope expiry check.
 	clock clock.Clock
 }
 
 // NewReconstructor creates a Reconstructor that checks payment path ids with
-// pathIDKey and reads offers from the offer store. clk must be the clock of
-// the invoice registry, so that both expiry checks agree.
+// pathIDKey and reads offers from the offer store.
 func NewReconstructor(pathIDKey PathIDKey, offerStore offers.Store,
 	activeChain [32]byte, finalCLTVDelta uint16,
 	clk clock.Clock) *Reconstructor {
@@ -125,9 +122,9 @@ func (r *Reconstructor) ReconstructInvoice(ctx context.Context,
 		return nil, fmt.Errorf("lookup offer: %w", err)
 	}
 
-	// A disabled offer takes no new payments. This check runs only for the
-	// first HTLC of an invoice. No HTLC settles before the whole set is
-	// accepted, so refusing here settles nothing for the offer.
+	// A disabled offer takes no new payments. This check runs for each
+	// HTLC of a set, including the HTLC that completes the set, so a
+	// disabled offer settles no new set.
 	if offer.IsDisabled {
 		return nil, ErrOfferDisabled
 	}
@@ -249,30 +246,6 @@ func truncateMemo(memo []byte) []byte {
 	}
 
 	return memo[:cut]
-}
-
-// CheckOfferActive returns an error when the offer with the given hash is
-// unknown or disabled.
-//
-// NOTE: This is part of the invoices.Bolt12Reconstructor interface.
-func (r *Reconstructor) CheckOfferActive(ctx context.Context,
-	offerHash []byte) error {
-
-	if len(offerHash) != 32 {
-		return fmt.Errorf("invalid offer hash length %d",
-			len(offerHash))
-	}
-
-	offer, err := r.offerStore.GetOfferByHash(ctx, [32]byte(offerHash))
-	if err != nil {
-		return fmt.Errorf("lookup offer: %w", err)
-	}
-
-	if offer.IsDisabled {
-		return ErrOfferDisabled
-	}
-
-	return nil
 }
 
 // Compile-time check that Reconstructor implements

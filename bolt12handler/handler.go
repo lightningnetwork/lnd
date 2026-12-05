@@ -207,10 +207,9 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 		"amount=%v", offer.ID, result.PaymentHash,
 		lnwire.MilliSatoshi(getInvoiceAmount(result.Invoice)))
 
-	// The handler writes no invoice row. The first HTLC makes the invoice
-	// registry rebuild the invoice from its invoice envelope, store the
-	// row and send its Open event. The expiry watcher cancels an unpaid
-	// row.
+	// The handler writes no invoice row. The invoice registry rebuilds the
+	// invoice from the invoice envelope of each HTLC, and writes it with
+	// its Open event when the HTLC set completes.
 	//
 	// TODO: send the lni1 invoice to the clients that opt in to a new
 	// issued state on SubscribeInvoices.

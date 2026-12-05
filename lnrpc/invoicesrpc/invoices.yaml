@@ -19,3 +19,16 @@ http:
     - selector: invoicesrpc.Invoices.HtlcModifier
       post: "/v2/invoices/htlcmodifier"
       body: "*"
+    - selector: invoicesrpc.Invoices.CreateOffer
+      post: "/v2/invoices/createoffer"
+      body: "*"
+    - selector: invoicesrpc.Invoices.DecodeOffer
+      get: "/v2/invoices/decodeoffer/{offer}"
+    - selector: invoicesrpc.Invoices.ListOffers
+      get: "/v2/invoices/offers"
+    - selector: invoicesrpc.Invoices.DisableOffer
+      post: "/v2/invoices/disableoffer"
+      body: "*"
+    - selector: invoicesrpc.Invoices.EnableOffer
+      post: "/v2/invoices/enableoffer"
+      body: "*"

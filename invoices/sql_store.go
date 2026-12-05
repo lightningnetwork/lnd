@@ -236,9 +236,8 @@ type SQLStore struct {
 type SQLStoreOptions struct {
 	paginationLimit int
 
-	// bolt12 enables the BOLT 12 side table. Its migration is only
-	// applied in builds with the development migrations, so a store
-	// without this option never queries it.
+	// bolt12 enables the BOLT 12 side table. A store without this
+	// option never queries it.
 	bolt12 bool
 }
 

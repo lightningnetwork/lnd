@@ -11,7 +11,7 @@ import (
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/lnrpc"
-	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lntest"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -53,26 +53,26 @@ func testBolt12OfferManagement(ht *lntest.HarnessTest) {
 
 	const amtMsat = 50_000
 
-	fixed := alice.RPC.CreateOffer(&devrpc.CreateOfferRequest{
+	fixed := alice.RPC.CreateOffer(&invoicesrpc.CreateOfferRequest{
 		Description:  "fixed amount",
 		AmountMsat:   amtMsat,
 		PublicNodeId: true,
 	})
-	open := alice.RPC.CreateOffer(&devrpc.CreateOfferRequest{
+	open := alice.RPC.CreateOffer(&invoicesrpc.CreateOfferRequest{
 		Description:  "payer chooses",
 		PublicNodeId: true,
 	})
-	blinded := alice.RPC.CreateOffer(&devrpc.CreateOfferRequest{
+	blinded := alice.RPC.CreateOffer(&invoicesrpc.CreateOfferRequest{
 		Description: "blinded",
 	})
-	created := []*devrpc.CreateOfferResponse{
+	created := []*invoicesrpc.CreateOfferResponse{
 		fixed,
 		open,
 		blinded,
 	}
 
 	// The list has the offers in creation order, and all are enabled.
-	list := alice.RPC.ListOffers(&devrpc.ListOffersRequest{})
+	list := alice.RPC.ListOffers(&invoicesrpc.ListOffersRequest{})
 	require.Len(ht, list.Offers, len(created))
 	for i, offer := range list.Offers {
 		require.Equal(ht, created[i].Offer, offer.Offer)
@@ -85,10 +85,10 @@ func testBolt12OfferManagement(ht *lntest.HarnessTest) {
 	)
 
 	// A caller pages through the list with the last index it got.
-	var paged []*devrpc.Offer
+	var paged []*invoicesrpc.Offer
 	var offset uint64
 	for {
-		page := alice.RPC.ListOffers(&devrpc.ListOffersRequest{
+		page := alice.RPC.ListOffers(&invoicesrpc.ListOffersRequest{
 			IndexOffset:  offset,
 			NumMaxOffers: 2,
 		})
@@ -106,7 +106,7 @@ func testBolt12OfferManagement(ht *lntest.HarnessTest) {
 
 	// The public offer names Alice. The blinded offer names no node, and
 	// its paths start at Bob.
-	decoded := alice.RPC.DecodeOffer(&devrpc.DecodeOfferRequest{
+	decoded := alice.RPC.DecodeOffer(&invoicesrpc.DecodeOfferRequest{
 		Offer: fixed.Offer,
 	})
 	require.Equal(ht, fixed.OfferHash, decoded.OfferHash)
@@ -116,7 +116,7 @@ func testBolt12OfferManagement(ht *lntest.HarnessTest) {
 	require.Equal(ht, alice.PubKey[:], decoded.OfferIssuerId)
 	require.Empty(ht, decoded.OfferPaths)
 
-	decoded = alice.RPC.DecodeOffer(&devrpc.DecodeOfferRequest{
+	decoded = alice.RPC.DecodeOffer(&invoicesrpc.DecodeOfferRequest{
 		Offer: blinded.Offer,
 	})
 	require.Equal(ht, blinded.OfferHash, decoded.OfferHash)
@@ -149,14 +149,14 @@ func testBolt12OfferManagement(ht *lntest.HarnessTest) {
 
 	// Alice disables the fixed offer. A second disable also succeeds,
 	// and only the fixed offer is disabled.
-	alice.RPC.DisableOffer(&devrpc.DisableOfferRequest{
+	alice.RPC.DisableOffer(&invoicesrpc.DisableOfferRequest{
 		OfferHash: fixed.OfferHash,
 	})
-	alice.RPC.DisableOffer(&devrpc.DisableOfferRequest{
+	alice.RPC.DisableOffer(&invoicesrpc.DisableOfferRequest{
 		OfferHash: fixed.OfferHash,
 	})
 
-	list = alice.RPC.ListOffers(&devrpc.ListOffersRequest{})
+	list = alice.RPC.ListOffers(&invoicesrpc.ListOffersRequest{})
 	require.Len(ht, list.Offers, len(created))
 	for _, offer := range list.Offers {
 		disabled := bytes.Equal(offer.OfferHash, fixed.OfferHash)
@@ -169,8 +169,8 @@ func testBolt12OfferManagement(ht *lntest.HarnessTest) {
 	)
 	defer cancel()
 
-	_, err = alice.RPC.Dev.DisableOffer(
-		ctxt, &devrpc.DisableOfferRequest{
+	_, err = alice.RPC.Invoice.DisableOffer(
+		ctxt, &invoicesrpc.DisableOfferRequest{
 			OfferHash: make([]byte, 32),
 		},
 	)
@@ -246,14 +246,14 @@ func testBolt12OfferManagement(ht *lntest.HarnessTest) {
 
 	// Alice enables the fixed offer. A second enable also succeeds, and
 	// the offer is enabled again.
-	alice.RPC.EnableOffer(&devrpc.EnableOfferRequest{
+	alice.RPC.EnableOffer(&invoicesrpc.EnableOfferRequest{
 		OfferHash: fixed.OfferHash,
 	})
-	alice.RPC.EnableOffer(&devrpc.EnableOfferRequest{
+	alice.RPC.EnableOffer(&invoicesrpc.EnableOfferRequest{
 		OfferHash: fixed.OfferHash,
 	})
 
-	list = alice.RPC.ListOffers(&devrpc.ListOffersRequest{})
+	list = alice.RPC.ListOffers(&invoicesrpc.ListOffersRequest{})
 	for _, offer := range list.Offers {
 		require.False(ht, offer.Disabled)
 	}

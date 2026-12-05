@@ -1,5 +1,5 @@
-//go:build dev
-// +build dev
+//go:build invoicesrpc
+// +build invoicesrpc
 
 package commands
 

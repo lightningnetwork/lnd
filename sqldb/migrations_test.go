@@ -727,3 +727,34 @@ func TestMigrationConfigConsistency(t *testing.T) {
 			m.Name, m.Version, i+1)
 	}
 }
+
+// TestReleaseMigrationsHaveBolt12Tables verifies that the BOLT 12 migrations
+// keep the versions that existing databases record. Every build then applies
+// them under the same versions, and a database stays valid.
+func TestReleaseMigrationsHaveBolt12Tables(t *testing.T) {
+	t.Parallel()
+
+	got := make(map[string]MigrationConfig)
+	for _, m := range GetMigrations() {
+		got[m.Name] = m
+	}
+
+	// The BOLT 12 migrations follow the last earlier release migration,
+	// which has version 19 and schema version 16.
+	for _, want := range []MigrationConfig{
+		{
+			Name:          "000017_offers",
+			Version:       20,
+			SchemaVersion: 17,
+		},
+		{
+			Name:          "000018_bolt12_invoices",
+			Version:       21,
+			SchemaVersion: 18,
+		},
+	} {
+		m := got[want.Name]
+		require.Equal(t, want.Version, m.Version, want.Name)
+		require.Equal(t, want.SchemaVersion, m.SchemaVersion, want.Name)
+	}
+}

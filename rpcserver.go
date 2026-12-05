@@ -61,7 +61,6 @@ import (
 	"github.com/lightningnetwork/lnd/labels"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
-	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
@@ -844,15 +843,15 @@ func (r *rpcServer) addDeps(ctx context.Context, s *server,
 		subServerPerms []lnrpc.MacaroonPerms
 	)
 
-	// The dev RPC serves the BOLT 12 offer store only when the node runs
-	// with BOLT 12 offers.
-	var offerCreator fn.Option[devrpc.OfferCreator]
+	// The invoices RPC serves the BOLT 12 offer store only when the node
+	// runs with BOLT 12 offers.
+	var offerCreator fn.Option[invoicesrpc.OfferCreator]
 	if s.offerStore != nil {
-		offerCreator = fn.Some[devrpc.OfferCreator](s)
+		offerCreator = fn.Some[invoicesrpc.OfferCreator](s)
 	}
 
 	// DecodeOffer needs no offer store, so the backend is always set.
-	bolt12Backend := fn.Some[devrpc.Bolt12Backend](r)
+	bolt12Backend := fn.Some[invoicesrpc.Bolt12Backend](r)
 
 	// Before we create any of the sub-servers, we need to ensure that all
 	// the dependencies they need are properly populated within each sub
@@ -9029,9 +9028,10 @@ const maxDecodeOfferLen = 2 << 20
 // BOLT 11. It returns an error when the string does not decode, when the
 // offer has expired, or when the offer does not list the node's chain.
 //
-// NOTE: This is part of the devrpc.Bolt12Backend interface.
+// NOTE: This is part of the invoicesrpc.Bolt12Backend interface.
 func (r *rpcServer) DecodeOffer(_ context.Context,
-	req *devrpc.DecodeOfferRequest) (*devrpc.DecodeOfferResponse, error) {
+	req *invoicesrpc.DecodeOfferRequest) (*invoicesrpc.DecodeOfferResponse,
+	error) {
 
 	if len(req.Offer) > maxDecodeOfferLen {
 		return nil, status.Error(codes.InvalidArgument, "offer string "+
@@ -9048,7 +9048,7 @@ func (r *rpcServer) DecodeOffer(_ context.Context,
 		)
 	}
 
-	return devrpc.MarshalOfferResponse(offer, marshalOfferPaths(offer))
+	return invoicesrpc.MarshalOfferResponse(offer, marshalOfferPaths(offer))
 }
 
 // marshalOfferPaths converts the offer paths of a decoded BOLT 12 offer into
@@ -9074,12 +9074,12 @@ func marshalOfferPaths(offer *bolt12.Offer) []*lnrpc.BlindedPath {
 // ListOffers returns at most limit offers of this node whose index is greater
 // than afterIndex, in creation order.
 //
-// NOTE: This is part of the devrpc.Bolt12Backend interface.
+// NOTE: This is part of the invoicesrpc.Bolt12Backend interface.
 func (r *rpcServer) ListOffers(ctx context.Context, afterIndex uint64,
-	limit uint32) ([]*devrpc.Offer, error) {
+	limit uint32) ([]*invoicesrpc.Offer, error) {
 
 	if r.server.offerStore == nil {
-		return nil, devrpc.ErrBolt12Disabled
+		return nil, invoicesrpc.ErrBolt12Disabled
 	}
 
 	// The store indexes offers with a signed ID, so an index past its
@@ -9091,9 +9091,9 @@ func (r *rpcServer) ListOffers(ctx context.Context, afterIndex uint64,
 		return nil, err
 	}
 
-	list := make([]*devrpc.Offer, 0, len(stored))
+	list := make([]*invoicesrpc.Offer, 0, len(stored))
 	for _, o := range stored {
-		list = append(list, &devrpc.Offer{
+		list = append(list, &invoicesrpc.Offer{
 			Index:        uint64(o.ID),
 			Offer:        o.Encoded,
 			OfferHash:    o.Hash[:],
@@ -9106,28 +9106,28 @@ func (r *rpcServer) ListOffers(ctx context.Context, afterIndex uint64,
 }
 
 // DisableOffer disables the offer with the given offer hash. It returns
-// devrpc.ErrBolt12Disabled when the node has no offer store.
+// invoicesrpc.ErrBolt12Disabled when the node has no offer store.
 //
-// NOTE: This is part of the devrpc.Bolt12Backend interface.
+// NOTE: This is part of the invoicesrpc.Bolt12Backend interface.
 func (r *rpcServer) DisableOffer(ctx context.Context,
 	offerHash [32]byte) error {
 
 	if r.server.offerStore == nil {
-		return devrpc.ErrBolt12Disabled
+		return invoicesrpc.ErrBolt12Disabled
 	}
 
 	return r.server.offerStore.DisableOffer(ctx, offerHash)
 }
 
 // EnableOffer enables the offer with the given offer hash. It returns
-// devrpc.ErrBolt12Disabled when the node has no offer store.
+// invoicesrpc.ErrBolt12Disabled when the node has no offer store.
 //
-// NOTE: This is part of the devrpc.Bolt12Backend interface.
+// NOTE: This is part of the invoicesrpc.Bolt12Backend interface.
 func (r *rpcServer) EnableOffer(ctx context.Context,
 	offerHash [32]byte) error {
 
 	if r.server.offerStore == nil {
-		return devrpc.ErrBolt12Disabled
+		return invoicesrpc.ErrBolt12Disabled
 	}
 
 	return r.server.offerStore.EnableOffer(ctx, offerHash)

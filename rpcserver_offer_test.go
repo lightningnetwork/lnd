@@ -6,7 +6,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/chainreg"
-	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
@@ -43,7 +43,7 @@ func TestDecodeOfferWithoutOfferStore(t *testing.T) {
 	}
 
 	resp, err := rpc.DecodeOffer(
-		t.Context(), &devrpc.DecodeOfferRequest{Offer: encoded},
+		t.Context(), &invoicesrpc.DecodeOfferRequest{Offer: encoded},
 	)
 	require.NoError(t, err)
 	require.NotEmpty(t, resp.OfferHash)
@@ -57,7 +57,7 @@ func TestListOffersWithoutOfferStore(t *testing.T) {
 	rpc := &rpcServer{server: &server{cfg: &Config{}}}
 
 	_, err := rpc.ListOffers(t.Context(), 0, 10)
-	require.ErrorIs(t, err, devrpc.ErrBolt12Disabled)
+	require.ErrorIs(t, err, invoicesrpc.ErrBolt12Disabled)
 }
 
 // TestDisableOfferWithoutOfferStore verifies that DisableOffer returns the
@@ -68,7 +68,7 @@ func TestDisableOfferWithoutOfferStore(t *testing.T) {
 	rpc := &rpcServer{server: &server{cfg: &Config{}}}
 
 	err := rpc.DisableOffer(t.Context(), [32]byte{1})
-	require.ErrorIs(t, err, devrpc.ErrBolt12Disabled)
+	require.ErrorIs(t, err, invoicesrpc.ErrBolt12Disabled)
 }
 
 // TestEnableOfferWithoutOfferStore verifies that EnableOffer returns the
@@ -79,5 +79,5 @@ func TestEnableOfferWithoutOfferStore(t *testing.T) {
 	rpc := &rpcServer{server: &server{cfg: &Config{}}}
 
 	err := rpc.EnableOffer(t.Context(), [32]byte{1})
-	require.ErrorIs(t, err, devrpc.ErrBolt12Disabled)
+	require.ErrorIs(t, err, invoicesrpc.ErrBolt12Disabled)
 }

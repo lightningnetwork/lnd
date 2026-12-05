@@ -1366,10 +1366,8 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 
 		dbs.InvoiceDB = sqlInvoiceDB
 
-		// The offer table comes from a development migration, so only
-		// a node with BOLT 12 offers enabled touches it. The startup
-		// check makes sure that the migration exists then. Without an
-		// offer store the server answers no invoice requests.
+		// Without an offer store the server answers no invoice
+		// requests.
 		if d.cfg.ProtocolOptions.Bolt12OffersEnabled() {
 			offerExecutor := sqldb.NewTransactionExecutor(
 				baseDB,
@@ -1526,7 +1524,7 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 }
 
 // sqlInvoiceStoreOptions enables the BOLT 12 side table only when BOLT 12
-// offers are enabled, because the table comes from a development migration.
+// offers are enabled, so a node without them never queries it.
 func sqlInvoiceStoreOptions(
 	protocol *lncfg.ProtocolOptions) []invoices.SQLStoreOption {
 

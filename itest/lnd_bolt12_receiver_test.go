@@ -12,7 +12,7 @@ import (
 	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnrpc"
-	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lntest"
 	"github.com/lightningnetwork/lnd/lntest/node"
@@ -57,7 +57,7 @@ func testBolt12ReceiveMultiHop(ht *lntest.HarnessTest) {
 
 	const amtMsat = 50_000
 
-	offerResp := alice.RPC.CreateOffer(&devrpc.CreateOfferRequest{
+	offerResp := alice.RPC.CreateOffer(&invoicesrpc.CreateOfferRequest{
 		Description:  "multi-hop test",
 		AmountMsat:   amtMsat,
 		PublicNodeId: true,
@@ -173,7 +173,7 @@ func testBolt12ReceiveBlindedOffer(ht *lntest.HarnessTest) {
 	const amtMsat = 50_000
 
 	// An offer reaches its node over blinded paths by default.
-	offerResp := alice.RPC.CreateOffer(&devrpc.CreateOfferRequest{
+	offerResp := alice.RPC.CreateOffer(&invoicesrpc.CreateOfferRequest{
 		Description: "blinded offer test",
 		AmountMsat:  amtMsat,
 	})

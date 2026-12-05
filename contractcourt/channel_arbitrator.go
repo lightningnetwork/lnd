@@ -605,10 +605,12 @@ func (c *ChannelArbitrator) progressStateMachineAfterRestart(bestHeight int32,
 	return nil
 }
 
-// maybeAugmentTaprootResolvers will update the contract resolution information
-// for taproot channels. This ensures that all the resolvers have the latest
-// resolution, which may also include data such as the control block and tap
-// tweaks.
+// maybeAugmentTaprootResolvers fills in taproot-only signing data for a
+// relaunched resolver. Resolver checkpoints do not store the control blocks,
+// tap tweaks, sign method or aux resolution blob, so they are copied from the
+// contract-resolution log. That log is written once at close and is older than
+// the checkpoint: it must only fill in fields the checkpoint cannot hold, never
+// replace progress the resolver made after close.
 func maybeAugmentTaprootResolvers(chanType channeldb.ChannelType,
 	resolver ContractResolver,
 	contractResolutions *ContractResolutions) {
@@ -626,6 +628,8 @@ func maybeAugmentTaprootResolvers(chanType channeldb.ChannelType,
 			//nolint:ll
 			r.commitResolution = *contractResolutions.CommitResolution
 		}
+	// Outgoing resolutions have no field that changes after close, so the
+	// logged record can replace the checkpointed one wholesale.
 	case *htlcOutgoingContestResolver:
 		//nolint:ll
 		htlcResolutions := contractResolutions.HtlcResolutions.OutgoingHTLCs
@@ -746,9 +750,16 @@ func (c *ChannelArbitrator) hasDurableResolverOutcome(resolver ContractResolver,
 	return false, nil
 }
 
-// augmentIncomingHtlcRes updates an incoming HTLC resolution with the matching
-// resolution from the contract-resolution log. It preserves fields that the
-// resolver can update after the contract resolutions were written.
+// augmentIncomingHtlcRes copies the logged resolution for the same claim
+// outpoint into res, then restores the fields the resolver learns after close.
+// applyPreimage sets Preimage and, on our own commitment, writes the preimage
+// into the SignedSuccessTx witness. The logged copies of both still hold the
+// zero preimage, and the success resolver never re-reads the preimage store,
+// so losing them would make every later sweep invalid and let the remote party
+// claim the HTLC by timeout.
+//
+// NOTE: Any new IncomingHtlcResolution field that is written after close must
+// be preserved here as well.
 func augmentIncomingHtlcRes(res *lnwallet.IncomingHtlcResolution,
 	htlcResolutions []lnwallet.IncomingHtlcResolution) {
 

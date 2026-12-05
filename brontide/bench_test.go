@@ -20,19 +20,16 @@ func BenchmarkReadHeaderAndBody(t *testing.B) {
 
 	rand.Seed(time.Now().Unix())
 
-	noiseRemoteConn := remoteConn.(*Conn)
-	noiseLocalConn := localConn.(*Conn)
-
 	// Now that we have a local and remote side (to set up the initial
 	// handshake state, we'll have the remote side write out something
 	// similar to a large message in the protocol.
 	const pktSize = 60_000
 	msg := bytes.Repeat([]byte("a"), pktSize)
-	err = noiseRemoteConn.WriteMessage(msg)
+	err = remoteConn.WriteMessage(msg)
 	require.NoError(t, err, "unable to write encrypted message: %v", err)
 
-	cipherHeader := noiseRemoteConn.noise.nextHeaderSend
-	cipherMsg := noiseRemoteConn.noise.nextBodySend
+	cipherHeader := remoteConn.noise.nextHeaderSend
+	cipherMsg := remoteConn.noise.nextBodySend
 
 	var (
 		benchErr error
@@ -42,15 +39,15 @@ func BenchmarkReadHeaderAndBody(t *testing.B) {
 	t.ReportAllocs()
 	t.ResetTimer()
 
-	nonceValue := noiseLocalConn.noise.recvCipher.nonce
+	nonceValue := localConn.noise.recvCipher.nonce
 	for i := 0; i < t.N; i++ {
-		pktLen, benchErr := noiseLocalConn.noise.ReadHeader(
+		pktLen, benchErr := localConn.noise.ReadHeader(
 			bytes.NewReader(cipherHeader),
 		)
 		require.NoError(
 			t, benchErr, "#%v: failed decryption: %v", i, benchErr,
 		)
-		_, benchErr = noiseLocalConn.noise.ReadBody(
+		_, benchErr = localConn.noise.ReadBody(
 			bytes.NewReader(cipherMsg), msgBuf[:pktLen],
 		)
 		require.NoError(
@@ -60,7 +57,7 @@ func BenchmarkReadHeaderAndBody(t *testing.B) {
 		// We reset the internal nonce each time as otherwise, we'd
 		// continue to increment it which would cause a decryption
 		// failure.
-		noiseLocalConn.noise.recvCipher.nonce = nonceValue
+		localConn.noise.recvCipher.nonce = nonceValue
 	}
 	require.NoError(t, benchErr)
 }
@@ -69,11 +66,8 @@ func BenchmarkReadHeaderAndBody(t *testing.B) {
 // message and flushing it to an io.Discard to measure the allocation and CPU
 // overhead of the encryption and writing logic.
 func BenchmarkWriteMessage(b *testing.B) {
-	localConn, remoteConn, err := establishTestConnection(b)
+	localConn, _, err := establishTestConnection(b)
 	require.NoError(b, err, "unable to establish test connection: %v", err)
-
-	noiseLocalConn, ok := localConn.(*Conn)
-	require.True(b, ok, "expected *Conn type for localConn")
 
 	// Create the largest possible message we can write (MaxUint16 bytes).
 	// This is the maximum message size allowed by the protocol.
@@ -91,20 +85,9 @@ func BenchmarkWriteMessage(b *testing.B) {
 		// Write our massive message, then call flush to actually write
 		// the encrypted message This simulates a full write operation
 		// to a network.
-		err := noiseLocalConn.noise.WriteMessage(largeMsg)
-		if err != nil {
-			b.Fatalf("WriteMessage failed: %v", err)
-		}
-		_, err = noiseLocalConn.noise.Flush(discard)
-		if err != nil {
-			b.Fatalf("Flush failed: %v", err)
-		}
+		err := localConn.noise.WriteMessage(largeMsg)
+		require.NoError(b, err)
+		_, err = localConn.noise.Flush(discard)
+		require.NoError(b, err)
 	}
-
-	// We'll make sure to clean up the connections at the end of the
-	// benchmark.
-	b.Cleanup(func() {
-		localConn.Close()
-		remoteConn.Close()
-	})
 }

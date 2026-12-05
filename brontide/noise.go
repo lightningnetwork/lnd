@@ -834,10 +834,8 @@ func (b *Machine) Flush(w io.Writer) (int, error) {
 	// buffer was written in case of a partial write.
 	headerLen := len(b.nextHeaderSend)
 
-	// Use a vectored write for the header and body when the writer
-	// supports it. Other writers receive separate Write calls.
 	buffers := net.Buffers{b.nextHeaderSend, b.nextBodySend}
-	n64, err := buffers.WriteTo(w)
+	n64, err := writeBuffers(w, &buffers)
 
 	n := int(n64)
 

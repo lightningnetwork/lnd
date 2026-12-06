@@ -328,6 +328,125 @@ func TestRpcCommitmentType(t *testing.T) {
 	}
 }
 
+// recoveryReaderMock observes the wallet query without introducing another
+// production interface or storing a duplicate copy of recovery progress.
+type recoveryReaderMock struct {
+	mock.Mock
+}
+
+// GetRecoveryInfo returns the test's current recovery result for one RPC.
+func (m *recoveryReaderMock) GetRecoveryInfo() (bool, float64, error) {
+	args := m.Called()
+	progress, _ := args.Get(1).(float64)
+
+	return args.Bool(0), progress, args.Error(2)
+}
+
+// setupStopDaemonRecoveryTest arranges a real signal interceptor and publishes
+// one single-call recovery reader before full server dependencies are wired.
+func setupStopDaemonRecoveryTest(t *testing.T, recovering bool,
+	progress float64, backendErr error) (*rpcServer, signal.Interceptor) {
+
+	t.Helper()
+
+	var interceptor signal.Interceptor
+	require.Eventually(t, func() bool {
+		var err error
+		interceptor, err = signal.Intercept()
+
+		return err == nil
+	}, time.Second, time.Millisecond)
+	t.Cleanup(func() {
+		interceptor.RequestShutdown()
+		<-interceptor.ShutdownChannel()
+	})
+
+	r := &rpcServer{
+		interceptor: interceptor,
+	}
+	reader := &recoveryReaderMock{}
+	reader.On("GetRecoveryInfo").Return(
+		recovering, progress, backendErr,
+	).Once()
+	t.Cleanup(func() {
+		reader.AssertExpectations(t)
+	})
+	r.setRecoveryReader(reader.GetRecoveryInfo)
+
+	return r, interceptor
+}
+
+// TestStopDaemonAllowedAfterRecovery verifies StopDaemon succeeds once wallet
+// recovery has completed even while the rest of startup awaits signer setup.
+func TestStopDaemonAllowedAfterRecovery(t *testing.T) {
+	// Arrange an rpcServer with completed wallet recovery.
+	r, interceptor := setupStopDaemonRecoveryTest(t, true, 1, nil)
+
+	// Act by requesting daemon shutdown before full server deps exist.
+	response, err := r.StopDaemon(t.Context(), &lnrpc.StopRequest{})
+
+	// Assert shutdown is accepted and reaches the signal handler.
+	require.NoError(t, err)
+	require.NotNil(t, response)
+
+	select {
+	case <-interceptor.ShutdownChannel():
+
+	case <-time.After(time.Second):
+		require.FailNow(
+			t, "permitted shutdown did not reach signal handler",
+		)
+	}
+}
+
+// TestStopDaemonRefusedDuringRecovery verifies StopDaemon rejects shutdown with
+// FailedPrecondition while wallet rescan is still active.
+func TestStopDaemonRefusedDuringRecovery(t *testing.T) {
+	// Arrange an rpcServer reporting an active in-progress recovery scan.
+	r, interceptor := setupStopDaemonRecoveryTest(t, true, 0.5, nil)
+
+	// Act by requesting daemon shutdown during active recovery.
+	response, err := r.StopDaemon(t.Context(), &lnrpc.StopRequest{})
+
+	// Assert FailedPrecondition is returned and no shutdown is signaled.
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Nil(t, response)
+
+	select {
+	case <-interceptor.ShutdownChannel():
+		require.FailNow(
+			t, "rejected shutdown reached signal handler",
+		)
+
+	case <-time.After(10 * time.Millisecond):
+	}
+}
+
+// TestStopDaemonFailsOnRecoveryQueryError verifies StopDaemon propagates the
+// recovery reader error without requesting shutdown.
+func TestStopDaemonFailsOnRecoveryQueryError(t *testing.T) {
+	// Arrange an rpcServer whose live recovery query fails.
+	queryErr := errors.New("wallet query failed")
+	r, interceptor := setupStopDaemonRecoveryTest(t, false, 0, queryErr)
+
+	// Act by calling StopDaemon when the recovery query returns an error.
+	response, err := r.StopDaemon(t.Context(), &lnrpc.StopRequest{})
+
+	// Assert Unknown status with the wrapped cause and no shutdown signal.
+	require.Equal(t, codes.Unknown, status.Code(err))
+	require.ErrorIs(t, err, queryErr)
+	require.Nil(t, response)
+
+	select {
+	case <-interceptor.ShutdownChannel():
+		require.FailNow(
+			t, "rejected shutdown reached signal handler",
+		)
+
+	case <-time.After(10 * time.Millisecond):
+	}
+}
+
 // TestMarshalDBEdgeVersions checks that the graph RPC marshalers read the
 // direction, the disabled state and the last update of a policy from the
 // fields that its gossip version carries them in.

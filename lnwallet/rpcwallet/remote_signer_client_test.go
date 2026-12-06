@@ -299,10 +299,17 @@ func (ms *mockStream) handleHandshake(t *testing.T) error {
 	require.Equal(t, handshakeRequestID, resp.GetRefRequestId())
 	require.NotEmpty(t, resp.GetSignerRegistration())
 
+	proof, err := RegistrationProof(
+		ms.Context(),
+		resp.GetSignerRegistration().GetRegistrationChallenge(),
+		RegistrationVersion,
+	)
+	require.NoError(t, err)
+
 	complete := &watchonlyrpc.RegistrationResponse_RegistrationComplete{
 		RegistrationComplete: &watchonlyrpc.RegistrationComplete{
-			Signature:        "",
-			RegistrationInfo: "watch-only registration info",
+			Signature:        proof,
+			RegistrationInfo: RegistrationVersion,
 		},
 	}
 
@@ -1125,5 +1132,125 @@ func TestRegistrationProofInvalidInputs(t *testing.T) {
 			require.Equal(t, tc.wantCode, status.Code(err))
 			require.Empty(t, proof)
 		})
+	}
+}
+
+// TestVerifyRegistrationProofInvalid exercises proof verification failure paths
+// directly over a completed TLS connection for missing proofs, mismatched
+// challenges, and incompatible protocol versions.
+func TestVerifyRegistrationProofInvalid(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a completed TLS connection pair and a valid reference proof
+	// derived for a 32-byte challenge.
+	serverCtx, clientCtx := remoteSignerTLSContexts(t)
+	challenge := make([]byte, 32)
+	validProof, err := RegistrationProof(
+		serverCtx, challenge, RegistrationVersion,
+	)
+	require.NoError(t, err)
+
+	wrongChallenge := append([]byte(nil), challenge...)
+	wrongChallenge[0] ^= 1
+
+	cases := []struct {
+		name      string
+		challenge []byte
+		version   string
+		proof     string
+		wantCode  codes.Code
+	}{
+		{
+			name:      "missing proof",
+			challenge: challenge,
+			version:   RegistrationVersion,
+			proof:     "",
+			wantCode:  codes.Unauthenticated,
+		},
+		{
+			name:      "wrong challenge",
+			challenge: wrongChallenge,
+			version:   RegistrationVersion,
+			proof:     validProof,
+			wantCode:  codes.Unauthenticated,
+		},
+		{
+			name:      "unsupported version",
+			challenge: challenge,
+			version:   "unsupported",
+			proof:     validProof,
+			wantCode:  codes.InvalidArgument,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act by verifying the case's credentials against the
+			// active client TLS exporter context.
+			err := VerifyRegistrationProof(
+				clientCtx, tc.challenge, tc.version,
+				tc.proof,
+			)
+
+			// Assert verification fails with the expected gRPC
+			// status code.
+			require.Equal(t, tc.wantCode, status.Code(err))
+		})
+	}
+}
+
+// TestRemoteSignerRegistrationRejectsForeignTLSProof verifies that a stream
+// whose registration proof belongs to another TLS connection is closed before
+// admitting signing requests.
+func TestRemoteSignerRegistrationRejectsForeignTLSProof(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an authenticated stream awaiting registration completion
+	// alongside a proof exported from a second TLS connection.
+	feeder := newMockStreamFeeder(t)
+	feeder.expectStream(t, 1, 1)
+	client := newTestRemoteSignerClient(t, feeder, false)
+	t.Cleanup(func() {
+		require.NoError(t, client.Stop())
+	})
+
+	require.NoError(t, <-feeder.streamCreated)
+	stream := feeder.stream
+	registration := <-stream.sendChan
+	challenge := registration.GetSignerRegistration().
+		GetRegistrationChallenge()
+
+	otherCtx, _ := remoteSignerTLSContexts(t)
+	proof, err := RegistrationProof(
+		otherCtx, challenge, RegistrationVersion,
+	)
+	require.NoError(t, err)
+
+	complete := &RSRegistrationComplete{
+		RegistrationComplete: &watchonlyrpc.RegistrationComplete{
+			Signature:        proof,
+			RegistrationInfo: RegistrationVersion,
+		},
+	}
+	regResp := &watchonlyrpc.RegistrationResponse{
+		RegistrationResponseType: complete,
+	}
+	reply := &watchonlyrpc.SignCoordinatorRequest{
+		RequestId: handshakeRequestID,
+		SignRequestType: &RSRegistrationResponse{
+			RegistrationResponse: regResp,
+		},
+	}
+
+	// Act by delivering the foreign-connection proof over the stream.
+	require.NoError(t, stream.recvRequest(reply))
+
+	// Assert the stream closes before any signing request is admitted.
+	select {
+	case <-stream.Context().Done():
+
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "invalid registration stayed active")
 	}
 }

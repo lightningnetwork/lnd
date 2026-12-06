@@ -53,7 +53,8 @@ type mockSCStream struct {
 func newMockSCStream(t *testing.T, sends, responses int) *mockSCStream {
 	t.Helper()
 
-	serverCtx, cancel := context.WithCancel(t.Context())
+	tlsCtx, _ := remoteSignerTLSContexts(t)
+	serverCtx, cancel := context.WithCancel(tlsCtx)
 	t.Cleanup(cancel)
 
 	stream := &mockSCStream{
@@ -278,8 +279,8 @@ func setupNewStream(t *testing.T,
 	}()
 
 	signReg := &watchonlyrpc.SignerRegistration{
-		RegistrationChallenge: []byte("registrationChallenge"),
-		RegistrationInfo:      "outboundSigner",
+		RegistrationChallenge: make([]byte, 32),
+		RegistrationInfo:      RegistrationVersion,
 	}
 
 	regType := &watchonlyrpc.SignCoordinatorResponse_SignerRegistration{
@@ -1080,10 +1081,8 @@ func TestRemoteSignerSecondRun(t *testing.T) {
 		SignResponseType: &watchonlyrpc.
 			SignCoordinatorResponse_SignerRegistration{
 			SignerRegistration: &watchonlyrpc.SignerRegistration{
-				RegistrationChallenge: []byte(
-					"registrationChallenge",
-				),
-				RegistrationInfo: "outboundSigner",
+				RegistrationChallenge: make([]byte, 32),
+				RegistrationInfo:      RegistrationVersion,
 			},
 		},
 	})
@@ -1291,10 +1290,8 @@ func TestRemoteSignerReadinessConfirmation(t *testing.T) {
 		SignResponseType: &watchonlyrpc.
 			SignCoordinatorResponse_SignerRegistration{
 			SignerRegistration: &watchonlyrpc.SignerRegistration{
-				RegistrationChallenge: []byte(
-					"registrationChallenge",
-				),
-				RegistrationInfo: "outboundSigner",
+				RegistrationChallenge: make([]byte, 32),
+				RegistrationInfo:      RegistrationVersion,
 			},
 		},
 	})

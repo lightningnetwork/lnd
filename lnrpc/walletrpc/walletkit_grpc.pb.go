@@ -289,6 +289,12 @@ type WalletKitClient interface {
 	//(CPFP), where the child transaction pays for its parent's fee. This can be
 	//done by specifying an outpoint within the low fee transaction that is under
 	//the control of the wallet.
+	//
+	//BumpFee does not replace the RBF cooperative-close flow. To bump an
+	//existing cooperative close transaction with RBF, call CloseChannel again
+	//with a higher sat_per_vbyte fee rate. This requires both peers to support
+	//option_simple_close and --protocol.rbf-coop-close to be enabled. With
+	//older peers, bumping the closing transaction is done via CPFP.
 	BumpFee(ctx context.Context, in *BumpFeeRequest, opts ...grpc.CallOption) (*BumpFeeResponse, error)
 	// lncli: `wallet bumpforceclosefee`
 	//BumpForceCloseFee is an endpoint that allows users to bump the fee of a
@@ -922,6 +928,12 @@ type WalletKitServer interface {
 	//(CPFP), where the child transaction pays for its parent's fee. This can be
 	//done by specifying an outpoint within the low fee transaction that is under
 	//the control of the wallet.
+	//
+	//BumpFee does not replace the RBF cooperative-close flow. To bump an
+	//existing cooperative close transaction with RBF, call CloseChannel again
+	//with a higher sat_per_vbyte fee rate. This requires both peers to support
+	//option_simple_close and --protocol.rbf-coop-close to be enabled. With
+	//older peers, bumping the closing transaction is done via CPFP.
 	BumpFee(context.Context, *BumpFeeRequest) (*BumpFeeResponse, error)
 	// lncli: `wallet bumpforceclosefee`
 	//BumpForceCloseFee is an endpoint that allows users to bump the fee of a

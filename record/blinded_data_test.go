@@ -9,6 +9,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,6 +42,7 @@ func TestBlindedDataEncoding(t *testing.T) {
 		htlcMin     lnwire.MilliSatoshi
 		features    *lnwire.FeatureVector
 		constraints bool
+		upgrade     bool
 	}{
 		{
 			name:    "zero variable values",
@@ -76,6 +78,10 @@ func TestBlindedDataEncoding(t *testing.T) {
 			name:        "no payment constraints",
 			constraints: true,
 		},
+		{
+			name:    "upgrade accountability",
+			upgrade: true,
+		},
 	}
 
 	for _, testCase := range tests {
@@ -104,6 +110,13 @@ func TestBlindedDataEncoding(t *testing.T) {
 				channelID, pubkey(t), info, constraints,
 				testCase.features,
 			)
+			if testCase.upgrade {
+				upgrade := tlv.NewRecordT[tlv.TlvType3](
+					lnwire.TrueBoolean{},
+				)
+				encodedData.UpgradeAccountability =
+					tlv.SomeRecordT(upgrade)
+			}
 
 			encoded, err := EncodeBlindedRouteData(encodedData)
 			require.NoError(t, err)

@@ -89,16 +89,18 @@ func TestMulTweakInvalid(t *testing.T) {
 	}
 }
 
-// TestBtcWalletSignSchnorrMulTweak verifies that the key ring signs under the
-// multiplicative tweak of a key, so that the signature verifies against the
-// tweaked public key.
+// TestBtcWalletSignSchnorrMulTweak verifies that Schnorr signing uses the
+// multiplicatively tweaked key and rejects an invalid tweak.
 func TestBtcWalletSignSchnorrMulTweak(t *testing.T) {
 	t.Parallel()
 
-	wallet, err := createTestBtcWallet(t, CoinTypeBitcoin)
+	// Arrange: Derive the wallet's node key and independently multiply
+	// its public key to determine which key must verify the signature.
+	wallet, err := createTestBtcWallet(t)
 	require.NoError(t, err)
-	keyRing := NewBtcWalletKeyRing(wallet, CoinTypeBitcoin)
-
+	keyRing := NewBtcWalletKeyRing(
+		wallet, CoinTypeBitcoin,
+	)
 	keyLoc := KeyLocator{Family: KeyFamilyNodeKey}
 	desc, err := keyRing.DeriveKey(keyLoc)
 	require.NoError(t, err)
@@ -108,17 +110,20 @@ func TestBtcWalletSignSchnorrMulTweak(t *testing.T) {
 	tweakedPub, err := MulTweakPubKey(desc.PubKey, tweak[:])
 	require.NoError(t, err)
 
-	msg := []byte("msg")
+	// Act: Sign a tagged message with the valid scalar, then try the
+	// same signing request with a scalar of the wrong byte length.
+	msg, tag := []byte("msg"), []byte("tag")
 	sig, err := keyRing.SignMessageSchnorr(
-		keyLoc, msg, false, nil, tweak[:], []byte("tag"),
+		keyLoc, msg, false, nil, tweak[:], tag,
 	)
+	_, invalidErr := keyRing.SignMessageSchnorr(
+		keyLoc, msg, false, nil, []byte{1}, tag,
+	)
+
+	// Assert: Verify the tagged digest under the independently
+	// multiplied key and check the rejection preserves its sentinel.
 	require.NoError(t, err)
-
-	digest := chainhash.TaggedHash([]byte("tag"), msg)
+	digest := chainhash.TaggedHash(tag, msg)
 	require.True(t, sig.Verify(digest[:], tweakedPub))
-
-	_, err = keyRing.SignMessageSchnorr(
-		keyLoc, msg, false, nil, []byte{1}, []byte("tag"),
-	)
-	require.ErrorIs(t, err, ErrInvalidMulTweak)
+	require.ErrorIs(t, invalidErr, ErrInvalidMulTweak)
 }

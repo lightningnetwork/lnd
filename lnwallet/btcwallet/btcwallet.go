@@ -327,9 +327,8 @@ func (b *BtcWallet) BackEnd() string {
 	return ""
 }
 
-// InternalWallet returns a pointer to the internal base wallet which is the
-// core of btcwallet.
-func (b *BtcWallet) InternalWallet() base.Interface {
+// InternalWallet returns the internal managed wallet interface.
+func (b *BtcWallet) InternalWallet() ManagedWallet {
 	return b.wallet
 }
 

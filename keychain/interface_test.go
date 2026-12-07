@@ -3,16 +3,17 @@ package keychain
 import (
 	"fmt"
 	"math/rand"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
-	"github.com/btcsuite/btcwallet/snacl"
+	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
-	_ "github.com/btcsuite/btcwallet/walletdb/bdb" // Required in order to create the default database.
 	"github.com/davecgh/go-spew/spew"
 	"github.com/stretchr/testify/require"
 )
@@ -25,72 +26,57 @@ var (
 		0x69, 0x49, 0x18, 0x83, 0x31, 0x98, 0x47, 0x53,
 	}
 
-	// testDBTimeout is the wallet db timeout value used in this test.
-	testDBTimeout = time.Second * 10
+	fastScryptOnce sync.Once
 )
 
-func createTestBtcWallet(t testing.TB, coinType uint32) (*wallet.Wallet, error) {
-	// Instruct waddrmgr to use the cranked down scrypt parameters when
-	// creating new wallet encryption keys.
-	fastScrypt := waddrmgr.FastScryptOptions
-	keyGen := func(passphrase *[]byte, config *waddrmgr.ScryptOptions) (
-		*snacl.SecretKey, error) {
+// createTestBtcWallet creates and unlocks a managed SQLite wallet for keychain
+// tests and benchmarks.
+func createTestBtcWallet(t testing.TB) (*wallet.Wallet, error) {
+	// Set the SQLite vault's test scrypt parameters once.
+	fastScryptOnce.Do(func() {
+		waddrmgr.DefaultScryptOptions = waddrmgr.FastScryptOptions
+	})
 
-		return snacl.NewSecretKey(
-			passphrase, fastScrypt.N, fastScrypt.R, fastScrypt.P,
-		)
-	}
-	waddrmgr.SetSecretKeyGen(keyGen)
-
-	// Create a new test wallet that uses fast scrypt as KDF.
-	loader := wallet.NewLoader(
-		&chaincfg.SimNetParams, t.TempDir(), true, testDBTimeout, 0,
-	)
-
-	pass := []byte("test")
-
-	baseWallet, err := loader.CreateNewWallet(
-		pass, pass, testHDSeed[:], time.Time{},
-	)
+	ctx := t.Context()
+	chainSrc := bwmock.NewGenesisChain(t, true)
+	mgr, err := wallet.NewManager(ctx, wallet.ManagerConfig{
+		Backend:     wallet.DBBackendSQLite,
+		DataSource:  filepath.Join(t.TempDir(), "wallet.sqlite"),
+		ChainParams: chaincfg.RegressionNetParams,
+		ChainSource: chainSrc,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	// Start the wallet locker so the fixture can unlock the newly
-	// created wallet and clean up its workers after the test.
-	baseWallet.StartDeprecated()
-	t.Cleanup(func() {
-		baseWallet.StopDeprecated()
-		baseWallet.WaitForShutdown()
-	})
-
-	if err := baseWallet.UnlockDeprecated(pass, nil); err != nil {
+	if _, err := mgr.Start(ctx); err != nil {
 		return nil, err
 	}
 
-	// Construct the key scope required to derive keys for the chose
-	// coinType.
-	chainKeyScope := waddrmgr.KeyScope{
-		Purpose: BIP0043Purpose,
-		Coin:    coinType,
-	}
-
-	// We'll now ensure that the KeyScope: (1017, coinType) exists within
-	// the internal waddrmgr. We'll need this in order to properly generate
-	// the keys required for signing various contracts.
-	_, err = baseWallet.AddrManager().FetchScopedKeyManager(chainKeyScope)
-	if err != nil {
-		_, err = baseWallet.AddScopeManager(
-			chainKeyScope, lightningAddrSchema,
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	t.Cleanup(func() {
-		baseWallet.LockDeprecated()
+		_ = mgr.Stop()
 	})
+
+	pass := []byte("test-passphrase")
+	baseWallet, err := mgr.Create(wallet.CreateWalletParams{
+		Name:              "default",
+		Mode:              wallet.ModeImportSeed,
+		Seed:              testHDSeed[:],
+		Birthday:          time.Now(),
+		PubPassphrase:     pass,
+		PrivatePassphrase: pass,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	err = baseWallet.Unlock(ctx, wallet.UnlockRequest{
+		Passphrase: pass,
+		Timeout:    -1,
+	})
+	if err != nil {
+		return nil, err
+	}
 
 	return baseWallet, nil
 }
@@ -116,7 +102,7 @@ func TestKeyRingDerivation(t *testing.T) {
 
 	keyRingImplementations := []keyRingConstructor{
 		func() (string, KeyRing, error) {
-			wallet, err := createTestBtcWallet(t, CoinTypeBitcoin)
+			wallet, err := createTestBtcWallet(t)
 			require.NoError(t, err)
 
 			keyRing := NewBtcWalletKeyRing(wallet, CoinTypeBitcoin)
@@ -124,7 +110,7 @@ func TestKeyRingDerivation(t *testing.T) {
 			return "btcwallet", keyRing, nil
 		},
 		func() (string, KeyRing, error) {
-			wallet, err := createTestBtcWallet(t, CoinTypeTestnet)
+			wallet, err := createTestBtcWallet(t)
 			require.NoError(t, err)
 
 			keyRing := NewBtcWalletKeyRing(wallet, CoinTypeTestnet)
@@ -236,7 +222,7 @@ func TestSecretKeyRingDerivation(t *testing.T) {
 
 	secretKeyRingImplementations := []secretKeyRingConstructor{
 		func() (string, SecretKeyRing, error) {
-			wallet, err := createTestBtcWallet(t, CoinTypeBitcoin)
+			wallet, err := createTestBtcWallet(t)
 			require.NoError(t, err)
 
 			keyRing := NewBtcWalletKeyRing(wallet, CoinTypeBitcoin)
@@ -244,7 +230,7 @@ func TestSecretKeyRingDerivation(t *testing.T) {
 			return "btcwallet", keyRing, nil
 		},
 		func() (string, SecretKeyRing, error) {
-			wallet, err := createTestBtcWallet(t, CoinTypeTestnet)
+			wallet, err := createTestBtcWallet(t)
 			require.NoError(t, err)
 
 			keyRing := NewBtcWalletKeyRing(wallet, CoinTypeTestnet)
@@ -361,6 +347,57 @@ func TestSecretKeyRingDerivation(t *testing.T) {
 		if !success {
 			break
 		}
+	}
+}
+
+// TestDeriveKeyCustomFamilySuccess verifies that DeriveNextKey and DeriveKey
+// provision missing custom purpose-1017 accounts above 255 on demand.
+func TestDeriveKeyCustomFamilySuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a fresh spendable wallet and keyring targeting two
+	// uninitialized custom families above 255 (outside startup batch init).
+	baseWallet, err := createTestBtcWallet(t)
+	require.NoError(t, err)
+
+	keyRing := NewBtcWalletKeyRing(baseWallet, CoinTypeBitcoin)
+
+	const nextFamily = KeyFamily(300)
+	const explicitFamily = KeyFamily(301)
+	explicitLoc := KeyLocator{
+		Family: explicitFamily,
+		Index:  0,
+	}
+
+	// Act: Call DeriveNextKey and DeriveKey on the uninitialized custom
+	// families so each provisions its purpose-1017 account on demand.
+	nextDesc, err := keyRing.DeriveNextKey(nextFamily)
+	require.NoError(t, err)
+
+	explicitDesc, err := keyRing.DeriveKey(explicitLoc)
+
+	// Assert: Both calls return non-nil derived public keys and persist
+	// their corresponding custom purpose-1017 accounts.
+	require.NoError(t, err)
+	require.NotNil(t, nextDesc.PubKey)
+	require.Equal(t, nextFamily, nextDesc.Family)
+	require.NotNil(t, explicitDesc.PubKey)
+	require.Equal(t, explicitLoc, explicitDesc.KeyLocator)
+
+	chainScope := waddrmgr.KeyScope{
+		Purpose: BIP0043Purpose,
+		Coin:    CoinTypeBitcoin,
+	}
+	for _, fam := range []KeyFamily{nextFamily, explicitFamily} {
+		acctNum := wallet.AccountNumber(uint32(fam))
+		acctInfo, err := baseWallet.GetAccount(
+			t.Context(), wallet.NewAccountSelectorByNumber(
+				chainScope, acctNum,
+			),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, acctInfo.AccountNumber)
+		require.Equal(t, acctNum, *acctInfo.AccountNumber)
 	}
 }
 

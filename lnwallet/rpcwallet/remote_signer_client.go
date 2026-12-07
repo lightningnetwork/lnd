@@ -255,8 +255,7 @@ type OutboundClient struct {
 	// watch-only node when requested to do so by the remote signer client.
 	streamFeeder SignCoordinatorStreamFeeder
 
-	// requestTimeout is the timeout used when sending responses to the
-	// watch-only node.
+	// requestTimeout bounds queued/backend work and each response write.
 	requestTimeout time.Duration
 
 	// maxRetryTimeout is the max value for the retry timeout, defining
@@ -851,40 +850,30 @@ func (r *OutboundClient) process(ctx context.Context,
 	}
 }
 
-// sendResponse sends the passed response back to the watch-only node over the
-// stream.
+// sendResponse closes the real connection on write timeout to release Send
+// without a per-response goroutine.
 func (r *OutboundClient) sendResponse(ctx context.Context, resp *RSResponse,
 	stream *Stream) error {
 
-	// Timeout sending the response if it takes too long.
-	ctxt, cancel := r.cg.Create(
-		ctx, fn.WithCustomTimeoutCG(r.requestTimeout),
-	)
-	defer cancel()
+	reqID := resp.GetRefRequestId()
+	timer := time.AfterFunc(r.requestTimeout, func() {
+		// Close the transport before logging so a stalled log sink
+		// cannot delay stream cancellation past the write timeout.
+		_ = stream.Close()
 
-	var errChan = make(chan error, 1)
-
-	// We send the response in a goroutine to ensure we can return an error
-	// if the send times out or we shut down. This is done to ensure that
-	// this function won't block indefinitely.
-	ok := r.gManager.Go(ctxt, func(ctxt context.Context) {
-		errChan <- stream.Send(resp)
+		r.log.WarnS(ctx, "Response write timed out, closing stream",
+			context.DeadlineExceeded,
+			slog.Uint64("request_id", reqID),
+			slog.Duration("timeout", r.requestTimeout))
 	})
-	if !ok {
-		return fmt.Errorf("error sending response")
+	err := stream.Send(resp)
+	timer.Stop()
+	if err != nil {
+		return fmt.Errorf("error sending response for request %d: %w",
+			reqID, err)
 	}
 
-	select {
-	case <-ctxt.Done():
-		return ctxt.Err()
-
-	case err := <-errChan:
-		if err != nil {
-			return fmt.Errorf("error sending response: %w", err)
-		}
-	}
-
-	r.log.TraceS(ctxt, "Sent response to watch-only node",
+	r.log.TraceS(ctx, "Sent response to watch-only node",
 		btclog.ClosureAttr("response", formatSignCoordinatorMsg(resp)))
 
 	return nil

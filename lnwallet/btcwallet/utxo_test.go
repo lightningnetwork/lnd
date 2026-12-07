@@ -160,8 +160,8 @@ func TestListUnspentWitnessExcludesKVDBInternalScope(t *testing.T) {
 	).Return(defaultInfo, nil).Once()
 
 	w := &BtcWallet{
-		wallet:  walletMock,
-		backend: base.DBBackendKVDB,
+		wallet: walletMock,
+		cfg:    &Config{Backend: base.DBBackendKVDB},
 	}
 
 	// Act by querying spendable witness UTXOs on the KVDB backend.
@@ -237,8 +237,8 @@ func TestCreateSimpleTxManualUtxoError(t *testing.T) {
 			).Return(utxo, nil).Once()
 
 			w := &BtcWallet{
-				wallet:  walletMock,
-				backend: base.DBBackendSQLite,
+				wallet: walletMock,
+				cfg:    &Config{Backend: base.DBBackendSQLite},
 			}
 
 			inputs := fn.NewSet(op)

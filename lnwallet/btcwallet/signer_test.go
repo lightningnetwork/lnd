@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/btcwallet/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -215,8 +217,8 @@ var (
 // TestBip32KeyDerivation makes sure that private keys can be derived from a
 // BIP32 key path correctly.
 func TestBip32KeyDerivation(t *testing.T) {
-	// Initialize a legacy KVDB regtest wallet from seedBytes and verify its
-	// first BIP-0084 address matches firstAddress before exercising
+	// Initialize a native SQLite regtest wallet from seedBytes and verify
+	// its first BIP-0084 address matches firstAddress before exercising
 	// positive and negative BIP-0032 path cases.
 	netParams := &chaincfg.RegressionNetParams
 	w, _ := newTestWallet(t, netParams, seedBytes)
@@ -382,33 +384,44 @@ func newTestWallet(t *testing.T, netParams *chaincfg.Params,
 
 	chainBackend, miner := getChainBackend(t, netParams)
 
-	loaderOpt := LoaderWithLocalWalletDB(t.TempDir(), false, time.Minute)
-	config := Config{
-		PrivatePass: []byte("some-pass"),
-		HdSeed:      seedBytes,
-		NetParams:   netParams,
-		CoinType:    netParams.HDCoinType,
-		ChainSource: chainBackend,
-		// wallet starts in recovery mode
+	mgrCfg := base.ManagerConfig{
+		Backend:        base.DBBackendSQLite,
+		DataSource:     filepath.Join(t.TempDir(), "wallet.sqlite"),
+		ChainParams:    *netParams,
+		ChainSource:    chainBackend,
 		RecoveryWindow: 2,
-		LoaderOptions:  []LoaderOption{loaderOpt},
 	}
+	privatePass := []byte("some-pass")
+	managedWallet, cleanup, err := testutil.OpenOrCreateManagedWallet(
+		t.Context(), testutil.ManagedWalletConfig{
+			PrivatePass: privatePass,
+			HdSeed:      seedBytes,
+		}, mgrCfg,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, cleanup())
+	})
+
+	config := Config{
+		PrivatePass:    privatePass,
+		NetParams:      netParams,
+		CoinType:       netParams.HDCoinType,
+		ChainSource:    chainBackend,
+		Wallet:         managedWallet,
+		Backend:        mgrCfg.Backend,
+		RecoveryWindow: 2,
+	}
+
 	blockCache := blockcache.NewBlockCache(10000)
 	w, err := New(config, blockCache)
-	if err != nil {
-		t.Fatalf("creating wallet failed: %v", err)
-	}
-
-	err = w.Start()
-	if err != nil {
-		t.Fatalf("starting wallet failed: %v", err)
-	}
-
-	// Ensure the started wallet and its background goroutines are stopped
-	// cleanly before the test miner tears down.
+	require.NoError(t, err, "creating wallet failed")
 	t.Cleanup(func() {
 		require.NoError(t, w.Stop())
 	})
+
+	err = w.Start()
+	require.NoError(t, err, "starting wallet failed")
 
 	return w, miner
 }

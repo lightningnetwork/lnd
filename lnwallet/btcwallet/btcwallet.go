@@ -26,7 +26,6 @@ import (
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/btcsuite/btcwallet/wallet/txrules"
-	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -64,14 +63,6 @@ const (
 )
 
 var (
-	// lightningAddrSchema is the scope addr schema for all keys that we
-	// derive. We'll treat them all as p2wkh addresses, as atm we must
-	// specify a particular type.
-	lightningAddrSchema = waddrmgr.ScopeAddrSchema{
-		ExternalAddrType: waddrmgr.WitnessPubKey,
-		InternalAddrType: waddrmgr.WitnessPubKey,
-	}
-
 	// LndDefaultKeyScopes is the list of default key scopes that lnd adds
 	// to its wallet.
 	LndDefaultKeyScopes = []waddrmgr.KeyScope{
@@ -110,27 +101,12 @@ type ManagedWallet interface {
 var _ ManagedWallet = (*base.Wallet)(nil)
 
 // BtcWallet is an implementation of the lnwallet.WalletController interface
-// backed by an active instance of btcwallet. At the time of the writing of
-// this documentation, this implementation requires a full btcd node to
-// operate.
+// backed by a managed btcwallet instance.
 type BtcWallet struct {
-	// wallet temporarily embeds base.Interface alongside ManagedWallet to
-	// support remaining unmigrated *Deprecated callers until startup and
-	// wallet operations move completely to ManagedWallet.
-	wallet interface {
-		base.Interface
-		ManagedWallet
-	}
-
-	// backend records the active storage backend for KVDB compatibility
-	// checks.
-	//
-	// TODO(yy): remove it once kvdb is deprecated.
-	backend base.DBBackend
+	// wallet provides the btcwallet operations used by this adapter.
+	wallet ManagedWallet
 
 	chain chain.Interface
-
-	db walletdb.DB
 
 	cfg *Config
 
@@ -166,65 +142,42 @@ type BtcWallet struct {
 var _ lnwallet.WalletController = (*BtcWallet)(nil)
 var _ lnwallet.BlockChainIO = (*BtcWallet)(nil)
 
-// New returns a new fully initialized instance of BtcWallet given a valid
-// configuration struct.
+// New returns a new initialized instance of BtcWallet given a valid
+// configuration struct with a started managed Wallet.
 func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
+	if cfg.Wallet == nil {
+		return nil, errors.New("missing managed wallet")
+	}
+	if cfg.NetParams == nil {
+		return nil, errors.New("missing wallet network parameters")
+	}
+	if cfg.ChainSource == nil {
+		return nil, errors.New("missing wallet chain source")
+	}
+	if cfg.Wallet.IsWatchOnly() && !cfg.WatchOnly {
+		return nil, errors.New("wallet is watch-only but we expect " +
+			"it not to be; check if remote signing was disabled " +
+			"by accident")
+	}
+
+	if len(cfg.PrivatePass) == 0 {
+		cfg.PrivatePass = lnwallet.DefaultPrivatePassphrase
+	}
+
+	// TODO(yy): remove it once kvdb is deprecated.
+	if cfg.Backend == "" {
+		cfg.Backend = base.DBBackendKVDB
+	}
+
 	// Create the key scope for the coin type being managed by this wallet.
 	chainKeyScope := waddrmgr.KeyScope{
 		Purpose: keychain.BIP0043Purpose,
 		Coin:    cfg.CoinType,
 	}
 
-	// Maybe the wallet has already been opened and unlocked by the
-	// WalletUnlocker. So if we get a non-nil value from the config,
-	// we assume everything is in order.
-	var wallet = cfg.Wallet
-	if wallet == nil {
-		// No ready wallet was passed, so try to open an existing one.
-		var pubPass []byte
-		if cfg.PublicPass == nil {
-			pubPass = defaultPubPassphrase
-		} else {
-			pubPass = cfg.PublicPass
-		}
-
-		loader, err := NewWalletLoader(
-			cfg.NetParams, cfg.RecoveryWindow, cfg.LoaderOptions...,
-		)
-		if err != nil {
-			return nil, err
-		}
-		walletExists, err := loader.WalletExists()
-		if err != nil {
-			return nil, err
-		}
-
-		if !walletExists {
-			// Wallet has never been created, perform initial
-			// set up.
-			wallet, err = loader.CreateNewWallet(
-				pubPass, cfg.PrivatePass, cfg.HdSeed,
-				cfg.Birthday,
-			)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			// Wallet has been created and been initialized at
-			// this point, open it along with all the required DB
-			// namespaces, and the DB itself.
-			wallet, err = loader.OpenExistingWallet(pubPass, false)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
 	finalWallet := &BtcWallet{
 		cfg:           &cfg,
-		wallet:        wallet,
-		backend:       base.DBBackendKVDB,
-		db:            wallet.Database(),
+		wallet:        cfg.Wallet,
 		chain:         cfg.ChainSource,
 		netParams:     cfg.NetParams,
 		chainKeyScope: chainKeyScope,
@@ -352,128 +305,94 @@ func (b *BtcWallet) InternalWallet() ManagedWallet {
 	return b.wallet
 }
 
-// Start initializes the underlying rpc connection, the wallet itself, and
-// begins syncing to the current available blockchain state.
+// ensureDefaultScopes ensures that each default on-chain key scope has its
+// account-0 "default" account initialized on legacy KVDB spendable wallets.
+// Native SQL wallets seed the default scopes at genesis, whereas existing KVDB
+// wallets created before newer default scopes (such as BIP-0086) existed need
+// startup backfill.
 //
-// This is a part of the WalletController interface.
-func (b *BtcWallet) Start() error {
-	// Is the wallet (according to its database) currently watch-only
-	// already? If it is, we won't need to convert it later.
-	walletIsWatchOnly := b.wallet.AddrManager().WatchOnly()
-
-	// If the wallet is watch-only, but we don't expect it to be, then we
-	// are in an unexpected state and cannot continue.
-	if walletIsWatchOnly && !b.cfg.WatchOnly {
-		return fmt.Errorf("wallet is watch-only but we expect it " +
-			"not to be; check if remote signing was disabled by " +
-			"accident")
-	}
-
-	// We'll start by unlocking the wallet and ensuring that the KeyScope:
-	// (1017, 1) exists within the internal waddrmgr. We'll need this in
-	// order to properly generate the keys required for signing various
-	// contracts. If this is a watch-only wallet, we don't have any private
-	// keys and therefore unlocking is not necessary.
-	// Start the legacy wallet locker before UnlockDeprecated
-	// so freshly created wallets can service the unlock request.
-	b.wallet.StartDeprecated()
-
-	if !walletIsWatchOnly {
-		err := b.wallet.UnlockDeprecated(b.cfg.PrivatePass, nil)
-		if err != nil {
+// TODO(yy): remove it once kvdb is deprecated.
+func ensureDefaultScopes(ctx context.Context, w base.AccountManager) error {
+	acctZero := base.AccountNumber(waddrmgr.DefaultAccountNum)
+	for _, scope := range LndDefaultKeyScopes {
+		_, err := w.GetAccount(
+			ctx, base.NewAccountSelectorByName(
+				scope, lnwallet.DefaultAccountName,
+			),
+		)
+		if err == nil {
+			continue
+		}
+		if !keychain.IsAccountNotFoundErr(err) {
 			return err
 		}
 
-		// If the wallet isn't about to be converted, we need to inform
-		// the user that this wallet still contains all private key
-		// material and that they need to migrate the existing wallet.
-		if b.cfg.WatchOnly && !b.cfg.MigrateWatchOnly {
+		schema := waddrmgr.ScopeAddrMap[scope]
+		_, err = w.NewAccount(ctx, base.NewAccountParams{
+			Scope:         scope,
+			AddrSchema:    &schema,
+			Name:          lnwallet.DefaultAccountName,
+			AccountNumber: &acctZero,
+		})
+		if err != nil && !errors.Is(err, base.ErrAccountAlreadyExists) {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// Start unlocks spendable wallets and initializes default on-chain key scopes
+// along with purpose-1017 Lightning key-family accounts 0..255 upfront in a
+// single batched write.
+//
+// This is a part of the WalletController interface.
+func (b *BtcWallet) Start() error {
+	ctx := context.Background()
+
+	if !b.wallet.IsWatchOnly() {
+		err := b.wallet.Unlock(ctx, base.UnlockRequest{
+			Passphrase: b.cfg.PrivatePass,
+			Timeout:    -1,
+		})
+		if err != nil && !errors.Is(err, base.ErrVaultUnlocked) {
+			return err
+		}
+
+		if b.cfg.WatchOnly {
 			log.Warnf("Wallet is expected to be in watch-only " +
 				"mode but hasn't been migrated to watch-only " +
 				"yet, it still contains private keys; " +
 				"consider turning on the watch-only wallet " +
 				"migration in remote signing mode")
 		}
-	}
 
-	// Because we might add new "default" key scopes over time, they are
-	// created correctly for new wallets. Existing wallets don't
-	// automatically add them, we need to do that manually now.
-	for _, scope := range LndDefaultKeyScopes {
-		_, err := b.wallet.AddrManager().FetchScopedKeyManager(scope)
-		if waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound) {
-			// The default scope wasn't found, that probably means
-			// it was added recently and older wallets don't know it
-			// yet. Let's add it now.
-			addrSchema := waddrmgr.ScopeAddrMap[scope]
-			_, err := b.wallet.AddScopeManager(scope, addrSchema)
+		// Native SQL wallets initialize all default key scopes at
+		// genesis; only legacy KVDB wallets require startup backfill.
+		//
+		// TODO(yy): remove it once kvdb is deprecated.
+		if b.isKVDBBackend() {
+			err := ensureDefaultScopes(ctx, b.wallet)
 			if err != nil {
 				return err
 			}
 		}
-	}
 
-	scope, err := b.wallet.AddrManager().FetchScopedKeyManager(
-		b.chainKeyScope,
-	)
-	if err != nil {
-		// If the scope hasn't yet been created (it wouldn't been
-		// loaded by default if it was), then we'll manually create the
-		// scope for the first time ourselves.
-		manager, err := b.wallet.AddScopeManager(
-			b.chainKeyScope, lightningAddrSchema,
+		err = keychain.EnsureLightningAccounts(
+			ctx, b.wallet, b.chainKeyScope,
+			maxLightningKeyFamilyAccount,
 		)
 		if err != nil {
 			return err
 		}
-
-		scope = manager
 	}
-
-	scopedMgr, ok := scope.(*waddrmgr.ScopedKeyManager)
-	if !ok {
-		return fmt.Errorf("unexpected scope manager type %T", scope)
-	}
-
-	// If the wallet is not watch-only atm, and the user wants to migrate it
-	// to watch-only, we will set `convertToWatchOnly` to true so the wallet
-	// accounts are created and converted.
-	convertToWatchOnly := !walletIsWatchOnly && b.cfg.WatchOnly &&
-		b.cfg.MigrateWatchOnly
-
-	// Now that the wallet is unlocked, we'll go ahead and make sure we
-	// create accounts for all the key families we're going to use. This
-	// will make it possible to list all the account/family xpubs in the
-	// wallet list RPC.
-	err = b.wallet.InitAccounts(scopedMgr, convertToWatchOnly, 255)
-	if err != nil {
-		return err
-	}
-
-	// Establish an RPC connection in addition to starting the goroutines
-	// in the underlying wallet.
-	if err := b.chain.Start(context.Background()); err != nil {
-		return err
-	}
-
-	// Pass the rpc client into the wallet so it can sync up to the
-	// current main chain.
-	b.wallet.SynchronizeRPC(b.chain)
 
 	return nil
 }
 
-// Stop signals the wallet for shutdown. Shutdown may entail closing
-// any active sockets, database handles, stopping goroutines, etc.
-//
-// This is a part of the WalletController interface.
+// Stop implements the WalletController interface. Managed wallet and chain
+// source lifecycles are owned by the caller that constructed them.
 func (b *BtcWallet) Stop() error {
-	b.wallet.StopDeprecated()
-
-	b.wallet.WaitForShutdown()
-
-	b.chain.Stop()
-
 	return nil
 }
 
@@ -582,7 +501,7 @@ func (b *BtcWallet) keyScopeForAccountAddr(ctx context.Context,
 //
 // TODO(yy): remove it once kvdb is deprecated.
 func (b *BtcWallet) isKVDBBackend() bool {
-	return b.backend == base.DBBackendKVDB
+	return b.cfg.Backend == base.DBBackendKVDB
 }
 
 // NewAddress returns the next external or internal address for the wallet

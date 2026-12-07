@@ -1012,10 +1012,7 @@ func createWalletUnlockerService(cfg *Config) *walletunlocker.UnlockerService {
 		cfg.AdminMacPath, cfg.ReadMacPath, cfg.InvoiceMacPath,
 	}
 
-	return walletunlocker.New(
-		cfg.ActiveNetParams.Params, macaroonFiles,
-		cfg.ResetWalletTransactions, nil,
-	)
+	return walletunlocker.New(cfg.ActiveNetParams.Params, macaroonFiles)
 }
 
 // startGrpcListen starts each listener and signals readiness. Only the main

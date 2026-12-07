@@ -135,6 +135,31 @@ func EnsureLightningAccount(ctx context.Context, w wallet.AccountManager,
 	return nil
 }
 
+// EnsureLightningAccounts idempotently creates purpose-1017 Lightning
+// key-family accounts 0..maxAccount on w with NoChainSync enabled in a single
+// batched call.
+func EnsureLightningAccounts(ctx context.Context, w wallet.AccountManager,
+	chainKeyScope waddrmgr.KeyScope, maxAccount uint32) error {
+
+	accounts := make([]wallet.BatchAccount, 0, maxAccount+1)
+	for acct := uint32(0); acct <= maxAccount; acct++ {
+		accounts = append(accounts, wallet.BatchAccount{
+			Name:          lightningAccountName(acct),
+			AccountNumber: wallet.AccountNumber(acct),
+		})
+	}
+
+	schema := lightningAddrSchema
+	_, err := w.NewBatchAccounts(ctx, wallet.NewBatchAccountsParams{
+		Scope:       chainKeyScope,
+		AddrSchema:  &schema,
+		Accounts:    accounts,
+		NoChainSync: true,
+	})
+
+	return err
+}
+
 // accountSelector returns the portable account selector for keyFam under the
 // Lightning key scope.
 func (b *BtcWalletKeyRing) accountSelector(

@@ -59,6 +59,7 @@ func newMockCreateAccountWallet(
 
 	w := &BtcWallet{
 		wallet: walletMock,
+		cfg:    &Config{Backend: base.DBBackendSQLite},
 	}
 
 	return w, walletMock
@@ -277,7 +278,10 @@ func TestCreateAccountSerialisesCallers(t *testing.T) {
 
 	// Arrange a fake wallet that measures maximum concurrent callers.
 	fake := &serialisingWallet{}
-	w := &BtcWallet{wallet: fake}
+	w := &BtcWallet{
+		wallet: fake,
+		cfg:    &Config{Backend: base.DBBackendSQLite},
+	}
 
 	// Act by launching concurrent CreateAccount calls with distinct names.
 	var wg sync.WaitGroup

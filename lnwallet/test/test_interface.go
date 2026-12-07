@@ -41,9 +41,11 @@ import (
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/labels"
+	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/btcwallet/testutil"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwallet/chanfunding"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -3463,31 +3465,51 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 			t.Fatalf("unknown chain driver: %v", backEnd)
 		}
 
+		aliceMgrCfg, _ := lncfg.ResolveBoltWalletConfig(
+			tempTestDirAlice, nil,
+		)
+		aliceMgrCfg.ChainParams = *netParams
+		aliceMgrCfg.ChainSource = aliceClient
+		aliceMgrCfg.RecoveryWindow = 2
+
+		bobMgrCfg, _ := lncfg.ResolveBoltWalletConfig(
+			tempTestDirBob, nil,
+		)
+		bobMgrCfg.ChainParams = *netParams
+		bobMgrCfg.ChainSource = bobClient
+
 		aliceSeed := sha256.New()
 		aliceSeed.Write([]byte(backEnd))
 		aliceSeed.Write(aliceHDSeed[:])
 		aliceSeedBytes := aliceSeed.Sum(nil)
 
+		alicePrivPass := []byte("alice-pass")
+		aliceW, aliceCleanup, err :=
+			testutil.OpenOrCreateManagedWallet(
+				t.Context(), testutil.ManagedWalletConfig{
+					PrivatePass: alicePrivPass,
+					HdSeed:      aliceSeedBytes,
+				}, aliceMgrCfg,
+			)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, aliceCleanup())
+		})
+
 		aliceWalletConfig := &btcwallet.Config{
-			PrivatePass: []byte("alice-pass"),
-			HdSeed:      aliceSeedBytes,
-			NetParams:   netParams,
-			ChainSource: aliceClient,
-			CoinType:    keychain.CoinTypeTestnet,
-			// wallet starts in recovery mode
+			PrivatePass:    alicePrivPass,
+			NetParams:      netParams,
+			ChainSource:    aliceClient,
+			CoinType:       keychain.CoinTypeTestnet,
+			Wallet:         aliceW,
+			Backend:        aliceMgrCfg.Backend,
 			RecoveryWindow: 2,
-			LoaderOptions: []btcwallet.LoaderOption{
-				btcwallet.LoaderWithLocalWalletDB(
-					tempTestDirAlice, false, time.Minute,
-				),
-			},
 		}
+
 		aliceWalletController, err = walletDriver.New(
 			aliceWalletConfig, blockCache,
 		)
-		if err != nil {
-			t.Fatalf("unable to create btcwallet: %v", err)
-		}
+		require.NoError(t, err, "unable to create btcwallet")
 		aliceWallet, ok := aliceWalletController.(*btcwallet.BtcWallet)
 		require.True(t, ok)
 		aliceSigner = aliceWallet
@@ -3501,26 +3523,33 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 		bobSeed.Write(bobHDSeed[:])
 		bobSeedBytes := bobSeed.Sum(nil)
 
+		bobPrivPass := []byte("bob-pass")
+		bobW, bobCleanup, err :=
+			testutil.OpenOrCreateManagedWallet(
+				t.Context(), testutil.ManagedWalletConfig{
+					PrivatePass: bobPrivPass,
+					HdSeed:      bobSeedBytes,
+				}, bobMgrCfg,
+			)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, bobCleanup())
+		})
+
 		bobWalletConfig := &btcwallet.Config{
-			PrivatePass: []byte("bob-pass"),
-			HdSeed:      bobSeedBytes,
-			NetParams:   netParams,
-			ChainSource: bobClient,
-			CoinType:    keychain.CoinTypeTestnet,
-			// wallet starts without recovery mode
+			PrivatePass:    bobPrivPass,
+			NetParams:      netParams,
+			ChainSource:    bobClient,
+			CoinType:       keychain.CoinTypeTestnet,
+			Wallet:         bobW,
+			Backend:        bobMgrCfg.Backend,
 			RecoveryWindow: 0,
-			LoaderOptions: []btcwallet.LoaderOption{
-				btcwallet.LoaderWithLocalWalletDB(
-					tempTestDirBob, false, time.Minute,
-				),
-			},
 		}
+
 		bobWalletController, err = walletDriver.New(
 			bobWalletConfig, blockCache,
 		)
-		if err != nil {
-			t.Fatalf("unable to create btcwallet: %v", err)
-		}
+		require.NoError(t, err, "unable to create btcwallet")
 		bobWallet, ok := bobWalletController.(*btcwallet.BtcWallet)
 		require.True(t, ok)
 		bobSigner = bobWallet

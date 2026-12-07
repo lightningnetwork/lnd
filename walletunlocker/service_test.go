@@ -3,19 +3,25 @@ package walletunlocker_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/snacl"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/aezeed"
+	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
+	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
@@ -47,43 +53,104 @@ var (
 	)
 )
 
-func testLoaderOpts(testDir string) []btcwallet.LoaderOption {
+// testManagerConfig resolves a local wallet.ManagerConfig for testDir through
+// lncfg.ResolveBoltWalletConfig so walletunlocker tests exercise the production
+// storage-selection rule.
+//
+// TODO(yy): remove it once kvdb is deprecated.
+func testManagerConfig(t *testing.T, testDir string) (wallet.ManagerConfig,
+	func(context.Context) (walletdb.DB, error)) {
+
+	t.Helper()
+
 	dbDir := btcwallet.NetworkDir(testDir, testNetParams)
-	return []btcwallet.LoaderOption{
-		btcwallet.LoaderWithLocalWalletDB(dbDir, true, time.Minute),
+	require.NoError(t, os.MkdirAll(dbDir, 0700))
+
+	mgrCfg, probe := lncfg.ResolveBoltWalletConfig(dbDir, &kvdb.BoltConfig{
+		NoFreelistSync: true,
+		DBTimeout:      time.Minute,
+	})
+	mgrCfg.ChainParams = *testNetParams
+	mgrCfg.ChainSource = &chainreg.NoChainSource{
+		BestBlockTime: time.Now(),
+		GenesisHash:   testNetParams.GenesisHash,
 	}
+
+	return mgrCfg, probe
+}
+
+// newTestUnlockerService creates an UnlockerService configured for testDir via
+// SetManagerConfig.
+func newTestUnlockerService(t *testing.T, testDir string,
+	macFiles []string) *walletunlocker.UnlockerService {
+
+	t.Helper()
+
+	mgrCfg, probe := testManagerConfig(t, testDir)
+	service := walletunlocker.New(testNetParams, macFiles)
+	service.SetManagerConfig(mgrCfg, probe)
+
+	return service
 }
 
 func createTestWallet(t *testing.T, dir string, netParams *chaincfg.Params) {
 	createTestWalletWithPw(t, testPassword, testPassword, dir, netParams)
 }
 
-func createTestWalletWithPw(t *testing.T, pubPw, privPw []byte, dir string,
-	netParams *chaincfg.Params) {
-
-	// Instruct waddrmgr to use the cranked down scrypt parameters when
-	// creating new wallet encryption keys.
+// init sets the fast KDF options before parallel wallet fixtures start.
+// SQL wallet creation reads the shared waddrmgr defaults directly.
+func init() {
 	fastScrypt := waddrmgr.FastScryptOptions
-	keyGen := func(passphrase *[]byte, config *waddrmgr.ScryptOptions) (
-		*snacl.SecretKey, error) {
+	waddrmgr.SetSecretKeyGen(func(passphrase *[]byte,
+		_ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
 
 		return snacl.NewSecretKey(
 			passphrase, fastScrypt.N, fastScrypt.R, fastScrypt.P,
 		)
-	}
-	waddrmgr.SetSecretKeyGen(keyGen)
+	})
+	waddrmgr.DefaultScryptOptions = fastScrypt
+}
 
-	// Create a new test wallet that uses fast scrypt as KDF.
+// createTestWalletWithPw creates a new legacy KVDB test wallet on disk.
+//
+// TODO(yy): remove it once kvdb is deprecated.
+func createTestWalletWithPw(t *testing.T, pubPw, privPw []byte, dir string,
+	netParams *chaincfg.Params) {
+
+	// Create a new legacy KVDB test wallet on disk at <netDir>/wallet.db.
 	netDir := btcwallet.NetworkDir(dir, netParams)
-	loader := wallet.NewLoader(
-		netParams, netDir, true, kvdb.DefaultDBTimeout, 0,
-	)
-	_, err := loader.CreateNewWallet(
-		pubPw, privPw, testSeed, time.Time{},
-	)
+	require.NoError(t, os.MkdirAll(netDir, 0700))
+
+	mgrCfg, _ := lncfg.ResolveBoltWalletConfig(netDir, &kvdb.BoltConfig{
+		NoFreelistSync: true,
+		DBTimeout:      kvdb.DefaultDBTimeout,
+	})
+	mgrCfg.ChainParams = *netParams
+	mgrCfg.ChainSource = &chainreg.NoChainSource{
+		BestBlockTime: time.Now(),
+		GenesisHash:   netParams.GenesisHash,
+	}
+	mgrCfg.KVDBPubPassphrase = pubPw
+
+	ctx := t.Context()
+	mgr, err := wallet.NewManager(ctx, mgrCfg)
 	require.NoError(t, err)
-	err = loader.UnloadWallet()
+
+	_, err = mgr.Start(ctx)
 	require.NoError(t, err)
+
+	recWin := uint32(0)
+	_, err = mgr.Create(wallet.CreateWalletParams{
+		Name:              lnwallet.DefaultWalletName,
+		Mode:              wallet.ModeImportSeed,
+		Seed:              testSeed,
+		RecoveryWindow:    &recWin,
+		Birthday:          time.Time{},
+		PubPassphrase:     pubPw,
+		PrivatePassphrase: privPw,
+	})
+	require.NoError(t, err)
+	require.NoError(t, mgr.Stop())
 }
 
 func createSeedAndMnemonic(t *testing.T,
@@ -149,9 +216,7 @@ func TestGenSeed(t *testing.T) {
 	// that directory.
 	testDir := t.TempDir()
 
-	service := walletunlocker.New(
-		testNetParams, nil, false, testLoaderOpts(testDir),
-	)
+	service := newTestUnlockerService(t, testDir, nil)
 
 	// Now that the service has been created, we'll ask it to generate a
 	// new seed for us given a test passphrase.
@@ -182,9 +247,7 @@ func TestGenSeedGenerateEntropy(t *testing.T) {
 	// First, we'll create a new test directory and unlocker service for
 	// that directory.
 	testDir := t.TempDir()
-	service := walletunlocker.New(
-		testNetParams, nil, false, testLoaderOpts(testDir),
-	)
+	service := newTestUnlockerService(t, testDir, nil)
 
 	// Now that the service has been created, we'll ask it to generate a
 	// new seed for us given a test passphrase. Note that we don't actually
@@ -214,9 +277,7 @@ func TestGenSeedInvalidEntropy(t *testing.T) {
 	// First, we'll create a new test directory and unlocker service for
 	// that directory.
 	testDir := t.TempDir()
-	service := walletunlocker.New(
-		testNetParams, nil, false, testLoaderOpts(testDir),
-	)
+	service := newTestUnlockerService(t, testDir, nil)
 
 	// Now that the service has been created, we'll ask it to generate a
 	// new seed for us given a test passphrase. However, we'll be using an
@@ -243,9 +304,7 @@ func TestInitWallet(t *testing.T) {
 	testDir := t.TempDir()
 
 	// Create new UnlockerService.
-	service := walletunlocker.New(
-		testNetParams, nil, false, testLoaderOpts(testDir),
-	)
+	service := newTestUnlockerService(t, testDir, nil)
 
 	// Once we have the unlocker service created, we'll now instantiate a
 	// new cipher seed and its mnemonic.
@@ -283,7 +342,7 @@ func TestInitWallet(t *testing.T) {
 	// should be sent over and match exactly.
 	select {
 	case err := <-errChan:
-		t.Fatalf("InitWallet call failed: %v", err)
+		require.NoError(t, err, "InitWallet call failed")
 
 	case msg := <-service.InitMsgs:
 		msgSeed := msg.WalletSeed
@@ -301,7 +360,7 @@ func TestInitWallet(t *testing.T) {
 		service.MacResponseChan <- testMac
 
 	case <-time.After(defaultTestTimeout):
-		t.Fatalf("password not received")
+		require.FailNow(t, "password not received")
 	}
 
 	// Create a wallet in testDir.
@@ -327,9 +386,7 @@ func TestCreateWalletInvalidEntropy(t *testing.T) {
 	testDir := t.TempDir()
 
 	// Create new UnlockerService.
-	service := walletunlocker.New(
-		testNetParams, nil, false, testLoaderOpts(testDir),
-	)
+	service := newTestUnlockerService(t, testDir, nil)
 
 	// We'll attempt to init the wallet with an invalid cipher seed and
 	// passphrase.
@@ -353,11 +410,8 @@ func TestUnlockWallet(t *testing.T) {
 	// testDir is empty, meaning wallet was not created from before.
 	testDir := t.TempDir()
 
-	// Create new UnlockerService that'll also drop the wallet's history on
-	// unlock.
-	service := walletunlocker.New(
-		testNetParams, nil, true, testLoaderOpts(testDir),
-	)
+	// Create an UnlockerService for the test directory.
+	service := newTestUnlockerService(t, testDir, nil)
 
 	ctx := t.Context()
 	req := &lnrpc.UnlockWalletRequest{
@@ -394,20 +448,38 @@ func TestUnlockWallet(t *testing.T) {
 	// Password and recovery window should be sent over the channel.
 	select {
 	case err := <-errChan:
-		t.Fatalf("UnlockWallet call failed: %v", err)
+		require.NoError(t, err, "UnlockWallet call failed")
 
 	case unlockMsg := <-service.UnlockMsgs:
 		require.Equal(t, testPassword, unlockMsg.Passphrase)
 		require.Equal(t, testRecoveryWindow, unlockMsg.RecoveryWindow)
 		require.Equal(t, true, unlockMsg.StatelessInit)
+		require.Equal(
+			t, testRecoveryWindow,
+			unlockMsg.ManagerConfig.RecoveryWindow,
+		)
+		// TODO(yy): remove it once kvdb is deprecated.
+		require.Equal(
+			t, wallet.DBBackendKVDB,
+			unlockMsg.ManagerConfig.Backend,
+		)
+		// TODO(yy): remove it once kvdb is deprecated.
+		require.Equal(
+			t, testPassword,
+			unlockMsg.ManagerConfig.KVDBPubPassphrase,
+		)
+		require.Equal(
+			t, testNetParams.Name,
+			unlockMsg.ManagerConfig.ChainParams.Name,
+		)
 
 		// Send a fake macaroon that should be returned in the response
 		// in the async code above.
 		service.MacResponseChan <- testMac
-		require.NoError(t, unlockMsg.UnloadWallet())
+		require.NoError(t, unlockMsg.Manager.Stop())
 
 	case <-time.After(defaultTestTimeout):
-		t.Fatalf("password not received")
+		require.FailNow(t, "password not received")
 	}
 }
 
@@ -435,17 +507,13 @@ func TestChangeWalletPasswordNewRootKey(t *testing.T) {
 	var tempFiles []string
 	for i := 0; i < 3; i++ {
 		file, err := os.CreateTemp(testDir, "")
-		if err != nil {
-			t.Fatalf("unable to create temp file: %v", err)
-		}
+		require.NoError(t, err, "unable to create temp file")
 		tempFiles = append(tempFiles, file.Name())
 		require.NoError(t, file.Close())
 	}
 
-	// Create a new UnlockerService with our temp files.
-	service := walletunlocker.New(
-		testNetParams, tempFiles, false, testLoaderOpts(testDir),
-	)
+	// Create a new UnlockerService with the temp macaroon files.
+	service := newTestUnlockerService(t, testDir, tempFiles)
 	service.SetMacaroonDB(store.Backend)
 
 	ctx := t.Context()
@@ -476,9 +544,8 @@ func TestChangeWalletPasswordNewRootKey(t *testing.T) {
 	// The files should still exist after an unsuccessful attempt to change
 	// the wallet's password.
 	for _, tempFile := range tempFiles {
-		if _, err := os.Stat(tempFile); os.IsNotExist(err) {
-			t.Fatal("file does not exist but it should")
-		}
+		_, err := os.Stat(tempFile)
+		require.False(t, os.IsNotExist(err))
 	}
 
 	// Attempting to change the wallet's password using an invalid
@@ -496,18 +563,32 @@ func TestChangeWalletPasswordNewRootKey(t *testing.T) {
 	// The new password should be sent over the channel.
 	select {
 	case err := <-errChan:
-		t.Fatalf("ChangePassword call failed: %v", err)
+		require.NoError(t, err, "ChangePassword call failed")
 
 	case unlockMsg := <-service.UnlockMsgs:
 		require.Equal(t, newPassword, unlockMsg.Passphrase)
+		// TODO(yy): remove it once kvdb is deprecated.
+		require.Equal(
+			t, wallet.DBBackendKVDB,
+			unlockMsg.ManagerConfig.Backend,
+		)
+		// TODO(yy): remove it once kvdb is deprecated.
+		require.Equal(
+			t, newPassword,
+			unlockMsg.ManagerConfig.KVDBPubPassphrase,
+		)
+		require.Equal(
+			t, testNetParams.Name,
+			unlockMsg.ManagerConfig.ChainParams.Name,
+		)
 
 		// Send a fake macaroon that should be returned in the response
 		// in the async code above.
 		service.MacResponseChan <- testMac
-		require.NoError(t, unlockMsg.UnloadWallet())
+		require.NoError(t, unlockMsg.Manager.Stop())
 
 	case <-time.After(defaultTestTimeout):
-		t.Fatalf("password not received")
+		require.FailNow(t, "password not received")
 	}
 
 	// Wait for the doChangePassword goroutine to finish.
@@ -516,7 +597,7 @@ func TestChangeWalletPasswordNewRootKey(t *testing.T) {
 		require.NoError(t, err, "ChangePassword call failed")
 
 	case <-time.After(defaultTestTimeout):
-		t.Fatalf("ChangePassword timed out")
+		require.FailNow(t, "ChangePassword timed out")
 	}
 
 	// The files should no longer exist.
@@ -524,8 +605,8 @@ func TestChangeWalletPasswordNewRootKey(t *testing.T) {
 		f, err := os.Open(tempFile)
 		if err == nil {
 			_ = f.Close()
-			t.Fatal("file exists but it shouldn't")
 		}
+		require.Error(t, err)
 	}
 
 	// Close the old db first.
@@ -568,10 +649,8 @@ func TestChangeWalletPasswordStateless(t *testing.T) {
 	nonExistingFile := path.Join(testDir, "does-not-exist")
 
 	// Create a new UnlockerService with our temp files.
-	service := walletunlocker.New(
-		testNetParams, []string{
-			tempMacFile, nonExistingFile,
-		}, false, testLoaderOpts(testDir),
+	service := newTestUnlockerService(
+		t, testDir, []string{tempMacFile, nonExistingFile},
 	)
 	service.SetMacaroonDB(store.Backend)
 
@@ -614,18 +693,23 @@ func TestChangeWalletPasswordStateless(t *testing.T) {
 	// Password and recovery window should be sent over the channel.
 	select {
 	case err := <-errChan:
-		t.Fatalf("ChangePassword call failed: %v", err)
+		require.NoError(t, err, "ChangePassword call failed")
 
 	case unlockMsg := <-service.UnlockMsgs:
 		require.Equal(t, testPassword, unlockMsg.Passphrase)
+		// TODO(yy): remove it once kvdb is deprecated.
+		require.Equal(
+			t, testPassword,
+			unlockMsg.ManagerConfig.KVDBPubPassphrase,
+		)
 
 		// Send a fake macaroon that should be returned in the response
 		// in the async code above.
 		service.MacResponseChan <- testMac
-		require.NoError(t, unlockMsg.UnloadWallet())
+		require.NoError(t, unlockMsg.Manager.Stop())
 
 	case <-time.After(defaultTestTimeout):
-		t.Fatalf("password not received")
+		require.FailNow(t, "password not received")
 	}
 
 	// Wait for the doChangePassword goroutine to finish.
@@ -634,7 +718,7 @@ func TestChangeWalletPasswordStateless(t *testing.T) {
 		require.NoError(t, err, "ChangePassword call failed")
 
 	case <-time.After(defaultTestTimeout):
-		t.Fatalf("ChangePassword timed out")
+		require.FailNow(t, "ChangePassword timed out")
 	}
 
 	// Close the old db first.
@@ -682,4 +766,115 @@ func assertPasswordChanged(t *testing.T, testDir string, newPassword []byte) {
 	// Close the db once done.
 	require.NoError(t, store.Close())
 	require.NoError(t, store.Backend.Close())
+}
+
+// TestWalletExistsNilProbeDoesNotCreateBoltWallet verifies that configuring a
+// Bolt KVDB UnlockerService with a nil probe makes WalletExists return an error
+// without implicitly opening or creating a wallet.db file on disk.
+//
+// TODO(yy): remove it once kvdb is deprecated.
+func TestWalletExistsNilProbeDoesNotCreateBoltWallet(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Resolve a Bolt wallet config inside a fresh directory and
+	// inject it with a nil KVDB probe.
+	testDir := t.TempDir()
+	mgrCfg, _ := testManagerConfig(t, testDir)
+	walletPath := filepath.Join(
+		btcwallet.NetworkDir(testDir, testNetParams),
+		lncfg.WalletDBName,
+	)
+
+	service := walletunlocker.New(testNetParams, nil)
+	service.SetManagerConfig(mgrCfg, nil)
+
+	// Act: Probe wallet existence without an injected KVDB probe.
+	exists, err := service.WalletExists()
+
+	// Assert: WalletExists rejects the missing probe and leaves no
+	// wallet.db file on disk.
+	require.ErrorContains(t, err, "missing legacy KVDB wallet probe")
+	require.False(t, exists)
+	require.NoFileExists(t, walletPath)
+}
+
+// TestWalletExistsOfflineWithoutChainStarter verifies that WalletExists runs
+// offline without invoking SetChainSourceStarter when determining whether a
+// wallet exists before unlock.
+func TestWalletExistsOfflineWithoutChainStarter(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a Bolt wallet config without a pre-started ChainSource and a
+	// starter callback that must never execute during WalletExists.
+	testDir := t.TempDir()
+	mgrCfg, probe := testManagerConfig(t, testDir)
+	mgrCfg.ChainSource = nil
+
+	starterCalls := 0
+	service := walletunlocker.New(testNetParams, nil)
+	service.SetManagerConfig(mgrCfg, probe)
+	service.SetChainSourceStarter(func() (chain.Interface, error) {
+		starterCalls++
+
+		return nil, errors.New("backend unreachable")
+	})
+
+	// Query wallet existence on an uninitialized database.
+	exists, err := service.WalletExists()
+
+	// Assert offline discovery reports absent without touching the backend.
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.Zero(t, starterCalls)
+}
+
+// TestChainSourceStarterRetrySuccess verifies that a transient backend startup
+// error during unlock does not break subsequent unlock retries once the chain
+// backend becomes reachable.
+func TestChainSourceStarterRetrySuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an existing test wallet without ChainSource so unlock runs
+	// the registered lazy starter.
+	testDir := t.TempDir()
+	createTestWallet(t, testDir, testNetParams)
+
+	mgrCfg, probe := testManagerConfig(t, testDir)
+	mgrCfg.ChainSource = nil
+
+	expectedSource := &chainreg.NoChainSource{
+		BestBlockTime: time.Now(),
+		GenesisHash:   testNetParams.GenesisHash,
+	}
+
+	starterCalls := 0
+	service := walletunlocker.New(testNetParams, nil)
+	service.SetManagerConfig(mgrCfg, probe)
+	service.SetChainSourceStarter(func() (chain.Interface, error) {
+		starterCalls++
+		if starterCalls == 1 {
+			return nil, errors.New("bitcoind connection refused")
+		}
+
+		return expectedSource, nil
+	})
+
+	// Attempt unlock while the chain backend is still unreachable.
+	_, _, _, err := service.LoadAndUnlockManaged(
+		testPassword, testPassword, 0,
+	)
+	require.ErrorContains(t, err, "bitcoind connection refused")
+
+	// Retry unlock once the chain backend starter succeeds.
+	mgr, unlockedWallet, resolvedCfg, err := service.LoadAndUnlockManaged(
+		testPassword, testPassword, 0,
+	)
+
+	// Assert the retry succeeds and propagates the started chain source.
+	require.NoError(t, err)
+	require.NotNil(t, unlockedWallet)
+	require.NotNil(t, mgr)
+	require.Equal(t, expectedSource, resolvedCfg.ChainSource)
+	require.Equal(t, 2, starterCalls)
+	require.NoError(t, mgr.Stop())
 }

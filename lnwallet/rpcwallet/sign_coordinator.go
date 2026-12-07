@@ -87,6 +87,11 @@ type streamConn struct {
 	err error
 }
 
+// registerRPCCallReq tracks an active RPC call in WaitGroup before execution.
+type registerRPCCallReq struct {
+	done chan struct{}
+}
+
 // SignCoordinator is an implementation of the signrpc.SignerClient and the
 // walletrpc.WalletKitClient interfaces that passes on all requests to a remote
 // signer. It is used by the watch-only wallet to delegate any signing or ECDH
@@ -244,7 +249,11 @@ func (s *SignCoordinator) shutdownLoop() {
 
 // handleReq dispatches one static request message on the main loop.
 func (s *SignCoordinator) handleReq(req any) {
-	switch req.(type) {
+	switch r := req.(type) {
+	case registerRPCCallReq:
+		s.wg.Add(1)
+		close(r.done)
+
 	default:
 		log.Errorf("Unknown coordinator request type: %T", req)
 	}
@@ -1204,11 +1213,20 @@ func processRequest[R comparable](ctx context.Context, s *SignCoordinator,
 
 	var zero R
 
-	done, err := s.registerRequest()
+	done := make(chan struct{})
+	err := s.sendReq(ctx, registerRPCCallReq{
+		done: done,
+	})
 	if err != nil {
 		return zero, err
 	}
-	defer done()
+
+	// Wait unconditionally for runLoop to execute wg.Add(1) and close
+	// done. Because reqChan is unbuffered, sendReq returning nil means
+	// runLoop already accepted this request, so returning early on ctx
+	// cancellation would leak the WaitGroup count and deadlock Stop.
+	<-done
+	defer s.wg.Done()
 
 	for {
 		shouldRetry, rpcResp, err := processRequestAttempt(

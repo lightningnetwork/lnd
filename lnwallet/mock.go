@@ -69,13 +69,13 @@ func (w *mockWalletController) FetchOutpointInfo(
 	return utxo, nil
 }
 
-// ScriptForOutput returns the address, witness program and redeem script for a
-// given UTXO. An error is returned if the UTXO does not belong to our wallet or
-// it is not a managed pubKey address.
-func (w *mockWalletController) ScriptForOutput(*wire.TxOut) (
-	waddrmgr.ManagedPubKeyAddress, []byte, []byte, error) {
+// ScriptForOutput returns the wallet metadata and spending scripts for a given
+// UTXO. An error is returned if the UTXO does not belong to our wallet or it
+// is not a managed pubKey address.
+func (w *mockWalletController) ScriptForOutput(
+	*wire.TxOut) (*base.OutputScriptInfo, error) {
 
-	return nil, nil, nil, nil
+	return nil, nil
 }
 
 // ConfirmedBalance currently returns dummy values.
@@ -111,7 +111,7 @@ func (w *mockWalletController) IsOurAddress(address.Address) bool {
 
 // AddressInfo currently returns a dummy value.
 func (w *mockWalletController) AddressInfo(
-	address.Address) (waddrmgr.ManagedAddress, error) {
+	address.Address) (*base.AddressInfo, error) {
 
 	return nil, nil
 }

@@ -610,10 +610,17 @@ func (b *BtcWallet) IsOurAddress(a address.Address) bool {
 // wallet.
 //
 // NOTE: This is a part of the WalletController interface.
-func (b *BtcWallet) AddressInfo(a address.Address) (waddrmgr.ManagedAddress,
-	error) {
+func (b *BtcWallet) AddressInfo(a address.Address) (*base.AddressInfo, error) {
+	ctx := context.Background()
+	info, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        a,
+		SkipBalance: true,
+	})
+	if err != nil {
+		return nil, err
+	}
 
-	return b.wallet.AddressInfoDeprecated(a)
+	return &info, nil
 }
 
 // ListAccounts retrieves all accounts belonging to the wallet by default. A
@@ -822,14 +829,30 @@ func (b *BtcWallet) ListAddresses(name string,
 			if ok {
 				pubKey = pka.PubKey()
 
-				// There can be an error in two cases: Either
-				// the address isn't a managed pubkey address,
-				// which we already checked above, or the
-				// address is imported in which case we don't
-				// know the derivation path, and it will just be
-				// empty anyway.
-				_, _, derivationPath, _ =
-					Bip32DerivationFromAddress(pka)
+				// ListAddresses still iterates legacy
+				// waddrmgr.ManagedPubKeyAddress entries, so
+				// adapt available derivation info into a
+				// *base.AddressInfo using InternalAccount. Raw
+				// imported keys lack derivation info and keep
+				// derivationPath empty.
+				scope, path, hasDeriv := pka.DerivationInfo()
+				if hasDeriv {
+					deriv := &base.AddressDerivation{
+						KeyScope: scope,
+						Account:  path.InternalAccount,
+						Branch:   path.Branch,
+						Index:    path.Index,
+					}
+					addrInfo := &base.AddressInfo{
+						Addr:       addr,
+						PubKey:     pubKey,
+						Derivation: deriv,
+					}
+					_, _, derivationPath, _ =
+						Bip32DerivationFromAddress(
+							addrInfo,
+						)
+				}
 			}
 			if pubKey != nil && isLndCustom {
 				addressString = hex.EncodeToString(

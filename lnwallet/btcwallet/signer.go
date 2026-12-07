@@ -1,6 +1,7 @@
 package btcwallet
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -52,16 +54,35 @@ func (b *BtcWallet) FetchOutpointInfo(prevOut *wire.OutPoint) (*lnwallet.Utxo,
 func (b *BtcWallet) FetchDerivationInfo(
 	pkScript []byte) (*psbt.Bip32Derivation, error) {
 
-	return b.wallet.FetchDerivationInfo(pkScript)
+	_, addrs, _, err := txscript.ExtractPkScriptAddrs(pkScript, b.netParams)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("unable to extract address from "+
+			"pkScript %x", pkScript)
+	}
+
+	return b.wallet.GetDerivationInfo(context.Background(), addrs[0])
 }
 
 // ScriptForOutput returns the address, witness program and redeem script for a
 // given UTXO. An error is returned if the UTXO does not belong to our wallet or
 // it is not a managed pubKey address.
 func (b *BtcWallet) ScriptForOutput(output *wire.TxOut) (
-	waddrmgr.ManagedPubKeyAddress, []byte, []byte, error) {
+	*base.OutputScriptInfo, error) {
 
-	return b.wallet.ScriptForOutputDeprecated(output)
+	if output == nil {
+		return nil, errors.New("output cannot be nil")
+	}
+
+	ctx := context.Background()
+	info, err := b.wallet.ScriptForOutput(ctx, *output)
+	if err != nil {
+		return nil, err
+	}
+
+	return &info, nil
 }
 
 // deriveKeyByBIP32Path derives a key described by a BIP32 path. We expect the
@@ -451,7 +472,7 @@ func (b *BtcWallet) SignCompactWithAddr(addr address.Address,
 
 	// Resolve the address record from the wallet database and verify the
 	// wallet manages the corresponding public/private key pair.
-	managedAddr, err := b.AddressInfo(addr)
+	managedAddr, err := b.wallet.AddressInfoDeprecated(addr)
 	if err != nil {
 		return nil, fmt.Errorf("address could not be found in the "+
 			"wallet database: %w", err)

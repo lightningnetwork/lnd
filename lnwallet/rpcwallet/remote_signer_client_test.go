@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,11 +20,13 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 var (
@@ -67,7 +70,7 @@ func newMockStreamFeeder(t *testing.T) *mockStreamFeeder {
 
 // expectStream arranges one successful connection and its bounded wire calls.
 // Preparing the stream here keeps expectations in Arrange, including
-// reconnects.
+// reconnects. The returned mock allows additional expectations before Start.
 func (msf *mockStreamFeeder) expectStream(t *testing.T,
 	sends, requests int) *mockStream {
 
@@ -386,6 +389,17 @@ func (ms *mockStream) Context() context.Context {
 func newTestRemoteSignerClient(t *testing.T,
 	streamFeeder *mockStreamFeeder, handshake bool) *OutboundClient {
 
+	return newTestRemoteSignerClientWithTimeout(
+		t, streamFeeder, handshake, 1*time.Second,
+	)
+}
+
+// newTestRemoteSignerClientWithTimeout creates a test OutboundClient with an
+// explicit requestTimeout and optional initial handshake completion.
+func newTestRemoteSignerClientWithTimeout(t *testing.T,
+	streamFeeder *mockStreamFeeder, handshake bool,
+	requestTimeout time.Duration) *OutboundClient {
+
 	wallet := &mockWalletKitServer{}
 	signer := &mockSignerServer{}
 	// The fixture owns verification so callers never duplicate
@@ -395,7 +409,7 @@ func newTestRemoteSignerClient(t *testing.T,
 	})
 	client, err := NewOutboundClient(
 		wallet, signer, streamFeeder,
-		1*time.Second,
+		requestTimeout,
 	)
 	require.NoError(t, err)
 	require.NoError(t, client.Start(t.Context()))
@@ -1023,18 +1037,30 @@ func TestRemoteSignerClientBuilderErrorNamesBuildInstructions(t *testing.T) {
 	require.ErrorContains(t, err, "official release build")
 }
 
-// remoteSignerTLSContexts provides real exporter state to existing stream
-// fixtures, so their handshake success never bypasses production validation.
-func remoteSignerTLSContexts(t *testing.T) (context.Context, context.Context) {
+// newTestTLSCredentials builds an ephemeral TLS keypair and root pool for
+// remote signer tests.
+func newTestTLSCredentials(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
+
 	certBytes, keyBytes, err := cert.GenCertPair(
 		"remote signer test", nil, nil, false, time.Hour,
 	)
 	require.NoError(t, err)
+
 	pair, err := tls.X509KeyPair(certBytes, keyBytes)
 	require.NoError(t, err)
+
 	roots := x509.NewCertPool()
 	require.True(t, roots.AppendCertsFromPEM(certBytes))
+
+	return pair, roots
+}
+
+// remoteSignerTLSContexts provides real exporter state to existing stream
+// fixtures, so their handshake success never bypasses production validation.
+func remoteSignerTLSContexts(t *testing.T) (context.Context, context.Context) {
+	t.Helper()
+	pair, roots := newTestTLSCredentials(t)
 	left, right := net.Pipe()
 	t.Cleanup(func() {
 		_ = left.Close()
@@ -1321,4 +1347,268 @@ func TestRemoteSignerClientAcceptsPeerLndVersion(t *testing.T) {
 	require.Equal(t, uint64(2), resp.GetRefRequestId())
 	require.True(t, resp.GetPong())
 	stream.waitRecv(t, 3)
+}
+
+// newTestPingReq builds a wire Ping request with the given request ID.
+func newTestPingReq(id uint64) *watchonlyrpc.SignCoordinatorRequest {
+	return &watchonlyrpc.SignCoordinatorRequest{
+		RequestId: id,
+		SignRequestType: &watchonlyrpc.SignCoordinatorRequest_Ping{
+			Ping: true,
+		},
+	}
+}
+
+// TestRemoteSignerWriteTimeout reconnects when an unread response writer
+// fills routing capacity, preventing blocked writes from wedging the loop.
+func TestRemoteSignerWriteTimeout(t *testing.T) {
+	t.Parallel()
+
+	// Arrange enough Pings to fill Send, the 1-slot response buffer,
+	// router handoff, and reader handoff behind an unread first write.
+	const pings = 4
+	feeder := newMockStreamFeeder(t)
+	feeder.expectStream(t, 2, pings+1)
+	feeder.expectStream(t, 2, 3)
+	client := newTestRemoteSignerClientWithTimeout(
+		t, feeder, true, 500*time.Millisecond,
+	)
+	t.Cleanup(func() {
+		require.NoError(t, client.Stop())
+	})
+	old := feeder.stream
+
+	// Act through wire Pings without draining sendChan so write timeout
+	// closes the stalled stream.
+	for index := range pings {
+		id := uint64(index) + handshakeRequestID + 1
+		require.NoError(t, old.recvRequest(newTestPingReq(id)))
+	}
+
+	// Assert a replacement stream is opened and handles a subsequent Ping.
+	select {
+	case err := <-feeder.streamCreated:
+		require.NoError(t, err)
+
+	case <-time.After(4 * time.Second):
+		require.FailNow(
+			t, "write timeout failed to release backpressure",
+		)
+	}
+	require.NoError(t, feeder.stream.handleHandshake(t))
+	require.NoError(t, feeder.stream.recvRequest(newTestPingReq(2)))
+	pong := <-feeder.stream.sendChan
+	require.Equal(t, uint64(2), pong.GetRefRequestId())
+	require.True(t, pong.GetPong())
+	feeder.stream.waitRecv(t, 3)
+}
+
+// TestRemoteSignerSendFailure releases full response routing when Send fails
+// before its write deadline, permitting reconnect without client Stop.
+func TestRemoteSignerSendFailure(t *testing.T) {
+	t.Parallel()
+
+	// Arrange one registration Send followed by one gated Send error.
+	const pings = 4
+	feeder := newMockStreamFeeder(t)
+	old := feeder.expectStream(t, 1, pings+1)
+	next := feeder.expectStream(t, 1, 0)
+	failSend := make(chan struct{})
+	release := sync.OnceFunc(func() { close(failSend) })
+	old.On("Send", mock.Anything).Run(func(mock.Arguments) {
+		<-failSend
+	}).Return(ErrMockResponseErr).Once()
+	client := newTestRemoteSignerClientWithTimeout(
+		t, feeder, true, 10*time.Second,
+	)
+	t.Cleanup(func() {
+		release()
+		require.NoError(t, client.Stop())
+	})
+
+	// Act by filling the response backlog while Send is held, then trigger
+	// the Send error.
+	for index := range pings {
+		id := handshakeRequestID + uint64(index) + 1
+		require.NoError(t, old.recvRequest(newTestPingReq(id)))
+	}
+	release()
+
+	// Assert Send failure closes the old transport and triggers reconnect
+	// promptly.
+	select {
+	case err := <-feeder.streamCreated:
+		require.NoError(t, err)
+
+	case <-time.After(4 * time.Second):
+		require.FailNow(
+			t, "Send error did not release response backpressure",
+		)
+	}
+	require.ErrorIs(t, old.Context().Err(), context.Canceled)
+	next.waitSend(t)
+}
+
+// peerStatusWatchOnlyServer completes the production handshake and fails an
+// otherwise idle stream with a terminal gRPC status on demand.
+type peerStatusWatchOnlyServer struct {
+	watchonlyrpc.UnimplementedWatchOnlyServer
+
+	coordinator *SignCoordinator
+
+	fail <-chan struct{}
+}
+
+// SignCoordinatorStreams completes registration and returns Unavailable when
+// fail is closed.
+func (s *peerStatusWatchOnlyServer) SignCoordinatorStreams(
+	wire watchonlyrpc.WatchOnly_SignCoordinatorStreamsServer) error {
+
+	err := s.coordinator.handshake(wire)
+	if err != nil {
+		return err
+	}
+
+	select {
+	case <-s.fail:
+		return status.Error(codes.Unavailable, "watch-only stopping")
+
+	case <-wire.Context().Done():
+		return wire.Context().Err()
+	}
+}
+
+// TestRemoteSignerPeerStatusPreserved verifies an idle peer's terminal gRPC
+// error is returned instead of context.Canceled when Recv cancels stream ctx.
+func TestRemoteSignerPeerStatusPreserved(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a real TLS gRPC stream and pause the third Recv right after
+	// gRPC decodes the peer's Unavailable trailers and cancels raw ctx.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
+
+	pair, roots := newTestTLSCredentials(t)
+	listener := bufconn.Listen(1 << 20)
+	t.Cleanup(func() {
+		_ = listener.Close()
+	})
+
+	coordinator := NewSignCoordinator(time.Second, time.Second)
+	server := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(cert.TLSConfFromCert(pair))),
+	)
+	t.Cleanup(func() {
+		server.Stop()
+		coordinator.Stop()
+	})
+
+	fail := make(chan struct{})
+	watchonlyrpc.RegisterWatchOnlyServer(
+		server, &peerStatusWatchOnlyServer{
+			coordinator: coordinator,
+			fail:        fail,
+		},
+	)
+	go func() {
+		_ = server.Serve(listener)
+	}()
+
+	conn, err := grpc.NewClient(
+		"passthrough:///localhost",
+		grpc.WithTransportCredentials(
+			credentials.NewClientTLSFromCert(roots, "localhost"),
+		),
+		grpc.WithContextDialer(
+			func(ctx context.Context, _ string) (net.Conn, error) {
+				return listener.DialContext(ctx)
+			},
+		),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = conn.Close()
+	})
+
+	raw, err := watchonlyrpc.NewWatchOnlyClient(conn).
+		SignCoordinatorStreams(ctx)
+	require.NoError(t, err)
+
+	wire := newMockStream(t, raw.Context(), 0, 0)
+	for range 2 {
+		send := wire.On("Send", mock.Anything).Return(nil).Once()
+		send.Run(func(args mock.Arguments) {
+			resp, _ := args.Get(0).(*RSResponse)
+			send.Return(raw.Send(resp))
+		})
+		read := wire.On("Recv").Return(
+			(*watchonlyrpc.SignCoordinatorRequest)(nil), nil,
+		).Once()
+		read.Run(func(mock.Arguments) {
+			req, recvErr := raw.Recv()
+			read.Return(req, recvErr)
+		})
+	}
+
+	reading := make(chan struct{})
+	actualStatus := make(chan error, 1)
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	recv := wire.On("Recv").Return(
+		(*watchonlyrpc.SignCoordinatorRequest)(nil), nil,
+	).Once()
+	recv.Run(func(mock.Arguments) {
+		close(reading)
+		req, recvErr := raw.Recv()
+		actualStatus <- recvErr
+		<-unblock
+		recv.Return(req, recvErr)
+	})
+
+	feeder := newMockStreamFeeder(t)
+	feeder.On("GetStream", mock.Anything).Return(
+		NewStream(wire, conn.Close), nil,
+	).Once()
+	client, err := NewOutboundClient(
+		&mockWalletKitServer{}, &mockSignerServer{}, feeder,
+		time.Second,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		release()
+		require.NoError(t, client.Stop())
+	})
+
+	// Act by triggering peer shutdown while the third Recv is paused, then
+	// confirming runOnce waits for readLoop instead of racing ctx cancel.
+	type result struct {
+		connected bool
+		err       error
+	}
+	outcome := make(chan result, 1)
+	go func() {
+		connected, runErr := client.runOnce(ctx)
+		outcome <- result{connected: connected, err: runErr}
+	}()
+
+	<-reading
+	close(fail)
+	require.Equal(t, codes.Unavailable, status.Code(<-actualStatus))
+	require.ErrorIs(t, raw.Context().Err(), context.Canceled)
+
+	select {
+	case res := <-outcome:
+		require.FailNowf(
+			t, "runOnce exited before readLoop failed",
+			"err=%v", res.err,
+		)
+
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+
+	// Assert runOnce surfaces Unavailable rather than context.Canceled.
+	res := <-outcome
+	require.True(t, res.connected)
+	require.Equal(t, codes.Unavailable, status.Code(res.err))
 }

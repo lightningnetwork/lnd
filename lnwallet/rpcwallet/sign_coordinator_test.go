@@ -790,3 +790,45 @@ func TestRemoteSignerReconnectsBeforeSend(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, controlPong)
 }
+
+// TestRemoteSignerSecondRun verifies a competing Run is rejected during
+// handshake while the first stream remains attached.
+func TestRemoteSignerSecondRun(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an admitted stream held before its registration Send.
+	coordinator := NewSignCoordinator(time.Second, time.Second)
+	t.Cleanup(coordinator.Stop)
+	stream := newMockSCStream(t, 1, 2)
+	firstErr := make(chan error, 1)
+	go func() {
+		firstErr <- coordinator.Run(stream)
+		stream.Cancel()
+	}()
+	stream.sendResponse(&watchonlyrpc.SignCoordinatorResponse{
+		RefRequestId: handshakeRequestID,
+		SignResponseType: &watchonlyrpc.
+			SignCoordinatorResponse_SignerRegistration{
+			SignerRegistration: &watchonlyrpc.SignerRegistration{
+				RegistrationChallenge: []byte(
+					"registrationChallenge",
+				),
+				RegistrationInfo: "outboundSigner",
+			},
+		},
+	})
+
+	// Act by launching a competing Run while the first stream is attached.
+	competing := &mockSCStream{}
+	t.Cleanup(func() {
+		competing.AssertExpectations(t)
+	})
+	err := coordinator.Run(competing)
+
+	// Assert exclusive admission and then finish the original stream.
+	require.ErrorIs(t, err, ErrMultipleConnections)
+	_, err = getRequest(stream)
+	require.NoError(t, err)
+	stream.Cancel()
+	require.ErrorIs(t, <-firstErr, ErrStreamCanceled)
+}

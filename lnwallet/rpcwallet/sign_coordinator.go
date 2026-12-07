@@ -87,6 +87,15 @@ type streamConn struct {
 	err error
 }
 
+// registerStreamReq registers a newly accepted stream connection on the
+// coordinator unless one is already attached.
+type registerStreamReq struct {
+	conn *streamConn
+
+	// reply returns nil when registered or ErrMultipleConnections if busy.
+	reply chan error
+}
+
 // disconnectStreamReq detaches a stream and fails any pending requests on it.
 type disconnectStreamReq struct {
 	conn *streamConn
@@ -276,6 +285,9 @@ func (s *SignCoordinator) shutdownLoop() {
 // handleReq dispatches one static request message on the main loop.
 func (s *SignCoordinator) handleReq(req any) {
 	switch r := req.(type) {
+	case registerStreamReq:
+		s.handleRegisterStream(r)
+
 	case disconnectStreamReq:
 		s.handleDisconnectStream(r)
 
@@ -286,6 +298,24 @@ func (s *SignCoordinator) handleReq(req any) {
 	default:
 		log.Errorf("Unknown coordinator request type: %T", req)
 	}
+}
+
+// handleRegisterStream registers a single active stream or rejects concurrent
+// streams.
+func (s *SignCoordinator) handleRegisterStream(req registerStreamReq) {
+	if s.activeStream != nil {
+		req.reply <- ErrMultipleConnections
+
+		return
+	}
+
+	s.activeStream = req.conn
+
+	// Account for the external Run goroutine inside runLoop while s.wg is
+	// at least 1 so wg.Add never races with Stop's wg.Wait; paired with
+	// defer s.wg.Done() in Run.
+	s.wg.Add(1)
+	req.reply <- nil
 }
 
 // handleDisconnectStream tears down a matching active stream and fails any
@@ -344,48 +374,62 @@ func (s *SignCoordinator) sendReq(ctx context.Context, req any) error {
 // Run starts the SignCoordinator and blocks until the remote signer either
 // disconnects, the SignCoordinator is shut down, or an error occurs.
 func (s *SignCoordinator) Run(stream StreamServer) error {
-	s.mu.Lock()
-
-	select {
-	case <-s.quit:
-		s.mu.Unlock()
-		return ErrShuttingDown
-
-	default:
+	conn := &streamConn{
+		send: make(chan *watchonlyrpc.SignCoordinatorRequest),
+		pending: make(
+			map[uint64]chan fn.Result[*RSResponse],
+		),
+		done: make(chan struct{}),
 	}
 
-	if s.clientConnected {
-		s.mu.Unlock()
-
-		// If we already have a stream, we error out as we can only have
-		// one connection at a time.
-		return ErrMultipleConnections
+	attachReply := make(chan error, 1)
+	err := s.sendReq(context.Background(), registerStreamReq{
+		conn:  conn,
+		reply: attachReply,
+	})
+	if err != nil {
+		return err
 	}
 
-	s.wg.Add(1)
+	err = <-attachReply
+	if err != nil {
+		return err
+	}
+
 	defer s.wg.Done()
 
+	s.mu.Lock()
 	s.clientConnected = true
-	defer func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+	s.stream = stream
+	disconnected := make(chan struct{})
+	s.disconnected = disconnected
+	s.mu.Unlock()
 
-		// When `Run` returns, we set the clientConnected field to false
-		// to allow a new remote signer connection to be set up.
+	defer func() {
+		done := make(chan struct{})
+		disconnectErr := s.sendReq(
+			context.Background(),
+			disconnectStreamReq{
+				conn: conn,
+				err:  ErrNotConnected,
+				done: done,
+			},
+		)
+		if disconnectErr == nil {
+			<-done
+		}
+
+		s.mu.Lock()
 		s.clientConnected = false
 		s.stream = nil
+		s.disconnected = nil
+		close(disconnected)
+		s.mu.Unlock()
 	}()
-
-	s.stream = stream
-
-	s.disconnected = make(chan struct{})
-	defer close(s.disconnected)
-
-	s.mu.Unlock()
 
 	// The handshake must be completed before we can start sending requests
 	// to the remote signer.
-	err := s.handshake(stream)
+	err = s.handshake(stream)
 	if err != nil {
 		return err
 	}

@@ -116,6 +116,11 @@ type disconnectStreamReq struct {
 	done chan struct{}
 }
 
+// waitReadyReq queries the current readiness channel from the main loop.
+type waitReadyReq struct {
+	reply chan (<-chan struct{})
+}
+
 // registerRPCCallReq tracks an active RPC call in WaitGroup before execution.
 type registerRPCCallReq struct {
 	done chan struct{}
@@ -303,6 +308,9 @@ func (s *SignCoordinator) handleReq(req any) {
 	case disconnectStreamReq:
 		s.handleDisconnectStream(r)
 
+	case waitReadyReq:
+		r.reply <- s.ready
+
 	case registerRPCCallReq:
 		s.wg.Add(1)
 		close(r.done)
@@ -470,17 +478,6 @@ func (s *SignCoordinator) Run(stream StreamServer) error {
 	}
 
 	<-readyDone
-
-	close(s.clientReady)
-	defer func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-
-		// We create a new clientReady channel, once this function
-		// has exited, to ensure that a new remote signer connection can
-		// be set up.
-		s.clientReady = make(chan struct{})
-	}()
 
 	// Now let's start the main receiving loop, which will receive all
 	// responses to our requests from the remote signer!
@@ -748,13 +745,28 @@ func (s *SignCoordinator) StartReceiving() {
 // passed context is canceled, an error is returned. A startup timeout of 0
 // means that we wait indefinitely for the remote signer to connect.
 func (s *SignCoordinator) WaitUntilConnected(ctx context.Context) error {
-	// As the Run method will redefine the clientReady channel once it
-	// returns, we need copy the pointer to the current clientReady channel
-	// to ensure that we're waiting for the correct channel, and to avoid
-	// a data race.
-	s.mu.Lock()
-	currentClientReady := s.clientReady
-	s.mu.Unlock()
+	replyCh := make(chan (<-chan struct{}), 1)
+	err := s.sendReq(ctx, waitReadyReq{
+		reply: replyCh,
+	})
+	if err != nil {
+		return err
+	}
+
+	return s.waitReady(ctx, <-replyCh)
+}
+
+// waitReady blocks until ready closes, shutdown starts, ctx cancels, or
+// startupTimeout elapses.
+func (s *SignCoordinator) waitReady(ctx context.Context,
+	ready <-chan struct{}) error {
+
+	select {
+	case <-ready:
+		return nil
+
+	default:
+	}
 
 	// A startup timeout of 0 means that we wait indefinitely, which we
 	// achieve by leaving the timeout channel nil so that it never fires.
@@ -766,7 +778,7 @@ func (s *SignCoordinator) WaitUntilConnected(ctx context.Context) error {
 	}
 
 	select {
-	case <-currentClientReady:
+	case <-ready:
 		return nil
 
 	case <-s.quit:

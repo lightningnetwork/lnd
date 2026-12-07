@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -831,4 +832,54 @@ func TestRemoteSignerSecondRun(t *testing.T) {
 	require.NoError(t, err)
 	stream.Cancel()
 	require.ErrorIs(t, <-firstErr, ErrStreamCanceled)
+}
+
+// TestWaitUntilConnectedSurvivesFailedHandshake verifies pre-registered
+// startup waiters remain open across a failed handshake and succeed on the next
+// valid stream.
+func TestWaitUntilConnectedSurvivesFailedHandshake(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		// Arrange a coordinator and park a public WaitUntilConnected
+		// call on its readiness select before any stream connects.
+		coordinator := NewSignCoordinator(
+			50*time.Millisecond, 2*time.Second,
+		)
+		t.Cleanup(coordinator.Stop)
+		waitErr := make(chan error, 1)
+		go func() {
+			waitErr <- coordinator.WaitUntilConnected(t.Context())
+		}()
+		synctest.Wait()
+
+		// Act by running a stalled stream 1 until handshake timeout
+		// expires without ever closing readiness.
+		stream1 := newMockSCStream(t, 0, 1)
+		err := coordinator.Run(stream1)
+		stream1.Cancel()
+		synctest.Wait()
+
+		// Assert handshake fails with DeadlineExceeded while the same
+		// pre-registered WaitUntilConnected waiter stays blocked.
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		select {
+		case err := <-waitErr:
+			require.FailNowf(
+				t, "WaitUntilConnected settled early",
+				"%v", err,
+			)
+
+		default:
+		}
+
+		// Act by connecting a valid replacement stream through the
+		// public handshake sequence.
+		stream2, _ := setupNewStream(t, coordinator, 1, 1)
+
+		// Assert the original pre-registered waiter resolves cleanly
+		// once stream 2 publishes readiness.
+		require.NoError(t, <-waitErr)
+		stream2.Cancel()
+	})
 }

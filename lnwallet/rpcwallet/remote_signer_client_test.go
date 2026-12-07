@@ -1,6 +1,7 @@
 package rpcwallet
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -1611,4 +1612,229 @@ func TestRemoteSignerPeerStatusPreserved(t *testing.T) {
 	res := <-outcome
 	require.True(t, res.connected)
 	require.Equal(t, codes.Unavailable, status.Code(res.err))
+}
+
+// newTestSignMsgReq builds a wire SignMessage request with the given ID.
+func newTestSignMsgReq(id uint64,
+	req *signrpc.SignMessageReq) *watchonlyrpc.SignCoordinatorRequest {
+
+	return &watchonlyrpc.SignCoordinatorRequest{
+		RequestId: id,
+		SignRequestType: &watchonlyrpc.
+			SignCoordinatorRequest_SignMessageReq{
+			SignMessageReq: req,
+		},
+	}
+}
+
+// newTestSignMessageReq builds a test SignMessage payload for KeyFamily 6.
+func newTestSignMessageReq(msg string) *signrpc.SignMessageReq {
+	return &signrpc.SignMessageReq{
+		Msg: []byte(msg),
+		KeyLoc: &signrpc.KeyLocator{
+			KeyFamily: 6,
+			KeyIndex:  0,
+		},
+	}
+}
+
+// setupBlockedSignMessage mocks a gated SignMessage call that returns a uniform
+// 64-byte signature once the returned release closure runs.
+func setupBlockedSignMessage(t *testing.T, backend *mockSignerServer,
+	req *signrpc.SignMessageReq, sig byte) (<-chan struct{}, func()) {
+
+	t.Helper()
+
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	backend.On("SignMessage", mock.Anything, req).Run(
+		func(mock.Arguments) {
+			close(entered)
+			<-gate
+		},
+	).Return(&signrpc.SignMessageResp{
+		Signature: bytes.Repeat([]byte{sig}, 64),
+	}, nil).Once()
+
+	return entered, release
+}
+
+// TestRemoteSignerDispatchShutdown verifies Stop drains an entered backend call
+// before returning even when the backend ignores cancellation.
+func TestRemoteSignerDispatchShutdown(t *testing.T) {
+	t.Parallel()
+
+	// Arrange one entered stateless backend call held open on a gate.
+	feeder := newMockStreamFeeder(t)
+	feeder.expectStream(t, 1, 3)
+	client := newTestRemoteSignerClientWithTimeout(
+		t, feeder, true, 10*time.Second,
+	)
+	backend, ok := client.signerServer.(*mockSignerServer)
+	require.True(t, ok)
+	request := newTestSignMessageReq("blocked")
+	entered, release := setupBlockedSignMessage(t, backend, request, 0x03)
+	stop := sync.OnceValue(client.Stop)
+	t.Cleanup(func() {
+		release()
+		require.NoError(t, stop())
+	})
+	require.NoError(t, feeder.stream.recvRequest(
+		newTestSignMsgReq(2, request),
+	))
+	<-entered
+	feeder.stream.waitRecv(t, 3)
+
+	// Act by shutting down while the entered worker still blocks, waiting
+	// until stream cancellation propagates.
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- stop()
+	}()
+	<-feeder.stream.Context().Done()
+
+	// Assert Stop blocks until the worker finishes returning from backend.
+	select {
+	case err := <-stopped:
+		require.FailNowf(
+			t, "Stop returned before entered worker drained",
+			"%v", err,
+		)
+
+	default:
+	}
+	release()
+	require.NoError(t, <-stopped)
+}
+
+// TestRemoteSignerDispatchReconnect discards late results from an old stream
+// before the same worker serves a replacement stream.
+func TestRemoteSignerDispatchReconnect(t *testing.T) {
+	t.Parallel()
+
+	// Arrange the single worker busy on stream 1 so request 3 on stream 2
+	// must wait deterministically for request 2 to return and discard its
+	// stale result.
+	feeder := newMockStreamFeeder(t)
+	feeder.expectStream(t, 1, 3)
+	feeder.expectStream(t, 2, 3)
+	client := newTestRemoteSignerClientWithTimeout(
+		t, feeder, true, 10*time.Second,
+	)
+	backend, ok := client.signerServer.(*mockSignerServer)
+	require.True(t, ok)
+
+	first := newTestSignMessageReq("first")
+	next := newTestSignMessageReq("next")
+	expectedSig := bytes.Repeat([]byte{0x01}, 64)
+	firstEntered, releaseFirst := setupBlockedSignMessage(
+		t, backend, first, 0x03,
+	)
+	t.Cleanup(func() {
+		releaseFirst()
+		require.NoError(t, client.Stop())
+	})
+	backend.On("SignMessage", mock.Anything, next).Return(
+		&signrpc.SignMessageResp{Signature: expectedSig}, nil,
+	).Once()
+
+	require.NoError(t, feeder.stream.recvRequest(
+		newTestSignMsgReq(2, first),
+	))
+	<-firstEntered
+
+	// Act by disconnecting stream 1, bringing up stream 2, enqueueing next
+	// behind the occupied worker, then releasing firstGate.
+	require.NoError(t, feeder.stream.recvErr(ErrStreamError))
+	require.NoError(t, <-feeder.streamCreated)
+	require.NoError(t, feeder.stream.handleHandshake(t))
+	require.NoError(t, feeder.stream.recvRequest(
+		newTestSignMsgReq(3, next),
+	))
+	releaseFirst()
+
+	// Assert stream 2 delivers only next after first's stale response is
+	// discarded.
+	response := <-feeder.stream.sendChan
+	require.Equal(t, uint64(3), response.GetRefRequestId())
+	require.Equal(
+		t, expectedSig, response.GetSignMessageResp().GetSignature(),
+	)
+	feeder.stream.waitRecv(t, 3)
+}
+
+// TestRemoteSignerQueueExpiry verifies queued jobs whose deadline expires fail
+// before entering a backend and reclaim queue capacity once workers drain.
+func TestRemoteSignerQueueExpiry(t *testing.T) {
+	t.Parallel()
+
+	// Arrange the worker saturated plus a full pending queue under a short
+	// requestTimeout, followed by one fresh request after drain.
+	totalStale := 1 + maxPendingSignerRequests
+	feeder := newMockStreamFeeder(t)
+	feeder.expectStream(t, totalStale+2, totalStale+3)
+	client := newTestRemoteSignerClientWithTimeout(
+		t, feeder, true, 80*time.Millisecond,
+	)
+	backend, ok := client.signerServer.(*mockSignerServer)
+	require.True(t, ok)
+
+	blocked := newTestSignMessageReq("blocked")
+	fresh := newTestSignMessageReq("fresh")
+	freshSig := bytes.Repeat([]byte{0x02}, 64)
+	entered, release := setupBlockedSignMessage(t, backend, blocked, 0x03)
+	t.Cleanup(func() {
+		release()
+		require.NoError(t, client.Stop())
+	})
+	backend.On("SignMessage", mock.Anything, fresh).Return(
+		&signrpc.SignMessageResp{Signature: freshSig}, nil,
+	).Once()
+
+	for index := range totalStale {
+		id := handshakeRequestID + uint64(index) + 1
+		require.NoError(t, feeder.stream.recvRequest(
+			newTestSignMsgReq(id, blocked),
+		))
+		if index == 0 {
+			<-entered
+		}
+	}
+
+	// Act by waiting past requestTimeout before unblocking the worker, so
+	// every queued job expires prior to worker dequeue.
+	<-time.After(150 * time.Millisecond)
+	release()
+
+	seen := make(map[uint64]bool, totalStale)
+	for range totalStale {
+		select {
+		case response := <-feeder.stream.sendChan:
+			id := response.GetRefRequestId()
+			require.False(t, seen[id])
+			seen[id] = true
+			require.Contains(
+				t, response.GetSignerError().GetError(),
+				context.DeadlineExceeded.Error(),
+			)
+
+		case <-time.After(2 * time.Second):
+			require.FailNow(
+				t, "expired request got no deadline response",
+			)
+		}
+	}
+
+	freshID := handshakeRequestID + uint64(totalStale) + 1
+	require.NoError(t, feeder.stream.recvRequest(
+		newTestSignMsgReq(freshID, fresh),
+	))
+
+	// Assert the fresh request succeeds, proving queue capacity recovered
+	// without entering the backend for any expired queued job.
+	response := <-feeder.stream.sendChan
+	require.Equal(t, freshID, response.GetRefRequestId())
+	require.Equal(t, freshSig, response.GetSignMessageResp().GetSignature())
+	feeder.stream.waitRecv(t, totalStale+3)
 }

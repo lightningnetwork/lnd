@@ -557,7 +557,7 @@ type WalletController interface {
 		feeRate chainfee.SatPerKWeight, account string,
 		changeScope *waddrmgr.KeyScope,
 		strategy base.CoinSelectionStrategy,
-		allowUtxo func(wtxmgr.Credit) bool) (int32, error)
+		allowUtxo func(base.Utxo) bool) (int32, error)
 
 	// SignPsbt expects a partial transaction with all inputs and outputs
 	// fully declared and tries to sign all unsigned inputs that have all

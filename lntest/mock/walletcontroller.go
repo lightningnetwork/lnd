@@ -224,7 +224,7 @@ func (w *WalletController) ListLeasedOutputs() ([]*base.ListLeasedOutputResult,
 // FundPsbt currently does nothing.
 func (w *WalletController) FundPsbt(*psbt.Packet, int32, chainfee.SatPerKWeight,
 	string, *waddrmgr.KeyScope, base.CoinSelectionStrategy,
-	func(utxo wtxmgr.Credit) bool) (int32, error) {
+	func(utxo base.Utxo) bool) (int32, error) {
 
 	return 0, nil
 }

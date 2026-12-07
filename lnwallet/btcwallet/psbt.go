@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
@@ -14,9 +15,9 @@ import (
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/pkg/btcunit"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
-	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -80,72 +81,107 @@ func (b *BtcWallet) FundPsbt(packet *psbt.Packet, minConfs int32,
 	feeRate chainfee.SatPerKWeight, accountName string,
 	changeScope *waddrmgr.KeyScope,
 	strategy wallet.CoinSelectionStrategy,
-	allowUtxo func(wtxmgr.Credit) bool) (int32, error) {
+	allowUtxo func(wallet.Utxo) bool) (int32, error) {
 
-	// The fee rate is passed in using units of sat/kw, so we'll convert
-	// this to sat/KB as the CreateSimpleTx method requires this unit.
-	feeSatPerKB := btcutil.Amount(feeRate.FeePerKVByte())
+	if minConfs < 0 {
+		return 0, lnwallet.ErrInvalidMinconf
+	}
+	if err := psbt.VerifyInputOutputLen(packet, false, false); err != nil {
+		return 0, err
+	}
 
-	var (
-		keyScope   *waddrmgr.KeyScope
-		accountNum uint32
+	ctx := context.Background()
+	feeSatPerKB := btcunit.NewSatPerKVByte(
+		btcutil.Amount(feeRate.FeePerKVByte()),
 	)
 
+	var changeSource *wallet.ScopedAccount
 	switch accountName {
-	// For default accounts and single imported public keys, we'll provide a
-	// nil key scope to FundPsbt, allowing it to select inputs from all
-	// scopes (NP2WKH, P2WKH, P2TR). By default, the change key scope for
-	// these accounts will be P2WKH.
-	case lnwallet.DefaultAccountName:
-		if changeScope == nil {
-			changeScope = &waddrmgr.KeyScopeBIP0084
+	case lnwallet.DefaultAccountName, waddrmgr.ImportedAddrAccountName:
+		scope := waddrmgr.KeyScopeBIP0084
+		if changeScope != nil {
+			scope = *changeScope
+		}
+		changeSource = &wallet.ScopedAccount{
+			KeyScope:    scope,
+			AccountName: lnwallet.DefaultAccountName,
 		}
 
-		accountNum = defaultAccount
-
-	case waddrmgr.ImportedAddrAccountName:
-		if changeScope == nil {
-			changeScope = &waddrmgr.KeyScopeBIP0084
-		}
-
-		accountNum = importedAccount
-
-	// Otherwise, map the account name to its key scope and internal account
-	// number to only select inputs from said account. No change key scope
-	// should have been specified as a custom account should only have one
-	// key scope. Providing a change key scope would break this assumption
-	// and lead to non-deterministic behavior by using a different change
-	// key scope than the custom account key scope. The change key scope
-	// will always be the same as the coin selection.
+	// Otherwise, map the account name to its key scope to only select
+	// inputs from said account. No change key scope should have been
+	// specified as a custom account should only have one key scope.
+	// Providing a change key scope would break this assumption and lead to
+	// non-deterministic behavior by using a different change key scope
+	// than the custom account key scope. The change key scope will always
+	// be the same as the coin selection.
 	default:
 		if changeScope != nil {
 			return 0, fmt.Errorf("couldn't select a " +
 				"custom change type for custom accounts")
 		}
 
-		scope, account, err := b.lookupFirstCustomAccount(accountName)
+		account, err := b.lookupCustomAccountInfo(ctx, accountName)
 		if err != nil {
 			return 0, err
 		}
-		keyScope = &scope
-		changeScope = keyScope
-		accountNum = account
+		changeSource = &wallet.ScopedAccount{
+			KeyScope:    account.KeyScope,
+			AccountName: accountName,
+		}
 	}
 
-	var opts []wallet.TxCreateOption
-	if changeScope != nil {
-		opts = append(opts, wallet.WithCustomChangeScope(changeScope))
-	}
-	if allowUtxo != nil {
-		opts = append(opts, wallet.WithUtxoFilter(allowUtxo))
+	intent := &wallet.FundIntent{
+		Packet:       packet,
+		FeeRate:      feeSatPerKB,
+		ChangeSource: changeSource,
+		NoLease:      true,
 	}
 
-	// Let the wallet handle coin selection and/or fee estimation based on
-	// the partial TX information in the packet.
-	return b.wallet.FundPsbtDeprecated(
-		packet, keyScope, minConfs, accountNum, feeSatPerKB,
-		strategy, opts...,
-	)
+	// When no inputs are pre-populated in the packet, select from all
+	// eligible witness UTXOs belonging to the requested account across key
+	// scopes, applying any caller-supplied UTXO filter.
+	if len(packet.UnsignedTx.TxIn) == 0 {
+		utxos, err := b.wallet.ListUnspent(ctx, wallet.UtxoQuery{
+			Account:  accountName,
+			MinConfs: minConfs,
+			MaxConfs: math.MaxInt32,
+		})
+		if err != nil {
+			return 0, err
+		}
+
+		eligible := make([]wire.OutPoint, 0, len(utxos))
+		for _, u := range utxos {
+			if !b.isEligibleAutoCoin(ctx, u) {
+				continue
+			}
+			if allowUtxo != nil && !allowUtxo(*u) {
+				continue
+			}
+
+			eligible = append(eligible, u.OutPoint)
+		}
+		if len(eligible) == 0 {
+			return 0, insufficientFundsError{}
+		}
+
+		intent.Policy = &wallet.InputsPolicy{
+			Strategy: strategy,
+			MinConfs: uint32(minConfs),
+			Source: &wallet.CoinSourceUTXOs{
+				UTXOs: eligible,
+			},
+		}
+	}
+
+	result, err := b.wallet.FundPsbt(ctx, intent)
+	if err != nil {
+		return 0, err
+	}
+
+	*packet = *result.Packet
+
+	return result.ChangeIndex, nil
 }
 
 // SignPsbt expects a partial transaction with all inputs and outputs fully

@@ -2112,21 +2112,11 @@ func (w *WalletKit) fundPsbtInternalWallet(account string,
 			}
 		}
 
-		// currentHeight is needed to determine whether the internal
-		// wallet utxo is still unconfirmed.
-		_, currentHeight, err := w.cfg.Chain.GetBestBlock()
-		if err != nil {
-			return fmt.Errorf("unable to retrieve current "+
-				"height: %v", err)
-		}
-
 		// restrictUnstableUtxos is a filter function which disallows
 		// the usage of unconfirmed outputs published (still in use) by
 		// the sweeper.
-		restrictUnstableUtxos := func(utxo wtxmgr.Credit) bool {
-			// Wallet utxos which are unmined have a height
-			// of -1.
-			if utxo.Height != -1 && utxo.Height <= currentHeight {
+		restrictUnstableUtxos := func(utxo base.Utxo) bool {
+			if utxo.Confirmations > 0 {
 				// Confirmed utxos are always allowed.
 				return true
 			}

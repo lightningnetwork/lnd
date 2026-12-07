@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/lightningnetwork/lnd"
 	"github.com/lightningnetwork/lnd/chanbackup"
@@ -97,6 +98,11 @@ type BackendConfig interface {
 
 	// ConnectMiner is called to establish a connection to the test miner.
 	ConnectMiner() error
+
+	// WaitForMinerTip blocks until the chain backend has synced the
+	// prepared harness chain up to tip so initial block history does not
+	// overflow live event buffers when lnd nodes start.
+	WaitForMinerTip(tip chainhash.Hash) error
 
 	// DisconnectMiner is called to disconnect the miner.
 	DisconnectMiner() error

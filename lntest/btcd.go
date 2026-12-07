@@ -12,6 +12,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/lightningnetwork/lnd/lntest/miner"
@@ -55,6 +56,15 @@ func (b BtcdBackendConfig) GenArgs() []string {
 // ConnectMiner is called to establish a connection to the test miner.
 func (b BtcdBackendConfig) ConnectMiner() error {
 	return b.harness.Client.Node(btcjson.NConnect, b.minerAddr, &miner.Temp)
+}
+
+// WaitForMinerTip waits for the btcd backend to finish downloading the
+// prepared harness chain up to tip before lnd nodes subscribe to live block
+// events.
+func (b BtcdBackendConfig) WaitForMinerTip(tip chainhash.Hash) error {
+	return waitForMinerTip(
+		"btcd", tip, b.harness.Client.GetBestBlockHash,
+	)
 }
 
 // DisconnectMiner is called to disconnect the miner.

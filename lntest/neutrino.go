@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/lntest/node"
 )
 
@@ -35,6 +36,12 @@ func (b NeutrinoBackendConfig) GenArgs() []string {
 
 // ConnectMiner is called to establish a connection to the test miner.
 func (b NeutrinoBackendConfig) ConnectMiner() error {
+	return nil
+}
+
+// WaitForMinerTip returns nil because Neutrino syncs block headers directly
+// inside each lnd node after startup.
+func (b NeutrinoBackendConfig) WaitForMinerTip(chainhash.Hash) error {
 	return nil
 }
 

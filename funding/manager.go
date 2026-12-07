@@ -3206,16 +3206,19 @@ func (f *Manager) waitForFundingWithTimeout(
 	confChan := make(chan *confirmedChannel)
 	timeoutChan := make(chan error, 1)
 	cancelChan := make(chan struct{})
+	scanDoneChan := make(chan struct{})
 
 	f.wg.Add(1)
-	go f.waitForFundingConfirmation(ch, cancelChan, confChan)
+	go f.waitForFundingConfirmation(
+		ch, cancelChan, confChan, scanDoneChan,
+	)
 
 	// If we are not the initiator, we have no money at stake and will
 	// timeout waiting for the funding transaction to confirm after a
 	// while.
 	if !ch.IsInitiator && !ch.IsZeroConf() {
 		f.wg.Add(1)
-		go f.waitForTimeout(ch, cancelChan, timeoutChan)
+		go f.waitForTimeout(ch, cancelChan, timeoutChan, scanDoneChan)
 	}
 	defer close(cancelChan)
 
@@ -3281,10 +3284,19 @@ func MakeFundingScript(channel *chanstate.OpenChannel) ([]byte, error) {
 // NOTE: This MUST be run as a goroutine.
 func (f *Manager) waitForFundingConfirmation(
 	completeChan *chanstate.OpenChannel, cancelChan <-chan struct{},
-	confChan chan<- *confirmedChannel) {
+	confChan chan<- *confirmedChannel, scanDoneChan chan<- struct{}) {
 
 	defer f.wg.Done()
 	defer close(confChan)
+
+	var scanDoneOnce sync.Once
+	signalScanDone := func() {
+		scanDoneOnce.Do(func() {
+			if scanDoneChan != nil {
+				close(scanDoneChan)
+			}
+		})
+	}
 
 	// Register with the ChainNotifier for a notification once the funding
 	// transaction reaches `numConfs` confirmations.
@@ -3315,6 +3327,20 @@ func (f *Manager) waitForFundingConfirmation(
 		return
 	}
 
+	waitBlocksForFundingConf := uint32(
+		lncfg.DefaultMaxWaitNumBlocksFundingConf,
+	)
+	if lncfg.IsDevBuild() {
+		waitBlocksForFundingConf =
+			f.cfg.Dev.MaxWaitNumBlocksFundingConf
+	}
+	maxHeight := completeChan.BroadcastHeight() + waitBlocksForFundingConf
+
+	scanCompleteChan := confNtfn.InitialScanComplete
+	if scanCompleteChan == nil {
+		signalScanDone()
+	}
+
 	log.Infof("Waiting for funding tx (%v) to reach %v confirmations",
 		txid, numConfs)
 
@@ -3322,6 +3348,22 @@ func (f *Manager) waitForFundingConfirmation(
 	// we get a cancel signal, or the wallet signals a shutdown.
 	for {
 		select {
+		case <-scanCompleteChan:
+			scanCompleteChan = nil
+
+			if !f.drainInitialScanEvents(
+				confNtfn, completeChan, confChan,
+			) {
+
+				return
+			}
+
+			if completeChan.ConfirmationHeight == 0 ||
+				completeChan.ConfirmationHeight >= maxHeight {
+
+				signalScanDone()
+			}
+
 		case updDetails, ok := <-confNtfn.Updates:
 			if !ok {
 				log.Warnf("ChainNotifier shutting down, "+
@@ -3473,6 +3515,80 @@ func (f *Manager) handleConfirmation(confDetails *chainntnfs.TxConfirmation,
 	return nil
 }
 
+// drainInitialScanEvents drains any confirmation updates or final confirmation
+// queued before InitialScanComplete closed. It returns false if the caller
+// should exit waitForFundingConfirmation because the channel has been handled
+// or the notifier is shutting down.
+func (f *Manager) drainInitialScanEvents(
+	confNtfn *chainntnfs.ConfirmationEvent,
+	completeChan *chanstate.OpenChannel,
+	confChan chan<- *confirmedChannel) bool {
+
+	markConfHeight := func(height uint32) bool {
+		if completeChan.ConfirmationHeight != 0 {
+			return true
+		}
+
+		err := completeChan.MarkConfirmationHeight(height)
+		if err != nil {
+			log.Errorf("failed to update confirmed state for "+
+				"ChannelPoint(%v): %v",
+				completeChan.FundingOutpoint, err)
+
+			return false
+		}
+
+		return true
+	}
+
+	for {
+		select {
+		case updDetails, ok := <-confNtfn.Updates:
+			if !ok {
+				log.Warnf("ChainNotifier shutting down, "+
+					"cannot process updates for "+
+					"ChannelPoint(%v)",
+					completeChan.FundingOutpoint)
+
+				return false
+			}
+
+			if !markConfHeight(updDetails.BlockHeight) {
+				return false
+			}
+
+		case confDetails, ok := <-confNtfn.Confirmed:
+			if !ok {
+				log.Warnf("ChainNotifier shutting down, "+
+					"cannot complete funding flow for "+
+					"ChannelPoint(%v)",
+					completeChan.FundingOutpoint)
+
+				return false
+			}
+
+			if !markConfHeight(confDetails.BlockHeight) {
+				return false
+			}
+
+			err := f.handleConfirmation(
+				confDetails, completeChan, confChan,
+			)
+			if err != nil {
+				log.Errorf("Error handling confirmation for "+
+					"ChannelPoint(%v), txid=%v: %v",
+					completeChan.FundingOutpoint,
+					completeChan.FundingOutpoint.Hash, err)
+			}
+
+			return false
+
+		default:
+			return true
+		}
+	}
+}
+
 // waitForTimeout will close the timeout channel if MaxWaitNumBlocksFundingConf
 // has passed from the broadcast height of the given channel. In case of error,
 // the error is sent on timeoutChan. The wait can be canceled by closing the
@@ -3481,7 +3597,8 @@ func (f *Manager) handleConfirmation(confDetails *chainntnfs.TxConfirmation,
 // NOTE: timeoutChan MUST be buffered.
 // NOTE: This MUST be run as a goroutine.
 func (f *Manager) waitForTimeout(completeChan *chanstate.OpenChannel,
-	cancelChan <-chan struct{}, timeoutChan chan<- error) {
+	cancelChan <-chan struct{}, timeoutChan chan<- error,
+	scanDoneChan <-chan struct{}) {
 
 	defer f.wg.Done()
 
@@ -3521,6 +3638,20 @@ func (f *Manager) waitForTimeout(completeChan *chanstate.OpenChannel,
 			// Close the timeout channel and exit if the block is
 			// above the max height.
 			if uint32(epoch.Height) >= maxHeight {
+				// Wait for the initial historical scan to
+				// complete before timing out so we do not
+				// cancel a channel whose funding transaction
+				// already confirmed before maxHeight.
+				if scanDoneChan != nil {
+					select {
+					case <-scanDoneChan:
+					case <-cancelChan:
+						return
+					case <-f.quit:
+						return
+					}
+				}
+
 				log.Warnf("Waited for %v blocks without "+
 					"seeing funding transaction confirmed,"+
 					" cancelling.",

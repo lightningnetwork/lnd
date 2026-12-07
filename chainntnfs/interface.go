@@ -263,6 +263,12 @@ type ConfirmationEvent struct {
 	// NOTE: This channel must be buffered.
 	Done chan struct{}
 
+	// InitialScanComplete is a channel that is closed once the notifier's
+	// initial historical lookup for the transaction has completed. Any
+	// confirmation or update found during the historical lookup is queued
+	// on Confirmed or Updates before this channel is closed.
+	InitialScanComplete chan struct{}
+
 	// Cancel is a closure that should be executed by the caller in the case
 	// that they wish to prematurely abandon their registered confirmation
 	// notification.
@@ -276,11 +282,12 @@ func NewConfirmationEvent(numConfs uint32, cancel func()) *ConfirmationEvent {
 		// We cannot rely on the subscriber to immediately read from
 		// the channel so we need to create a larger buffer to avoid
 		// blocking the notifier.
-		Confirmed:    make(chan *TxConfirmation, 1),
-		Updates:      make(chan TxUpdateInfo, numConfs),
-		NegativeConf: make(chan int32, 1),
-		Done:         make(chan struct{}, 1),
-		Cancel:       cancel,
+		Confirmed:           make(chan *TxConfirmation, 1),
+		Updates:             make(chan TxUpdateInfo, numConfs),
+		NegativeConf:        make(chan int32, 1),
+		Done:                make(chan struct{}, 1),
+		InitialScanComplete: make(chan struct{}),
+		Cancel:              cancel,
 	}
 }
 

@@ -206,6 +206,21 @@ type mockNotifier struct {
 	epochChan        chan *chainntnfs.BlockEpoch
 	oneUpdateChannel chan chainntnfs.TxUpdateInfo
 	reOrgChan        chan int32
+	scanCompleteChan chan struct{}
+}
+
+func (m *mockNotifier) initialScanCompleteChan() chan struct{} {
+	m.confMtx.Lock()
+	ch := m.scanCompleteChan
+	m.confMtx.Unlock()
+	if ch != nil {
+		return ch
+	}
+
+	closedChan := make(chan struct{})
+	close(closedChan)
+
+	return closedChan
 }
 
 func (m *mockNotifier) RegisterConfirmationsNtfn(txid *chainhash.Hash,
@@ -213,10 +228,13 @@ func (m *mockNotifier) RegisterConfirmationsNtfn(txid *chainhash.Hash,
 	opts ...chainntnfs.NotifierOption) (*chainntnfs.ConfirmationEvent,
 	error) {
 
+	scanComplete := m.initialScanCompleteChan()
+
 	if numConfs == 6 {
 		return &chainntnfs.ConfirmationEvent{
-			Confirmed:    m.sixConfChannel,
-			NegativeConf: m.reOrgChan,
+			Confirmed:           m.sixConfChannel,
+			NegativeConf:        m.reOrgChan,
+			InitialScanComplete: scanComplete,
 		}, nil
 	}
 
@@ -230,9 +248,10 @@ func (m *mockNotifier) RegisterConfirmationsNtfn(txid *chainhash.Hash,
 	}
 
 	return &chainntnfs.ConfirmationEvent{
-		Confirmed:    oneConf,
-		Updates:      m.oneUpdateChannel,
-		NegativeConf: m.reOrgChan,
+		Confirmed:           oneConf,
+		Updates:             m.oneUpdateChannel,
+		NegativeConf:        m.reOrgChan,
+		InitialScanComplete: scanComplete,
 	}, nil
 }
 
@@ -819,9 +838,17 @@ func recreateAliceFundingManager(t *testing.T, alice *testNode) {
 			FeeRate:       1000,
 			TimeLockDelta: 10,
 		},
-		DefaultMinHtlcIn:        5,
-		RequiredRemoteMaxValue:  oldCfg.RequiredRemoteMaxValue,
-		ReportShortChanID:       oldCfg.ReportShortChanID,
+		DefaultMinHtlcIn:       5,
+		RequiredRemoteMaxValue: oldCfg.RequiredRemoteMaxValue,
+		ReportShortChanID:      oldCfg.ReportShortChanID,
+		NotifyOpenChannelEvent: oldCfg.NotifyOpenChannelEvent,
+		NotifyPendingOpenChannelEvent: oldCfg.
+			NotifyPendingOpenChannelEvent,
+		NotifyFundingTimeout:    oldCfg.NotifyFundingTimeout,
+		IsSweeperOutpoint:       oldCfg.IsSweeperOutpoint,
+		MaxChanSize:             oldCfg.MaxChanSize,
+		MaxLocalCSVDelay:        oldCfg.MaxLocalCSVDelay,
+		MaxPendingChannels:      oldCfg.MaxPendingChannels,
 		MaxAnchorsCommitFeeRate: oldCfg.MaxAnchorsCommitFeeRate,
 		PublishTransaction: func(txn *wire.MsgTx, _ string) error {
 			publishChan <- txn
@@ -6755,4 +6782,123 @@ func TestChannelReadyUnknownChannelID(t *testing.T) {
 	openChannel(
 		t, alice, bob, 500000, 0, 1, updateChan, true, nil,
 	)
+}
+
+// TestFundeeRestartAfterTimeout verifies that if a fundee restarts after the
+// 2016-block funding timeout has passed, it waits for the initial historical
+// confirmation scan to finish before timing out: if the funding tx confirmed
+// before maxHeight, the channel opens normally; if it never confirmed, the
+// channel is canceled as FundingCanceled.
+func TestFundeeRestartAfterTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("confirmed while offline", func(t *testing.T) {
+		t.Parallel()
+
+		alice, bob := setupFundingManagers(t)
+		t.Cleanup(func() {
+			tearDownFundingManagers(t, alice, bob)
+		})
+
+		updates := make(chan *lnrpc.OpenStatusUpdate)
+		outPoint, fundingTx := openChannel(
+			t, alice, bob, 500_000, 100_000, 1, updates, true, nil,
+		)
+		conf := &chainntnfs.TxConfirmation{
+			Tx:          fundingTx,
+			BlockHeight: fundingBroadcastHeight + 1,
+		}
+
+		// Simulate Bob going offline before the funding tx confirms.
+		require.NoError(t, bob.fundingMgr.Stop())
+
+		// Bob comes back after maxHeight: the historical confirmation
+		// and the current tip arrive together on restart.
+		bob.mockNotifier.oneConfChannel <- conf
+		bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+			Height: fundingBroadcastHeight +
+				lncfg.DefaultMaxWaitNumBlocksFundingConf + 100,
+		}
+		recreateAliceFundingManager(t, bob)
+
+		// Bob should process the confirmation and send ChannelReady to
+		// Alice instead of canceling the channel.
+		assertFundingMsgSent(t, bob.msgChan, "ChannelReady")
+		assertDatabaseState(t, bob, outPoint, channelReadySent)
+	})
+
+	t.Run("delayed historical scan after tip epoch", func(t *testing.T) {
+		t.Parallel()
+
+		alice, bob := setupFundingManagers(t)
+		t.Cleanup(func() {
+			tearDownFundingManagers(t, alice, bob)
+		})
+
+		updates := make(chan *lnrpc.OpenStatusUpdate)
+		outPoint, fundingTx := openChannel(
+			t, alice, bob, 500_000, 100_000, 1, updates, true, nil,
+		)
+		conf := &chainntnfs.TxConfirmation{
+			Tx:          fundingTx,
+			BlockHeight: fundingBroadcastHeight + 1,
+		}
+
+		require.NoError(t, bob.fundingMgr.Stop())
+
+		// Simulate an async historical rescan: the tip epoch past
+		// maxHeight arrives immediately on restart, while the
+		// historical scan completes shortly afterward.
+		scanComplete := make(chan struct{})
+		bob.mockNotifier.confMtx.Lock()
+		bob.mockNotifier.scanCompleteChan = scanComplete
+		bob.mockNotifier.confMtx.Unlock()
+
+		bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+			Height: fundingBroadcastHeight +
+				lncfg.DefaultMaxWaitNumBlocksFundingConf + 100,
+		}
+		recreateAliceFundingManager(t, bob)
+
+		// Give waitForTimeout time to receive the tip epoch and block
+		// on the pending historical scan.
+		time.Sleep(100 * time.Millisecond)
+
+		// Now the historical scan finds the confirmation and closes
+		// InitialScanComplete.
+		bob.mockNotifier.oneConfChannel <- conf
+		close(scanComplete)
+
+		assertFundingMsgSent(t, bob.msgChan, "ChannelReady")
+		assertDatabaseState(t, bob, outPoint, channelReadySent)
+	})
+
+	t.Run("unconfirmed times out after scan", func(t *testing.T) {
+		t.Parallel()
+
+		alice, bob := setupFundingManagers(t)
+		t.Cleanup(func() {
+			tearDownFundingManagers(t, alice, bob)
+		})
+
+		updates := make(chan *lnrpc.OpenStatusUpdate)
+		outPoint, _ := openChannel(
+			t, alice, bob, 500_000, 100_000, 1, updates, true, nil,
+		)
+
+		require.NoError(t, bob.fundingMgr.Stop())
+
+		// Bob restarts past maxHeight with no historical confirmation.
+		bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+			Height: fundingBroadcastHeight +
+				lncfg.DefaultMaxWaitNumBlocksFundingConf + 100,
+		}
+		recreateAliceFundingManager(t, bob)
+
+		assertFundingMsgSent(t, bob.msgChan, "Error")
+		bobDB := bob.fundingMgr.cfg.Wallet.Cfg.Database
+		summary, err := bobDB.FetchClosedChannel(outPoint)
+		require.NoError(t, err)
+		require.Equal(t, channeldb.FundingCanceled, summary.CloseType)
+	})
 }

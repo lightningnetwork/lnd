@@ -305,6 +305,19 @@ type ConfNtfn struct {
 	// numConfsLeft is the number of confirmations left to be sent to the
 	// subscriber.
 	numConfsLeft uint32
+
+	// scanCompleteOnce ensures InitialScanComplete is closed at most once.
+	scanCompleteOnce sync.Once
+}
+
+// markScanComplete closes the InitialScanComplete channel once to signal that
+// the initial historical scan for this confirmation request has finished.
+func (n *ConfNtfn) markScanComplete() {
+	n.scanCompleteOnce.Do(func() {
+		if n.Event != nil && n.Event.InitialScanComplete != nil {
+			close(n.Event.InitialScanComplete)
+		}
+	})
 }
 
 // HistoricalConfDispatch parametrizes a manual rescan for a particular
@@ -813,6 +826,7 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 				return nil, err
 			}
 		}
+		ntfn.markScanComplete()
 
 		return &ConfRegistration{
 			Event:              ntfn.Event,
@@ -885,6 +899,7 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 		// notifier can start delivering messages for it immediately.
 		if confSet.pendingRescans == 0 {
 			confSet.rescanStatus = rescanComplete
+			ntfn.markScanComplete()
 		}
 		return &ConfRegistration{
 			Event:              ntfn.Event,
@@ -948,6 +963,7 @@ func (n *TxNotifier) CancelConf(confRequest ConfRequest, confID uint64) {
 	close(ntfn.Event.Confirmed)
 	close(ntfn.Event.Updates)
 	close(ntfn.Event.NegativeConf)
+	ntfn.markScanComplete()
 
 	// Finally, we'll clean up any lingering references to this
 	// notification.
@@ -1043,12 +1059,19 @@ func (n *TxNotifier) UpdateConfDetails(confRequest ConfRequest,
 				"%v: %v", n.currentHeight, confRequest, err)
 		}
 
+		for _, ntfn := range confSet.ntfns {
+			ntfn.markScanComplete()
+		}
+
 		return nil
 	}
 
 	if details.BlockHeight > n.currentHeight {
 		if confSet.pendingRescans == 0 {
 			confSet.rescanStatus = rescanComplete
+			for _, ntfn := range confSet.ntfns {
+				ntfn.markScanComplete()
+			}
 		}
 
 		Log.Debugf("Confirmation details for %v found above current "+
@@ -1085,6 +1108,7 @@ func (n *TxNotifier) UpdateConfDetails(confRequest ConfRequest,
 		if err != nil {
 			return err
 		}
+		ntfn.markScanComplete()
 	}
 
 	return nil
@@ -2433,6 +2457,7 @@ func (n *TxNotifier) TearDown() {
 			close(ntfn.Event.Updates)
 			close(ntfn.Event.NegativeConf)
 			close(ntfn.Event.Done)
+			ntfn.markScanComplete()
 			delete(confSet.ntfns, confID)
 		}
 	}

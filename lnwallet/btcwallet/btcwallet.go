@@ -1373,6 +1373,13 @@ func (b *BtcWallet) ImportTaprootScript(
 	return &info, nil
 }
 
+// isImmatureCoinbase reports whether utxo was created by a coinbase tx that has
+// not yet reached CoinbaseMaturity confirmations.
+func (b *BtcWallet) isImmatureCoinbase(utxo *base.Utxo) bool {
+	return utxo.IsCoinbase &&
+		utxo.Confirmations < int32(b.netParams.CoinbaseMaturity)
+}
+
 // isInternalScopeKVDBAddr reports whether addr belongs to a non-default
 // internal key scope (such as purpose 1017) on a legacy KVDB backend. Native
 // SQL backends exclude NoChainSync accounts at the store layer, whereas
@@ -1400,6 +1407,20 @@ func (b *BtcWallet) isInternalScopeKVDBAddr(ctx context.Context,
 	}
 
 	return b.isKVDBInternalScope(&info)
+}
+
+// isEligibleAutoCoin reports whether utxo satisfies the wallet-wide eligibility
+// rules shared by automatic coin selection in SendOutputs, CreateSimpleTx,
+// FundPsbt, and ListUnspentWitness.
+func (b *BtcWallet) isEligibleAutoCoin(ctx context.Context,
+	utxo *base.Utxo) bool {
+
+	// Filter out KVDB internal-scope UTXOs via isInternalScopeKVDBAddr.
+	// TODO(yy): remove it once kvdb is deprecated.
+	return !utxo.Locked && !utxo.HasConflictingTx &&
+		!b.isImmatureCoinbase(utxo) &&
+		!b.isInternalScopeKVDBAddr(ctx, utxo.Address) &&
+		witnessAddressType(utxo.PkScript) != lnwallet.UnknownAddressType
 }
 
 // SendOutputs funds, signs, and broadcasts a Bitcoin transaction paying out to
@@ -1590,14 +1611,8 @@ func witnessAddressType(pkScript []byte) lnwallet.AddressType {
 	}
 }
 
-// ListUnspentWitness returns all unspent outputs which are version 0 witness
-// programs. The 'minConfs' and 'maxConfs' parameters indicate the minimum
-// and maximum number of confirmations an output needs in order to be returned
-// by this method. Passing -1 as 'minConfs' indicates that even unconfirmed
-// outputs should be returned. Using MaxInt32 as 'maxConfs' implies returning
-// all outputs with at least 'minConfs'. The account parameter serves as a
-// filter to retrieve the unspent outputs for a specific account.  When empty,
-// the unspent outputs of all wallet accounts are returned.
+// ListUnspentWitness returns all unspent witness outputs matching the
+// confirmation bounds and optional account filter.
 //
 // NOTE: This method requires the global coin selection lock to be held.
 //
@@ -1605,56 +1620,30 @@ func witnessAddressType(pkScript []byte) lnwallet.AddressType {
 func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 	accountFilter string) ([]*lnwallet.Utxo, error) {
 
-	// First, grab all the unfiltered currently unspent outputs.
-	unspentOutputs, err := b.wallet.ListUnspentDeprecated(
-		minConfs, maxConfs, accountFilter,
-	)
+	ctx := context.Background()
+	unspentOutputs, err := b.wallet.ListUnspent(ctx, base.UtxoQuery{
+		Account:  accountFilter,
+		MinConfs: minConfs,
+		MaxConfs: maxConfs,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	// Next, we'll run through all the regular outputs, only saving those
-	// which are p2wkh outputs or a p2wsh output nested within a p2sh output.
 	witnessOutputs := make([]*lnwallet.Utxo, 0, len(unspentOutputs))
 	for _, output := range unspentOutputs {
-		pkScript, err := hex.DecodeString(output.ScriptPubKey)
-		if err != nil {
-			return nil, err
+		if !b.isEligibleAutoCoin(ctx, output) {
+			continue
 		}
 
-		// The wallet does not expose the redeem script for P2SH
-		// outputs, so preserve their nested witness mapping.
-		addressType := witnessAddressType(pkScript)
-
-		if addressType == lnwallet.WitnessPubKey ||
-			addressType == lnwallet.NestedWitnessPubKey ||
-			addressType == lnwallet.TaprootPubkey {
-
-			txid, err := chainhash.NewHashFromStr(output.TxID)
-			if err != nil {
-				return nil, err
-			}
-
-			// We'll ensure we properly convert the amount given in
-			// BTC to satoshis.
-			amt, err := btcutil.NewAmount(output.Amount)
-			if err != nil {
-				return nil, err
-			}
-
-			utxo := &lnwallet.Utxo{
-				AddressType: addressType,
-				Value:       amt,
-				PkScript:    pkScript,
-				OutPoint: wire.OutPoint{
-					Hash:  *txid,
-					Index: output.Vout,
-				},
-				Confirmations: output.Confirmations,
-			}
-			witnessOutputs = append(witnessOutputs, utxo)
-		}
-
+		pkScript := output.PkScript
+		witnessOutputs = append(witnessOutputs, &lnwallet.Utxo{
+			AddressType:   witnessAddressType(pkScript),
+			Value:         output.Amount,
+			PkScript:      pkScript,
+			OutPoint:      output.OutPoint,
+			Confirmations: int64(output.Confirmations),
+		})
 	}
 
 	return witnessOutputs, nil

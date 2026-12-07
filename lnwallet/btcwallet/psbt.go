@@ -936,6 +936,23 @@ func (b *BtcWallet) DecorateInputs(packet *psbt.Packet,
 	return b.wallet.DecorateInputsDeprecated(packet, failOnUnknown)
 }
 
+// lookupCustomAccountInfo returns the first custom account found across
+// waddrmgr.DefaultKeyScopes in fixed order. Callers handle reserved names
+// (default and imported) first. Historically, custom accounts could be
+// created under multiple scopes before cross-scope uniqueness was enforced,
+// so fixed DefaultKeyScopes ordering keeps resolution deterministic relative
+// to unordered ListAccountsByName results.
+func (b *BtcWallet) lookupCustomAccountInfo(ctx context.Context,
+	name string) (wallet.AccountInfo, error) {
+
+	accounts, err := b.listAccountsByName(ctx, name)
+	if err != nil {
+		return wallet.AccountInfo{}, err
+	}
+
+	return *accounts[0], nil
+}
+
 // lookupFirstCustomAccount returns the first custom account found. In theory,
 // there should be only one custom account for the given name. However, due to a
 // lack of check, users could have created custom accounts with various key

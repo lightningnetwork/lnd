@@ -75,11 +75,6 @@ var (
 		waddrmgr.KeyScopeBIP0084,
 		waddrmgr.KeyScopeBIP0086,
 	}
-
-	// errNoImportedAddrGen is an error returned when a new address is
-	// requested for the default imported account within the wallet.
-	errNoImportedAddrGen = errors.New("addresses cannot be generated for " +
-		"the default imported account")
 )
 
 // ManagedWallet is the wallet used by BtcWallet and its internal callers.
@@ -143,6 +138,13 @@ type BtcWallet struct {
 	// different scope, which is precisely the ambiguity the checks exist
 	// to prevent.
 	accountMtx sync.Mutex
+
+	// unusedAddrMtx serializes legacy KVDB external address allocations and
+	// oldest-unused address lookup/fallback allocation so concurrent
+	// callers always observe and reuse the lowest uncredited child index.
+	//
+	// TODO(yy): remove once KVDB is deprecated.
+	unusedAddrMtx sync.Mutex
 
 	blockCache *blockcache.BlockCache
 
@@ -500,12 +502,19 @@ func (b *BtcWallet) ConfirmedBalance(confs int32,
 	return balance, nil
 }
 
-// keyScopeForAccountAddr determines the appropriate key scope of an account
-// based on its name/address type.
-func (b *BtcWallet) keyScopeForAccountAddr(accountName string,
-	addrType lnwallet.AddressType) (waddrmgr.KeyScope, uint32, error) {
+// keyScopeForAccountAddr selects the wallet key scope and account selector for
+// the requested account name and address type.
+func (b *BtcWallet) keyScopeForAccountAddr(ctx context.Context,
+	accountName string, addrType lnwallet.AddressType) (waddrmgr.KeyScope,
+	base.AccountSelector, error) {
 
-	// Map the requested address type to its key scope.
+	// Preserve the pre-existing error for the reserved import bucket before
+	// SQL or KVDB named-account resolution.
+	if accountName == waddrmgr.ImportedAddrAccountName {
+		return waddrmgr.KeyScope{}, base.AccountSelector{},
+			base.ErrImportedAccountNoAddrGen
+	}
+
 	var addrKeyScope waddrmgr.KeyScope
 	switch addrType {
 	case lnwallet.WitnessPubKey:
@@ -515,45 +524,46 @@ func (b *BtcWallet) keyScopeForAccountAddr(accountName string,
 	case lnwallet.TaprootPubkey:
 		addrKeyScope = waddrmgr.KeyScopeBIP0086
 	default:
-		return waddrmgr.KeyScope{}, 0,
+		return waddrmgr.KeyScope{}, base.AccountSelector{},
 			fmt.Errorf("unknown address type")
 	}
 
-	// The default account spans across multiple key scopes, so the
-	// requested address type should already be valid for this account.
 	if accountName == lnwallet.DefaultAccountName {
-		return addrKeyScope, defaultAccount, nil
+		return addrKeyScope, base.NewAccountSelectorByName(
+			addrKeyScope, lnwallet.DefaultAccountName,
+		), nil
 	}
 
-	// Otherwise, look up the custom account and if it supports the given
-	// key scope.
-	accountNumber, err := b.wallet.AccountNumber(addrKeyScope, accountName)
-	if err != nil {
-		// A custom account lives in exactly one key scope — one of
-		// BIP-0049Plus, BIP-0084 or BIP-0086, fixed when it was
-		// created — so asking for an address type that maps elsewhere
-		// reports the account as missing even though it exists. That
-		// bare "not found" says nothing about which scope to ask for,
-		// so check whether the name resolves anywhere before passing
-		// it on.
-		if waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound) {
-			scope, _, lookupErr := b.lookupFirstCustomAccount(
-				accountName,
-			)
-			if lookupErr == nil {
-				return waddrmgr.KeyScope{}, 0, fmt.Errorf(
+	selector := base.NewAccountSelectorByName(addrKeyScope, accountName)
+	_, err := b.wallet.GetAccount(ctx, selector)
+	if err == nil {
+		return addrKeyScope, selector, nil
+	}
+
+	// A custom account lives in exactly one key scope — one of
+	// BIP-0049Plus, BIP-0084 or BIP-0086, fixed when it was created — so
+	// asking for an address type that maps elsewhere reports the account
+	// as missing even though it exists. That bare "not found" says nothing
+	// about which scope to ask for, so check whether the name resolves
+	// anywhere before passing it on.
+	if keychain.IsAccountNotFoundErr(err) {
+		account, lookupErr := b.lookupCustomAccountInfo(
+			ctx, accountName,
+		)
+		if lookupErr == nil {
+			return waddrmgr.KeyScope{}, base.AccountSelector{},
+				fmt.Errorf(
 					"account %v exists under key scope "+
 						"%v, not %v; request the "+
 						"address type belonging to "+
 						"that scope instead",
-					accountName, scope, addrKeyScope)
-			}
+					accountName, account.KeyScope,
+					addrKeyScope,
+				)
 		}
-
-		return waddrmgr.KeyScope{}, 0, err
 	}
 
-	return addrKeyScope, accountNumber, nil
+	return waddrmgr.KeyScope{}, base.AccountSelector{}, err
 }
 
 // isKVDBBackend reports whether the managed wallet uses the legacy KVDB
@@ -575,44 +585,114 @@ func (b *BtcWallet) isKVDBBackend() bool {
 func (b *BtcWallet) NewAddress(t lnwallet.AddressType, change bool,
 	accountName string) (address.Address, error) {
 
-	// Addresses cannot be derived from the catch-all imported accounts.
-	if accountName == waddrmgr.ImportedAddrAccountName {
-		return nil, errNoImportedAddrGen
-	}
-
-	keyScope, account, err := b.keyScopeForAccountAddr(accountName, t)
+	ctx := context.Background()
+	_, selector, err := b.keyScopeForAccountAddr(ctx, accountName, t)
 	if err != nil {
 		return nil, err
 	}
 
-	if change {
-		return b.wallet.NewChangeAddress(account, keyScope)
+	// Serialize legacy KVDB external allocations with LastUnusedAddress so
+	// a concurrent NewAddress cannot allocate index 0 between an empty
+	// oldest-unused scan and its fallback allocation.
+	//
+	// TODO(yy): remove once KVDB is deprecated.
+	if !change && b.isKVDBBackend() {
+		b.unusedAddrMtx.Lock()
+		defer b.unusedAddrMtx.Unlock()
 	}
 
-	return b.wallet.NewAddressDeprecated(account, keyScope)
+	// Use NewBulkAddresses(1) to keep always-fresh allocation; native SQL
+	// NewAddress reuses the oldest unused child.
+	addrs, err := b.wallet.NewBulkAddresses(ctx, selector, change, 1)
+	if err != nil {
+		return nil, err
+	}
+
+	return addrs[0].Addr, nil
 }
 
-// LastUnusedAddress returns the last *unused* address known by the wallet. An
-// address is unused if it hasn't received any payments. This can be useful in
-// UIs in order to continually show the "freshest" address without having to
-// worry about "address inflation" caused by continual refreshing. Similar to
-// NewAddress it can derive a specified address type, and also optionally a
-// change address. The account parameter must be non-empty as it determines
-// which account the address should be generated from.
+// oldestUnusedKVDBAddress returns the lowest-index unused external address on
+// legacy KVDB backends, because btcwallet's NewAddress always allocates a new
+// child on KVDB instead of reusing an uncredited address.
+//
+// TODO(yy): remove once KVDB is deprecated.
+func (b *BtcWallet) oldestUnusedKVDBAddress(ctx context.Context,
+	scope waddrmgr.KeyScope, accountName string) (address.Address, bool,
+	error) {
+
+	addrs, err := b.wallet.ListAddresses(ctx, base.AddressQuery{
+		IncludeDetails: true,
+		Scope:          &scope,
+		AccountName:    accountName,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+
+	var (
+		bestAddr  address.Address
+		bestIndex uint32
+		found     bool
+	)
+	for i := range addrs {
+		info := &addrs[i]
+		if info.Internal || info.Imported || info.Used {
+			continue
+		}
+
+		if info.Derivation == nil ||
+			(found && info.Derivation.Index >= bestIndex) {
+
+			continue
+		}
+
+		bestAddr = info.Addr
+		bestIndex = info.Derivation.Index
+		found = true
+	}
+
+	return bestAddr, found, nil
+}
+
+// LastUnusedAddress returns the oldest unused external address known by the
+// wallet, allocating a fresh one when every external address has already been
+// credited.
 func (b *BtcWallet) LastUnusedAddress(addrType lnwallet.AddressType,
 	accountName string) (address.Address, error) {
 
-	// Addresses cannot be derived from the catch-all imported accounts.
-	if accountName == waddrmgr.ImportedAddrAccountName {
-		return nil, errNoImportedAddrGen
-	}
-
-	keyScope, account, err := b.keyScopeForAccountAddr(accountName, addrType)
+	ctx := context.Background()
+	scope, selector, err := b.keyScopeForAccountAddr(
+		ctx, accountName, addrType,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	return b.wallet.CurrentAddress(account, keyScope)
+	// KVDB's NewAddress always allocates a fresh child instead of reusing
+	// uncredited addresses, so check existing external addresses first.
+	//
+	// TODO(yy): remove it once kvdb is deprecated.
+	if b.isKVDBBackend() {
+		b.unusedAddrMtx.Lock()
+		defer b.unusedAddrMtx.Unlock()
+
+		addr, found, err := b.oldestUnusedKVDBAddress(
+			ctx, scope, accountName,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			return addr, nil
+		}
+	}
+
+	info, err := b.wallet.NewAddress(ctx, selector, false)
+	if err != nil {
+		return nil, err
+	}
+
+	return info.Addr, nil
 }
 
 // isKVDBInternalScope reports whether an address belongs to a non-default
@@ -627,12 +707,21 @@ func (b *BtcWallet) isKVDBInternalScope(info *base.AddressInfo) bool {
 		!waddrmgr.IsDefaultScope(info.Derivation.KeyScope)
 }
 
-// IsOurAddress checks if the passed address belongs to this wallet
+// IsOurAddress checks if the passed address belongs to this wallet.
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) IsOurAddress(a address.Address) bool {
-	result, err := b.wallet.HaveAddress(a)
-	return result && (err == nil)
+	ctx := context.Background()
+	info, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        a,
+		SkipBalance: true,
+	})
+	if err != nil {
+		return false
+	}
+
+	// TODO(yy): remove KVDB internal-scope filter once KVDB is deprecated.
+	return !b.isKVDBBackend() || !b.isKVDBInternalScope(&info)
 }
 
 // AddressInfo returns the information about an address, if it's known to this

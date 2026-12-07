@@ -304,14 +304,14 @@ type WalletController interface {
 	NewAddress(addrType AddressType, change bool,
 		account string) (address.Address, error)
 
-	// LastUnusedAddress returns the last *unused* address known by the
-	// wallet. An address is unused if it hasn't received any payments.
-	// This can be useful in UIs in order to continually show the
-	// "freshest" address without having to worry about "address inflation"
-	// caused by continual refreshing. Similar to NewAddress it can derive
-	// a specified address type. By default, this is a non-change address.
-	// The account parameter must be non-empty as it determines which
-	// account the address should be generated from.
+	// LastUnusedAddress returns the oldest *unused* external address known
+	// by the wallet, allocating a new external address only when every
+	// previously derived external address has received a payment. An
+	// address is unused if it hasn't received any payments. This can be
+	// useful in UIs in order to avoid "address inflation" caused by
+	// continual refreshing. Similar to NewAddress it derives an address of
+	// the specified address type. The account parameter must be non-empty
+	// as it determines which account the address is retrieved from.
 	LastUnusedAddress(addrType AddressType,
 		account string) (address.Address, error)
 

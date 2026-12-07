@@ -2494,6 +2494,21 @@ func testLastUnusedAddr(miner *rpctest.Harness,
 			t.Fatalf("addresses changed w/o use: %v vs %v", addr1, addr2)
 		}
 
+		// Allocating a second unpaid external address must leave
+		// LastUnusedAddress returning the oldest unused child (addr1)
+		// until addr1 receives a payment.
+		newerUnused, err := alice.NewAddress(
+			addrType, false, lnwallet.DefaultAccountName,
+		)
+		require.NoError(t, err, "unable to allocate second unused addr")
+		require.NotEqual(t, addr1.String(), newerUnused.String())
+
+		oldestUnused, err := alice.LastUnusedAddress(
+			addrType, lnwallet.DefaultAccountName,
+		)
+		require.NoError(t, err, "unable to fetch oldest unused addr")
+		require.Equal(t, addr1.String(), oldestUnused.String())
+
 		// Next, we'll have Bob pay to Alice's new address. This should
 		// trigger address rotation at the backend wallet.
 		addrScript, err := txscript.PayToAddrScript(addr1)
@@ -2507,17 +2522,15 @@ func testLastUnusedAddr(miner *rpctest.Harness,
 		}
 		sendCoins(t, miner, bob, alice, output, feeRate, true, 1)
 
-		// If we make a new address, then it should be brand new, as
-		// the prior address has been used.
+		// Once addr1 is paid, LastUnusedAddress must rotate to the
+		// next oldest unpaid external child (newerUnused).
 		addr3, err := alice.LastUnusedAddress(
 			addrType, lnwallet.DefaultAccountName,
 		)
 		if err != nil {
 			t.Fatalf("unable to get addr: %v", err)
 		}
-		if addr1.String() == addr3.String() {
-			t.Fatalf("address should have changed but didn't")
-		}
+		require.Equal(t, newerUnused.String(), addr3.String())
 	}
 }
 

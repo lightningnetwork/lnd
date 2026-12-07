@@ -590,6 +590,43 @@ func (s *SignCoordinator) createResponseChannel(requestID uint64,
 	}
 }
 
+// isRetryableSendErr reports whether a stream request failed due to a
+// disconnect or unavailable transport safe to retry for idempotent RPCs.
+func isRetryableSendErr(err error) bool {
+	if errors.Is(err, ErrNotConnected) {
+		return true
+	}
+
+	st, ok := status.FromError(err)
+
+	return ok && st.Code() == codes.Unavailable
+}
+
+// decodeResponse translates a signer error payload or returns resp.
+func decodeResponse(requestID uint64, resp *RSResponse) (*RSResponse, error) {
+	// Type alias to keep the line below within the 80-character limit.
+	type sErr = watchonlyrpc.SignCoordinatorResponse_SignerError
+
+	errorResp, ok := resp.GetSignResponseType().(*sErr)
+	if ok {
+		errStr := errorResp.SignerError.GetError()
+
+		log.Debugf("Received an error response from remote "+
+			"signer for request ID %d. Error: %v",
+			requestID, errStr)
+
+		return nil, errors.New(errStr)
+	}
+
+	log.Debugf("Received remote signer %T response for request ID %d",
+		resp.GetSignResponseType(), requestID)
+
+	log.Tracef("Remote signer response content: %v",
+		formatSignCoordinatorMsg(resp))
+
+	return resp, nil
+}
+
 // getResponse waits for a response with the given request ID and returns the
 // response if it is received. If the corresponding response from the remote
 // signer is a SignerError, the error message is returned. If the response is
@@ -620,27 +657,7 @@ func (s *SignCoordinator) getResponse(ctx context.Context, requestID uint64,
 			return nil, ErrRequestTimeout
 		}
 
-		// a temp type alias to limit the length of the line below.
-		type sErr = watchonlyrpc.SignCoordinatorResponse_SignerError
-
-		// If the response is an error, we return the error message.
-		if errorResp, ok := resp.GetSignResponseType().(*sErr); ok {
-			errStr := errorResp.SignerError.GetError()
-
-			log.Debugf("Received an error response from remote "+
-				"signer for request ID %d. Error: %v",
-				requestID, errStr)
-
-			return nil, errors.New(errStr)
-		}
-
-		log.Debugf("Received remote signer %T response for request "+
-			"ID %d", resp.GetSignResponseType(), requestID)
-
-		log.Tracef("Remote signer response content: %v",
-			formatSignCoordinatorMsg(resp))
-
-		return resp, nil
+		return decodeResponse(requestID, resp)
 
 	case <-disconnected:
 		log.Debugf("Stopped waiting for remote signer response for "+
@@ -1051,9 +1068,8 @@ func processRequestAttempt[R comparable](ctx context.Context,
 	s.sendMu.Unlock()
 
 	if err != nil {
-		st, isStatusError := status.FromError(err)
 		if retryPolicy == retryOnDisconnect &&
-			isStatusError && st.Code() == codes.Unavailable {
+			isRetryableSendErr(err) {
 
 			log.Debugf("Remote signer disconnected while sending "+
 				"request ID %d. Retrying request...", reqID)

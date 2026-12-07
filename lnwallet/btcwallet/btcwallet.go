@@ -50,6 +50,9 @@ const (
 	// obtain unconfirmed transactions from ListTransactionDetails.
 	UnconfirmedHeight int32 = -1
 
+	// walletSyncTipMaxAge is lnd's freshness limit for a synced chain tip.
+	walletSyncTipMaxAge = 2 * time.Hour
+
 	// walletMetaBucket is used to store wallet metadata.
 	walletMetaBucket = "lnwallet"
 
@@ -2339,65 +2342,57 @@ func (b *BtcWallet) SubscribeTransactions() (lnwallet.TransactionSubscription,
 	return txClient, nil
 }
 
-// IsSynced returns a boolean indicating if from the PoV of the wallet, it has
-// fully synced to the current best block in the main chain.
-//
-// This is a part of the WalletController interface.
-func (b *BtcWallet) IsSynced() (bool, int64, error) {
-	// Grab the best chain state the wallet is currently aware of.
-	syncState := b.wallet.SyncedTo()
+// checkWalletSynced evaluates whether a wallet sync snapshot reports live tip
+// sync within the 2-hour freshness window, fetching the best chain header
+// timestamp while the wallet is still catching up.
+func checkWalletSynced(info *base.SyncInfo,
+	chainSrc chain.Interface) (bool, int64, error) {
 
-	// We'll also extract the current best wallet timestamp so the caller
-	// can get an idea of where we are in the sync timeline.
-	bestTimestamp := syncState.Timestamp.Unix()
-
-	// Next, query the chain backend to grab the info about the tip of the
-	// main chain.
-	bestHash, bestHeight, err := b.cfg.ChainSource.GetBestBlock()
-	if err != nil {
-		return false, 0, err
-	}
-
-	// Make sure the backing chain has been considered synced first.
-	if !b.wallet.ChainSynced() {
-		bestHeader, err := b.cfg.ChainSource.GetBlockHeader(bestHash)
+	syncState := info.SyncedTo
+	if !info.Synced {
+		bestHash, _, err := chainSrc.GetBestBlock()
 		if err != nil {
 			return false, 0, err
 		}
-		bestTimestamp = bestHeader.Timestamp.Unix()
-		return false, bestTimestamp, nil
+		bestHeader, err := chainSrc.GetBlockHeader(bestHash)
+		if err != nil {
+			return false, 0, err
+		}
+
+		return false, bestHeader.Timestamp.Unix(), nil
 	}
 
-	// The wallet is only synced if its full block stamp matches the chain
-	// source. Comparing the height alone can produce a false positive while
-	// a reorg replaces a block at the same height, or while the wallet is
-	// rolling back from a tip ahead of the chain source.
-	if syncState.Height != bestHeight || syncState.Hash != *bestHash {
-		return false, bestTimestamp, nil
-	}
-
-	// If the wallet is on par with the current best chain tip, then we
-	// still may not yet be synced as the chain backend may still be
-	// catching up to the main chain. So we'll grab the block header in
-	// order to make a guess based on the current time stamp.
-	blockHeader, err := b.cfg.ChainSource.GetBlockHeader(bestHash)
+	bestTimestamp := syncState.Timestamp.Unix()
+	blockHeader, err := chainSrc.GetBlockHeader(&syncState.Hash)
 	if err != nil {
 		return false, 0, err
 	}
 
-	// If the timestamp on the best header is more than 2 hours in the
-	// past, then we're not yet synced.
-	minus24Hours := time.Now().Add(-2 * time.Hour)
-	if blockHeader.Timestamp.Before(minus24Hours) {
+	if blockHeader.Timestamp.Before(time.Now().Add(-walletSyncTipMaxAge)) {
 		return false, bestTimestamp, nil
 	}
 
 	return true, bestTimestamp, nil
 }
 
+// IsSynced returns a boolean indicating if from the PoV of the wallet, it has
+// fully synced to the current best block in the main chain.
+//
+// This is a part of the WalletController interface.
+func (b *BtcWallet) IsSynced() (bool, int64, error) {
+	// Use non-blocking SyncInfo plus the 2-hour freshness check instead of
+	// WaitForSync, which blocks until ready and returns neither tip status
+	// nor timestamp.
+	info, err := b.wallet.SyncInfo(context.Background())
+	if err != nil {
+		return false, 0, err
+	}
+
+	return checkWalletSynced(info, b.chain)
+}
+
 // GetRecoveryInfo returns a boolean indicating whether the wallet is started
-// in recovery mode. It also returns a float64, ranging from 0 to 1,
-// representing the recovery progress made so far.
+// in recovery mode and a progress ratio in [0, 1].
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) GetRecoveryInfo() (bool, float64, error) {
@@ -2407,59 +2402,41 @@ func (b *BtcWallet) GetRecoveryInfo() (bool, float64, error) {
 	// A zero value in RecoveryWindow indicates there is no trigger of
 	// recovery mode.
 	if b.cfg.RecoveryWindow == 0 {
-		isRecoveryMode = false
-		return isRecoveryMode, progress, nil
+		return false, progress, nil
 	}
 
-	// Query the wallet's birthday block from db.
-	birthdayBlock, err := b.wallet.BirthdayBlock()
-	if err != nil {
-		// The wallet won't start until the backend is synced, thus the birthday
-		// block won't be set and this particular error will be returned. We'll
-		// catch this error and return a progress of 0 instead.
-		if waddrmgr.IsError(err, waddrmgr.ErrBirthdayBlockNotSet) {
-			return isRecoveryMode, progress, nil
-		}
-
-		return isRecoveryMode, progress, err
-	}
-
-	// Grab the best chain state the wallet is currently aware of.
-	syncState := b.wallet.SyncedTo()
-
-	// Next, query the chain backend to grab the info about the tip of the
-	// main chain.
-	//
-	// NOTE: The actual recovery process is handled by the btcsuite/btcwallet.
-	// The process purposefully doesn't update the best height. It might create
-	// a small difference between the height queried here and the height used
-	// in the recovery process, ie, the bestHeight used here might be greater,
-	// showing the recovery being unfinished while it's actually done. However,
-	// during a wallet rescan after the recovery, the wallet's synced height
-	// will catch up and this won't be an issue.
-	_, bestHeight, err := b.cfg.ChainSource.GetBestBlock()
+	info, err := b.wallet.Info(context.Background())
 	if err != nil {
 		return isRecoveryMode, progress, err
 	}
 
-	// The birthday block height might be greater than the current synced height
-	// in a newly restored wallet, and might be greater than the chain tip if a
-	// rollback happens. In that case, we will return zero progress here.
+	birthdayBlock := info.BirthdayBlock
+	syncState := info.SyncedTo
+
+	_, bestHeight, err := b.chain.GetBestBlock()
+	if err != nil {
+		return isRecoveryMode, progress, err
+	}
+
+	// The birthday block height might be greater than the current synced
+	// height in a newly restored wallet, and might be greater than the
+	// chain tip if a rollback happens. In that case, we will return zero
+	// progress here.
 	if syncState.Height < birthdayBlock.Height ||
 		bestHeight < birthdayBlock.Height {
 
 		return isRecoveryMode, progress, nil
 	}
 
-	// progress is the ratio of the [number of blocks processed] over the [total
-	// number of blocks] needed in a recovery mode, ranging from 0 to 1, in
-	// which,
-	// - total number of blocks is the current chain's best height minus the
-	//   wallet's birthday height plus 1.
+	// progress is the ratio of the [number of blocks processed] over the
+	// [total number of blocks] needed in a recovery mode, ranging from 0
+	// to 1, where:
+	// - total number of blocks is the current chain's best height minus
+	//   the wallet's birthday height plus 1.
 	// - number of blocks processed is the wallet's synced height minus its
 	//   birthday height plus 1.
-	// - If the wallet is born very recently, the bestHeight can be equal to
-	//   the birthdayBlock.Height, and it will recovery instantly.
+	// - If the wallet is born very recently, bestHeight can equal
+	//   birthdayBlock.Height, and recovery finishes immediately.
 	progress = float64(syncState.Height-birthdayBlock.Height+1) /
 		float64(bestHeight-birthdayBlock.Height+1)
 
@@ -2472,7 +2449,14 @@ func (b *BtcWallet) GetRecoveryInfo() (bool, float64, error) {
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) Birthday() time.Time {
-	return b.wallet.AddrManager().Birthday()
+	info, err := b.wallet.Info(context.Background())
+	if err != nil {
+		log.Warnf("Unable to fetch wallet info for birthday: %v", err)
+
+		return time.Time{}
+	}
+
+	return info.Birthday
 }
 
 // FetchTx attempts to fetch a transaction in the wallet's database identified

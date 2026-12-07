@@ -1864,7 +1864,31 @@ func satPerVByteToBTCPerKvB(rate chainfee.SatPerVByte) float64 {
 func (b *BtcWallet) LabelTransaction(hash chainhash.Hash, label string,
 	overwrite bool) error {
 
-	return b.wallet.LabelTransaction(hash, label, overwrite)
+	if len(label) == 0 {
+		return wtxmgr.ErrEmptyLabel
+	}
+
+	ctx := context.Background()
+	if !overwrite {
+		detail, err := b.wallet.GetTx(ctx, hash)
+		if err != nil {
+			if errors.Is(err, base.ErrTxNotFound) {
+				return base.ErrUnknownTransaction
+			}
+
+			return err
+		}
+		if detail.Label != "" {
+			return base.ErrTxLabelExists
+		}
+	}
+
+	err := b.wallet.LabelTx(ctx, hash, label)
+	if errors.Is(err, base.ErrTxNotFound) {
+		return base.ErrUnknownTransaction
+	}
+
+	return err
 }
 
 // extractBalanceDelta extracts the net balance delta from the PoV of the

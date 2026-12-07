@@ -550,80 +550,185 @@ func (r *OutboundClient) handshake(ctx context.Context,
 	}
 }
 
-// processSignRequestsForever processes and responds to the sign requests tha
-// are sent over the stream. The function will continuously run until the
-// remote signer client is either stopped or the stream errors.
+// processSignRequestsForever owns one stream's reader, router, and writer.
 func (r *OutboundClient) processSignRequestsForever(ctx context.Context,
 	stream *Stream) error {
 
+	// Keep owner shutdown (ctx) separate from transport cancellation
+	// (streamCtx) so peer-initiated closes deliver their terminal gRPC
+	// Recv status instead of racing stream.Context().Done().
+	streamCtx, cancelStream := context.WithCancel(stream.Context())
+	defer cancelStream()
+
+	stopCancel := context.AfterFunc(ctx, cancelStream)
+	defer stopCancel()
+
+	requests := make(chan *watchonlyrpc.SignCoordinatorRequest)
+
+	// A 1-slot response buffer lets the router prepare the next reply
+	// while the writer sends the current one, while bounding per-stream
+	// response memory to a single message.
+	responses := make(chan *RSResponse, 1)
+
+	// Buffer one terminal error slot for readLoop and one for writeLoop so
+	// neither I/O goroutine can block when reporting its final error.
+	failures := make(chan error, 2)
+
+	readDone, ok := r.startStreamIO(
+		streamCtx, cancelStream, stream, requests, responses, failures,
+	)
+	if !ok {
+		return ErrShuttingDown
+	}
+
 	for {
-		err := r.processSingleSignReq(ctx, stream)
-		if err != nil {
+		select {
+		// Client Stop canceled the owner context; shut down now.
+		case <-ctx.Done():
+			return ctx.Err()
+
+		// Surface the first reader or writer error to reconnect.
+		case err := <-failures:
 			return err
+
+		// Reader exited cleanly or lost the error race; await cause.
+		case <-readDone:
+			return awaitStreamFailure(
+				ctx, streamCtx, failures, readDone,
+			)
+
+		// Process one inbound request and queue its response for write.
+		case request := <-requests:
+			err := queueStreamResponse(
+				streamCtx, responses,
+				r.formResponse(streamCtx, request),
+			)
+			if err != nil {
+				return awaitStreamFailure(
+					ctx, streamCtx, failures, readDone,
+				)
+			}
+		}
+	}
+}
+
+// awaitStreamFailure waits for an I/O failure before falling back to stream
+// cancellation so peer-terminated streams preserve their terminal gRPC status.
+func awaitStreamFailure(ctx, streamCtx context.Context,
+	failures <-chan error, readDone <-chan struct{}) error {
+
+	select {
+	// Prefer the real I/O error over transport cancellation.
+	case err := <-failures:
+		return err
+
+	// Wait for readLoop to publish its Recv error before exiting.
+	case <-readDone:
+		// readLoop sends any Recv error onto failures and its LIFO
+		// defers cancel streamCtx before closing readDone, so a
+		// nonblocking check sees any reader error and guarantees
+		// streamCtx.Err() is populated on a clean handoff exit.
+		select {
+		case err := <-failures:
+			return err
+
+		default:
+			return streamCtx.Err()
+		}
+
+	// Owner Stop canceled the client while awaiting stream error.
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// startStreamIO spawns the stream reader and writer goroutines under gManager.
+func (r *OutboundClient) startStreamIO(ctx context.Context,
+	cancelStream context.CancelFunc, stream *Stream,
+	requests chan<- *watchonlyrpc.SignCoordinatorRequest,
+	responses <-chan *RSResponse,
+	failures chan<- error) (<-chan struct{}, bool) {
+
+	readDone := make(chan struct{})
+	readerOK := r.gManager.Go(ctx, func(_ context.Context) {
+		defer close(readDone)
+		defer cancelStream()
+
+		r.readLoop(ctx, stream, requests, failures)
+	})
+	if !readerOK {
+		return nil, false
+	}
+
+	return readDone, r.gManager.Go(ctx, func(_ context.Context) {
+		r.writeLoop(ctx, stream, responses, failures)
+	})
+}
+
+// readLoop reads inbound coordinator requests from stream until failure or
+// stream cancellation.
+func (r *OutboundClient) readLoop(ctx context.Context, stream *Stream,
+	requests chan<- *watchonlyrpc.SignCoordinatorRequest,
+	failures chan<- error) {
+
+	for {
+		request, err := stream.Recv()
+		if err != nil {
+			failures <- err
+
+			return
 		}
 
 		select {
+		case requests <- request:
+
 		case <-ctx.Done():
-			return ErrShuttingDown
-		default:
+			return
 		}
 	}
 }
 
-// processSingleSignReq waits for and processes a single request from the
-// watch-only node, and sends the corresponding response back.
-func (r *OutboundClient) processSingleSignReq(ctx context.Context,
-	stream *Stream) error {
+// writeLoop sends outbound responses on stream until failure or stream
+// cancellation.
+func (r *OutboundClient) writeLoop(ctx context.Context, stream *Stream,
+	responses <-chan *RSResponse, failures chan<- error) {
 
-	// Wait for a request from the watch-only node.
-	req, err := r.waitForRequest(ctx, stream)
-	if err != nil {
-		return err
+	for {
+		select {
+		case <-ctx.Done():
+			return
+
+		case response := <-responses:
+			if ctx.Err() != nil {
+				return
+			}
+
+			err := r.sendResponse(ctx, response, stream)
+			if err != nil {
+				failures <- err
+
+				// Closing the transport cancels stream routing
+				// so full response queues cannot wedge
+				// reconnect or shutdown.
+				_ = stream.Close()
+
+				return
+			}
+		}
 	}
-
-	// Process the received request.
-	resp := r.formResponse(ctx, req)
-
-	// Send the response back to the watch-only node.
-	return r.sendResponse(ctx, resp, stream)
 }
 
-// waitForRequest waits for a request from the watch-only node.
-func (r *OutboundClient) waitForRequest(ctx context.Context, stream *Stream) (
-	*watchonlyrpc.SignCoordinatorRequest, error) {
+// queueStreamResponse delivers response onto the stream's bounded writer queue.
+func queueStreamResponse(ctx context.Context, responses chan<- *RSResponse,
+	response *RSResponse) error {
 
-	var (
-		req     *watchonlyrpc.SignCoordinatorRequest
-		err     error
-		errChan = make(chan error, 1)
-	)
-
-	// We run the stream.Recv() in a goroutine to ensure we can stop if the
-	// remote signer client is shutting down (i.e. the quit channel is
-	// closed). Shutting down the remote signer client will cancel the ctx,
-	// which will cancel the stream context, which in turn will stop the
-	// goroutine.
-	ok := r.gManager.Go(ctx, func(_ context.Context) {
-		req, err = stream.Recv()
-		errChan <- err
-	})
-	if !ok {
-		return nil, fmt.Errorf("error receiving request")
-	}
-
-	// Wait for the response and then handle it.
 	select {
+	case responses <- response:
+		return nil
+
 	case <-ctx.Done():
-		return nil, ctx.Err()
-
-	case err := <-errChan:
-		if err != nil {
-			return nil, fmt.Errorf("error receiving request: %w",
-				err)
-		}
+		return ctx.Err()
 	}
-
-	return req, nil
 }
 
 // formResponse processes the received request from the watch-only node, and

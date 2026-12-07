@@ -151,9 +151,10 @@ type BaseNodeConfig struct {
 
 	FeeURL string
 
-	DBBackend   DatabaseBackend
-	PostgresDsn string
-	NativeSQL   bool
+	DBBackend       DatabaseBackend
+	PostgresDsn     string
+	NativeSQL       bool
+	NativeSQLWallet bool
 
 	// NodeID is a unique ID used to identify the node.
 	NodeID uint32
@@ -361,6 +362,12 @@ func (cfg *BaseNodeConfig) GenArgs() []string {
 		if cfg.NativeSQL {
 			args = append(args, "--db.use-native-sql")
 		}
+	}
+
+	isSQLBackend := cfg.DBBackend == BackendPostgres ||
+		cfg.DBBackend == BackendSqlite
+	if cfg.NativeSQLWallet && isSQLBackend {
+		args = append(args, "--db.use-native-sql-wallet")
 	}
 
 	if cfg.FeeURL != "" {

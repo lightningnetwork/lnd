@@ -232,6 +232,12 @@ func (h *HarnessTest) NativeSQLEnabled() bool {
 		h.manager.dbBackend == node.BackendPostgres
 }
 
+// SetNativeSQLWallet configures whether nodes launched by the harness enable
+// opt-in native SQL wallet storage on SQLite or PostgreSQL backends.
+func (h *HarnessTest) SetNativeSQLWallet(enabled bool) {
+	h.manager.nativeSQLWallet = enabled
+}
+
 // setupWatchOnlyNode initializes a node with the watch-only accounts of an
 // associated remote signing instance.
 func (h *HarnessTest) setupWatchOnlyNode(name string,

@@ -83,6 +83,9 @@ var (
 	nativeSQLFlag = flag.Bool("nativesql", false, "Database backend to "+
 		"use native SQL when applicable (only for sqlite and postgres")
 
+	nativeSQLWalletFlag = flag.Bool("nativesqlwallet", false, "Enable "+
+		"native SQL wallet storage on sqlite and postgres")
+
 	// lndExecutable is the full path to the lnd binary.
 	lndExecutable = flag.String(
 		"lndexec", itestLndBinary, "full path to lnd binary",
@@ -121,6 +124,7 @@ func TestLightningNetworkDaemon(t *testing.T) {
 	harnessTest := lntest.SetupHarnessWithMinerConfig(
 		t, binary, *dbBackendFlag, *nativeSQLFlag, feeService, minerCfg,
 	)
+	harnessTest.SetNativeSQLWallet(*nativeSQLWalletFlag)
 	defer harnessTest.Stop()
 
 	// Get the current block height.

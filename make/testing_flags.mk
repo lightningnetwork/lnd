@@ -87,12 +87,18 @@ ifeq ($(dbbackend),postgres)
 ifneq ($(nativesql),)
 ITEST_FLAGS += -nativesql
 endif
+ifneq ($(nativesqlwallet),)
+ITEST_FLAGS += -nativesqlwallet
+endif
 DEV_TAGS += kvdb_postgres
 endif
 
 ifeq ($(dbbackend),sqlite)
 ifneq ($(nativesql),)
 ITEST_FLAGS += -nativesql
+endif
+ifneq ($(nativesqlwallet),)
+ITEST_FLAGS += -nativesqlwallet
 endif
 DEV_TAGS += kvdb_sqlite
 endif

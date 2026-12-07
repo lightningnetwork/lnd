@@ -83,3 +83,81 @@ func TestRevokedHtlcWitnessSizeUpperBounds(t *testing.T) {
 		}
 	}
 }
+
+// TestRevokedCommitWitnessSizeUpperBounds verifies that SizeUpperBound covers
+// both standard and script-enforced lease witness scripts for CommitmentRevoke
+// and HtlcSecondLevelRevoke outputs.
+func TestRevokedCommitWitnessSizeUpperBounds(t *testing.T) {
+	t.Parallel()
+
+	// Arrange worst-case standard and script-enforced lease to-self
+	// scripts using maximum-width CSV and CLTV script numbers.
+	standardScript, err := input.CommitScriptToSelf(
+		testCSVDelay, testPubkey, testPubkey,
+	)
+	require.NoError(t, err)
+
+	leaseScript, err := input.LeaseCommitScriptToSelf(
+		testPubkey, testPubkey, testCSVDelay, testCLTVExpiry,
+	)
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name          string
+		witnessType   input.WitnessType
+		witnessScript []byte
+	}{
+		{
+			name:          "commitment_revoke/standard",
+			witnessType:   input.CommitmentRevoke,
+			witnessScript: standardScript,
+		},
+		{
+			name:          "commitment_revoke/lease",
+			witnessType:   input.CommitmentRevoke,
+			witnessScript: leaseScript,
+		},
+		{
+			name:          "htlc_second_level_revoke/standard",
+			witnessType:   input.HtlcSecondLevelRevoke,
+			witnessScript: standardScript,
+		},
+		{
+			name:          "htlc_second_level_revoke/lease",
+			witnessType:   input.HtlcSecondLevelRevoke,
+			witnessScript: leaseScript,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Query the static upper bound and generate a signed
+			// revocation witness for the target script.
+			estimate, isNestedP2SH, err :=
+				tc.witnessType.SizeUpperBound()
+			require.NoError(t, err)
+			require.False(t, isNestedP2SH)
+
+			signDesc := &input.SignDescriptor{
+				WitnessScript: tc.witnessScript,
+				KeyDesc: keychain.KeyDescriptor{
+					PubKey: testPubkey,
+				},
+				DoubleTweak: testPrivkey,
+			}
+			generator := tc.witnessType.WitnessGenerator(
+				&dummySigner{}, signDesc,
+			)
+			script, err := generator(testTx, nil, 0)
+			require.NoError(t, err)
+
+			// Assert the static bound covers the serialized
+			// revocation witness so sweeper fee sizing never
+			// underestimates lease revocation weights.
+			actual := script.Witness.SerializeSize()
+			require.GreaterOrEqual(t, int(estimate), actual)
+		})
+	}
+}

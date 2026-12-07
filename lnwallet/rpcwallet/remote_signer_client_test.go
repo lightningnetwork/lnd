@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/cert"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
@@ -298,6 +299,10 @@ func (ms *mockStream) handleHandshake(t *testing.T) error {
 
 	require.Equal(t, handshakeRequestID, resp.GetRefRequestId())
 	require.NotEmpty(t, resp.GetSignerRegistration())
+	require.Equal(
+		t, build.Version(),
+		resp.GetSignerRegistration().GetLndVersion(),
+	)
 
 	proof, err := RegistrationProof(
 		ms.Context(),
@@ -310,6 +315,7 @@ func (ms *mockStream) handleHandshake(t *testing.T) error {
 		RegistrationComplete: &watchonlyrpc.RegistrationComplete{
 			Signature:        proof,
 			RegistrationInfo: RegistrationVersion,
+			LndVersion:       build.Version(),
 		},
 	}
 
@@ -1253,4 +1259,66 @@ func TestRemoteSignerRegistrationRejectsForeignTLSProof(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "invalid registration stayed active")
 	}
+}
+
+// TestRemoteSignerClientAcceptsPeerLndVersion verifies a peer reporting a
+// different lnd_version is still admitted when protocol version and TLS proof
+// match.
+func TestRemoteSignerClientAcceptsPeerLndVersion(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an outbound client waiting to register over an authenticated
+	// stream that will answer with a differing peer binary version.
+	feeder := newMockStreamFeeder(t)
+	feeder.expectStream(t, 2, 3)
+	client := newTestRemoteSignerClient(t, feeder, false)
+	t.Cleanup(func() {
+		require.NoError(t, client.Stop())
+	})
+
+	require.NoError(t, <-feeder.streamCreated)
+	stream := feeder.stream
+	registration := <-stream.sendChan
+	signerReg := registration.GetSignerRegistration()
+	require.Equal(t, build.Version(), signerReg.GetLndVersion())
+
+	proof, err := RegistrationProof(
+		stream.Context(), signerReg.GetRegistrationChallenge(),
+		RegistrationVersion,
+	)
+	require.NoError(t, err)
+
+	complete := &RSRegistrationComplete{
+		RegistrationComplete: &watchonlyrpc.RegistrationComplete{
+			Signature:        proof,
+			RegistrationInfo: RegistrationVersion,
+			LndVersion:       "0.20.0-beta",
+		},
+	}
+	regResp := &watchonlyrpc.RegistrationResponse{
+		RegistrationResponseType: complete,
+	}
+	reply := &watchonlyrpc.SignCoordinatorRequest{
+		RequestId: handshakeRequestID,
+		SignRequestType: &RSRegistrationResponse{
+			RegistrationResponse: regResp,
+		},
+	}
+
+	// Act by completing registration with a differing peer binary version
+	// and sending an initial ping request.
+	require.NoError(t, stream.recvRequest(reply))
+	pingReq := &watchonlyrpc.SignCoordinatorRequest{
+		RequestId: 2,
+		SignRequestType: &watchonlyrpc.SignCoordinatorRequest_Ping{
+			Ping: true,
+		},
+	}
+	require.NoError(t, stream.recvRequest(pingReq))
+
+	// Assert the stream admits requests and returns the matching pong.
+	resp := <-stream.sendChan
+	require.Equal(t, uint64(2), resp.GetRefRequestId())
+	require.True(t, resp.GetPong())
+	stream.waitRecv(t, 3)
 }

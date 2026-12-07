@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
@@ -478,8 +479,6 @@ func (s *SignCoordinator) Run(stream StreamServer) error {
 		return err
 	}
 
-	log.Infof("Remote signer connected and ready")
-
 	readyDone := make(chan struct{})
 	err = s.sendReq(context.Background(), markStreamReadyReq{
 		conn: conn,
@@ -607,15 +606,16 @@ func (s *SignCoordinator) handshake(stream StreamServer) error {
 	}
 
 	if msg.GetRefRequestId() != handshakeRequestID {
-		return fmt.Errorf("initial request ID must be %d, but is: %d",
-			handshakeRequestID, msg.GetRefRequestId())
+		return fmt.Errorf("initial request ID must be %d, "+
+			"but is: %d", handshakeRequestID,
+			msg.GetRefRequestId())
 	}
 
 	regReq, ok := msg.GetSignResponseType().(*watchonlyrpc.
 		SignCoordinatorResponse_SignerRegistration)
 	if !ok {
-		return fmt.Errorf("expected registration message, but got: %T",
-			msg.GetSignResponseType())
+		return fmt.Errorf("expected registration message, "+
+			"but got: %T", msg.GetSignResponseType())
 	}
 
 	proof, err := RegistrationProof(
@@ -631,6 +631,7 @@ func (s *SignCoordinator) handshake(stream StreamServer) error {
 		RegistrationComplete: &watchonlyrpc.RegistrationComplete{
 			Signature:        proof,
 			RegistrationInfo: RegistrationVersion,
+			LndVersion:       build.Version(),
 		},
 	}
 
@@ -682,6 +683,9 @@ func (s *SignCoordinator) handshake(stream StreamServer) error {
 
 		return ErrUnexpectedResponse
 	}
+
+	log.Infof("Remote signer connected and ready (lnd_version=%s)",
+		regReq.SignerRegistration.GetLndVersion())
 
 	return nil
 }

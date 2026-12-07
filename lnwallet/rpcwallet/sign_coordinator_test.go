@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
+	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
@@ -303,6 +304,7 @@ func setupNewStream(t *testing.T,
 
 		comp := req.GetRegistrationResponse().GetRegistrationComplete()
 		require.NotNil(t, comp)
+		require.Equal(t, build.Version(), comp.GetLndVersion())
 
 	case <-time.After(time.Second):
 		require.Fail(
@@ -1312,6 +1314,54 @@ func TestRemoteSignerReadinessConfirmation(t *testing.T) {
 	require.Equal(t, handshakeRequestID, ping.GetRequestId())
 	require.True(t, ping.GetPing())
 	stream.pong(ping.GetRequestId())
+	require.NoError(t, coordinator.WaitUntilConnected(t.Context()))
+	stream.Cancel()
+	require.ErrorIs(t, <-runErr, ErrStreamCanceled)
+}
+
+// TestRemoteSignerRegistrationExchangesLndVersion verifies the coordinator
+// accepts a compatible registration carrying a differing peer lnd_version and
+// returns its own build version in RegistrationComplete.
+func TestRemoteSignerRegistrationExchangesLndVersion(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an incoming stream presenting a differing lnd_version under
+	// the supported protocol version.
+	coordinator := NewSignCoordinator(time.Second, time.Second)
+	t.Cleanup(coordinator.Stop)
+	stream := newMockSCStream(t, 2, 3)
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- coordinator.Run(stream)
+		stream.Cancel()
+	}()
+	stream.sendResponse(&watchonlyrpc.SignCoordinatorResponse{
+		RefRequestId: handshakeRequestID,
+		SignResponseType: &watchonlyrpc.
+			SignCoordinatorResponse_SignerRegistration{
+			SignerRegistration: &watchonlyrpc.SignerRegistration{
+				RegistrationChallenge: make([]byte, 32),
+				RegistrationInfo:      RegistrationVersion,
+				LndVersion:            "0.20.0-beta",
+			},
+		},
+	})
+
+	// Act by verifying the coordinator's RegistrationComplete carries its
+	// build version and answering the readiness Ping.
+	registration, err := getRequest(stream)
+	require.NoError(t, err)
+	complete := registration.GetRegistrationResponse().
+		GetRegistrationComplete()
+	require.NotNil(t, complete)
+	require.Equal(t, build.Version(), complete.GetLndVersion())
+
+	ping, err := getRequest(stream)
+	require.NoError(t, err)
+	require.True(t, ping.GetPing())
+	stream.pong(ping.GetRequestId())
+
+	// Assert readiness publishes cleanly without failing on binary version.
 	require.NoError(t, coordinator.WaitUntilConnected(t.Context()))
 	stream.Cancel()
 	require.ErrorIs(t, <-runErr, ErrStreamCanceled)

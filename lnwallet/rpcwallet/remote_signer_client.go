@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btclog/v2"
+	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
@@ -435,8 +436,6 @@ func (r *OutboundClient) runOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	log.InfoS(ctx, "Completed setup connection to watch-only node")
-
 	return true, r.processSignRequestsForever(ctx, stream)
 }
 
@@ -444,7 +443,9 @@ func (r *OutboundClient) runOnce(ctx context.Context) (bool, error) {
 // the initiator of the stream, we need to send the first message over the
 // stream. The watch-only node will only proceed to sending us requests after
 // the handshake has been completed.
-func (r *OutboundClient) handshake(ctx context.Context, stream *Stream) error {
+func (r *OutboundClient) handshake(ctx context.Context,
+	stream *Stream) error {
+
 	// Derive a context that times out the handshake process, if it takes
 	// longer than the request timeout.
 	ctxt, cancel := context.WithTimeout(ctx, r.requestTimeout)
@@ -468,6 +469,7 @@ func (r *OutboundClient) handshake(ctx context.Context, stream *Stream) error {
 			SignerRegistration: &watchonlyrpc.SignerRegistration{
 				RegistrationChallenge: challenge,
 				RegistrationInfo:      RegistrationVersion,
+				LndVersion:            build.Version(),
 			},
 		},
 	}
@@ -512,8 +514,8 @@ func (r *OutboundClient) handshake(ctx context.Context, stream *Stream) error {
 	// Check the type of the response message.
 	resp, ok := msg.GetSignRequestType().(*RSRegistrationResponse)
 	if !ok {
-		return fmt.Errorf("expected registration response, but got: %T",
-			msg.GetSignRequestType())
+		return fmt.Errorf("expected registration response, but "+
+			"got: %T", msg.GetSignRequestType())
 	}
 
 	switch rType := resp.RegistrationResponse.
@@ -523,11 +525,20 @@ func (r *OutboundClient) handshake(ctx context.Context, stream *Stream) error {
 		// Accept requests only after the peer confirms the fresh
 		// challenge on this TLS connection using the supported
 		// protocol version.
-		return VerifyRegistrationProof(
+		err := VerifyRegistrationProof(
 			stream.Context(), challenge,
 			rType.RegistrationComplete.GetRegistrationInfo(),
 			rType.RegistrationComplete.GetSignature(),
 		)
+		if err != nil {
+			return err
+		}
+
+		r.log.InfoS(ctx, "Completed setup connection to watch-only node",
+			slog.String("lnd_version",
+				rType.RegistrationComplete.GetLndVersion()))
+
+		return nil
 
 	// An error occurred during the registration process.
 	case *watchonlyrpc.RegistrationResponse_RegistrationError:

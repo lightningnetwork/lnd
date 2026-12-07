@@ -747,6 +747,7 @@ func breachOutputKindOf(wt input.WitnessType) breachOutputKind {
 	switch wt {
 	case input.CommitmentNoDelay, input.CommitSpendNoDelayTweakless,
 		input.CommitmentToRemoteConfirmed,
+		input.LeaseCommitmentToRemoteConfirmed,
 		input.TaprootRemoteCommitSpend,
 		input.TaprootRemoteCommitSpendFinal:
 

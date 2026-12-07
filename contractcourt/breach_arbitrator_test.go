@@ -1675,6 +1675,11 @@ func TestBreachOutputKindOf(t *testing.T) {
 			expected:    breachToRemote,
 		},
 		{
+			name:        "lease_commitment_to_remote_confirmed",
+			witnessType: input.LeaseCommitmentToRemoteConfirmed,
+			expected:    breachToRemote,
+		},
+		{
 			name:        "taproot_remote_commit_spend",
 			witnessType: input.TaprootRemoteCommitSpend,
 			expected:    breachToRemote,
@@ -2115,12 +2120,13 @@ func TestBreachSweepSessionOffers(t *testing.T) {
 		breachConfHeight = uint32(105)
 		tipHeight        = uint32(200)
 		remoteDelay      = uint32(20)
+		leaseExpiry      = uint32(500_000)
 	)
 
 	// Arrange an arbiter with a testify mock sweeper and a breach carrying
-	// one to_remote, one revoked to_local, and one first-level HTLC
-	// output. The current chain tip is ahead of breachConfHeight to
-	// simulate a restart after confirmation.
+	// one to_remote, one lease-locked to_remote, one revoked to_local, and
+	// one first-level HTLC output. The current chain tip is ahead of
+	// breachConfHeight to simulate a restart after confirmation.
 	sweeper := newMockBreachSweeper(t)
 	notifier := mock.MakeMockSpendNotifier()
 	cfg := *DefaultBudgetConfig()
@@ -2135,6 +2141,7 @@ func TestBreachSweepSessionOffers(t *testing.T) {
 	})
 
 	toRemote := testConfirmedBreachOutput(t, breachOutPoints[0])
+	leaseRemote := testLeaseBreachOutput(t, leaseExpiry, breachOutPoints[1])
 	toLocal := newTestJusticeOutput(
 		t, 1, input.CommitmentRevoke, 200_000,
 	)
@@ -2147,13 +2154,15 @@ func TestBreachSweepSessionOffers(t *testing.T) {
 		remoteDelay:  remoteDelay,
 		breachedOutputs: []breachedOutput{
 			toRemote,
+			leaseRemote,
 			toLocal,
 			htlc,
 		},
 	}
 
-	offers := make(chan breachSweepOffer, 3)
+	offers := make(chan breachSweepOffer, 4)
 	expectBreachOffer(sweeper, toRemote.outpoint, offers)
+	expectBreachOffer(sweeper, leaseRemote.outpoint, offers)
 	expectBreachOffer(sweeper, toLocal.outpoint, offers)
 	expectBreachOffer(sweeper, htlc.outpoint, offers)
 
@@ -2170,9 +2179,9 @@ func TestBreachSweepSessionOffers(t *testing.T) {
 	go brar.sweepRetribution(confEv, breachInfo)
 	notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: int32(tipHeight)}
 
-	// Collect all three offers keyed by outpoint.
-	byOp := make(map[wire.OutPoint]breachSweepOffer, 3)
-	for range 3 {
+	// Collect all four offers keyed by outpoint.
+	byOp := make(map[wire.OutPoint]breachSweepOffer, 4)
+	for range 4 {
 		offer := waitBreachOffer(t, offers)
 		byOp[offer.inp.OutPoint()] = offer
 	}
@@ -2188,6 +2197,22 @@ func TestBreachSweepSessionOffers(t *testing.T) {
 		remoteOffer.params.Budget,
 	)
 	require.Equal(t, breachConfHeight, remoteOffer.inp.HeightHint())
+
+	// Assert lease-locked to_remote is also classified as a normal
+	// to_remote sweep while preserving its absolute RequiredLockTime on the
+	// detached copy handed to UtxoSweeper.
+	leaseOffer := byOp[leaseRemote.outpoint]
+	require.False(t, leaseOffer.params.NoInputBatch)
+	require.False(t, leaseOffer.params.Immediate)
+	require.True(t, leaseOffer.params.DeadlineHeight.IsNone())
+	require.Equal(
+		t, breachSweepBudget(cfg, breachToRemote, leaseRemote.Amount()),
+		leaseOffer.params.Budget,
+	)
+	require.Equal(t, breachConfHeight, leaseOffer.inp.HeightHint())
+	lockTime, hasLockTime := leaseOffer.inp.RequiredLockTime()
+	require.True(t, hasLockTime)
+	require.Equal(t, leaseExpiry, lockTime)
 
 	// Assert revoked to_local is isolated with Immediate=true, hard
 	// deadline anchored to breachConfHeight, and capped DeadlineHTLC

@@ -1,6 +1,7 @@
 package btcwallet
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
@@ -22,6 +22,26 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 )
 
+// isOwnedDefaultScopeOutput reports whether out belongs to the wallet outside
+// non-default internal key scopes (such as purpose 1017 on KVDB).
+func (b *BtcWallet) isOwnedDefaultScopeOutput(ctx context.Context,
+	out *base.Output) bool {
+
+	if out == nil || !out.IsOurs {
+		return false
+	}
+
+	// Exclude KVDB waddrmgr-indexed internal key scopes.
+	// TODO(yy): remove it once kvdb is deprecated.
+	if len(out.Addresses) > 0 &&
+		b.isInternalScopeKVDBAddr(ctx, out.Addresses[0]) {
+
+		return false
+	}
+
+	return true
+}
+
 // FetchOutpointInfo queries for the WalletController's knowledge of the passed
 // outpoint. If the base wallet determines this output is under its control,
 // then the original txout should be returned. Otherwise, a non-nil error value
@@ -31,19 +51,44 @@ import (
 func (b *BtcWallet) FetchOutpointInfo(prevOut *wire.OutPoint) (*lnwallet.Utxo,
 	error) {
 
-	prevTx, txOut, confirmations, err := b.wallet.FetchOutpointInfo(prevOut)
+	ctx := context.Background()
+
+	// Resolve wallet ownership and output metadata from the parent tx
+	// history rather than the unspent UTXO set so prevout lookups continue
+	// succeeding after an unconfirmed or confirmed spend.
+	detail, err := b.wallet.GetTx(ctx, prevOut.Hash)
+	if err != nil {
+		if errors.Is(err, base.ErrTxNotFound) {
+			return nil, base.ErrNotMine
+		}
+
+		return nil, err
+	}
+
+	var matched *base.Output
+	for i := range detail.Outputs {
+		if uint32(detail.Outputs[i].Index) == prevOut.Index {
+			matched = &detail.Outputs[i]
+			break
+		}
+	}
+	if !b.isOwnedDefaultScopeOutput(ctx, matched) {
+		return nil, base.ErrNotMine
+	}
+
+	prevTx := wire.NewMsgTx(2)
+	err = prevTx.Deserialize(bytes.NewReader(detail.RawTx))
 	if err != nil {
 		return nil, err
 	}
 
-	// Then, we'll populate all of the information required by the struct.
-	addressType := witnessAddressType(txOut.PkScript)
+	addressType := witnessAddressType(matched.PkScript)
 
 	return &lnwallet.Utxo{
 		AddressType:   addressType,
-		Value:         btcutil.Amount(txOut.Value),
-		PkScript:      txOut.PkScript,
-		Confirmations: confirmations,
+		Value:         matched.Amount,
+		PkScript:      matched.PkScript,
+		Confirmations: int64(detail.Confirmations),
 		OutPoint:      *prevOut,
 		PrevTx:        prevTx,
 	}, nil

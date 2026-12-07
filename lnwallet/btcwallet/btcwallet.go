@@ -116,6 +116,12 @@ type BtcWallet struct {
 		ManagedWallet
 	}
 
+	// backend records the active storage backend for KVDB compatibility
+	// checks.
+	//
+	// TODO(yy): remove it once kvdb is deprecated.
+	backend base.DBBackend
+
 	chain chain.Interface
 
 	db walletdb.DB
@@ -204,6 +210,7 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 	finalWallet := &BtcWallet{
 		cfg:           &cfg,
 		wallet:        wallet,
+		backend:       base.DBBackendKVDB,
 		db:            wallet.Database(),
 		chain:         cfg.ChainSource,
 		netParams:     cfg.NetParams,
@@ -548,6 +555,15 @@ func (b *BtcWallet) keyScopeForAccountAddr(accountName string,
 	return addrKeyScope, accountNumber, nil
 }
 
+// isKVDBBackend reports whether the managed wallet uses the legacy KVDB
+// backend, whose behavior differs from native SQL on address allocation and
+// imported account metadata.
+//
+// TODO(yy): remove it once kvdb is deprecated.
+func (b *BtcWallet) isKVDBBackend() bool {
+	return b.backend == base.DBBackendKVDB
+}
+
 // NewAddress returns the next external or internal address for the wallet
 // dictated by the value of the `change` parameter. If change is true, then an
 // internal address will be returned, otherwise an external address should be
@@ -596,6 +612,18 @@ func (b *BtcWallet) LastUnusedAddress(addrType lnwallet.AddressType,
 	}
 
 	return b.wallet.CurrentAddress(account, keyScope)
+}
+
+// isKVDBInternalScope reports whether an address belongs to a non-default
+// protocol key scope on KVDB. Unlike SQL, which isolates NoChainSync accounts
+// at the store layer, KVDB waddrmgr indexes purpose-1017 keys as P2WPKH
+// addresses and can mark them IsOurs on txns touching default scopes.
+//
+// TODO(yy): remove once KVDB is deprecated.
+func (b *BtcWallet) isKVDBInternalScope(info *base.AddressInfo) bool {
+	// Raw imported keys have nil Derivation and remain eligible here.
+	return info.Derivation != nil &&
+		!waddrmgr.IsDefaultScope(info.Derivation.KeyScope)
 }
 
 // IsOurAddress checks if the passed address belongs to this wallet
@@ -1090,6 +1118,35 @@ func (b *BtcWallet) ImportTaprootScript(scope waddrmgr.KeyScope,
 	return b.wallet.ImportTaprootScriptDeprecated(
 		scope, tapscript, nil, witnessVersionTaproot, isSecretScript,
 	)
+}
+
+// isInternalScopeKVDBAddr reports whether addr belongs to a non-default
+// internal key scope (such as purpose 1017) on a legacy KVDB backend. Native
+// SQL backends exclude NoChainSync accounts at the store layer, whereas
+// waddrmgr-backed KVDB stores index derived internal-scope keys as P2WPKH
+// addresses and can record credits when a relevant tx also touches a default
+// wallet scope.
+//
+// TODO(yy): remove it once kvdb is deprecated.
+func (b *BtcWallet) isInternalScopeKVDBAddr(ctx context.Context,
+	addr address.Address) bool {
+
+	if !b.isKVDBBackend() {
+		return false
+	}
+	if _, ok := addr.(*address.AddressWitnessPubKeyHash); !ok {
+		return false
+	}
+
+	info, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        addr,
+		SkipBalance: true,
+	})
+	if err != nil {
+		return false
+	}
+
+	return b.isKVDBInternalScope(&info)
 }
 
 // SendOutputs funds, signs, and broadcasts a Bitcoin transaction paying out to

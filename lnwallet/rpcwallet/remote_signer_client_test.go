@@ -1838,3 +1838,91 @@ func TestRemoteSignerQueueExpiry(t *testing.T) {
 	require.Equal(t, freshSig, response.GetSignMessageResp().GetSignature())
 	feeder.stream.waitRecv(t, totalStale+3)
 }
+
+// TestRemoteSignerDispatchFIFO verifies live queued signing requests enter the
+// backend in strict FIFO order on the single signing worker.
+func TestRemoteSignerDispatchFIFO(t *testing.T) {
+	t.Parallel()
+
+	// Arrange one active request blocking the single FIFO worker so two
+	// subsequent distinct signing requests queue behind it in order.
+	feeder := newMockStreamFeeder(t)
+	feeder.expectStream(t, 4, 5)
+	client := newTestRemoteSignerClientWithTimeout(
+		t, feeder, true, 10*time.Second,
+	)
+	backend, ok := client.signerServer.(*mockSignerServer)
+	require.True(t, ok)
+
+	first := newTestSignMessageReq("first")
+	second := newTestSignMessageReq("second")
+	third := newTestSignMessageReq("third")
+	firstSig := bytes.Repeat([]byte{0x01}, 64)
+	secondSig := bytes.Repeat([]byte{0x02}, 64)
+	thirdSig := bytes.Repeat([]byte{0x03}, 64)
+
+	firstEntered, releaseFirst := setupBlockedSignMessage(
+		t, backend, first, 0x01,
+	)
+	t.Cleanup(func() {
+		releaseFirst()
+		require.NoError(t, client.Stop())
+	})
+
+	var order []string
+	backend.On("SignMessage", mock.Anything, second).Run(
+		func(mock.Arguments) {
+			order = append(order, "second")
+		},
+	).Return(&signrpc.SignMessageResp{Signature: secondSig}, nil).Once()
+	backend.On("SignMessage", mock.Anything, third).Run(
+		func(mock.Arguments) {
+			order = append(order, "third")
+		},
+	).Return(&signrpc.SignMessageResp{Signature: thirdSig}, nil).Once()
+
+	// Act by letting the first request occupy the worker, queuing second
+	// then third until the reader blocks on Recv #5, then releasing gate.
+	firstID := handshakeRequestID + 1
+	secondID := handshakeRequestID + 2
+	thirdID := handshakeRequestID + 3
+	require.NoError(t, feeder.stream.recvRequest(
+		newTestSignMsgReq(firstID, first),
+	))
+	<-firstEntered
+	require.NoError(t, feeder.stream.recvRequest(
+		newTestSignMsgReq(secondID, second),
+	))
+	require.NoError(t, feeder.stream.recvRequest(
+		newTestSignMsgReq(thirdID, third),
+	))
+	feeder.stream.waitRecv(t, 5)
+	releaseFirst()
+
+	// Assert both backend entry order and wire responses follow FIFO order.
+	wantResponses := []struct {
+		id  uint64
+		sig []byte
+	}{
+		{
+			id:  firstID,
+			sig: firstSig,
+		},
+		{
+			id:  secondID,
+			sig: secondSig,
+		},
+		{
+			id:  thirdID,
+			sig: thirdSig,
+		},
+	}
+	for _, want := range wantResponses {
+		resp := <-feeder.stream.sendChan
+		require.Equal(t, want.id, resp.GetRefRequestId())
+		require.Equal(
+			t, want.sig, resp.GetSignMessageResp().GetSignature(),
+		)
+	}
+	require.Equal(t, []string{"second", "third"}, order)
+}

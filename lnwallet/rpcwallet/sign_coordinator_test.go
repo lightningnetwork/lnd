@@ -537,44 +537,87 @@ func TestSignerErrorResponse(t *testing.T) {
 func TestStopCoordinator(t *testing.T) {
 	t.Parallel()
 
-	// Arrange two observed requests with no responses and a running stream.
-	// Single-call Stop ownership avoids double-closing quit against the
-	// baseline coordinator before single-loop shutdown lands.
-	coordinator := NewSignCoordinator(2*time.Second, 3*time.Second)
-	stream, runErr := setupNewStream(t, coordinator, 3, 1)
+	synctest.Test(t, func(t *testing.T) {
+		// Arrange one active gated Send and a second caller blocked in
+		// writer handoff so overlapping Stop calls test concurrent
+		// shutdown and wake before the blocked writer returns.
+		coordinator := NewSignCoordinator(2*time.Second, 3*time.Second)
+		stream, runErr := setupNewStream(t, coordinator, 2, 1)
+		gate := make(chan struct{})
+		release := sync.OnceFunc(func() { close(gate) })
+		defer release()
+		stream.sendGate = gate
 
-	// Send the first Ping asynchronously and observe it on the stream.
-	first := make(chan fn.T2[bool, error], 1)
-	go func() {
-		pong, err := coordinator.Ping(t.Context(), 3*time.Second)
-		first <- fn.NewT2(pong, err)
-	}()
-	_, err := getRequest(stream)
-	require.NoError(t, err)
+		first := make(chan fn.T2[bool, error], 1)
+		go func() {
+			pong, err := coordinator.Ping(
+				t.Context(), 3*time.Second,
+			)
+			first <- fn.NewT2(pong, err)
+		}()
+		<-stream.sendStarted
 
-	// Send the second Ping asynchronously and observe it on the stream.
-	second := make(chan fn.T2[bool, error], 1)
-	go func() {
-		pong, err := coordinator.Ping(t.Context(), 3*time.Second)
-		second <- fn.NewT2(pong, err)
-	}()
-	_, err = getRequest(stream)
-	require.NoError(t, err)
+		// Queue a second caller behind the blocked writer and wait
+		// until it settles on conn.pending before starting Stop.
+		second := make(chan fn.T2[bool, error], 1)
+		go func() {
+			pong, err := coordinator.Ping(
+				t.Context(), 3*time.Second,
+			)
+			second <- fn.NewT2(pong, err)
+		}()
+		synctest.Wait()
 
-	// Shut down once while both callers are waiting on signer responses.
-	coordinator.Stop()
+		// Invoke two overlapping Stop calls concurrently while Send
+		// stays held, then wait until both block on shutdown teardown.
+		stop1 := make(chan struct{})
+		go func() {
+			defer close(stop1)
+			coordinator.Stop()
+		}()
+		stop2 := make(chan struct{})
+		go func() {
+			defer close(stop2)
+			coordinator.Stop()
+		}()
+		synctest.Wait()
 
-	// Assert Run and both callers settle, and a later request is rejected.
-	require.ErrorIs(t, <-runErr, ErrShuttingDown)
-	firstPong, err := (<-first).Unpack()
-	require.ErrorIs(t, err, ErrShuttingDown)
-	require.False(t, firstPong)
-	secondPong, err := (<-second).Unpack()
-	require.ErrorIs(t, err, ErrShuttingDown)
-	require.False(t, secondPong)
-	pong, err := coordinator.Ping(t.Context(), time.Second)
-	require.ErrorIs(t, err, ErrShuttingDown)
-	require.False(t, pong)
+		// Assert both callers and Run fail with ErrShuttingDown before
+		// sendGate opens, and neither Stop returns while writeLoop is
+		// blocked.
+		require.ErrorIs(t, <-runErr, ErrShuttingDown)
+		firstPong, err := (<-first).Unpack()
+		require.ErrorIs(t, err, ErrShuttingDown)
+		require.False(t, firstPong)
+		secondPong, err := (<-second).Unpack()
+		require.ErrorIs(t, err, ErrShuttingDown)
+		require.False(t, secondPong)
+		select {
+		case <-stop1:
+			require.FailNow(
+				t, "first Stop returned before sendGate "+
+					"opened",
+			)
+
+		case <-stop2:
+			require.FailNow(
+				t, "second Stop returned before sendGate "+
+					"opened",
+			)
+
+		default:
+		}
+
+		// Open sendGate so writeLoop finishes and both Stop calls
+		// return.
+		release()
+		<-stop1
+		<-stop2
+
+		pong, err := coordinator.Ping(t.Context(), time.Second)
+		require.ErrorIs(t, err, ErrShuttingDown)
+		require.False(t, pong)
+	})
 }
 
 // TestRemoteSignerDisconnects preserves the configured reconnect wait timeout.
@@ -761,15 +804,15 @@ func TestRemoteSignerReconnectsBeforeSend(t *testing.T) {
 	}()
 	original := <-stream.sendStarted
 
-	// Cancel the old stream and release its gated Send so the baseline
-	// synchronous writer mutex unblocks before replacement handoff.
+	// Cancel the old stream and replace the signer generation while the old
+	// writer's sendGate remains blocked.
 	stream.Cancel()
 	require.ErrorIs(t, <-runErr, ErrStreamCanceled)
-	release()
 	replacement, _ := setupNewStream(t, coordinator, 3, 3)
 	resent, err := getRequest(replacement)
 	require.NoError(t, err)
 	replacement.pong(resent.GetRequestId())
+	release()
 
 	// Assert the old completion cannot corrupt the replacement's request
 	// state.

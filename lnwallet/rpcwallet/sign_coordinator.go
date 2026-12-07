@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -525,14 +526,6 @@ func (s *SignCoordinator) Run(stream StreamServer) error {
 	}
 
 	defer s.wg.Done()
-
-	s.mu.Lock()
-	s.clientConnected = true
-	s.stream = stream
-	disconnected := make(chan struct{})
-	s.disconnected = disconnected
-	s.mu.Unlock()
-
 	defer func() {
 		done := make(chan struct{})
 		disconnectErr := s.sendReq(
@@ -546,13 +539,6 @@ func (s *SignCoordinator) Run(stream StreamServer) error {
 		if disconnectErr == nil {
 			<-done
 		}
-
-		s.mu.Lock()
-		s.clientConnected = false
-		s.stream = nil
-		s.disconnected = nil
-		close(disconnected)
-		s.mu.Unlock()
 	}()
 
 	// The handshake must be completed before we can start sending requests
@@ -575,23 +561,17 @@ func (s *SignCoordinator) Run(stream StreamServer) error {
 
 	<-readyDone
 
-	// Now let's start the main receiving loop, which will receive all
-	// responses to our requests from the remote signer!
-	// We start the receiving loop in a goroutine to ensure that this
-	// function exits if the SignCoordinator is shut down (i.e. the s.quit
-	// channel is closed). Returning from this function will cause the
-	// stream to be closed, which in turn will cause the receiving loop to
-	// exit.
+	// Run holds an active wg entry from stream registration, so adding
+	// per-stream I/O goroutines here is race-free with Stop's wg.Wait.
 	s.wg.Add(1)
-	go s.StartReceiving()
+	go s.readLoop(conn, stream)
 
-	select {
-	case err := <-s.receiveErrChan:
-		return err
+	s.wg.Add(1)
+	go s.writeLoop(conn, stream)
 
-	case <-s.quit:
-		return ErrShuttingDown
-	}
+	<-conn.done
+
+	return conn.err
 }
 
 // Stop shuts down the SignCoordinator and waits until the main loop and all
@@ -1547,16 +1527,148 @@ func processRequest[R comparable](ctx context.Context, s *SignCoordinator,
 	defer s.wg.Done()
 
 	for {
-		shouldRetry, rpcResp, err := processRequestAttempt(
-			ctx, s, generateRequest, extractResponse, retryPolicy,
-		)
+		resp, err := s.sendSignReq(ctx, generateRequest)
 		if err != nil {
+			if retryPolicy == retryOnDisconnect &&
+				isRetryableSendErr(err) {
+
+				// retryOnDisconnect calls are stateless, so the
+				// next attempt safely waits for a replacement
+				// ready stream with a fresh request ID and
+				// cloned wire payload.
+				continue
+			}
+
 			return zero, err
 		}
-		if shouldRetry {
-			continue
+
+		rpcResp := extractResponse(resp)
+		if rpcResp == zero {
+			return zero, ErrUnexpectedResponse
 		}
 
 		return rpcResp, nil
+	}
+}
+
+// registerSignRequest allocates a request ID and result channel on active
+// stream.
+func (s *SignCoordinator) registerSignRequest(ctx context.Context) (*streamConn,
+	uint64, chan fn.Result[*RSResponse], error) {
+
+	for {
+		replyCh := make(chan signReqReply, 1)
+		err := s.sendReq(ctx, registerSignReq{
+			reply: replyCh,
+		})
+		if err != nil {
+			return nil, 0, nil, err
+		}
+
+		reply := <-replyCh
+		if reply.conn != nil {
+			return reply.conn, reply.id, reply.resCh, nil
+		}
+
+		err = s.waitReady(ctx, reply.ready)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+	}
+}
+
+// settleResult maps a completed request result into a decoded reply or error.
+func settleResult(id uint64, res fn.Result[*RSResponse]) (*RSResponse, error) {
+	resp, err := res.Unpack()
+	if err != nil {
+		return nil, err
+	}
+
+	return decodeResponse(id, resp)
+}
+
+// sendSignReq registers, sends, and awaits one stream signing request.
+func (s *SignCoordinator) sendSignReq(ctx context.Context,
+	generateRequest func(uint64) watchonlyrpc.SignCoordinatorRequest) (
+	*RSResponse, error) {
+
+	conn, id, resCh, err := s.registerSignRequest(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	settled := false
+	defer func() {
+		if settled {
+			return
+		}
+
+		// Remove an expired or canceled request from pending so it
+		// cannot linger if it never received a reply or disconnect.
+		_ = s.sendReq(context.Background(), cancelSignReq{
+			conn: conn,
+			id:   id,
+		})
+	}()
+
+	// Arm per-request timeout only after registering on the active stream.
+	timer := time.NewTimer(s.requestTimeout)
+	defer timer.Stop()
+
+	req := generateRequest(id)
+
+	// Deep-clone into an attempt-local message so caller buffer reuse
+	// after cancel/timeout or retries cannot mutate an in-flight write.
+	wireReq := proto.CloneOf(&req)
+	log.Debugf("Sending a %T to the remote signer with request ID %d",
+		wireReq.SignRequestType, id)
+
+	log.Tracef("Request content: %v", formatSignCoordinatorMsg(wireReq))
+
+	select {
+	// Hand the cloned wire message off to this stream's writeLoop.
+	case conn.send <- wireReq:
+
+	// writeLoop failed Send (or stream disconnected) before handoff.
+	case res := <-resCh:
+		settled = true
+
+		return settleResult(id, res)
+
+	// Coordinator Stop began shutdown; shutdownLoop fails pending calls.
+	case <-s.quit:
+		settled = true
+
+		return nil, ErrShuttingDown
+
+	// Caller canceled before handoff; deferred cleanup removes pending.
+	case <-ctx.Done():
+		return nil, ctx.Err()
+
+	// Request deadline expired before handoff; deferred cleanup runs.
+	case <-timer.C:
+		return nil, ErrRequestTimeout
+	}
+
+	select {
+	// Await the peer response or write/disconnect failure on this stream.
+	case res := <-resCh:
+		settled = true
+
+		return settleResult(id, res)
+
+	// Coordinator Stop began shutdown; shutdownLoop fails pending calls.
+	case <-s.quit:
+		settled = true
+
+		return nil, ErrShuttingDown
+
+	// Caller canceled awaiting reply; deferred cleanup removes pending.
+	case <-ctx.Done():
+		return nil, ctx.Err()
+
+	// Request deadline expired awaiting reply; deferred cleanup runs.
+	case <-timer.C:
+		return nil, ErrRequestTimeout
 	}
 }

@@ -288,10 +288,19 @@ func (c *testContext) finalizeHtlc(ref invpkg.InvoiceRef,
 
 	c.t.Helper()
 
+	c.finalizeHtlcOutcome(ref, key, settled, true)
+}
+
+// finalizeHtlcOutcome is finalizeHtlc with an offchain or onchain outcome.
+func (c *testContext) finalizeHtlcOutcome(ref invpkg.InvoiceRef,
+	key invpkg.CircuitKey, settled, offchain bool) {
+
+	c.t.Helper()
+
 	outcome := invpkg.FinalHtlcOutcome{
 		Key:      key,
 		Settled:  settled,
-		Offchain: true,
+		Offchain: offchain,
 	}
 
 	select {

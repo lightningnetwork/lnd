@@ -275,21 +275,16 @@ type HtlcModifyResponse struct {
 type HtlcModifyCallback func(HtlcModifyRequest) (*HtlcModifyResponse, error)
 
 // Bolt12Reconstructor rebuilds a BOLT 12 invoice from the invoice envelope of
-// its first HTLC. The node stores no BOLT 12 invoice of an offer before that
-// HTLC arrives.
+// an HTLC. The node stores a BOLT 12 invoice of an offer only when its HTLC set
+// completes, so the registry rebuilds the invoice for each HTLC before that.
 type Bolt12Reconstructor interface {
 	// ReconstructInvoice rebuilds a fully populated Invoice from an
 	// invoice envelope and the offer that backs it, after it checks that
-	// the payment path id authenticates the envelope.
+	// the payment path id authenticates the envelope. It refuses an
+	// expired invoice and a disabled offer.
 	ReconstructInvoice(ctx context.Context, envelope []byte,
 		pathID chainhash.Hash,
 		paymentHash lntypes.Hash) (*Invoice, error)
-
-	// CheckOfferActive returns an error when the offer with the given
-	// hash is unknown or disabled. An offer can be disabled after the first
-	// HTLC of a set arrives, so the check must run for each later HTLC of
-	// an open BOLT 12 invoice.
-	CheckOfferActive(ctx context.Context, offerHash []byte) error
 }
 
 // HtlcModifier is an interface that allows an intercept client to register

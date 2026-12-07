@@ -311,8 +311,8 @@ func testBolt11InvoiceInStore(t *testing.T, newDB bolt12DBMaker) {
 }
 
 // testBolt12InvoiceDeleteCascades verifies that deleting a BOLT 12 invoice also
-// deletes its side table row. The registry does this for an open BOLT 12
-// invoice whose HTLCs all failed.
+// deletes its side table row. The registry does this when it deletes a
+// canceled invoice on the fly.
 func testBolt12InvoiceDeleteCascades(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 

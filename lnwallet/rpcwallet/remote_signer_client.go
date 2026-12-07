@@ -70,6 +70,13 @@ const (
 	// handshakeRequestID is the request ID reserved for the handshake with
 	// the watch-only node.
 	handshakeRequestID = uint64(1)
+
+	// maxPendingSignerRequests caps queued signing work beyond the active
+	// worker at 32 requests (33 total in flight). This absorbs brief
+	// concurrent commitment, sweep, and gossip signing bursts while
+	// bounding queued protobuf memory and letting queued jobs finish within
+	// requestTimeout.
+	maxPendingSignerRequests = 32
 )
 
 // Stream represents the stream to the watch-only node with a Close function
@@ -235,11 +242,32 @@ func (n *NoOpClient) MustImplementRemoteSignerClient() {}
 // RemoteSignerClient interface.
 var _ RemoteSignerClient = (*NoOpClient)(nil)
 
+// signerJob carries one queued signing request and its stream-scoped response
+// sink for execution by the signing worker.
+type signerJob struct {
+	streamDone <-chan struct{}
+
+	// deadline bounds queued wait time and backend execution under
+	// requestTimeout.
+	deadline time.Time
+
+	// request is the decoded signing request from the watch-only node.
+	request *watchonlyrpc.SignCoordinatorRequest
+
+	// responses delivers the result back to the originating stream's
+	// writer.
+	responses chan<- *RSResponse
+}
+
 // OutboundClient is a remote signer client which will process and respond to
 // sign requests from the watch-only node, which are sent over a stream between
 // the node and a watch-only node.
 type OutboundClient struct {
 	stopped atomic.Bool
+
+	// signerJobChan buffers pending signing jobs for the single FIFO
+	// worker across reconnects.
+	signerJobChan chan signerJob
 
 	log btclog.Logger
 
@@ -256,6 +284,7 @@ type OutboundClient struct {
 	streamFeeder SignCoordinatorStreamFeeder
 
 	// requestTimeout bounds queued/backend work and each response write.
+	// Synchronous backends must return before Stop can finish draining.
 	requestTimeout time.Duration
 
 	// maxRetryTimeout is the max value for the retry timeout, defining
@@ -289,6 +318,9 @@ func NewOutboundClient(walletServer walletrpc.WalletKitServer,
 	}
 
 	return &OutboundClient{
+		signerJobChan: make(
+			chan signerJob, maxPendingSignerRequests,
+		),
 		log:             log.WithPrefix("Remote signer client: "),
 		walletServer:    walletServer,
 		signerServer:    signerServer,
@@ -311,12 +343,74 @@ func (r *OutboundClient) Start(ctx context.Context) error {
 	// Done channel if the remote signer client is shutting down.
 	ctx, _ = r.cg.Create(ctx)
 
+	// One FIFO signing worker spans reconnects, serializing signing work
+	// cleanly while bounding entered backend calls when synchronous
+	// handlers cannot honor cancellation yet.
+	workerOK := r.gManager.Go(ctx, r.runWorker)
+	if !workerOK {
+		return errors.New("failed to start signer worker")
+	}
+
 	success := r.gManager.Go(ctx, r.runForever)
 	if !success {
 		return errors.New("failed to start remote signer client")
 	}
 
 	return nil
+}
+
+// runWorker drains queued signing jobs in FIFO order across reconnects while
+// exiting promptly when the client shuts down.
+func (r *OutboundClient) runWorker(ctx context.Context) {
+	r.log.DebugS(ctx, "Starting signer worker")
+	defer r.log.DebugS(ctx, "Signer worker stopped")
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+
+		case job := <-r.signerJobChan:
+			r.executeJob(ctx, job)
+		}
+	}
+}
+
+// executeJob runs one queued signing job and routes the response only to its
+// originating stream.
+func (r *OutboundClient) executeJob(ctx context.Context, job signerJob) {
+	reqID := job.request.GetRequestId()
+
+	// Skip dequeued jobs whose originating stream already closed so we
+	// never enter a backend for a dead connection.
+	select {
+	case <-job.streamDone:
+		r.log.DebugS(ctx, "Skipping queued signing job for closed "+
+			"stream", slog.Uint64("request_id", reqID))
+
+		return
+
+	default:
+	}
+
+	jobCtx, cancel := context.WithDeadline(ctx, job.deadline)
+	defer cancel()
+
+	response := r.formResponse(jobCtx, job.request)
+
+	// A late backend result belongs only to its original stream and must
+	// never reach a replacement sink.
+	select {
+	case <-job.streamDone:
+		r.log.DebugS(ctx, "Discarding signing response for closed "+
+			"stream", slog.Uint64("request_id", reqID))
+
+	case job.responses <- response:
+	}
 }
 
 // runForever continuously tries to set up a connection to the watch-only node,
@@ -599,10 +693,7 @@ func (r *OutboundClient) processSignRequestsForever(ctx context.Context,
 
 		// Process one inbound request and queue its response for write.
 		case request := <-requests:
-			err := queueStreamResponse(
-				streamCtx, responses,
-				r.formResponse(streamCtx, request),
-			)
+			err := r.dispatchRequest(streamCtx, request, responses)
 			if err != nil {
 				return awaitStreamFailure(
 					ctx, streamCtx, failures, readDone,
@@ -731,12 +822,51 @@ func queueStreamResponse(ctx context.Context, responses chan<- *RSResponse,
 	}
 }
 
+// dispatchRequest routes Ping directly or enqueues signing work on the FIFO
+// worker queue.
+func (r *OutboundClient) dispatchRequest(ctx context.Context,
+	request *watchonlyrpc.SignCoordinatorRequest,
+	responses chan<- *RSResponse) error {
+
+	_, ping := request.GetSignRequestType().(*watchonlyrpc.
+		SignCoordinatorRequest_Ping)
+	if ping {
+		return queueStreamResponse(
+			ctx, responses, r.formResponse(ctx, request),
+		)
+	}
+
+	job := signerJob{
+		streamDone: ctx.Done(),
+		deadline:   time.Now().Add(r.requestTimeout),
+		request:    request,
+		responses:  responses,
+	}
+
+	select {
+	case r.signerJobChan <- job:
+		return nil
+
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // formResponse processes the received request from the watch-only node, and
 // sends the corresponding response back.
 func (r *OutboundClient) formResponse(ctx context.Context,
 	req *watchonlyrpc.SignCoordinatorRequest) *RSResponse {
 
-	resp, err := r.process(ctx, req)
+	// Queue expiry must fail without entering a backend; re-check after
+	// synchronous work so a late signature is never returned.
+	var resp *RSResponse
+	err := ctx.Err()
+	if err == nil {
+		resp, err = r.process(ctx, req)
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+	}
 	if err != nil {
 		r.log.ErrorS(ctx, "could not process request", err)
 

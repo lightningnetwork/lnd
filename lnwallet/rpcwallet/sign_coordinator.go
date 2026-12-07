@@ -126,6 +126,45 @@ type registerRPCCallReq struct {
 	done chan struct{}
 }
 
+// signReqReply carries either a registered signing request on the active
+// stream or the readiness channel to wait on before retrying.
+type signReqReply struct {
+	conn *streamConn
+
+	// id is the monotonic request ID assigned to this stream request.
+	id uint64
+
+	// resCh delivers one response or failure for this request.
+	resCh chan fn.Result[*RSResponse]
+
+	// ready is returned when no stream is ready yet.
+	ready <-chan struct{}
+}
+
+// registerSignReq allocates a request ID and pending entry when ready.
+type registerSignReq struct {
+	reply chan signReqReply
+}
+
+// deliverSignResultReq delivers a response or write failure for one request.
+type deliverSignResultReq struct {
+	conn *streamConn
+
+	// id identifies the request on conn.
+	id uint64
+
+	// res carries the response message or send error.
+	res fn.Result[*RSResponse]
+}
+
+// cancelSignReq removes a timed-out or canceled request from pending state.
+type cancelSignReq struct {
+	conn *streamConn
+
+	// id identifies the request to remove from conn.pending.
+	id uint64
+}
+
 // closed reports whether ch has already been closed.
 func closed(ch <-chan struct{}) bool {
 	select {
@@ -315,6 +354,15 @@ func (s *SignCoordinator) handleReq(req any) {
 		s.wg.Add(1)
 		close(r.done)
 
+	case registerSignReq:
+		s.handleRegisterSign(r)
+
+	case deliverSignResultReq:
+		s.handleDeliverSignResult(r)
+
+	case cancelSignReq:
+		s.handleCancelSign(r)
+
 	default:
 		log.Errorf("Unknown coordinator request type: %T", req)
 	}
@@ -387,6 +435,54 @@ func (s *SignCoordinator) handleDisconnectStream(req disconnectStreamReq) {
 		ch <- fn.Err[*RSResponse](failErr)
 		delete(req.conn.pending, id)
 	}
+}
+
+// handleRegisterSign allocates a request ID and pending result entry when the
+// stream is ready, or returns the current readiness channel to await.
+func (s *SignCoordinator) handleRegisterSign(req registerSignReq) {
+	if !closed(s.ready) {
+		req.reply <- signReqReply{
+			ready: s.ready,
+		}
+
+		return
+	}
+
+	s.nextID++
+	id := s.nextID
+	resCh := make(chan fn.Result[*RSResponse], 1)
+	s.activeStream.pending[id] = resCh
+
+	req.reply <- signReqReply{
+		conn:  s.activeStream,
+		id:    id,
+		resCh: resCh,
+	}
+}
+
+// handleDeliverSignResult delivers one response or write failure if the stream
+// generation and request ID are still active.
+func (s *SignCoordinator) handleDeliverSignResult(req deliverSignResultReq) {
+	if s.activeStream != req.conn {
+		return
+	}
+
+	ch, ok := req.conn.pending[req.id]
+	if !ok {
+		return
+	}
+
+	delete(req.conn.pending, req.id)
+	ch <- req.res
+}
+
+// handleCancelSign drops an expired or canceled request from conn.pending.
+func (s *SignCoordinator) handleCancelSign(req cancelSignReq) {
+	if s.activeStream != req.conn {
+		return
+	}
+
+	delete(req.conn.pending, req.id)
 }
 
 // sendReq delivers req to runLoop, aborting if ctx cancels or shutdown begins.
@@ -657,6 +753,69 @@ func (s *SignCoordinator) handshake(stream StreamServer) error {
 	}
 
 	return nil
+}
+
+// readLoop reads responses from stream until an error disconnects conn.
+func (s *SignCoordinator) readLoop(conn *streamConn, stream StreamServer) {
+	defer s.wg.Done()
+
+	for {
+		resp, err := stream.Recv()
+		if err != nil {
+			_ = s.sendReq(
+				context.Background(),
+				disconnectStreamReq{
+					conn: conn,
+					err:  err,
+				},
+			)
+
+			return
+		}
+
+		// Deliver each inbound response synchronously before the next
+		// Recv so a response followed immediately by EOF reaches its
+		// caller before disconnect fails pending requests.
+		err = s.sendReq(context.Background(), deliverSignResultReq{
+			conn: conn,
+			id:   resp.GetRefRequestId(),
+			res:  fn.Ok(resp),
+		})
+		if err != nil {
+			return
+		}
+	}
+}
+
+// writeLoop drains outbound requests on conn until disconnect or shutdown,
+// reporting individual Send errors to their pending request.
+func (s *SignCoordinator) writeLoop(conn *streamConn, stream StreamServer) {
+	defer s.wg.Done()
+
+	for {
+		select {
+		case <-conn.done:
+			return
+
+		case req := <-conn.send:
+			err := stream.Send(req)
+			if err == nil {
+				continue
+			}
+
+			sendErr := s.sendReq(
+				context.Background(),
+				deliverSignResultReq{
+					conn: conn,
+					id:   req.GetRequestId(),
+					res:  fn.Err[*RSResponse](err),
+				},
+			)
+			if sendErr != nil {
+				return
+			}
+		}
+	}
 }
 
 // StartReceiving is the main receive loop that receives responses from the

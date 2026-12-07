@@ -96,6 +96,15 @@ type registerStreamReq struct {
 	reply chan error
 }
 
+// markStreamReadyReq marks the handshaked stream ready to accept signing
+// requests.
+type markStreamReadyReq struct {
+	conn *streamConn
+
+	// done closes once the readiness transition is handled.
+	done chan struct{}
+}
+
 // disconnectStreamReq detaches a stream and fails any pending requests on it.
 type disconnectStreamReq struct {
 	conn *streamConn
@@ -288,6 +297,9 @@ func (s *SignCoordinator) handleReq(req any) {
 	case registerStreamReq:
 		s.handleRegisterStream(r)
 
+	case markStreamReadyReq:
+		s.handleMarkStreamReady(r)
+
 	case disconnectStreamReq:
 		s.handleDisconnectStream(r)
 
@@ -316,6 +328,18 @@ func (s *SignCoordinator) handleRegisterStream(req registerStreamReq) {
 	// defer s.wg.Done() in Run.
 	s.wg.Add(1)
 	req.reply <- nil
+}
+
+// handleMarkStreamReady closes s.ready once handshake completes for the active
+// stream.
+func (s *SignCoordinator) handleMarkStreamReady(req markStreamReadyReq) {
+	defer close(req.done)
+
+	if req.conn == nil || s.activeStream != req.conn || closed(s.ready) {
+		return
+	}
+
+	close(s.ready)
 }
 
 // handleDisconnectStream tears down a matching active stream and fails any
@@ -435,6 +459,17 @@ func (s *SignCoordinator) Run(stream StreamServer) error {
 	}
 
 	log.Infof("Remote signer connected and ready")
+
+	readyDone := make(chan struct{})
+	err = s.sendReq(context.Background(), markStreamReadyReq{
+		conn: conn,
+		done: readyDone,
+	})
+	if err != nil {
+		return err
+	}
+
+	<-readyDone
 
 	close(s.clientReady)
 	defer func() {

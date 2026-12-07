@@ -640,6 +640,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testBolt12MultiPartSettle,
 	},
 	{
+		Name:     "bolt12 cancel held set",
+		TestFunc: testBolt12CancelHeldSet,
+	},
+	{
 		Name:     "sign verify message with addr",
 		TestFunc: testSignVerifyMessageWithAddr,
 	},

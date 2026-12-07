@@ -311,15 +311,27 @@ func testBolt12ReceiveSettle(ht *lntest.HarnessTest) {
 	require.EqualValues(ht, amtMsat, inv.AmtPaidMsat)
 }
 
-// testBolt12MultiPartSettle checks that a BOLT 12 payment in two parts settles
-// after the receiver restarts while it holds the first part. The parts come
-// from two payers, because SendToRoute accepts a second part for a payment
-// hash only with an MPP record, and a blinded route must not have one. The
-// held part is rebuilt from the channel state.
+// bolt12MultiPart is a BOLT 12 invoice of Alice that Bob and Carol pay in two
+// parts. The parts come from two payers, because SendToRoute accepts a second
+// part for a payment hash only with an MPP record, and a blinded route must
+// not have one.
 //
 // TODO(bitromortac): use one payer when SendToRoute accepts a second
 // part of a payment to a blinded path.
-func testBolt12MultiPartSettle(ht *lntest.HarnessTest) {
+type bolt12MultiPart struct {
+	alice, bob, carol  *node.HarnessNode
+	bobChan, carolChan *lnrpc.ChannelPoint
+	blindedPath        *lnrpc.BlindedPaymentPath
+	hash               [32]byte
+}
+
+// bolt12MultiPartAmtMsat is the invoice amount of a bolt12MultiPart.
+const bolt12MultiPartAmtMsat = 100_000
+
+// newBolt12MultiPart opens the channels from Bob and Carol to Alice, and
+// requests an invoice for a new offer of Alice. The caller closes the
+// channels.
+func newBolt12MultiPart(ht *lntest.HarnessTest) *bolt12MultiPart {
 	alice := ht.NewNode("Alice", bolt12NodeArgs(ht))
 	bob := ht.NewNode("Bob", bolt12NodeArgs(ht))
 	carol := ht.NewNode("Carol", bolt12NodeArgs(ht))
@@ -332,53 +344,71 @@ func testBolt12MultiPartSettle(ht *lntest.HarnessTest) {
 	bobChan := ht.OpenChannel(
 		bob, alice, lntest.OpenChannelParams{Amt: 500_000},
 	)
-	defer ht.CloseChannel(bob, bobChan)
 	carolChan := ht.OpenChannel(
 		carol, alice, lntest.OpenChannelParams{Amt: 500_000},
 	)
-	defer ht.CloseChannel(carol, carolChan)
-
-	const amtMsat = 100_000
 
 	offerResp := alice.RPC.CreateOffer(&invoicesrpc.CreateOfferRequest{
 		Description:  "multi-part test",
-		AmountMsat:   amtMsat,
+		AmountMsat:   bolt12MultiPartAmtMsat,
 		PublicNodeId: true,
 	})
 
 	invoice, _ := requestBolt12Invoice(
-		ht, alice, bob, offerResp.Offer, amtMsat,
+		ht, alice, bob, offerResp.Offer, bolt12MultiPartAmtMsat,
 	)
-	blindedPath := bolt12PaymentPath(ht, alice, invoice)
 	hash, err := invoice.InvoicePaymentHash.UnwrapOrErrV(
 		errors.New("invoice has no payment hash"),
 	)
 	require.NoError(ht, err)
 
-	// sendPart sends half the amount over the blinded path, with the full
-	// amount as the total of the final hop. It waits for the result.
-	sendPart := func(payer *node.HarnessNode) *lnrpc.HTLCAttempt {
-		routes := payer.RPC.QueryRoutes(&lnrpc.QueryRoutesRequest{
-			AmtMsat: amtMsat / 2,
-			BlindedPaymentPaths: []*lnrpc.BlindedPaymentPath{
-				blindedPath,
-			},
-		})
-		require.NotEmpty(ht, routes.Routes, "no route to the path")
-
-		rt := routes.Routes[0]
-		rt.Hops[len(rt.Hops)-1].TotalAmtMsat = amtMsat
-
-		return payer.RPC.SendToRouteV2(&routerrpc.SendToRouteRequest{
-			PaymentHash: hash[:],
-			Route:       rt,
-		})
+	return &bolt12MultiPart{
+		alice:       alice,
+		bob:         bob,
+		carol:       carol,
+		bobChan:     bobChan,
+		carolChan:   carolChan,
+		blindedPath: bolt12PaymentPath(ht, alice, invoice),
+		hash:        hash,
 	}
+}
+
+// sendPart sends half the amount over the blinded path, with the full amount
+// as the total of the final hop. It waits for the result.
+func (m *bolt12MultiPart) sendPart(ht *lntest.HarnessTest,
+	payer *node.HarnessNode) *lnrpc.HTLCAttempt {
+
+	routes := payer.RPC.QueryRoutes(&lnrpc.QueryRoutesRequest{
+		AmtMsat: bolt12MultiPartAmtMsat / 2,
+		BlindedPaymentPaths: []*lnrpc.BlindedPaymentPath{
+			m.blindedPath,
+		},
+	})
+	require.NotEmpty(ht, routes.Routes, "no route to the path")
+
+	rt := routes.Routes[0]
+	rt.Hops[len(rt.Hops)-1].TotalAmtMsat = bolt12MultiPartAmtMsat
+
+	return payer.RPC.SendToRouteV2(&routerrpc.SendToRouteRequest{
+		PaymentHash: m.hash[:],
+		Route:       rt,
+	})
+}
+
+// testBolt12MultiPartSettle checks that a BOLT 12 payment in two parts settles
+// after the receiver restarts while it holds the first part. The held part is
+// rebuilt from the channel state.
+func testBolt12MultiPartSettle(ht *lntest.HarnessTest) {
+	m := newBolt12MultiPart(ht)
+	alice, bob, carol := m.alice, m.bob, m.carol
+	bobChan, carolChan, hash := m.bobChan, m.carolChan, m.hash
+	defer ht.CloseChannel(bob, bobChan)
+	defer ht.CloseChannel(carol, carolChan)
 
 	// Alice holds Bob's part until the set completes.
 	bobResult := make(chan *lnrpc.HTLCAttempt, 1)
 	go func() {
-		bobResult <- sendPart(bob)
+		bobResult <- m.sendPart(ht, bob)
 	}()
 	ht.AssertNumActiveHtlcs(alice, 1)
 
@@ -400,7 +430,7 @@ func testBolt12MultiPartSettle(ht *lntest.HarnessTest) {
 		&lnrpc.InvoiceSubscription{},
 	)
 
-	attempt := sendPart(carol)
+	attempt := m.sendPart(ht, carol)
 	require.Nil(ht, attempt.Failure)
 	require.Equal(ht, lnrpc.HTLCAttempt_SUCCEEDED, attempt.Status)
 	require.Equal(ht, hash, sha256.Sum256(attempt.Preimage))
@@ -428,10 +458,58 @@ func testBolt12MultiPartSettle(ht *lntest.HarnessTest) {
 	require.Len(ht, invoices.Invoices, 1)
 	inv := invoices.Invoices[0]
 	require.Equal(ht, lnrpc.Invoice_SETTLED, inv.State)
-	require.EqualValues(ht, amtMsat, inv.AmtPaidMsat)
+	require.EqualValues(ht, bolt12MultiPartAmtMsat, inv.AmtPaidMsat)
 	require.Len(ht, inv.Htlcs, 2)
 	for _, htlc := range inv.Htlcs {
 		require.Equal(ht, lnrpc.InvoiceHTLCState_SETTLED, htlc.State)
+	}
+}
+
+// testBolt12CancelHeldSet checks that CancelInvoice cancels a BOLT 12 set that
+// the receiver holds in memory. The receiver keeps a canceled BOLT 12 invoice,
+// so a retry of the same invoice cannot pay it.
+func testBolt12CancelHeldSet(ht *lntest.HarnessTest) {
+	m := newBolt12MultiPart(ht)
+	alice, bob, carol := m.alice, m.bob, m.carol
+	defer ht.CloseChannel(bob, m.bobChan)
+	defer ht.CloseChannel(carol, m.carolChan)
+
+	// Alice holds Bob's part and keeps no invoice.
+	bobResult := make(chan *lnrpc.HTLCAttempt, 1)
+	go func() {
+		bobResult <- m.sendPart(ht, bob)
+	}()
+	ht.AssertNumActiveHtlcs(alice, 1)
+
+	invoices := alice.RPC.ListInvoices(&lnrpc.ListInvoiceRequest{})
+	require.Empty(ht, invoices.Invoices)
+
+	alice.RPC.CancelInvoice(m.hash[:])
+
+	select {
+	case attempt := <-bobResult:
+		require.Equal(ht, lnrpc.HTLCAttempt_FAILED, attempt.Status)
+
+	case <-time.After(lntest.DefaultTimeout):
+		ht.Fatal("Bob's part did not fail")
+	}
+
+	inv := alice.RPC.LookupInvoice(m.hash[:])
+	require.Equal(ht, lnrpc.Invoice_CANCELED, inv.State)
+	require.NotNil(ht, inv.Bolt12Detail)
+
+	// The canceled invoice refuses both parts of a retry.
+	for _, payer := range []*node.HarnessNode{bob, carol} {
+		attempt := m.sendPart(ht, payer)
+		require.Equal(ht, lnrpc.HTLCAttempt_FAILED, attempt.Status)
+	}
+	ht.AssertNumActiveHtlcs(alice, 0)
+
+	inv = alice.RPC.LookupInvoice(m.hash[:])
+	require.Equal(ht, lnrpc.Invoice_CANCELED, inv.State)
+	require.Zero(ht, inv.AmtPaidMsat)
+	for _, htlc := range inv.Htlcs {
+		require.Equal(ht, lnrpc.InvoiceHTLCState_CANCELED, htlc.State)
 	}
 }
 

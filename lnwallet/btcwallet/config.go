@@ -68,6 +68,12 @@ type Config struct {
 	// LoaderOptions holds functional wallet db loader options.
 	LoaderOptions []LoaderOption
 
+	// Backend identifies the storage backend backing Wallet. When left
+	// unset, New defaults to wallet.DBBackendKVDB.
+	//
+	// TODO(yy): remove it once kvdb is deprecated.
+	Backend wallet.DBBackend
+
 	// CoinSelectionStrategy is the strategy that is used for selecting
 	// coins when funding a transaction.
 	CoinSelectionStrategy wallet.CoinSelectionStrategy

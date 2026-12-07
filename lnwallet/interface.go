@@ -33,6 +33,10 @@ const (
 	// DefaultAccountName is the name for the default account used to manage
 	// on-chain funds within the wallet.
 	DefaultAccountName = "default"
+
+	// DefaultWalletName is the durable wallet name used by lnd for its
+	// managed btcwallet instance.
+	DefaultWalletName = "default"
 )
 
 // AddressType is an enum-like type which denotes the possible address types
@@ -935,4 +939,42 @@ func FetchPKScriptWithQuit(chain BlockChainIO, chanID lnwire.ShortChannelID,
 	}
 
 	return output.PkScript, nil
+}
+
+// SelectDefaultWallet selects lnd's default wallet from mgr.Start's loaded
+// wallets by matching Info.Name against DefaultWalletName.
+func SelectDefaultWallet(ctx context.Context,
+	wallets []*base.Wallet) (*base.Wallet, error) {
+
+	if len(wallets) == 0 {
+		return nil, fmt.Errorf("wallet not found")
+	}
+
+	// TODO(yy): remove it once kvdb is deprecated.
+	var firstName string
+	for i, w := range wallets {
+		info, err := w.Info(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		// TODO(yy): remove it once kvdb is deprecated.
+		if i == 0 {
+			firstName = info.Name
+		}
+		if info.Name == DefaultWalletName {
+			return w, nil
+		}
+	}
+
+	// Reopened legacy KVDB wallets do not persist wallet names across
+	// restarts and report an empty Name when a single wallet is present.
+	//
+	// TODO(yy): remove this legacy empty-name fallback once KVDB is
+	// deprecated.
+	if len(wallets) == 1 && firstName == "" {
+		return wallets[0], nil
+	}
+
+	return nil, fmt.Errorf("default wallet %q not found", DefaultWalletName)
 }

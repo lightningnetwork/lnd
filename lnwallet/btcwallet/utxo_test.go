@@ -13,13 +13,16 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/keychain"
+	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
 // utxoTestWallet is a mock of btcwallet's ManagedWallet covering only UTXO
-// listing and address info lookups.
+// listing, point UTXO lookup, and address info lookups.
 type utxoTestWallet struct {
 	*base.Wallet
 
@@ -36,6 +39,16 @@ func (w *utxoTestWallet) ListUnspent(ctx context.Context,
 	utxos, _ := args.Get(0).([]*base.Utxo)
 
 	return utxos, args.Error(1)
+}
+
+// GetUtxo returns the expected UTXO configured for op.
+func (w *utxoTestWallet) GetUtxo(ctx context.Context,
+	op wire.OutPoint) (*base.Utxo, error) {
+
+	args := w.Called(ctx, op)
+	utxo, _ := args.Get(0).(*base.Utxo)
+
+	return utxo, args.Error(1)
 }
 
 // GetAddressInfo returns the expected address metadata configured for query.
@@ -159,4 +172,92 @@ func TestListUnspentWitnessExcludesKVDBInternalScope(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, gotUtxos, 1)
 	require.Equal(t, defaultOp, gotUtxos[0].OutPoint)
+}
+
+// TestCreateSimpleTxManualUtxoError verifies that CreateSimpleTx rejects
+// manually selected UTXOs from non-default accounts or below the confirmation
+// threshold with ErrUtxoNotEligible before invoking CreateTransaction.
+func TestCreateSimpleTxManualUtxoError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Define the ineligible manually selected UTXO scenarios with
+	// data-only inputs driving each rejection reason.
+	testCases := []struct {
+		name          string
+		account       string
+		confirmations int32
+		minConfs      int32
+		outpointSeed  byte
+	}{
+		{
+			name:          "non-default custom account",
+			account:       "custom",
+			confirmations: 6,
+			minConfs:      1,
+			outpointSeed:  0x03,
+		},
+		{
+			name:          "under-confirmed default account",
+			account:       lnwallet.DefaultAccountName,
+			confirmations: 1,
+			minConfs:      6,
+			outpointSeed:  0x04,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Build a manually selected UTXO and a
+			// BtcWallet whose GetUtxo returns it while
+			// CreateTransaction stays unset to prove early
+			// rejection.
+			addr, pkScript := makeP2WPKHTestAddr(t)
+			_, outScript := makeP2WPKHTestAddr(t)
+			op := wire.OutPoint{
+				Hash:  chainhash.Hash{tc.outpointSeed},
+				Index: 0,
+			}
+			utxo := &base.Utxo{
+				OutPoint:      op,
+				Account:       tc.account,
+				Address:       addr,
+				PkScript:      pkScript,
+				Amount:        50_000,
+				Confirmations: tc.confirmations,
+			}
+
+			walletMock := &utxoTestWallet{}
+			t.Cleanup(func() {
+				walletMock.AssertExpectations(t)
+			})
+			walletMock.On(
+				"GetUtxo", mock.Anything, op,
+			).Return(utxo, nil).Once()
+
+			w := &BtcWallet{
+				wallet:  walletMock,
+				backend: base.DBBackendSQLite,
+			}
+
+			inputs := fn.NewSet(op)
+			outputs := []*wire.TxOut{{
+				Value:    5_000,
+				PkScript: outScript,
+			}}
+
+			// Act: Request a dry-run tx selecting the ineligible
+			// outpoint manually.
+			authored, err := w.CreateSimpleTx(
+				inputs, outputs, chainfee.SatPerKWeight(250),
+				tc.minConfs, nil, true,
+			)
+
+			// Assert: Confirm CreateSimpleTx rejects the outpoint
+			// with ErrUtxoNotEligible and returns no tx.
+			require.ErrorIs(t, err, base.ErrUtxoNotEligible)
+			require.Nil(t, authored)
+		})
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
+	"github.com/btcsuite/btcwallet/pkg/btcunit"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
@@ -1371,6 +1372,22 @@ func (b *BtcWallet) ImportTaprootScript(
 	return &info, nil
 }
 
+// insufficientFundsError implements txauthor.InputSourceError when a wallet
+// account has no eligible UTXOs available for coin selection.
+type insufficientFundsError struct{}
+
+// Compile-time check that insufficientFundsError implements
+// txauthor.InputSourceError.
+var _ txauthor.InputSourceError = insufficientFundsError{}
+
+// InputSourceError marks insufficientFundsError as a txauthor.InputSourceError.
+func (insufficientFundsError) InputSourceError() {}
+
+// Error returns the canonical insufficient-funds message.
+func (insufficientFundsError) Error() string {
+	return "insufficient funds available to construct transaction"
+}
+
 // isImmatureCoinbase reports whether utxo was created by a coinbase tx that has
 // not yet reached CoinbaseMaturity confirmations.
 func (b *BtcWallet) isImmatureCoinbase(utxo *base.Utxo) bool {
@@ -1421,9 +1438,187 @@ func (b *BtcWallet) isEligibleAutoCoin(ctx context.Context,
 		witnessAddressType(utxo.PkScript) != lnwallet.UnknownAddressType
 }
 
+// validateManualSimpleTxUtxo preserves legacy findEligibleOutputs parity for
+// explicitly selected outpoints by enforcing default-account ownership,
+// minConfs, and KVDB internal-scope exclusion. Managed InputsManual already
+// validates UTXO existence, locks, coinbase maturity, and conflicts.
+func (b *BtcWallet) validateManualSimpleTxUtxo(ctx context.Context,
+	op wire.OutPoint, minConfs int32) error {
+
+	utxo, err := b.wallet.GetUtxo(ctx, op)
+	if err != nil {
+		return err
+	}
+	// Enforce KVDB internal-scope exclusion via isInternalScopeKVDBAddr.
+	// TODO(yy): remove it once kvdb is deprecated.
+	if utxo.Account != lnwallet.DefaultAccountName ||
+		utxo.Confirmations < minConfs ||
+		b.isInternalScopeKVDBAddr(ctx, utxo.Address) {
+
+		return base.ErrUtxoNotEligible
+	}
+
+	return nil
+}
+
+// buildTxIntent constructs a wallet.TxIntent for SendOutputs and
+// CreateSimpleTx calls.
+func (b *BtcWallet) buildTxIntent(ctx context.Context,
+	inputs fn.Set[wire.OutPoint], outputs []*wire.TxOut,
+	feeRate chainfee.SatPerKWeight, minConfs int32, label string,
+	strategy base.CoinSelectionStrategy,
+	dryRun bool) (*base.TxIntent, error) {
+
+	valOutputs := make([]wire.TxOut, len(outputs))
+	for i, out := range outputs {
+		valOutputs[i] = *out
+	}
+
+	feeSatPerKB := btcunit.NewSatPerKVByte(
+		btcutil.Amount(feeRate.FeePerKVByte()),
+	)
+	changeSource := &base.ScopedAccount{
+		KeyScope:    waddrmgr.KeyScopeBIP0086,
+		AccountName: lnwallet.DefaultAccountName,
+	}
+
+	if len(inputs) > 0 {
+		selected := inputs.ToSlice()
+		for _, op := range selected {
+			err := b.validateManualSimpleTxUtxo(
+				ctx, op, minConfs,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		return &base.TxIntent{
+			Outputs:      valOutputs,
+			Inputs:       &base.InputsManual{UTXOs: selected},
+			ChangeSource: changeSource,
+			FeeRate:      feeSatPerKB,
+			Label:        label,
+			DryRun:       dryRun,
+		}, nil
+	}
+
+	utxos, err := b.wallet.ListUnspent(ctx, base.UtxoQuery{
+		Account:  lnwallet.DefaultAccountName,
+		MinConfs: minConfs,
+		MaxConfs: math.MaxInt32,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	eligible := make([]wire.OutPoint, 0, len(utxos))
+	for _, u := range utxos {
+		if !b.isEligibleAutoCoin(ctx, u) {
+			continue
+		}
+		eligible = append(eligible, u.OutPoint)
+	}
+	if len(eligible) == 0 {
+		return nil, insufficientFundsError{}
+	}
+
+	return &base.TxIntent{
+		Outputs: valOutputs,
+		Inputs: &base.InputsPolicy{
+			Strategy: strategy,
+			MinConfs: uint32(minConfs),
+			Source:   &base.CoinSourceUTXOs{UTXOs: eligible},
+		},
+		ChangeSource: changeSource,
+		FeeRate:      feeSatPerKB,
+		Label:        label,
+		DryRun:       dryRun,
+	}, nil
+}
+
+// signAuthoredTx populates witness and signature scripts on every input of an
+// authored wallet tx using the wallet's spendable key vault.
+func (b *BtcWallet) signAuthoredTx(ctx context.Context,
+	authoredTx *txauthor.AuthoredTx) error {
+
+	tx := authoredTx.Tx
+
+	// Build a shared prevout map from authored prevout metadata before
+	// signing any input because BIP-0341 Taproot sighash calculation
+	// commits to the amounts and pkScripts of all tx inputs.
+	prevOutputs := make(map[wire.OutPoint]*wire.TxOut, len(tx.TxIn))
+	for i, txIn := range tx.TxIn {
+		prevOutputs[txIn.PreviousOutPoint] = &wire.TxOut{
+			Value:    int64(authoredTx.PrevInputValues[i]),
+			PkScript: authoredTx.PrevScripts[i],
+		}
+	}
+
+	sigHashes := txscript.NewTxSigHashes(
+		tx, txscript.NewMultiPrevOutFetcher(prevOutputs),
+	)
+	for i, txIn := range tx.TxIn {
+		unlockScript, err := b.wallet.ComputeUnlockingScript(
+			ctx, &base.UnlockingScriptParams{
+				Tx:         tx,
+				InputIndex: i,
+				Output:     prevOutputs[txIn.PreviousOutPoint],
+				SigHashes:  sigHashes,
+				HashType:   txscript.SigHashAll,
+			},
+		)
+		if err != nil {
+			return err
+		}
+		txIn.Witness = unlockScript.Witness
+		txIn.SignatureScript = unlockScript.SigScript
+	}
+
+	return nil
+}
+
+// createTransaction builds and authors an unsigned wallet tx from the caller's
+// outputs, fee rate, confirmation policy, and coin selection strategy.
+func (b *BtcWallet) createTransaction(ctx context.Context,
+	inputs fn.Set[wire.OutPoint], outputs []*wire.TxOut,
+	feeRate chainfee.SatPerKWeight, minConfs int32, label string,
+	strategy base.CoinSelectionStrategy,
+	dryRun bool) (*txauthor.AuthoredTx, error) {
+
+	// Validate the shared authoring inputs before wallet coin selection
+	// so both transaction paths preserve the same public errors.
+	if len(outputs) == 0 {
+		return nil, lnwallet.ErrNoOutputs
+	}
+	if minConfs < 0 {
+		return nil, lnwallet.ErrInvalidMinconf
+	}
+	for _, output := range outputs {
+		// When checking an output for things like dusty-ness, we'll
+		// use the default mempool relay fee rather than the target
+		// effective fee rate to ensure accuracy. Otherwise, we may
+		// mistakenly mark small-ish, but not quite dust output as
+		// dust.
+		err := txrules.CheckOutput(output, txrules.DefaultRelayFeePerKb)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	intent, err := b.buildTxIntent(
+		ctx, inputs, outputs, feeRate, minConfs, label, strategy,
+		dryRun,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return b.wallet.CreateTransaction(ctx, intent)
+}
+
 // SendOutputs funds, signs, and broadcasts a Bitcoin transaction paying out to
-// the specified outputs. In the case the wallet has insufficient funds, or the
-// outputs are non-standard, a non-nil error will be returned.
+// the specified outputs.
 //
 // NOTE: This method requires the global coin selection lock to be held.
 //
@@ -1433,43 +1628,41 @@ func (b *BtcWallet) SendOutputs(inputs fn.Set[wire.OutPoint],
 	minConfs int32, label string,
 	strategy base.CoinSelectionStrategy) (*wire.MsgTx, error) {
 
-	// Convert our fee rate from sat/kw to sat/kb since it's required by
-	// SendOutputs.
-	feeSatPerKB := btcutil.Amount(feeRate.FeePerKVByte())
-
-	// Sanity check outputs.
-	if len(outputs) < 1 {
-		return nil, lnwallet.ErrNoOutputs
-	}
-
-	// Sanity check minConfs.
-	if minConfs < 0 {
-		return nil, lnwallet.ErrInvalidMinconf
-	}
-
-	// Use selected UTXOs if specified, otherwise default selection.
-	if len(inputs) != 0 {
-		return b.wallet.SendOutputsWithInput(
-			outputs, nil, defaultAccount, minConfs, feeSatPerKB,
-			strategy, label, inputs.ToSlice(),
-		)
-	}
-
-	return b.wallet.SendOutputs(
-		outputs, nil, defaultAccount, minConfs, feeSatPerKB,
-		strategy, label,
+	ctx := context.Background()
+	authoredTx, err := b.createTransaction(
+		ctx, inputs, outputs, feeRate, minConfs, label, strategy, false,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	// Watch-only wallets hold no private keys for local signing; return the
+	// funded unsigned tx with ErrTxUnsigned so RPCKeyRing can sign each
+	// input via the remote signer before broadcasting.
+	if b.wallet.IsWatchOnly() {
+		return authoredTx.Tx, base.ErrTxUnsigned
+	}
+
+	if err := b.signAuthoredTx(ctx, authoredTx); err != nil {
+		return nil, err
+	}
+
+	// Compute txHash after signing because P2SH-NP2WPKH SignatureScript
+	// updates mutate the legacy txid.
+	txHash := authoredTx.Tx.TxHash()
+	err = b.wallet.Broadcast(ctx, authoredTx.Tx, label)
+	if err != nil {
+		b.cleanupRejectedBroadcast(ctx, txHash, err)
+
+		return nil, mapRpcclientError(err)
+	}
+
+	return authoredTx.Tx, nil
 }
 
 // CreateSimpleTx creates a Bitcoin transaction paying to the specified
 // outputs. The transaction is not broadcasted to the network, but a new change
-// address might be created in the wallet database. In the case the wallet has
-// insufficient funds, or the outputs are non-standard, an error should be
-// returned. This method also takes the target fee expressed in sat/kw that
-// should be used when crafting the transaction.
-//
-// NOTE: The dryRun argument can be set true to create a tx that doesn't alter
-// the database. A tx created with this set to true SHOULD NOT be broadcasted.
+// address might be created in the wallet database unless dryRun is true.
 //
 // NOTE: This method requires the global coin selection lock to be held.
 //
@@ -1479,41 +1672,23 @@ func (b *BtcWallet) CreateSimpleTx(inputs fn.Set[wire.OutPoint],
 	strategy base.CoinSelectionStrategy, dryRun bool) (
 	*txauthor.AuthoredTx, error) {
 
-	// The fee rate is passed in using units of sat/kw, so we'll convert
-	// this to sat/KB as the CreateSimpleTx method requires this unit.
-	feeSatPerKB := btcutil.Amount(feeRate.FeePerKVByte())
-
-	// Sanity check outputs.
-	if len(outputs) < 1 {
-		return nil, lnwallet.ErrNoOutputs
-	}
-
-	// Sanity check minConfs.
-	if minConfs < 0 {
-		return nil, lnwallet.ErrInvalidMinconf
-	}
-
-	for _, output := range outputs {
-		// When checking an output for things like dusty-ness, we'll
-		// use the default mempool relay fee rather than the target
-		// effective fee rate to ensure accuracy. Otherwise, we may
-		// mistakenly mark small-ish, but not quite dust output as
-		// dust.
-		err := txrules.CheckOutput(
-			output, txrules.DefaultRelayFeePerKb,
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// Add the optional inputs to the transaction.
-	optFunc := base.WithCustomSelectUtxos(inputs.ToSlice())
-
-	return b.wallet.CreateSimpleTx(
-		nil, defaultAccount, outputs, minConfs, feeSatPerKB,
-		strategy, dryRun, []base.TxCreateOption{optFunc}...,
+	ctx := context.Background()
+	authoredTx, err := b.createTransaction(
+		ctx, inputs, outputs, feeRate, minConfs, "", strategy, dryRun,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	if dryRun || b.wallet.IsWatchOnly() {
+		return authoredTx, nil
+	}
+
+	if err := b.signAuthoredTx(ctx, authoredTx); err != nil {
+		return nil, err
+	}
+
+	return authoredTx, nil
 }
 
 // LeaseOutput locks an output to the given ID, preventing it from being

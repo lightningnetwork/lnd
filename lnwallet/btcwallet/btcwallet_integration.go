@@ -19,5 +19,8 @@ func init() {
 			passphrase, fastScrypt.N, fastScrypt.R, fastScrypt.P,
 		)
 	}
+	// Override DefaultScryptOptions alongside SetSecretKeyGen because
+	// native SQL keyvault reads waddrmgr.DefaultScryptOptions directly.
+	waddrmgr.DefaultScryptOptions = waddrmgr.FastScryptOptions
 	waddrmgr.SetSecretKeyGen(keyGen)
 }

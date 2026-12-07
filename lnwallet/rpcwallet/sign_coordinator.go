@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
-	"github.com/lightningnetwork/lnd/lnutils"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -59,19 +57,6 @@ const (
 	// disconnect before their response is received.
 	retryOnDisconnect
 )
-
-// requestInfo tracks the response delivery state for a single in-flight
-// request sent to the remote signer.
-type requestInfo struct {
-	// respChan is the per-request response channel that StartReceiving uses
-	// to deliver the remote signer response back to the waiting request.
-	respChan chan *RSResponse
-
-	// respQuit is closed when the waiting request context is canceled or
-	// completed. StartReceiving uses this to avoid sending a response to a
-	// request that is no longer waiting for it.
-	respQuit <-chan struct{}
-}
 
 // streamConn holds per-stream transport queues and pending request state owned
 // exclusively by the coordinator's main loop.
@@ -177,19 +162,22 @@ func closed(ch <-chan struct{}) bool {
 	}
 }
 
-// SignCoordinator is an implementation of the signrpc.SignerClient and the
-// walletrpc.WalletKitClient interfaces that passes on all requests to a remote
-// signer. It is used by the watch-only wallet to delegate any signing or ECDH
-// operations to a remote node over a
-// watchonlyrpc.WatchOnly_SignCoordinatorStreamsServer stream. The stream is set
-// up by the remote signer when it connects to the watch-only wallet, which
-// should execute the Run method.
+// SignCoordinator implements signrpc.SignerClient and walletrpc.WalletKitClient
+// by delegating signing and ECDH calls over a single remote signer stream.
+// NewSignCoordinator launches runLoop to own stream attachment, handshake
+// readiness, and pending request state until Stop closes quit and waits for all
+// tracked goroutines to drain.
 type SignCoordinator struct {
 	reqChan chan any
 
 	// stopOnce ensures quit is closed at most once by Stop so repeated or
 	// concurrent calls do not panic.
 	stopOnce sync.Once
+
+	// quit is closed once by Stop to signal shutdown to runLoop, stream
+	// loops, and in-flight callers; runLoop tears down any attached stream
+	// upon observing it.
+	quit chan struct{}
 
 	// activeStream holds the currently attached stream generation, or nil.
 	activeStream *streamConn
@@ -199,43 +187,6 @@ type SignCoordinator struct {
 
 	// nextID assigns monotonic per-request IDs after handshake.
 	nextID uint64
-
-	// nextRequestID keeps track of the next request ID that should
-	// be used when sending a request to the remote signer.
-	nextRequestID atomic.Uint64
-
-	// stream is a bi-directional stream between us and the remote signer.
-	stream StreamServer
-
-	// responses is a map of request IDs to response channels and request
-	// lifecycle channels. This map
-	// should be populated with a response channel for each request that has
-	// been sent to the remote signer. The response channel should be
-	// inserted into the map before the request is sent.
-	// Any response received over the stream that does not have an
-	// associated response channel in this map is ignored.
-	// The response channel should be removed from the map when the response
-	// has been received and processed.
-	responses *lnutils.SyncMap[uint64, requestInfo]
-
-	// receiveErrChan is used to signal that the stream with the remote
-	// signer has errored, and we can no longer process responses.
-	receiveErrChan chan error
-
-	// disconnected is closed when either party terminates and signals to
-	// any pending requests that we'll no longer process the response for
-	// that request.
-	disconnected chan struct{}
-
-	// quit is closed when lnd is shutting down.
-	quit chan struct{}
-
-	// clientReady is closed and sent over when the remote signer is
-	// connected and ready to accept requests (after the initial handshake).
-	clientReady chan struct{}
-
-	// clientConnected is true if a remote signer is currently connected.
-	clientConnected bool
 
 	// requestTimeout is the maximum time we will wait for a response from
 	// the remote signer.
@@ -250,14 +201,6 @@ type SignCoordinator struct {
 	// attempt at establishing an outbound connection.
 	startupTimeout time.Duration
 
-	// sendMu serializes stream send operations, since gRPC stream Send is
-	// not safe for concurrent use from multiple goroutines. We use a
-	// separate mutex to keep the locking scope minimal and avoid locking
-	// the rest of the struct while sending messages.
-	sendMu sync.Mutex
-
-	mu sync.Mutex
-
 	wg sync.WaitGroup
 }
 
@@ -265,32 +208,19 @@ type SignCoordinator struct {
 // RemoteSignerRequests interface.
 var _ RemoteSignerRequests = (*SignCoordinator)(nil)
 
-// NewSignCoordinator creates a new instance of the SignCoordinator.
+// NewSignCoordinator creates a new instance of the SignCoordinator and starts
+// its main loop.
 func NewSignCoordinator(requestTimeout time.Duration,
 	startupTimeout time.Duration) *SignCoordinator {
 
-	respsMap := &lnutils.SyncMap[uint64, requestInfo]{}
-
 	s := &SignCoordinator{
-		reqChan:         make(chan any),
-		ready:           make(chan struct{}),
-		nextID:          handshakeRequestID,
-		responses:       respsMap,
-		receiveErrChan:  make(chan error, 1),
-		clientReady:     make(chan struct{}),
-		clientConnected: false,
-		quit:            make(chan struct{}),
-		requestTimeout:  requestTimeout,
-		startupTimeout:  startupTimeout,
-		// Note that the disconnected channel is not initialized here,
-		// as no code listens to it until the Run method has been called
-		// and set the field.
+		reqChan:        make(chan any),
+		quit:           make(chan struct{}),
+		ready:          make(chan struct{}),
+		nextID:         handshakeRequestID,
+		requestTimeout: requestTimeout,
+		startupTimeout: startupTimeout,
 	}
-
-	// We initialize the atomic nextRequestID to the handshakeRequestID, as
-	// requestID 1 is reserved for the initial handshake by the remote
-	// signer.
-	s.nextRequestID.Store(handshakeRequestID)
 
 	// Seed wg before launching runLoop so the count remains above zero for
 	// the main loop's lifetime, making wg.Add inside handleReq race-free
@@ -581,9 +511,7 @@ func (s *SignCoordinator) Stop() {
 	defer log.Debugf("Sign coordinator stopped")
 
 	s.stopOnce.Do(func() {
-		s.mu.Lock()
 		close(s.quit)
-		s.mu.Unlock()
 	})
 
 	s.wg.Wait()
@@ -798,87 +726,6 @@ func (s *SignCoordinator) writeLoop(conn *streamConn, stream StreamServer) {
 	}
 }
 
-// StartReceiving is the main receive loop that receives responses from the
-// remote signer. Responses must have a RequestID that corresponds to requests
-// which are waiting for a response; otherwise, the response is ignored.
-func (s *SignCoordinator) StartReceiving() {
-	defer s.wg.Done()
-
-	stream, disconnected, err := s.activeStreamSnapshot()
-	if err != nil {
-		// Send the error over the error channel, so that the
-		// main Run method can return the error.
-		s.receiveErrChan <- err
-
-		return
-	}
-
-	for {
-		// If we've been disconnected, we can't receive any longer.
-		select {
-		case <-disconnected:
-			return
-		default:
-		}
-
-		resp, err := stream.Recv()
-		if err != nil {
-			select {
-			// If we've already shut down, the main Run method will
-			// not be able to receive any error sent over the error
-			// channel. So we just return.
-			case <-s.quit:
-
-			// Send the error over the error channel, so that the
-			// main Run method can return the error.
-			case s.receiveErrChan <- err:
-			}
-
-			return
-		}
-
-		reqInfo, ok := s.responses.Load(resp.GetRefRequestId())
-
-		if ok {
-			select {
-			// We should always be able to send over the response
-			// channel, as the channel allows for a buffer of 1, and
-			// we shouldn't have multiple requests and responses for
-			// the same request ID.
-			case reqInfo.respChan <- resp:
-
-			case <-s.quit:
-				return
-
-			// This request was canceled, do not try to send any
-			// response for this request ID.
-			case <-reqInfo.respQuit:
-
-			// The timeout case should be unreachable, as we should
-			// always be able to send 1 response over the response
-			// channel.
-			// We keep this case just to avoid a scenario where the
-			// receive loop would be blocked if we receive multiple
-			// responses for the same request ID.
-			case <-time.After(s.requestTimeout):
-			}
-		}
-
-		// If there's no response channel, the thread waiting for the
-		// response has most likely timed out. We therefore ignore the
-		// response. The other scenario where we don't have a response
-		// channel would be if we received a response for a request that
-		// we didn't send. This should never happen, but if it does, we
-		// ignore the response.
-
-		select {
-		case <-s.quit:
-			return
-		default:
-		}
-	}
-}
-
 // WaitUntilConnected waits until the remote signer has connected. If the remote
 // signer does not connect within the configured startup timeout, or if the
 // passed context is canceled, an error is returned. A startup timeout of 0
@@ -931,61 +778,6 @@ func (s *SignCoordinator) waitReady(ctx context.Context,
 	}
 }
 
-// activeStreamSnapshot returns the currently active stream together with the
-// disconnect signal that belongs to the same stream generation.
-func (s *SignCoordinator) activeStreamSnapshot() (StreamServer,
-	<-chan struct{}, error) {
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	select {
-	case <-s.quit:
-		return nil, nil, ErrShuttingDown
-	default:
-	}
-
-	if !s.clientConnected || s.stream == nil || s.disconnected == nil {
-		return nil, nil, ErrNotConnected
-	}
-
-	return s.stream, s.disconnected, nil
-}
-
-// createResponseChannel creates a response channel for the given request ID and
-// inserts it into the responses map. The function returns a cleanup function
-// which removes the channel from the responses map, and the caller must ensure
-// that this cleanup function is executed once the thread that's waiting for
-// the response is done.
-func (s *SignCoordinator) createResponseChannel(requestID uint64,
-	respQuit <-chan struct{}) func() {
-
-	// Create a new response channel.
-	respChan := make(chan *RSResponse, 1)
-
-	// Insert the response channel and request lifecycle channel into the
-	// map.
-	s.responses.Store(requestID, requestInfo{
-		respChan: respChan,
-		respQuit: respQuit,
-	})
-
-	// Create a cleanup function that will delete the response channel.
-	return func() {
-		select {
-		// If we have timed out, there could be a very unlikely
-		// scenario where we did receive a response before we managed to
-		// grab the lock in the cleanup func. In that case, we'll just
-		// ignore the response. We should still clean up the response
-		// channel though.
-		case <-respChan:
-		default:
-		}
-
-		s.responses.Delete(requestID)
-	}
-}
-
 // isRetryableSendErr reports whether a stream request failed due to a
 // disconnect or unavailable transport safe to retry for idempotent RPCs.
 func isRetryableSendErr(err error) bool {
@@ -1021,87 +813,6 @@ func decodeResponse(requestID uint64, resp *RSResponse) (*RSResponse, error) {
 		formatSignCoordinatorMsg(resp))
 
 	return resp, nil
-}
-
-// getResponse waits for a response with the given request ID and returns the
-// response if it is received. If the corresponding response from the remote
-// signer is a SignerError, the error message is returned. If the response is
-// not received within the given timeout, an error is returned.
-//
-// Note: Before calling this function, the caller must have created a response
-// channel for the request ID.
-func (s *SignCoordinator) getResponse(ctx context.Context, requestID uint64,
-	disconnected <-chan struct{}) (*RSResponse, error) {
-
-	respChan, ok := s.responses.Load(requestID)
-
-	// Verify that we have a response channel for the request ID.
-	if !ok {
-		// It should be impossible to reach this case, as we create the
-		// response channel before sending the request.
-		return nil, fmt.Errorf("no response channel found for "+
-			"request ID %d", requestID)
-	}
-
-	// Wait for the response to arrive.
-	select {
-	case resp, ok := <-respChan.respChan:
-		if !ok {
-			// If the response channel was closed, we return an
-			// error as the receiving thread must have timed out
-			// before we managed to grab the response.
-			return nil, ErrRequestTimeout
-		}
-
-		return decodeResponse(requestID, resp)
-
-	case <-disconnected:
-		log.Debugf("Stopped waiting for remote signer response for "+
-			"request ID %d as the stream has been closed",
-			requestID)
-
-		return nil, ErrNotConnected
-
-	case <-s.quit:
-		log.Debugf("Stopped waiting for remote signer response for "+
-			"request ID %d as we're shutting down", requestID)
-
-		return nil, ErrShuttingDown
-
-	case <-ctx.Done():
-		log.Debugf("Context cancelled while waiting for remote signer "+
-			"response for request ID %d", requestID)
-
-		return nil, ctx.Err()
-
-	case <-time.After(s.requestTimeout):
-		log.Debugf("Remote signer response timed out for request ID %d",
-			requestID)
-
-		return nil, ErrRequestTimeout
-	}
-}
-
-// registerRequest registers a new request with the SignCoordinator, ensuring it
-// awaits the handling of the request before shutting down. The function returns
-// a Done function that must be executed once the request has been handled.
-func (s *SignCoordinator) registerRequest() (func(), error) {
-	// We lock the mutex to ensure that we can't have a race where we'd
-	// register a request while shutting down.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	select {
-	case <-s.quit:
-		return nil, ErrShuttingDown
-	default:
-	}
-
-	s.wg.Add(1)
-
-	return func() {
-		s.wg.Done()
-	}, nil
 }
 
 // Ping sends a ping request to the remote signer and waits for a pong response.
@@ -1404,99 +1115,6 @@ func (s *SignCoordinator) SignPsbt(ctx context.Context,
 		},
 		retryOnDisconnect,
 	)
-}
-
-// processRequestAttempt performs one attempt to send a request to the remote
-// signer and receive its response.
-//
-// Return values:
-//  1. shouldRetry: true if the caller may safely retry this request after
-//     a transient disconnect.
-//  2. R: the extracted RPC response when the request succeeded. Undefined
-//     when shouldRetry is true or err is non-nil.
-//  3. error: a terminal error for this request attempt. If non-nil, the
-//     caller should stop retrying and return the error.
-func processRequestAttempt[R comparable](ctx context.Context,
-	s *SignCoordinator,
-	generateRequest func(uint64) watchonlyrpc.SignCoordinatorRequest,
-	extractResponse func(*RSResponse) R, retryPolicy requestRetryPolicy) (
-	bool, R, error) {
-
-	var zero R
-
-	// Wait for the remote signer to connect. If the remote signer doesn't
-	// connect within the configured connection timeout, or before the ctx
-	// times out, we will return an error.
-	err := s.WaitUntilConnected(ctx)
-	if err != nil {
-		return false, zero, err
-	}
-
-	stream, disconnected, err := s.activeStreamSnapshot()
-	if retryPolicy == retryOnDisconnect && errors.Is(err, ErrNotConnected) {
-		return true, zero, nil
-	}
-	if err != nil {
-		return false, zero, err
-	}
-
-	reqID := s.nextRequestID.Add(1)
-	req := generateRequest(reqID)
-
-	reqCtx, cancelReq := context.WithCancel(ctx)
-	cleanUpChannel := s.createResponseChannel(reqID, reqCtx.Done())
-	defer func() {
-		cancelReq()
-		cleanUpChannel()
-	}()
-
-	log.Debugf("Sending a %T to the remote signer with request ID %d",
-		req.SignRequestType, reqID)
-
-	log.Tracef("Request content: %v", formatSignCoordinatorMsg(&req))
-
-	// Send the request to the remote signer. Note that stream.Send is not
-	// safe for concurrent use and that we specifically lock the sendMu
-	// below and not general struct mutex, to keep the locking scope
-	// minimal.
-	s.sendMu.Lock()
-	err = stream.Send(&req)
-	s.sendMu.Unlock()
-
-	if err != nil {
-		if retryPolicy == retryOnDisconnect &&
-			isRetryableSendErr(err) {
-
-			log.Debugf("Remote signer disconnected while sending "+
-				"request ID %d. Retrying request...", reqID)
-
-			return true, zero, nil
-		}
-
-		return false, zero, err
-	}
-
-	// Wait for the remote signer response for the given request. We will
-	// wait for the configured request timeout, or until the context is
-	// cancelled/timed out.
-	resp, err := s.getResponse(reqCtx, reqID, disconnected)
-	if retryPolicy == retryOnDisconnect && errors.Is(err, ErrNotConnected) {
-		log.Debugf("Remote signer disconnected while waiting for "+
-			"response for request ID %d. Retrying "+
-			"request...", reqID)
-
-		return true, zero, nil
-	}
-	if err != nil {
-		return false, zero, err
-	}
-
-	rpcResp := extractResponse(resp)
-	if rpcResp == zero {
-		return false, zero, ErrUnexpectedResponse
-	}
-
-	return false, rpcResp, nil
 }
 
 // processRequest is a generic function that sends a request to the remote

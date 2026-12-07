@@ -33,3 +33,21 @@ func advance(c *clock.TestClock, d time.Duration) {
 
 // errTest is a sentinel error injected into test doubles.
 var errTest = errors.New("test error")
+
+// forward builds a ForwardRequest from the plain values most tests use.
+func forward(in models.CircuitKey, inChan, outChan lnwire.ChannelID, inAmt,
+	outAmt, fee lnwire.MilliSatoshi, cltv, height uint32,
+	accountable bool) ForwardRequest {
+
+	return ForwardRequest{
+		Incoming:     in,
+		IncomingChan: inChan,
+		OutgoingChan: outChan,
+		IncomingAmt:  inAmt,
+		OutgoingAmt:  outAmt,
+		Fee:          fee,
+		IncomingCltv: cltv,
+		Height:       height,
+		Accountable:  accountable,
+	}
+}

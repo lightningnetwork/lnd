@@ -34,10 +34,9 @@ func newBenchSQLManager(b *testing.B, numChannels int) (*Manager, Store) {
 
 	for i := range numChannels {
 		in := circuit(uint64(i), 0)
-		m.OnForward(
+		m.OnForward(forward(
 			in, chanID(uint64(i)), chanID(uint64(i+1)), 2000, 1000,
-			1000, 200, 100, false,
-		)
+			1000, 200, 100, false))
 		m.OnSettle(in)
 	}
 
@@ -129,10 +128,9 @@ func BenchmarkForwardResolvePersisted(b *testing.B) {
 					uint64(numChannels)
 
 				in := circuit(inIdx, uint64(i))
-				m.OnForward(
+				m.OnForward(forward(
 					in, chanID(inIdx), chanID(outIdx), 2000,
-					1000, 1000, 200, 100, false,
-				)
+					1000, 1000, 200, 100, false))
 				m.OnSettle(in)
 
 				if (i+1)%forwardsPerFlush == 0 {

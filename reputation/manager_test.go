@@ -68,9 +68,8 @@ func TestForwardSettleLifecycle(t *testing.T) {
 	inChan, outChan := chanID(1), chanID(2)
 
 	// Required fee = 1000 (equals in-out here). cltv 200 > height 100.
-	m.OnForward(
-		in, inChan, outChan, 2000, 1000, 1000, 200, testHeight, false,
-	)
+	m.OnForward(forward(
+		in, inChan, outChan, 2000, 1000, 1000, 200, testHeight, false))
 
 	outRep := m.channels[outChan]
 	require.Len(t, outRep.pendingHTLCs, 1)
@@ -98,10 +97,9 @@ func TestFailDoesNotEarnRevenue(t *testing.T) {
 	m, clk := buildManager(t, 1_000_000)
 	in := circuit(1, 0)
 
-	m.OnForward(
+	m.OnForward(forward(
 		in, chanID(1), chanID(2), 2000, 1000, 1000, 200, testHeight,
-		false,
-	)
+		false))
 	advance(clk, 30*time.Second)
 	m.OnFail(in)
 
@@ -174,10 +172,9 @@ func TestAccountableResolution(t *testing.T) {
 			m, clk := buildManager(t, 1_000_000)
 			in := circuit(1, 0)
 
-			m.OnForward(
+			m.OnForward(forward(
 				in, chanID(1), chanID(2), 2000, 1000, fee, 200,
-				testHeight, true,
-			)
+				testHeight, true))
 
 			advance(clk, test.hold)
 			if test.settled {
@@ -225,10 +222,9 @@ func TestForwardRejectsExpiredCltv(t *testing.T) {
 	in := circuit(1, 0)
 
 	// incoming cltv == height: not beyond, must be rejected.
-	m.OnForward(
+	m.OnForward(forward(
 		in, chanID(1), chanID(2), 2000, 1000, 1000, testHeight,
-		testHeight, false,
-	)
+		testHeight, false))
 
 	if c := m.channels[chanID(2)]; c != nil {
 		require.Empty(t, c.pendingHTLCs,
@@ -247,8 +243,11 @@ func TestStalePendingReported(t *testing.T) {
 
 	// cltv 101 at height 100 => max hold 600s.
 	_, err := m.addHTLC(
-		circuit(1, 0), chanID(1), chanID(2), 1000, 101,
-		testHeight, false, clk.Now(),
+		forward(
+			circuit(1, 0), chanID(1), chanID(2), 0, 0, 1000, 101,
+			testHeight, false,
+		),
+		clk.Now(), false,
 	)
 	require.NoError(t, err, "addHTLC")
 
@@ -302,8 +301,11 @@ func TestReputationDecision(t *testing.T) {
 
 	addHTLC := func(m *Manager) (decision, error) {
 		return m.addHTLC(
-			circuit(1, 0), chanID(1), chanID(2), 1000, 200,
-			testHeight, true, at,
+			forward(
+				circuit(1, 0), chanID(1), chanID(2), 0, 0, 1000,
+				200, testHeight, true,
+			),
+			at, false,
 		)
 	}
 
@@ -391,18 +393,20 @@ func TestInFlightRiskDecision(t *testing.T) {
 			outChan.outgoingReputation.add(reputation, at)
 
 			for i, accountable := range test.prior {
-				_, err := m.addHTLC(
-					circuit(1, uint64(i)), chanID(1),
-					chanID(2), fee, cltv, testHeight,
-					accountable, at,
+				in := circuit(1, uint64(i))
+				req := forward(
+					in, chanID(1), chanID(2), 0, 0, fee,
+					cltv, testHeight, accountable,
 				)
+				_, err := m.addHTLC(req, at, false)
 				require.NoError(t, err, "add prior htlc")
 			}
 
-			d, err := m.addHTLC(
-				circuit(1, 99), chanID(1), chanID(2), fee, cltv,
-				testHeight, true, at,
+			req := forward(
+				circuit(1, 99), chanID(1), chanID(2), 0, 0, fee,
+				cltv, testHeight, true,
 			)
+			d, err := m.addHTLC(req, at, false)
 			require.NoError(t, err, "addHTLC")
 
 			require.True(t, d.inIsolation, "in isolation: %s", d)
@@ -426,14 +430,12 @@ func TestDuplicateForwardRejected(t *testing.T) {
 	m, _ := buildManager(t, 1_000_000)
 	in := circuit(1, 0)
 
-	m.OnForward(
+	m.OnForward(forward(
 		in, chanID(1), chanID(2), 2000, 1000, 1000, 200, testHeight,
-		true,
-	)
-	m.OnForward(
+		true))
+	m.OnForward(forward(
 		in, chanID(1), chanID(3), 2000, 1000, 1000, 200, testHeight,
-		true,
-	)
+		true))
 
 	require.Equal(t, chanID(2), m.htlcIndex[in], "index moved")
 	require.Len(t, m.channels[chanID(2)].pendingHTLCs, 1,
@@ -472,10 +474,9 @@ func TestHistoryKeyedByChannelID(t *testing.T) {
 	// zero-conf channel confirms.
 	for i, scidInt := range []uint64{7, 8} {
 		in := circuit(scidInt, uint64(i))
-		m.OnForward(
+		m.OnForward(forward(
 			in, inChan, outChan, 2000, 1000, 1000, 200, testHeight,
-			false,
-		)
+			false))
 		advance(clk, 30*time.Second)
 		m.OnSettle(in)
 	}

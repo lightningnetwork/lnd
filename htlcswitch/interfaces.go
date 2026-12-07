@@ -15,6 +15,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
+	"github.com/lightningnetwork/lnd/reputation"
 	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/tlv"
 )
@@ -295,6 +296,11 @@ type ChannelLink interface {
 	// incoming HTLC.
 	AdvertisedFee(amtToForward lnwire.MilliSatoshi) lnwire.MilliSatoshi
 
+	// IncomingHtlcLimits returns the number of HTLCs and the value the
+	// remote peer may have in flight towards us on this channel: our
+	// max_accepted_htlcs and max_htlc_value_in_flight_msat.
+	IncomingHtlcLimits() (uint16, lnwire.MilliSatoshi)
+
 	// CheckHtlcForward should return a nil error if the passed HTLC details
 	// satisfy the current forwarding policy fo the target link. Otherwise,
 	// a LinkError with a valid protocol failure message should be returned
@@ -547,32 +553,22 @@ type htlcNotifier interface {
 		info channeldb.FinalHtlcInfo)
 }
 
-// ReputationManager is the read-only seam through which the switch feeds HTLC
-// forwarding lifecycle events to the (optional) local reputation subsystem.
-// It is a black box that only observes events to update internal reputation
-// state; it never affects forwarding decisions or the wire (log-only). When no
-// reputation manager is configured this is nil and the hooks are skipped.
+// ReputationManager is the seam through which the switch asks the (optional)
+// local reputation subsystem about each forward and tells it how forwarded
+// HTLCs resolve. When no reputation manager is configured this is nil and the
+// hooks are skipped.
 type ReputationManager interface {
-	// OnForward observes a forwarded HTLC at the point the switch
-	// commits to forwarding it to the outgoing channel. incomingChan and
-	// outgoingChan are the channel_ids of the incoming and outgoing
-	// channels, which are stable for a channel's lifetime unlike its
-	// short channel id. advertisedFee is the total fee the node
-	// advertised for this forward (the outgoing link's outbound fee plus
-	// the incoming link's inbound fee, clamped at zero; not the fee
-	// offered by the incoming HTLC), height is the switch's current best
-	// block height, and accountable is the accountable bit as received on
-	// the incoming HTLC.
+	// OnForward is called at the point the switch commits to forwarding
+	// an HTLC to the outgoing channel, and decides whether the HTLC goes
+	// ahead and whether it is offered as accountable. A manager that only
+	// logs always answers to forward the HTLC unchanged.
 	//
 	// Only the outgoing channel is identified, not the outgoing HTLC: at
 	// this point the switch has not yet handed the packet to the outgoing
 	// link, so no outgoing HTLC ID has been assigned. HTLCs are therefore
 	// tracked by their incoming circuit key, which is stable for the whole
 	// lifecycle.
-	OnForward(incoming CircuitKey, incomingChan,
-		outgoingChan lnwire.ChannelID, incomingAmt, outgoingAmt,
-		advertisedFee lnwire.MilliSatoshi, incomingCltv, height uint32,
-		accountable bool)
+	OnForward(req reputation.ForwardRequest) reputation.ForwardDecision
 
 	// OnSettle observes the successful resolution of a forwarded HTLC.
 	//

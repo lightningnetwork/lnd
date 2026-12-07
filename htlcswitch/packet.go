@@ -127,6 +127,10 @@ type htlcPacket struct {
 
 	// inboundFee is the fee schedule of the incoming channel.
 	inboundFee models.InboundFee
+
+	// upgradeAccountability is set when the onion allows this node to
+	// offer the HTLC as accountable.
+	upgradeAccountability bool
 }
 
 // inKey returns the circuit key used to identify the incoming htlc.

@@ -134,14 +134,22 @@ func (m *Manager) RemoveChannel(chanID lnwire.ChannelID) error {
 	m.mu.Lock()
 	c, tracked := m.channels[chanID]
 	if tracked {
-		for ref := range c.pendingHTLCs {
+		for ref, p := range c.pendingHTLCs {
 			delete(m.htlcIndex, ref)
+			m.releaseResources(c, p)
 		}
 	}
 	for outChanID, outChan := range m.channels {
 		if outChanID == chanID {
 			continue
 		}
+
+		// The closed channel's slot assignments are of no further
+		// use to anyone.
+		if outChan.buckets != nil {
+			outChan.buckets.general.forget(chanID)
+		}
+
 		for ref, p := range outChan.pendingHTLCs {
 			if p.incomingChan != chanID {
 				continue
@@ -149,6 +157,7 @@ func (m *Manager) RemoveChannel(chanID lnwire.ChannelID) error {
 
 			delete(outChan.pendingHTLCs, ref)
 			delete(m.htlcIndex, ref)
+			m.releaseResources(outChan, p)
 		}
 	}
 	delete(m.channels, chanID)

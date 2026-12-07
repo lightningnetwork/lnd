@@ -87,9 +87,31 @@ type streamConn struct {
 	err error
 }
 
+// disconnectStreamReq detaches a stream and fails any pending requests on it.
+type disconnectStreamReq struct {
+	conn *streamConn
+
+	// err is recorded on conn before conn.done closes.
+	err error
+
+	// done optionally closes once the disconnect transition finishes.
+	done chan struct{}
+}
+
 // registerRPCCallReq tracks an active RPC call in WaitGroup before execution.
 type registerRPCCallReq struct {
 	done chan struct{}
+}
+
+// closed reports whether ch has already been closed.
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+
+	default:
+		return false
+	}
 }
 
 // SignCoordinator is an implementation of the signrpc.SignerClient and the
@@ -245,17 +267,63 @@ func (s *SignCoordinator) runLoop() {
 
 // shutdownLoop tears down any attached stream before runLoop exits.
 func (s *SignCoordinator) shutdownLoop() {
+	s.handleDisconnectStream(disconnectStreamReq{
+		conn: s.activeStream,
+		err:  ErrShuttingDown,
+	})
 }
 
 // handleReq dispatches one static request message on the main loop.
 func (s *SignCoordinator) handleReq(req any) {
 	switch r := req.(type) {
+	case disconnectStreamReq:
+		s.handleDisconnectStream(r)
+
 	case registerRPCCallReq:
 		s.wg.Add(1)
 		close(r.done)
 
 	default:
 		log.Errorf("Unknown coordinator request type: %T", req)
+	}
+}
+
+// handleDisconnectStream tears down a matching active stream and fails any
+// pending requests on it.
+func (s *SignCoordinator) handleDisconnectStream(req disconnectStreamReq) {
+	if req.done != nil {
+		defer close(req.done)
+	}
+
+	if req.conn == nil || s.activeStream != req.conn {
+		return
+	}
+
+	// Keep an open s.ready intact after a failed handshake so existing
+	// WaitUntilConnected waiters remain attached until a valid stream
+	// connects; reset s.ready only after disconnecting a ready stream.
+	if closed(s.ready) {
+		s.ready = make(chan struct{})
+	}
+
+	s.activeStream = nil
+
+	// Publish conn.err before closing conn.done so Run observes the
+	// terminal error through the channel-close happens-before edge.
+	req.conn.err = req.err
+	close(req.conn.done)
+
+	// Propagate coordinator shutdown as ErrShuttingDown, while any other
+	// stream failure settles pending requests with ErrNotConnected so
+	// retryable callers reconnect cleanly and non-retryable callers fail.
+	failErr := ErrNotConnected
+	if errors.Is(req.err, ErrShuttingDown) {
+		failErr = ErrShuttingDown
+	}
+
+	for id, ch := range req.conn.pending {
+		ch <- fn.Err[*RSResponse](failErr)
+		delete(req.conn.pending, id)
 	}
 }
 

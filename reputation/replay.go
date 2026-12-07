@@ -26,6 +26,13 @@ type InFlightHTLC struct {
 
 	// Accountable is the accountable signal the HTLC was forwarded with.
 	Accountable bool
+
+	// IncomingAmt is the amount of the incoming HTLC.
+	IncomingAmt lnwire.MilliSatoshi
+
+	// IncomingLimits are the limits the node places on the incoming
+	// channel.
+	IncomingLimits ChannelLimits
 }
 
 // ReplayInFlight rebuilds the pending state for HTLCs that were in flight
@@ -46,16 +53,28 @@ func (m *Manager) ReplayInFlight(htlcs []InFlightHTLC, height uint32) int {
 
 	var replayed, accountable int
 	for _, h := range htlcs {
-		_, err := m.addHTLC(
-			h.Incoming, h.IncomingChan, h.OutgoingChan, h.Fee,
-			h.IncomingCltv, height, h.Accountable, at,
-		)
+		d, err := m.addHTLC(ForwardRequest{
+			Incoming:       h.Incoming,
+			IncomingChan:   h.IncomingChan,
+			OutgoingChan:   h.OutgoingChan,
+			IncomingAmt:    h.IncomingAmt,
+			Fee:            h.Fee,
+			IncomingCltv:   h.IncomingCltv,
+			Height:         height,
+			Accountable:    h.Accountable,
+			IncomingLimits: h.IncomingLimits,
+		}, at, true)
 		if err != nil {
 			log.Warnf("Reputation could not replay in-flight htlc "+
 				"%v on outgoing channel %v: %v", h.Incoming,
 				h.OutgoingChan, err)
 
 			continue
+		}
+
+		if !d.forward {
+			log.Debugf("Reputation replayed in-flight htlc %v "+
+				"outside the buckets: %v", h.Incoming, d.reason)
 		}
 
 		replayed++

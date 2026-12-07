@@ -1,6 +1,7 @@
 package reputation
 
 import (
+	"crypto/rand"
 	"fmt"
 	"sync"
 	"time"
@@ -24,16 +25,15 @@ const (
 )
 
 // Manager is the local reputation subsystem. It observes forwarded HTLCs via
-// its OnForward/OnSettle/OnFail hooks, maintains per-channel reputation state,
-// and logs the reputation decision it would make, without ever affecting
-// routing (log-only).
+// its OnForward/OnSettle/OnFail hooks, maintains per-channel reputation state
+// and resource buckets, and decides for each forward whether it goes ahead and
+// whether it is offered as accountable. With enforcement off the decisions
+// are only logged and forwarding is unaffected.
 //
 // The hooks run synchronously on the caller's goroutine: they take the
 // manager's lock, update the per-channel state, and return. The work per hook
 // is a handful of map lookups and floating-point operations, so it is cheap
-// enough to sit on the switch's forwarding path, and computing the decision
-// inline (rather than on a background worker) is what a future enforcement step
-// will require.
+// enough to sit on the switch's forwarding path.
 //
 // Channel state is loaded from the store on Start and channels whose state
 // changed are written back periodically and on Stop. Pending HTLCs are not
@@ -96,6 +96,13 @@ func NewManager(cfg Config, clk clock.Clock, store Store) (*Manager, error) {
 		store = NewNoopStore()
 	}
 
+	if cfg.Salt == [32]byte{} {
+		if _, err := rand.Read(cfg.Salt[:]); err != nil {
+			return nil, fmt.Errorf("unable to draw reputation "+
+				"salt: %w", err)
+		}
+	}
+
 	return &Manager{
 		cfg:       cfg,
 		clock:     clk,
@@ -112,11 +119,18 @@ func NewManager(cfg Config, clk clock.Clock, store Store) (*Manager, error) {
 func (m *Manager) Start() error {
 	var startErr error
 	m.startOnce.Do(func() {
-		log.Infof("Reputation manager starting (log-only): "+
+		mode := "log-only"
+		if m.cfg.Enforce {
+			mode = "enforcing"
+		}
+		log.Infof("Reputation manager starting (%s): "+
 			"resolution_period=%v revenue_window=%v "+
-			"reputation_multiplier=%d revenue_window_count=%d",
+			"reputation_multiplier=%d revenue_window_count=%d "+
+			"general_bucket=%d%% congestion_bucket=%d%%", mode,
 			m.cfg.ResolutionPeriod, m.cfg.RevenueWindow,
-			m.cfg.ReputationMultiplier, m.cfg.RevenueWindowCount)
+			m.cfg.ReputationMultiplier, m.cfg.RevenueWindowCount,
+			m.cfg.GeneralBucketPercent,
+			m.cfg.CongestionBucketPercent)
 
 		if err := m.load(); err != nil {
 			startErr = fmt.Errorf("unable to load reputation "+
@@ -151,18 +165,11 @@ func (m *Manager) Stop() error {
 	return stopErr
 }
 
-// OnForward observes a forwarded HTLC at the point the switch commits to
-// forwarding it. incoming identifies the HTLC by its incoming circuit key,
-// incomingChan and outgoingChan are the channel_ids of the incoming and
-// outgoing channels, advertisedFee is the total fee the node advertised for
-// this forward (outbound plus inbound component, attributed to the outgoing
-// channel), height is the current best block height, and accountable is the
-// accountable signal as received on the incoming link.
-func (m *Manager) OnForward(incoming models.CircuitKey, incomingChan,
-	outgoingChan lnwire.ChannelID, incomingAmt, outgoingAmt,
-	advertisedFee lnwire.MilliSatoshi, incomingCltv, height uint32,
-	accountable bool) {
-
+// OnForward decides whether the switch forwards the HTLC described by req and
+// whether it offers it as accountable. The HTLC is recorded as pending when it
+// is forwarded. With enforcement off the HTLC is always forwarded with the
+// accountable signal it arrived with, and the decision is only logged.
+func (m *Manager) OnForward(req ForwardRequest) ForwardDecision {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -170,28 +177,39 @@ func (m *Manager) OnForward(incoming models.CircuitKey, incomingChan,
 	// order they are applied and time never runs backwards between them.
 	at := m.clock.Now()
 
-	d, err := m.addHTLC(
-		incoming, incomingChan, outgoingChan, advertisedFee,
-		incomingCltv, height, accountable, at,
-	)
-	if err != nil {
-		log.Warnf("Reputation OnForward(in=%v out=%v) error: %v",
-			incoming, outgoingChan, err)
-
-		return
+	// Whatever goes wrong, the HTLC is forwarded as it would be without
+	// the subsystem.
+	passThrough := ForwardDecision{
+		Forward: true, Accountable: req.Accountable,
 	}
 
-	// Emit the greppable decision line. This is log-only and never affects
-	// forwarding. It is logged at debug level, like the change line below,
-	// since it fires for every forwarded HTLC.
+	d, err := m.addHTLC(req, at, false)
+	if err != nil {
+		log.Warnf("Reputation OnForward(in=%v out=%v) error: %v",
+			req.Incoming, req.OutgoingChan, err)
+
+		return passThrough
+	}
+
+	// Emit the greppable decision line. It is logged at debug level, like
+	// the change line below, since it fires for every forwarded HTLC.
 	log.Debugf("reputation decision: chan=%v htlc=%v in_isolation=%v "+
-		"with_in_flight=%v", outgoingChan, incoming, d.inIsolation,
-		d.withInFlight)
+		"with_in_flight=%v bucket=%v forward=%v accountable=%v "+
+		"enforce=%v", req.OutgoingChan, req.Incoming, d.inIsolation,
+		d.withInFlight, d.bucket, d.forward, d.accountable,
+		m.cfg.Enforce)
 
 	log.Debugf("Reputation forward in=%v in_chan=%v out_chan=%v "+
-		"amt_in=%v amt_out=%v advertised_fee=%v accountable=%v "+
-		"height=%d => %s", incoming, incomingChan, outgoingChan,
-		incomingAmt, outgoingAmt, advertisedFee, accountable, height, d)
+		"amt_in=%v amt_out=%v fee=%v accountable=%v upgrade=%v "+
+		"height=%d => %s", req.Incoming, req.IncomingChan,
+		req.OutgoingChan, req.IncomingAmt, req.OutgoingAmt, req.Fee,
+		req.Accountable, req.UpgradeAccountability, req.Height, d)
+
+	if !m.cfg.Enforce {
+		return passThrough
+	}
+
+	return ForwardDecision{Forward: d.forward, Accountable: d.accountable}
 }
 
 // OnSettle observes the successful resolution of a forwarded HTLC, identified
@@ -235,36 +253,48 @@ func (m *Manager) getOrCreateChannel(chanID lnwire.ChannelID,
 	return c
 }
 
-// addHTLC records the pending HTLC and computes the (log-only) decision for it.
-// Caller must hold mu.
-func (m *Manager) addHTLC(incoming models.CircuitKey, incomingChan,
-	outgoingChan lnwire.ChannelID, advertisedFee lnwire.MilliSatoshi,
-	incomingCltv, height uint32, accountable bool,
-	at time.Time) (decision, error) {
+// addHTLC evaluates the HTLC described by req against the outgoing channel's
+// reputation and the incoming channel's resources, and records it as pending
+// when it is forwarded. A refused HTLC leaves no trace, since the switch fails
+// it back. With enforcement off a refused HTLC is still recorded, in no
+// bucket, since the switch forwards it anyway. A replayed HTLC (replay set)
+// is already in flight and is likewise never refused. Caller must hold mu.
+func (m *Manager) addHTLC(req ForwardRequest, at time.Time,
+	replay bool) (decision, error) {
 
 	// The incoming expiry must be in the future; if it is not, something
 	// is badly wrong upstream (the HTLC should never have been accepted)
 	// and we cannot bound its hold time, so we refuse to track it.
-	if incomingCltv <= height {
+	if req.IncomingCltv <= req.Height {
 		return decision{}, fmt.Errorf("incoming cltv %d not beyond "+
-			"current height %d", incomingCltv, height)
+			"current height %d", req.IncomingCltv, req.Height)
 	}
 
 	// Initialise any lazily-created channel state as of the event timestamp
 	// (a fresh clock read here could be a moment after `at`, causing this
 	// event to be rejected as backwards time).
-	outChan := m.getOrCreateChannel(outgoingChan, at)
-	inChan := m.getOrCreateChannel(incomingChan, at)
+	outChan := m.getOrCreateChannel(req.OutgoingChan, at)
+	inChan := m.getOrCreateChannel(req.IncomingChan, at)
 
-	if _, ok := m.htlcIndex[incoming]; ok {
-		return decision{}, fmt.Errorf("duplicate htlc %v", incoming)
+	if _, ok := m.htlcIndex[req.Incoming]; ok {
+		return decision{}, fmt.Errorf("duplicate htlc %v", req.Incoming)
+	}
+
+	// The incoming channel's buckets are sized from its limits the first
+	// time a forward reports them.
+	if inChan.buckets == nil && req.IncomingLimits != (ChannelLimits{}) {
+		inChan.buckets = newResourceBuckets(
+			req.IncomingChan, req.IncomingLimits,
+			m.cfg.GeneralBucketPercent,
+			m.cfg.CongestionBucketPercent, m.cfg.Salt,
+		)
 	}
 
 	// BOLT #1280 scores reputation on the fee the node advertised, not the
 	// offered fee, so a sender cannot inflate or destroy reputation by
 	// over/under-paying.
-	fee := uint64(advertisedFee)
-	risk := m.cfg.inFlightRisk(fee, incomingCltv, height)
+	fee := uint64(req.Fee)
+	risk := m.cfg.inFlightRisk(fee, req.IncomingCltv, req.Height)
 	htlcRisk := satFromUint(risk)
 
 	// The total risk is this HTLC plus the accountable HTLCs already in
@@ -282,24 +312,55 @@ func (m *Manager) addHTLC(incoming models.CircuitKey, incomingChan,
 		totalRisk, outReputation, at,
 	)
 
-	outChan.pendingHTLCs[incoming] = &pendingHTLC{
-		incomingChan: incomingChan,
-		fee:          fee,
-		accountable:  accountable,
-		addedAt:      at,
-		maxHold:      maxHold(incomingCltv, height),
-		risk:         risk,
-	}
-	m.htlcIndex[incoming] = outgoingChan
-
-	return decision{
+	d := decision{
 		inIsolation:        inIsolation,
 		withInFlight:       withInFlight,
 		outgoingReputation: outReputation,
 		htlcRisk:           uint64(htlcRisk.Int64()),
 		totalRisk:          totalRisk.Int64(),
 		threshold:          threshold,
-	}, nil
+	}
+
+	p := m.placeHTLC(inChan, outChan, req, withInFlight, at)
+	d.bucket, d.forward, d.reason = p.bucket, p.reason == "", p.reason
+
+	// A refused HTLC is failed back by the switch and never becomes
+	// pending, unless the decision is not enforced or the HTLC is already
+	// in flight.
+	if !d.forward && m.cfg.Enforce && !replay {
+		return d, nil
+	}
+
+	// The HTLC is offered as accountable if it arrived as accountable, or
+	// if it took scarce resources and the sender allows the upgrade.
+	d.accountable = req.Accountable
+	if req.UpgradeAccountability && (p.bucket == bucketProtected ||
+		p.bucket == bucketCongestion) {
+
+		d.accountable = true
+	}
+	if !m.cfg.Enforce {
+		d.accountable = req.Accountable
+	}
+
+	if p.bucket == bucketCongestion {
+		outChan.congestionInFlight++
+	}
+
+	outChan.pendingHTLCs[req.Incoming] = &pendingHTLC{
+		incomingChan: req.IncomingChan,
+		fee:          fee,
+		accountable:  d.accountable,
+		addedAt:      at,
+		maxHold:      maxHold(req.IncomingCltv, req.Height),
+		risk:         risk,
+		incomingAmt:  req.IncomingAmt,
+		bucket:       p.bucket,
+		slots:        p.slots,
+	}
+	m.htlcIndex[req.Incoming] = req.OutgoingChan
+
+	return d, nil
 }
 
 // resolveHTLC applies an HTLC resolution to reputation and revenue. The pending
@@ -335,6 +396,7 @@ func (m *Manager) resolveHTLC(incoming models.CircuitKey, settled bool,
 	}
 
 	delete(outChan.pendingHTLCs, incoming)
+	m.releaseResources(outChan, pending)
 
 	// The resolution cannot predate the add; if it does the clock went
 	// backwards, so score the HTLC as resolved instantly rather than with a
@@ -352,6 +414,12 @@ func (m *Manager) resolveHTLC(incoming models.CircuitKey, settled bool,
 		inChan := m.getOrCreateChannel(pending.incomingChan, at)
 		inChan.incomingRevenue.add(satFromUint(pending.fee).Int64(), at)
 		m.dirty[pending.incomingChan] = struct{}{}
+	}
+
+	// A slow resolution of an HTLC from a congestion bucket costs the
+	// outgoing channel its access to congestion buckets for a window.
+	if pending.bucket == bucketCongestion && hold > m.cfg.ResolutionPeriod {
+		outChan.congestionMisusedAt = at
 	}
 
 	effFee := m.cfg.effectiveFee(

@@ -147,10 +147,9 @@ func settleForward(t *testing.T, m *Manager, clk *clock.TestClock,
 	t.Helper()
 
 	in := circuit(1, htlcID)
-	m.OnForward(
+	m.OnForward(forward(
 		in, chanID(1), chanID(2), 2000, 1000, 1000, 200, testHeight,
-		false,
-	)
+		false))
 	require.Contains(t, m.htlcIndex, in, "forward not recorded")
 
 	advance(clk, hold)
@@ -421,10 +420,9 @@ func TestFlushWritesOnlyChangedChannels(t *testing.T) {
 
 	// A failed HTLC only touches the outgoing channel.
 	in := circuit(1, 1)
-	m.OnForward(
+	m.OnForward(forward(
 		in, chanID(1), chanID(2), 2000, 1000, 1000, 200, testHeight,
-		false,
-	)
+		false))
 	m.OnFail(in)
 	require.Len(t, m.dirty, 1)
 	require.Contains(t, m.dirty, chanID(2))
@@ -472,27 +470,24 @@ func TestRemoveChannel(t *testing.T) {
 	require.NoError(t, m.flush())
 
 	pending := circuit(1, 1)
-	m.OnForward(
+	m.OnForward(forward(
 		pending, chanID(1), chanID(2), 2000, 1000, 1000, 200,
-		testHeight, true,
-	)
+		testHeight, true))
 	require.Contains(t, m.htlcIndex, pending)
 
 	// Channel 2 is also the incoming channel of an HTLC pending on
 	// channel 4, which must be forgotten too: settling it later would
 	// otherwise recreate channel 2 to credit its fee.
 	arrived := circuit(2, 0)
-	m.OnForward(
+	m.OnForward(forward(
 		arrived, chanID(2), chanID(4), 2000, 1000, 1000, 200,
-		testHeight, true,
-	)
+		testHeight, true))
 
 	// Channel 3 is unrelated and must be untouched.
 	other := circuit(3, 0)
-	m.OnForward(
+	m.OnForward(forward(
 		other, chanID(3), chanID(4), 2000, 1000, 1000, 200, testHeight,
-		true,
-	)
+		true))
 
 	require.NoError(t, m.RemoveChannel(chanID(2)))
 

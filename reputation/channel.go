@@ -24,6 +24,20 @@ type channelReputation struct {
 	// pendingHTLCs tracks the in-flight HTLCs for which this channel is the
 	// outgoing link, keyed by their incoming circuit.
 	pendingHTLCs map[htlcRef]*pendingHTLC
+
+	// buckets are the channel's resource buckets as the incoming channel.
+	// They are sized from the channel's limits on the first forward that
+	// reports them, and stay nil while the limits are unknown.
+	buckets *resourceBuckets
+
+	// congestionInFlight counts the HTLCs this channel has in flight, as
+	// the outgoing channel, in any incoming channel's congestion bucket.
+	congestionInFlight uint16
+
+	// congestionMisusedAt is when this channel, as the outgoing channel,
+	// last took longer than the resolution period to resolve an HTLC
+	// from a congestion bucket. It is zero if that never happened.
+	congestionMisusedAt time.Time
 }
 
 // newChannelReputation builds empty reputation state for a channel as of the
@@ -108,4 +122,18 @@ func (c *channelReputation) sufficientReputation(risk saturatedI64,
 	net := satFromInt(outgoingReputation).Sub(risk)
 
 	return net.Int64() >= threshold, threshold
+}
+
+// congestionEligible reports whether the channel, as the outgoing channel,
+// may use a congestion bucket at time at: it has no HTLC in any congestion
+// bucket and has not misused one within the revenue window.
+func (c *channelReputation) congestionEligible(at time.Time,
+	window time.Duration) bool {
+
+	if c.congestionInFlight > 0 {
+		return false
+	}
+
+	return c.congestionMisusedAt.IsZero() ||
+		!at.Before(c.congestionMisusedAt.Add(window))
 }

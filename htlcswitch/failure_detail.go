@@ -54,6 +54,10 @@ const (
 	// OutgoingFailureForwardsDisabled is returned when the switch is
 	// configured to disallow forwards.
 	OutgoingFailureForwardsDisabled
+
+	// OutgoingFailureResourceConservation is returned when the local
+	// reputation subsystem refuses to forward an htlc.
+	OutgoingFailureResourceConservation
 )
 
 // FailureString returns the string representation of a failure detail.
@@ -90,6 +94,9 @@ func (fd OutgoingFailure) FailureString() string {
 
 	case OutgoingFailureForwardsDisabled:
 		return "node configured to disallow forwards"
+
+	case OutgoingFailureResourceConservation:
+		return "htlc refused by local resource conservation"
 
 	default:
 		return "unknown failure detail"

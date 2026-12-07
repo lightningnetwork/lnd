@@ -110,10 +110,9 @@ func TestReplayInFlightSkipsUntrackable(t *testing.T) {
 
 	// Already known from live traffic.
 	live := circuit(1, 0)
-	m.OnForward(
+	m.OnForward(forward(
 		live, chanID(1), chanID(2), 2000, 1000, 1000, 200, testHeight,
-		true,
-	)
+		true))
 
 	n := m.ReplayInFlight([]InFlightHTLC{
 		{

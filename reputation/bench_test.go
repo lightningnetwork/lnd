@@ -30,9 +30,8 @@ func BenchmarkForwardResolve(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		m.OnForward(
-			in, inChan, outChan, 2000, 1000, 1000, 200, 100, false,
-		)
+		m.OnForward(forward(
+			in, inChan, outChan, 2000, 1000, 1000, 200, 100, false))
 		m.OnSettle(in)
 	}
 }
@@ -56,9 +55,8 @@ func BenchmarkOnForward(b *testing.B) {
 	b.ResetTimer()
 	for i := range b.N {
 		in := circuit(1, uint64(i))
-		m.OnForward(
-			in, inChan, outChan, 2000, 1000, 1000, 200, 100, false,
-		)
+		m.OnForward(forward(
+			in, inChan, outChan, 2000, 1000, 1000, 200, 100, false))
 
 		b.StopTimer()
 		m.OnSettle(in)
@@ -103,10 +101,9 @@ func BenchmarkForwardResolveManyChannels(b *testing.B) {
 			// before timing starts.
 			for c := uint64(1); c <= numChannels; c++ {
 				in := circuit(c, 0)
-				m.OnForward(
+				m.OnForward(forward(
 					in, chanID(c), chanID(c%numChannels+1),
-					2000, 1000, 1000, 200, 100, false,
-				)
+					2000, 1000, 1000, 200, 100, false))
 				m.OnSettle(in)
 			}
 
@@ -118,10 +115,9 @@ func BenchmarkForwardResolveManyChannels(b *testing.B) {
 				outChan := uint64(rng.Int63n(n)) + 1
 
 				in := circuit(inChan, uint64(i))
-				m.OnForward(
+				m.OnForward(forward(
 					in, chanID(inChan), chanID(outChan),
-					2000, 1000, 1000, 200, 100, false,
-				)
+					2000, 1000, 1000, 200, 100, false))
 				m.OnSettle(in)
 			}
 		})

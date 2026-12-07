@@ -2454,20 +2454,38 @@ func (b *BtcWallet) Birthday() time.Time {
 // by the passed transaction hash. If the transaction can't be found, then a
 // nil pointer is returned.
 func (b *BtcWallet) FetchTx(txHash chainhash.Hash) (*wire.MsgTx, error) {
-	tx, err := b.wallet.GetTransaction(txHash)
+	detail, err := b.wallet.GetTx(context.Background(), txHash)
 	if err != nil {
+		// Honor the WalletController.FetchTx contract by mapping a
+		// missing wallet tx record to (nil, nil) instead of surfacing
+		// btcwallet's ErrTxNotFound sentinel.
+		if errors.Is(err, base.ErrTxNotFound) {
+			return nil, nil
+		}
+
 		return nil, err
 	}
 
-	return tx.Summary.Tx, nil
+	msgTx := wire.NewMsgTx(2)
+	if err := msgTx.Deserialize(bytes.NewReader(detail.RawTx)); err != nil {
+		return nil, err
+	}
+
+	return msgTx, nil
 }
 
 // RemoveDescendants attempts to remove any transaction from the wallet's tx
 // store (that may be unconfirmed) that spends outputs created by the passed
-// transaction. This remove propagates recursively down the chain of descendent
-// transactions.
+// transaction.
 func (b *BtcWallet) RemoveDescendants(tx *wire.MsgTx) error {
-	return b.wallet.RemoveDescendants(tx)
+	err := b.wallet.DeleteUnconfirmedTx(context.Background(), tx.TxHash())
+	if errors.Is(err, base.ErrTxNotFound) ||
+		errors.Is(err, base.ErrTxNotUnconfirmed) {
+
+		return nil
+	}
+
+	return err
 }
 
 // CheckMempoolAcceptance checks the mempool acceptance of a tx via the managed

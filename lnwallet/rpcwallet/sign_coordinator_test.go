@@ -255,7 +255,7 @@ func setupNewStream(t *testing.T,
 	coordinator *SignCoordinator, sends, responses int) (*mockSCStream,
 	chan error) {
 
-	stream := newMockSCStream(t, sends, responses+1)
+	stream := newMockSCStream(t, sends+1, responses+2)
 
 	runDone := make(chan struct{})
 	t.Cleanup(func() {
@@ -308,6 +308,14 @@ func setupNewStream(t *testing.T,
 			t, "registration complete message not received",
 		)
 	}
+
+	// Reply only after receiving the readiness Ping so Run cannot publish
+	// readiness until the client confirms registration.
+	ping, err := getRequest(stream)
+	require.NoError(t, err)
+	require.Equal(t, handshakeRequestID, ping.GetRequestId())
+	require.True(t, ping.GetPing())
+	stream.pong(ping.GetRequestId())
 
 	require.NoError(t, coordinator.WaitUntilConnected(t.Context()))
 
@@ -1061,7 +1069,7 @@ func TestRemoteSignerSecondRun(t *testing.T) {
 	// Arrange an admitted stream held before its registration Send.
 	coordinator := NewSignCoordinator(time.Second, time.Second)
 	t.Cleanup(coordinator.Stop)
-	stream := newMockSCStream(t, 1, 2)
+	stream := newMockSCStream(t, 2, 3)
 	firstErr := make(chan error, 1)
 	go func() {
 		firstErr <- coordinator.Run(stream)
@@ -1091,6 +1099,11 @@ func TestRemoteSignerSecondRun(t *testing.T) {
 	require.ErrorIs(t, err, ErrMultipleConnections)
 	_, err = getRequest(stream)
 	require.NoError(t, err)
+	ping, err := getRequest(stream)
+	require.NoError(t, err)
+	require.True(t, ping.GetPing())
+	stream.pong(ping.GetRequestId())
+	require.NoError(t, coordinator.WaitUntilConnected(t.Context()))
 	stream.Cancel()
 	require.ErrorIs(t, <-firstErr, ErrStreamCanceled)
 }
@@ -1255,4 +1268,54 @@ func TestSignCoordinatorIgnoreStaleMarkStreamReady(t *testing.T) {
 	// Assert readiness remains open and stream cancellation exits cleanly.
 	require.NoError(t, coordinator.WaitUntilConnected(t.Context()))
 	stream.Cancel()
+}
+
+// TestRemoteSignerReadinessConfirmation verifies WaitUntilConnected stays
+// blocked after registration complete until the signer answers the readiness
+// Ping.
+func TestRemoteSignerReadinessConfirmation(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an admitted stream whose handshake completes registration but
+	// initially withholds the readiness Pong.
+	coordinator := NewSignCoordinator(time.Second, time.Second)
+	t.Cleanup(coordinator.Stop)
+	stream := newMockSCStream(t, 2, 3)
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- coordinator.Run(stream)
+		stream.Cancel()
+	}()
+	stream.sendResponse(&watchonlyrpc.SignCoordinatorResponse{
+		RefRequestId: handshakeRequestID,
+		SignResponseType: &watchonlyrpc.
+			SignCoordinatorResponse_SignerRegistration{
+			SignerRegistration: &watchonlyrpc.SignerRegistration{
+				RegistrationChallenge: []byte(
+					"registrationChallenge",
+				),
+				RegistrationInfo: "outboundSigner",
+			},
+		},
+	})
+
+	// Act by consuming registration complete and readiness Ping, then
+	// polling WaitUntilConnected before sending Pong.
+	registration, err := getRequest(stream)
+	require.NoError(t, err)
+	require.NotNil(t, registration.GetRegistrationResponse())
+	ping, err := getRequest(stream)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	err = coordinator.WaitUntilConnected(ctx)
+
+	// Assert readiness remains closed until the matching Pong arrives.
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, handshakeRequestID, ping.GetRequestId())
+	require.True(t, ping.GetPing())
+	stream.pong(ping.GetRequestId())
+	require.NoError(t, coordinator.WaitUntilConnected(t.Context()))
+	stream.Cancel()
+	require.ErrorIs(t, <-runErr, ErrStreamCanceled)
 }

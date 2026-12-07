@@ -660,6 +660,34 @@ func (s *SignCoordinator) handshake(stream StreamServer) error {
 		)
 	}
 
+	// Confirm signer readiness with an ordinary Ping/Pong exchange before
+	// closing s.ready so a signer that rejects registration never appears
+	// ready.
+	pingMsg := &watchonlyrpc.SignCoordinatorRequest{
+		RequestId: handshakeRequestID,
+		SignRequestType: &watchonlyrpc.SignCoordinatorRequest_Ping{
+			Ping: true,
+		},
+	}
+	err = s.sendHandshake(ctxt, stream, pingMsg)
+	if err != nil {
+		return wrapHandshakeIOErr(
+			err, "sending readiness ping to remote signer",
+		)
+	}
+
+	pongResp, err := s.receiveHandshake(ctxt, stream)
+	if err != nil {
+		return wrapHandshakeIOErr(
+			err, "receiving readiness pong from remote signer",
+		)
+	}
+	if pongResp.GetRefRequestId() != handshakeRequestID ||
+		!pongResp.GetPong() {
+
+		return ErrUnexpectedResponse
+	}
+
 	return nil
 }
 

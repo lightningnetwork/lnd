@@ -49,6 +49,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwallet/chanfunding"
+	"github.com/lightningnetwork/lnd/lnwallet/chanvalidate"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/msgmux"
 	"github.com/stretchr/testify/require"
@@ -2694,6 +2695,294 @@ func TestFundingManagerFundingTimeout(t *testing.T) {
 
 	_, _, stateErr := bob.fundingMgr.getChannelOpeningState(fundingOutPoint)
 	require.Error(t, stateErr, "channel opening state row leaked")
+}
+
+// TestFundingManagerDiscardsInvalidConfirmation checks that a confirmed
+// funding output validation failure (outpoint, script, or amount mismatch)
+// closes a responder pending channel and notifies its consumers.
+func TestFundingManagerDiscardsInvalidConfirmation(t *testing.T) {
+	t.Parallel()
+
+	confHeight := uint32(fundingBroadcastHeight + 1)
+	testCases := []struct {
+		name    string
+		trigger func(t *testing.T, bob *testNode,
+			pendingChan *chanstate.OpenChannel,
+			fundingTx *wire.MsgTx)
+	}{
+		{
+			name: "invalid outpoint",
+			trigger: func(t *testing.T, bob *testNode,
+				pendingChan *chanstate.OpenChannel,
+				_ *wire.MsgTx) {
+
+				badTx := wire.NewMsgTx(2)
+				wallet := bob.fundingMgr.cfg.Wallet
+				err := wallet.ValidateChannel(
+					pendingChan, badTx,
+				)
+				require.ErrorIs(
+					t, err, chanvalidate.ErrInvalidOutPoint,
+				)
+
+				conf := &chainntnfs.TxConfirmation{
+					Tx:          badTx,
+					BlockHeight: confHeight,
+				}
+				bob.mockNotifier.oneConfChannel <- conf
+			},
+		},
+		{
+			name: "wrong pk script",
+			trigger: func(t *testing.T, bob *testNode,
+				pendingChan *chanstate.OpenChannel,
+				fundingTx *wire.MsgTx) {
+
+				pendingChan.RemoteChanCfg.MultiSigKey.PubKey =
+					bobPrivKey.PubKey()
+				confChan := &confirmedChannel{
+					fundingTx: fundingTx,
+					shortChanID: lnwire.ShortChannelID{
+						BlockHeight: confHeight,
+					},
+				}
+				err := bob.fundingMgr.handleFundingConfirmation(
+					pendingChan, confChan,
+				)
+				require.ErrorIs(
+					t, err, chanvalidate.ErrWrongPkScript,
+				)
+			},
+		},
+		{
+			name: "invalid size",
+			trigger: func(t *testing.T, bob *testNode,
+				pendingChan *chanstate.OpenChannel,
+				fundingTx *wire.MsgTx) {
+
+				pendingChan.Capacity = 400000
+				confChan := &confirmedChannel{
+					fundingTx: fundingTx,
+					shortChanID: lnwire.ShortChannelID{
+						BlockHeight: confHeight,
+					},
+				}
+				err := bob.fundingMgr.handleFundingConfirmation(
+					pendingChan, confChan,
+				)
+				require.ErrorIs(
+					t, err, chanvalidate.ErrInvalidSize,
+				)
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			canceled := make(chan wire.OutPoint, 1)
+			setNotify := func(cfg *Config) {
+				cfg.NotifyFundingTimeout = func(
+					outPoint wire.OutPoint,
+					_ *btcec.PublicKey) {
+
+					canceled <- outPoint
+				}
+			}
+			alice, bob := setupFundingManagers(t, setNotify)
+			t.Cleanup(func() {
+				tearDownFundingManagers(t, alice, bob)
+			})
+
+			updates := make(chan *lnrpc.OpenStatusUpdate)
+			outPoint, fundingTx := openChannel(
+				t, alice, bob, 500000, 0, 1, updates, true, nil,
+			)
+			assertNumPendingChannelsRemains(t, bob, 1)
+
+			chanID := lnwire.NewChanIDFromOutPoint(*outPoint)
+			_, err := bob.fundingMgr.getInitialForwardingPolicy(
+				chanID,
+			)
+			require.NoError(t, err)
+
+			db := bob.fundingMgr.cfg.Wallet.Cfg.Database
+			pending, err := db.FetchPendingChannels()
+			require.NoError(t, err)
+			require.Len(t, pending, 1)
+
+			tc.trigger(t, bob, pending[0], fundingTx)
+
+			select {
+			case canceledPoint := <-canceled:
+				require.Equal(t, *outPoint, canceledPoint)
+			case <-time.After(5 * time.Second):
+				require.FailNow(
+					t, "funding cancellation was not "+
+						"notified",
+				)
+			}
+
+			select {
+			case openedPoint := <-bob.mockChanEvent.openEvent:
+				require.FailNowf(
+					t, "unexpected channel open",
+					"invalid channel %v should not open",
+					openedPoint,
+				)
+			default:
+			}
+
+			pending, err = db.FetchPendingChannels()
+			require.NoError(t, err)
+			require.Empty(t, pending)
+
+			summary, err := db.FetchClosedChannel(outPoint)
+			require.NoError(t, err)
+			require.Equal(
+				t, channeldb.FundingCanceled, summary.CloseType,
+			)
+
+			_, ok := bob.fundingMgr.localDiscoverySignals.Load(
+				chanID,
+			)
+			require.False(t, ok)
+			_, err = bob.fundingMgr.getInitialForwardingPolicy(
+				chanID,
+			)
+			require.ErrorIs(t, err, channeldb.ErrChannelNotFound)
+		})
+	}
+}
+
+// TestFundingManagerRetainsResponderScriptValidationError checks that when a
+// responder's confirmed funding output passes outpoint, script, and amount
+// checks but commitment script VM validation fails, the channel does not open
+// and remains pending rather than being discarded as FundingCanceled.
+func TestFundingManagerRetainsResponderScriptValidationError(t *testing.T) {
+	t.Parallel()
+
+	canceled := make(chan wire.OutPoint, 1)
+	alice, bob := setupFundingManagers(t, func(cfg *Config) {
+		cfg.NotifyFundingTimeout = func(outPoint wire.OutPoint,
+			_ *btcec.PublicKey) {
+
+			canceled <- outPoint
+		}
+	})
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updates := make(chan *lnrpc.OpenStatusUpdate)
+	outPoint, fundingTx := openChannel(t, alice, bob, 500000, 0, 1, updates,
+		true, nil,
+	)
+	assertNumPendingChannelsRemains(t, bob, 1)
+
+	chanID := lnwire.NewChanIDFromOutPoint(*outPoint)
+	_, err := bob.fundingMgr.getInitialForwardingPolicy(chanID)
+	require.NoError(t, err)
+
+	db := bob.fundingMgr.cfg.Wallet.Cfg.Database
+	pending, err := db.FetchPendingChannels()
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+
+	// Swap Bob's local signer to a dummy signer that returns an invalid
+	// signature so the confirmed funding output passes outpoint, script,
+	// and amount validation while the locally assembled commitment witness
+	// fails script VM execution.
+	bob.fundingMgr.cfg.Wallet.Cfg.Signer = &mock.DummySigner{}
+
+	var scriptErr *chanvalidate.ErrScriptValidateError
+	err = bob.fundingMgr.cfg.Wallet.ValidateChannel(pending[0], fundingTx)
+	require.ErrorAs(t, err, &scriptErr)
+
+	bob.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          fundingTx,
+		BlockHeight: fundingBroadcastHeight + 1,
+	}
+
+	require.Eventually(t, func() bool {
+		return len(bob.mockNotifier.oneConfChannel) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	assertNumPendingChannelsRemains(t, bob, 1)
+
+	select {
+	case openedPoint := <-bob.mockChanEvent.openEvent:
+		require.FailNowf(t, "unexpected channel open",
+			"channel %v should not open on script validation error",
+			openedPoint)
+	default:
+	}
+
+	select {
+	case canceledPoint := <-canceled:
+		require.FailNowf(t, "unexpected cancellation",
+			"responder channel %v should not be discarded on "+
+				"script validation error", canceledPoint)
+	default:
+	}
+
+	_, err = db.FetchClosedChannel(outPoint)
+	require.ErrorIs(t, err, channeldb.ErrClosedChannelNotFound)
+
+	_, ok := bob.fundingMgr.localDiscoverySignals.Load(chanID)
+	require.True(t, ok)
+	_, err = bob.fundingMgr.getInitialForwardingPolicy(chanID)
+	require.NoError(t, err)
+}
+
+// TestFundingManagerRetainsInvalidInitiatorConfirmation checks that when the
+// channel initiator receives a confirmed funding transaction that fails
+// validation, the channel is left pending for operator intervention rather
+// than being discarded automatically.
+func TestFundingManagerRetainsInvalidInitiatorConfirmation(t *testing.T) {
+	t.Parallel()
+
+	canceled := make(chan wire.OutPoint, 1)
+	alice, bob := setupFundingManagers(t, func(cfg *Config) {
+		cfg.NotifyFundingTimeout = func(outPoint wire.OutPoint,
+			_ *btcec.PublicKey) {
+
+			canceled <- outPoint
+		}
+	})
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updates := make(chan *lnrpc.OpenStatusUpdate)
+	outPoint, _ := openChannel(t, alice, bob, 500000, 0, 1, updates,
+		true, nil,
+	)
+	assertNumPendingChannelsRemains(t, alice, 1)
+
+	alice.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          wire.NewMsgTx(2),
+		BlockHeight: fundingBroadcastHeight + 1,
+	}
+
+	require.Eventually(t, func() bool {
+		return len(alice.mockNotifier.oneConfChannel) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	assertNumPendingChannelsRemains(t, alice, 1)
+
+	select {
+	case canceledPoint := <-canceled:
+		require.FailNowf(t, "unexpected cancellation",
+			"initiator channel %v should not be discarded",
+			canceledPoint)
+	default:
+	}
+
+	db := alice.fundingMgr.cfg.Wallet.Cfg.Database
+	_, err := db.FetchClosedChannel(outPoint)
+	require.ErrorIs(t, err, channeldb.ErrClosedChannelNotFound)
 }
 
 // TestFundingManagerFundingNotTimeoutInitiator checks that if the user was

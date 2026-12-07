@@ -389,20 +389,21 @@ type FinalHTLCStore interface {
 type ChannelSetupStore interface {
 	// SaveChannelOpeningState saves the serialized channel state for the
 	// provided chanPoint to the channelOpeningStateBucket.
-	SaveChannelOpeningState(outPoint, serializedState []byte) error
+	SaveChannelOpeningState(outPoint wire.OutPoint,
+		serializedState []byte) error
 
 	// GetChannelOpeningState fetches the serialized channel state for
 	// the provided outPoint from the database, or returns
 	// ErrChannelNotFound if the channel is not found.
-	GetChannelOpeningState(outPoint []byte) ([]byte, error)
+	GetChannelOpeningState(outPoint wire.OutPoint) ([]byte, error)
 
 	// DeleteChannelOpeningState removes any state for outPoint from the
 	// database.
-	DeleteChannelOpeningState(outPoint []byte) error
+	DeleteChannelOpeningState(outPoint wire.OutPoint) error
 
 	// SaveInitialForwardingPolicy saves the serialized forwarding policy
-	// for the provided permanent channel id.
-	SaveInitialForwardingPolicy(chanID lnwire.ChannelID,
+	// for the provided funding outpoint.
+	SaveInitialForwardingPolicy(outPoint wire.OutPoint,
 		forwardingPolicy *models.ForwardingPolicy) error
 
 	// GetInitialForwardingPolicy fetches the serialized forwarding policy

@@ -3024,7 +3024,14 @@ message ChannelEventUpdate {
         ChannelPoint inactive_channel = 4;
         PendingUpdate pending_open_channel = 6;
         ChannelPoint fully_resolved_channel = 7;
+
+        /*
+        Emitted when a pending responder channel is canceled before opening,
+        either because its funding transaction did not confirm in time or
+        because the confirmed funding transaction failed validation.
+        */
         ChannelPoint channel_funding_timeout = 8;
+
         ChannelCommitUpdate updated_channel = 9;
     }
 
@@ -3035,7 +3042,14 @@ message ChannelEventUpdate {
         INACTIVE_CHANNEL = 3;
         PENDING_OPEN_CHANNEL = 4;
         FULLY_RESOLVED_CHANNEL = 5;
+
+        /*
+        Emitted when a pending responder channel is canceled before opening,
+        either because its funding transaction did not confirm in time or
+        because the confirmed funding transaction failed validation.
+        */
         CHANNEL_FUNDING_TIMEOUT = 6;
+
         CHANNEL_UPDATE = 7;
     }
 

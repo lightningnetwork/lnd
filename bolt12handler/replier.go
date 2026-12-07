@@ -136,7 +136,7 @@ func (r *ServerOnionReplier) sendReply(ctx context.Context, tlvType tlv.Type,
 }
 
 // sendDirect sends the reply onion to the path's introduction node, which
-// must be a peer.
+// must be a peer. The onion uses the small packet when the payloads fit.
 func (r *ServerOnionReplier) sendDirect(ctx context.Context,
 	replyPath *sphinx.BlindedPath,
 	finalHopTLVs []*lnwire.FinalHopTLV) error {
@@ -153,10 +153,17 @@ func (r *ServerOnionReplier) sendDirect(ctx context.Context,
 		return fmt.Errorf("generate session key: %w", err)
 	}
 
+	// BOLT 4 allows both packet sizes. A peer limits onion messages by
+	// bytes, so the small packet lets more replies through.
+	payloadSize := sphinx.MaxOnionMessagePayloadSize
+	if sphinxPath.TotalPayloadSize() <= sphinx.MaxRoutingPayloadSize {
+		payloadSize = sphinx.MaxRoutingPayloadSize
+	}
+
 	onionPkt, err := sphinx.NewOnionPacket(
 		sphinxPath, sessionKey, nil,
 		sphinx.DeterministicPacketFiller,
-		sphinx.WithMaxPayloadSize(sphinx.MaxOnionMessagePayloadSize),
+		sphinx.WithMaxPayloadSize(payloadSize),
 	)
 	if err != nil {
 		return fmt.Errorf("build onion packet: %w", err)

@@ -114,6 +114,52 @@ func TestServerOnionReplierPathChecks(t *testing.T) {
 	}
 }
 
+// TestServerOnionReplierPacketSize verifies that a reply that fits in the
+// small packet uses it, and a larger reply uses the large packet.
+func TestServerOnionReplierPacketSize(t *testing.T) {
+	t.Parallel()
+
+	// An onion packet is a version byte, an ephemeral key, the payload
+	// and an HMAC.
+	const overhead = 1 + 33 + 32
+
+	tests := []struct {
+		name     string
+		payload  []byte
+		wantSize int
+	}{
+		{
+			name:     "short invoice_error",
+			payload:  []byte("offer is disabled"),
+			wantSize: sphinx.MaxRoutingPayloadSize,
+		},
+		{
+			name: "large payload",
+			payload: make(
+				[]byte, sphinx.MaxRoutingPayloadSize+1,
+			),
+			wantSize: sphinx.MaxOnionMessagePayloadSize,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			sender := &mockOnionSender{}
+			replier := NewServerOnionReplier(sender, nil)
+
+			err := replier.SendInvoiceError(
+				t.Context(), tc.payload,
+				newTestReplyPath(t, 1),
+			)
+			require.NoError(t, err)
+			require.Len(t, sender.onions, 1)
+			require.Len(t, sender.onions[0], tc.wantSize+overhead)
+		})
+	}
+}
+
 // TestBuildForwardPathToBlinded verifies that a route to a reply path's
 // introduction node is joined to the reply path.
 func TestBuildForwardPathToBlinded(t *testing.T) {

@@ -219,6 +219,10 @@ godebug multipathtcp=0
 
 retract v0.0.2
 
+// TODO(yy): remove once a kvdb release containing the commitQueue stop fix
+// is tagged.
+replace github.com/lightningnetwork/lnd/kvdb => ./kvdb
+
 // The neutrino SQL backends require the lightninglabs fork of golang-migrate,
 // which adds support for programmatic migrations. Replace directives only apply
 // in the main module, so we need to mirror neutrino's replace here.

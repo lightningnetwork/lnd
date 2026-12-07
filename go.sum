@@ -313,8 +313,6 @@ github.com/lightningnetwork/lnd/fn/v2 v2.0.10 h1:8GiXDXmF9QPnphLVxcn0KAgDTfRsyQo
 github.com/lightningnetwork/lnd/fn/v2 v2.0.10/go.mod h1:wg3OyJ9eS14Az8HAZMMxqVjJ+nkKw97uPF/45ICOvs4=
 github.com/lightningnetwork/lnd/healthcheck v1.3.0 h1:MetTkEDWHc2pS1r0iuUJnCc2JUVMgc0THy8oTAQe0Yg=
 github.com/lightningnetwork/lnd/healthcheck v1.3.0/go.mod h1:Bgfls6dpVDfYo/xyUHENRQsjwz2bH9SGMGN7lzv+B98=
-github.com/lightningnetwork/lnd/kvdb v1.7.0 h1:17IlxomxSBaajo1d9RtlTmlrAGq3W12oFsXeY2AkLlY=
-github.com/lightningnetwork/lnd/kvdb v1.7.0/go.mod h1:UKGBS9t6UxFh7wA7B7lYJpEGHkx7641xqdzoHyhUx9I=
 github.com/lightningnetwork/lnd/queue v1.3.0 h1:qTBWNmMJURXvvHfXua70jWtAFJ55QzFGPR6EtLrwD5w=
 github.com/lightningnetwork/lnd/queue v1.3.0/go.mod h1:4jVF3v0oOKxb5F0gRT3H9oPzvV5O3S5q/Pv9w1ROP/I=
 github.com/lightningnetwork/lnd/sqldb v1.1.0 h1:xSOzaQf7ZIwNytrCv4dX2+uzC12G0KL2L2FwBDlyDyg=

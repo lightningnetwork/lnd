@@ -98,3 +98,73 @@ func TestCommitQueue(t *testing.T) {
 		commits,
 	)
 }
+
+// TestCommitQueueStopImmediateSuccess verifies that Stop never deadlocks when
+// racing with mainLoop startup or draining after enqueued work.
+func TestCommitQueueStopImmediateSuccess(t *testing.T) {
+	t.Parallel()
+
+	t.Run("immediate cancel and stop", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Construct a commitQueue over a cancellable context
+		// so mainLoop startup races with shutdown.
+		for range 200 {
+			ctx, cancel := context.WithCancel(t.Context())
+			q := NewCommitQueue(ctx)
+
+			// Act: Cancel the context before immediately calling
+			// Stop to exercise the mainLoop shutdown wakeup race.
+			cancel()
+
+			done := make(chan struct{})
+			go func() {
+				q.Stop()
+				close(done)
+			}()
+
+			// Assert: Confirm Stop returns promptly without missing
+			// the wakeup.
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				require.FailNow(t, "commitQueue.Stop timed out")
+			}
+		}
+	})
+
+	t.Run("stop after enqueued tx without cancel", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Construct a commitQueue with an active context and
+		// enqueue a no-op tx before stopping.
+		for range 200 {
+			q := NewCommitQueue(t.Context())
+
+			committed := make(chan struct{})
+			q.Add(func() {
+				close(committed)
+			}, []string{"r"}, []string{"w"})
+
+			select {
+			case <-committed:
+			case <-time.After(time.Second):
+				require.FailNow(t, "queued tx did not run")
+			}
+
+			// Act: Stop the queue while its context stays live.
+			done := make(chan struct{})
+			go func() {
+				q.Stop()
+				close(done)
+			}()
+
+			// Assert: Confirm Stop exits mainLoop cleanly.
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				require.FailNow(t, "commitQueue.Stop timed out")
+			}
+		}
+	})
+}

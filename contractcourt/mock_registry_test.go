@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -16,6 +17,8 @@ type notifyExitHopData struct {
 	hodlChan      chan<- interface{}
 	expiry        uint32
 	currentHeight int32
+	envelope      []byte
+	pathID        *chainhash.Hash
 }
 
 type mockRegistry struct {
@@ -53,6 +56,8 @@ func (r *mockRegistry) NotifyExitHopHtlc(payHash lntypes.Hash,
 		paidAmount:    paidAmount,
 		expiry:        expiry,
 		currentHeight: currentHeight,
+		envelope:      payload.InvoiceEnvelope(),
+		pathID:        payload.PathID(),
 	}
 
 	return r.notifyResolution, r.notifyErr

@@ -6,6 +6,8 @@ import (
 	"io"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/chainntnfs"
@@ -22,6 +24,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
+	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -773,11 +776,54 @@ func TestHtlcIncomingResolverCustomHtlc(t *testing.T) {
 	require.NotZero(t, ctx.registry.notifyCalls.Load())
 }
 
+// TestHtlcIncomingResolverBolt12Envelope verifies that the resolver passes the
+// stored blinding point of the HTLC to the onion processor, and passes the
+// decoded payload, with the invoice envelope and the path id, to the registry.
+// The registry rebuilds a BOLT 12 invoice without a row from them.
+func TestHtlcIncomingResolverBolt12Envelope(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	ctx := newIncomingResolverTestContext(t, true)
+
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	ctx.resolver.htlc.BlindingPoint = tlv.SomeRecordT(
+		tlv.NewPrimitiveRecord[lnwire.BlindingPointTlvType](
+			priv.PubKey(),
+		),
+	)
+
+	envelope := []byte{0x01, 0x02, 0x03}
+	pathID := chainhash.Hash{0x04}
+	ctx.onionProcessor.fwdInfo = hop.ForwardingInfo{
+		PathID:          &pathID,
+		InvoiceEnvelope: envelope,
+	}
+	ctx.registry.notifyResolution = invoices.NewSettleResolution(
+		testResPreimage, testResCircuitKey, testAcceptHeight,
+		invoices.ResultSettled,
+	)
+
+	ctx.resolve()
+
+	data := <-ctx.registry.notifyChan
+	require.Equal(t, envelope, data.envelope)
+	require.Equal(t, &pathID, data.pathID)
+	require.Equal(
+		t, ctx.resolver.htlc.BlindingPoint,
+		ctx.onionProcessor.blindingInfo.BlindingKey,
+	)
+
+	ctx.waitForResult(true)
+}
+
 type mockHopIterator struct {
 	isExit        bool
 	forwardAmount int
 	outgoingCltv  uint32
 	amp           *record.AMP
+	fwdInfo       hop.ForwardingInfo
 	hop.Iterator
 }
 
@@ -806,6 +852,11 @@ func (h *mockHopIterator) HopPayload() (*hop.Payload, hop.RouteRole, error) {
 	})
 	payload.AMP = h.amp
 
+	// The mock builds the other fields itself, so only these two come
+	// from fwdInfo.
+	payload.FwdInfo.PathID = h.fwdInfo.PathID
+	payload.FwdInfo.InvoiceEnvelope = h.fwdInfo.InvoiceEnvelope
+
 	return payload, hop.RouteRoleCleartext, nil
 }
 
@@ -819,22 +870,31 @@ type mockOnionProcessor struct {
 	outgoingCltv     uint32
 	amp              *record.AMP
 	offeredOnionBlob []byte
+
+	// fwdInfo gives the path id and the invoice envelope of the decoded
+	// final hop.
+	fwdInfo hop.ForwardingInfo
+
+	// blindingInfo is the blinding info of the last decode.
+	blindingInfo hop.ReconstructBlindingInfo
 }
 
 func (o *mockOnionProcessor) ReconstructHopIterator(r io.Reader, rHash []byte,
-	_ hop.ReconstructBlindingInfo) (hop.Iterator, error) {
+	blindingInfo hop.ReconstructBlindingInfo) (hop.Iterator, error) {
 
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
 	}
 	o.offeredOnionBlob = data
+	o.blindingInfo = blindingInfo
 
 	return &mockHopIterator{
 		isExit:        o.isExit,
 		forwardAmount: o.forwardAmount,
 		outgoingCltv:  o.outgoingCltv,
 		amp:           o.amp,
+		fwdInfo:       o.fwdInfo,
 	}, nil
 }
 

@@ -30,6 +30,12 @@ type BlindedRouteData struct {
 	// ShortChannelID is the channel ID of the next hop.
 	ShortChannelID tlv.OptionalRecordT[tlv.TlvType2, lnwire.ShortChannelID]
 
+	// UpgradeAccountability is a marker that allows the forwarding node to
+	// set accountable on the HTLC it offers.
+	UpgradeAccountability tlv.OptionalRecordT[
+		tlv.TlvType3, lnwire.TrueBoolean,
+	]
+
 	// NextNodeID is the node ID of the next node on the path. In the
 	// context of blinded path payments, this is used to indicate the
 	// presence of dummy hops that need to be peeled from the onion, or to
@@ -197,6 +203,7 @@ func DecodeBlindedRouteData(r io.Reader) (*BlindedRouteData, error) {
 
 		padding          = d.Padding.Zero()
 		scid             = d.ShortChannelID.Zero()
+		upgrade          = d.UpgradeAccountability.Zero()
 		nextNodeID       = d.NextNodeID.Zero()
 		pathID           = d.PathID.Zero()
 		blindingOverride = d.NextBlindingOverride.Zero()
@@ -212,8 +219,9 @@ func DecodeBlindedRouteData(r io.Reader) (*BlindedRouteData, error) {
 	}
 
 	typeMap, err := tlvRecords.ExtractRecords(
-		&padding, &scid, &nextNodeID, &pathID, &blindingOverride,
-		&relayInfo, &constraints, &features, &invoiceEnvelope,
+		&padding, &scid, &upgrade, &nextNodeID, &pathID,
+		&blindingOverride, &relayInfo, &constraints, &features,
+		&invoiceEnvelope,
 	)
 	if err != nil {
 		return nil, err
@@ -226,6 +234,11 @@ func DecodeBlindedRouteData(r io.Reader) (*BlindedRouteData, error) {
 
 	if val, ok := typeMap[d.ShortChannelID.TlvType()]; ok && val == nil {
 		d.ShortChannelID = tlv.SomeRecordT(scid)
+	}
+
+	val, ok = typeMap[d.UpgradeAccountability.TlvType()]
+	if ok && val == nil {
+		d.UpgradeAccountability = tlv.SomeRecordT(upgrade)
 	}
 
 	if val, ok := typeMap[d.NextNodeID.TlvType()]; ok && val == nil {
@@ -276,6 +289,12 @@ func EncodeBlindedRouteData(data *BlindedRouteData) ([]byte, error) {
 		lnwire.ShortChannelID]) {
 
 		recordProducers = append(recordProducers, &scid)
+	})
+
+	data.UpgradeAccountability.WhenSome(func(u tlv.RecordT[tlv.TlvType3,
+		lnwire.TrueBoolean]) {
+
+		recordProducers = append(recordProducers, &u)
 	})
 
 	data.NextNodeID.WhenSome(func(f tlv.RecordT[tlv.TlvType4,

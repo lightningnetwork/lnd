@@ -17,7 +17,6 @@ import (
 	"github.com/lightningnetwork/lnd/kvdb/sqlbase"
 	"github.com/lightningnetwork/lnd/kvdb/sqlite"
 	"github.com/lightningnetwork/lnd/lnrpc"
-	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
 	"github.com/lightningnetwork/lnd/sqldb"
 )
 
@@ -248,10 +247,6 @@ type DatabaseBackends struct {
 	// server data. This might be nil if the watchtower server is disabled.
 	TowerServerDB kvdb.Backend
 
-	// WalletDB is an option that instructs the wallet loader where to load
-	// the underlying wallet database from.
-	WalletDB btcwallet.LoaderOption
-
 	// WalletDBCfg configures the managed wallet's database backend.
 	WalletDBCfg wallet.ManagerConfig
 
@@ -400,18 +395,6 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 			},
 		)
 
-		etcdWalletBackend, err := kvdb.Open(
-			kvdb.EtcdBackendName, ctx,
-			db.Etcd.
-				CloneWithSubNamespace(NSWalletDB).
-				CloneWithSingleWriter(),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("error opening etcd macaroon "+
-				"DB: %v", err)
-		}
-		closeFuncs[NSWalletDB] = etcdWalletBackend.Close
-
 		returnEarly = false
 
 		return &DatabaseBackends{
@@ -422,14 +405,6 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 			DecayedLogDB:  etcdDecayedLogBackend,
 			TowerClientDB: etcdTowerClientBackend,
 			TowerServerDB: etcdTowerServerBackend,
-			// The wallet loader will attempt to use/create the
-			// wallet in the replicated remote DB if we're running
-			// in a clustered environment. This will ensure that all
-			// members of the cluster have access to the same wallet
-			// state.
-			WalletDB: btcwallet.LoaderWithExternalWalletDB(
-				etcdWalletBackend,
-			),
 			WalletDBCfg:   walletDBCfg,
 			WalletDBProbe: walletDBCfg.OpenKVDB,
 			Remote:        true,
@@ -504,16 +479,6 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		postgresConfigWalletDB.WithGlobalLock = db.Postgres.
 			WalletDBWithGlobalLock
 
-		postgresWalletBackend, err := kvdb.Open(
-			kvdb.PostgresBackendName, ctx,
-			postgresConfigWalletDB, NSWalletDB,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("error opening postgres wallet "+
-				"DB: %v", err)
-		}
-		closeFuncs[NSWalletDB] = postgresWalletBackend.Close
-
 		// TODO(yy): remove it once kvdb is deprecated.
 		walletDBCfg := newKVDBManagerConfig(
 			func() (walletdb.DB, error) {
@@ -550,21 +515,13 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		returnEarly = false
 
 		return &DatabaseBackends{
-			GraphDB:       postgresBackend,
-			ChanStateDB:   postgresBackend,
-			HeightHintDB:  postgresBackend,
-			MacaroonDB:    postgresMacaroonBackend,
-			DecayedLogDB:  postgresDecayedLogBackend,
-			TowerClientDB: postgresTowerClientBackend,
-			TowerServerDB: postgresTowerServerBackend,
-			// The wallet loader will attempt to use/create the
-			// wallet in the replicated remote DB if we're running
-			// in a clustered environment. This will ensure that all
-			// members of the cluster have access to the same wallet
-			// state.
-			WalletDB: btcwallet.LoaderWithExternalWalletDB(
-				postgresWalletBackend,
-			),
+			GraphDB:        postgresBackend,
+			ChanStateDB:    postgresBackend,
+			HeightHintDB:   postgresBackend,
+			MacaroonDB:     postgresMacaroonBackend,
+			DecayedLogDB:   postgresDecayedLogBackend,
+			TowerClientDB:  postgresTowerClientBackend,
+			TowerServerDB:  postgresTowerServerBackend,
 			WalletDBCfg:    walletDBCfg,
 			WalletDBProbe:  walletDBCfg.OpenKVDB,
 			NativeSQLStore: nativeSQLStore,
@@ -638,16 +595,6 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		}
 		closeFuncs[NSTowerServerDB] = sqliteTowerServerBackend.Close
 
-		sqliteWalletBackend, err := kvdb.Open(
-			kvdb.SqliteBackendName, ctx, sqliteConfig, walletDBPath,
-			SqliteChainDBName, NSWalletDB,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("error opening sqlite macaroon "+
-				"DB: %v", err)
-		}
-		closeFuncs[NSWalletDB] = sqliteWalletBackend.Close
-
 		// TODO(yy): remove it once kvdb is deprecated.
 		walletDBCfg := newKVDBManagerConfig(
 			func() (walletdb.DB, error) {
@@ -686,21 +633,13 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		returnEarly = false
 
 		return &DatabaseBackends{
-			GraphDB:       sqliteBackend,
-			ChanStateDB:   sqliteBackend,
-			HeightHintDB:  sqliteBackend,
-			MacaroonDB:    sqliteMacaroonBackend,
-			DecayedLogDB:  sqliteDecayedLogBackend,
-			TowerClientDB: sqliteTowerClientBackend,
-			TowerServerDB: sqliteTowerServerBackend,
-			// The wallet loader will attempt to use/create the
-			// wallet in the replicated remote DB if we're running
-			// in a clustered environment. This will ensure that all
-			// members of the cluster have access to the same wallet
-			// state.
-			WalletDB: btcwallet.LoaderWithExternalWalletDB(
-				sqliteWalletBackend,
-			),
+			GraphDB:        sqliteBackend,
+			ChanStateDB:    sqliteBackend,
+			HeightHintDB:   sqliteBackend,
+			MacaroonDB:     sqliteMacaroonBackend,
+			DecayedLogDB:   sqliteDecayedLogBackend,
+			TowerClientDB:  sqliteTowerClientBackend,
+			TowerServerDB:  sqliteTowerServerBackend,
 			WalletDBCfg:    walletDBCfg,
 			WalletDBProbe:  walletDBCfg.OpenKVDB,
 			NativeSQLStore: nativeSQLStore,
@@ -802,14 +741,6 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		DecayedLogDB:  decayedLogBackend,
 		TowerClientDB: towerClientBackend,
 		TowerServerDB: towerServerBackend,
-		// When "running locally", LND will use the bbolt wallet.db to
-		// store the wallet located in the chain data dir, parametrized
-		// by the active network. The wallet loader has its own cleanup
-		// method so we don't need to add anything to our map (in fact
-		// nothing is opened just yet).
-		WalletDB: btcwallet.LoaderWithLocalWalletDB(
-			walletDBPath, db.Bolt.NoFreelistSync, db.Bolt.DBTimeout,
-		),
 		WalletDBCfg:   walletDBCfg,
 		WalletDBProbe: probe,
 		CloseFuncs:    closeFuncs,

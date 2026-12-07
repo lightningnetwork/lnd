@@ -31,7 +31,6 @@ import (
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
-	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 )
@@ -53,13 +52,6 @@ const (
 
 	// walletSyncTipMaxAge is lnd's freshness limit for a synced chain tip.
 	walletSyncTipMaxAge = 2 * time.Hour
-
-	// walletMetaBucket is used to store wallet metadata.
-	walletMetaBucket = "lnwallet"
-
-	// walletReadyKey is used to indicate that the wallet has been
-	// initialized.
-	walletReadyKey = "ready"
 )
 
 var (
@@ -189,104 +181,6 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 	)
 
 	return finalWallet, nil
-}
-
-// loaderCfg holds optional wallet loader configuration.
-type loaderCfg struct {
-	dbDirPath      string
-	noFreelistSync bool
-	dbTimeout      time.Duration
-	useLocalDB     bool
-	externalDB     kvdb.Backend
-}
-
-// LoaderOption is a functional option to update the optional loader config.
-type LoaderOption func(*loaderCfg)
-
-// LoaderWithLocalWalletDB configures the wallet loader to use the local db.
-func LoaderWithLocalWalletDB(dbDirPath string, noFreelistSync bool,
-	dbTimeout time.Duration) LoaderOption {
-
-	return func(cfg *loaderCfg) {
-		cfg.dbDirPath = dbDirPath
-		cfg.noFreelistSync = noFreelistSync
-		cfg.dbTimeout = dbTimeout
-		cfg.useLocalDB = true
-	}
-}
-
-// LoaderWithExternalWalletDB configures the wallet loadr to use an external db.
-func LoaderWithExternalWalletDB(db kvdb.Backend) LoaderOption {
-	return func(cfg *loaderCfg) {
-		cfg.externalDB = db
-	}
-}
-
-// NewWalletLoader constructs a wallet loader.
-func NewWalletLoader(chainParams *chaincfg.Params, recoveryWindow uint32,
-	opts ...LoaderOption) (*base.Loader, error) {
-
-	cfg := &loaderCfg{}
-
-	// Apply all functional options.
-	for _, o := range opts {
-		o(cfg)
-	}
-
-	if cfg.externalDB != nil && cfg.useLocalDB {
-		return nil, fmt.Errorf("wallet can either be in the local or " +
-			"an external db")
-	}
-
-	if cfg.externalDB != nil {
-		loader, err := base.NewLoaderWithDB(
-			chainParams, recoveryWindow, cfg.externalDB,
-			func() (bool, error) {
-				return externalWalletExists(cfg.externalDB)
-			},
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// Decorate wallet db with out own key such that we
-		// can always check whether the wallet exists or not.
-		loader.OnWalletCreated(onWalletCreated)
-		return loader, nil
-	}
-
-	return base.NewLoader(
-		chainParams, cfg.dbDirPath, cfg.noFreelistSync,
-		cfg.dbTimeout, recoveryWindow,
-	), nil
-}
-
-// externalWalletExists is a helper function that we use to template btcwallet's
-// Loader in order to be able check if the wallet database has been initialized
-// in an external DB.
-func externalWalletExists(db kvdb.Backend) (bool, error) {
-	exists := false
-	err := kvdb.View(db, func(tx kvdb.RTx) error {
-		metaBucket := tx.ReadBucket([]byte(walletMetaBucket))
-		if metaBucket != nil {
-			walletReady := metaBucket.Get([]byte(walletReadyKey))
-			exists = string(walletReady) == walletReadyKey
-		}
-
-		return nil
-	}, func() {})
-
-	return exists, err
-}
-
-// onWalletCreated is executed when btcwallet creates the wallet the first time.
-func onWalletCreated(tx kvdb.RwTx) error {
-	metaBucket, err := tx.CreateTopLevelBucket([]byte(walletMetaBucket))
-	if err != nil {
-		return err
-	}
-
-	return metaBucket.Put([]byte(walletReadyKey), []byte(walletReadyKey))
 }
 
 // BackEnd returns the underlying ChainService's name as a string.

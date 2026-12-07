@@ -2,20 +2,11 @@ package btcwallet
 
 import (
 	"path/filepath"
-	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/wallet"
-)
-
-var (
-	// defaultPubPassphrase is the default public wallet passphrase which is
-	// used when the user indicates they do not want additional protection
-	// provided by having all public data in the wallet encrypted by a
-	// passphrase only known to them.
-	defaultPubPassphrase = []byte("public")
 )
 
 // Config is a struct which houses configuration parameters which modify the
@@ -28,19 +19,6 @@ type Config struct {
 	// PrivatePass is the private password to the underlying btcwallet
 	// instance. Without this, the wallet cannot be decrypted and operated.
 	PrivatePass []byte
-
-	// PublicPass is the optional public password to btcwallet. This is
-	// optionally used to encrypt public material such as public keys and
-	// scripts.
-	PublicPass []byte
-
-	// HdSeed is an optional seed to feed into the wallet. If this is
-	// unspecified, a new seed will be generated.
-	HdSeed []byte
-
-	// Birthday specifies the time at which this wallet was initially
-	// created. It is used to bound rescans for used addresses.
-	Birthday time.Time
 
 	// RecoveryWindow specifies the address look-ahead for which to scan
 	// when restoring a wallet. The recovery window will apply to all
@@ -58,15 +36,10 @@ type Config struct {
 	// CoinType specifies the BIP 44 coin type to be used for derivation.
 	CoinType uint32
 
-	// Wallet is an unlocked wallet instance that is set if the
-	// UnlockerService has already opened and unlocked the wallet. If this
-	// is nil, then a wallet might have just been created or is simply not
-	// encrypted at all, in which case it should be attempted to be loaded
-	// normally when creating the BtcWallet.
+	// Wallet is a started managed wallet instance owned by the caller's
+	// wallet.Manager. Callers must populate this before constructing
+	// BtcWallet.
 	Wallet *wallet.Wallet
-
-	// LoaderOptions holds functional wallet db loader options.
-	LoaderOptions []LoaderOption
 
 	// Backend identifies the storage backend backing Wallet. When left
 	// unset, New defaults to wallet.DBBackendKVDB.

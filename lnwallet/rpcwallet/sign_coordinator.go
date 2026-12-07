@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
@@ -71,6 +72,21 @@ type requestInfo struct {
 	respQuit <-chan struct{}
 }
 
+// streamConn holds per-stream transport queues and pending request state owned
+// exclusively by the coordinator's main loop.
+type streamConn struct {
+	send chan *watchonlyrpc.SignCoordinatorRequest
+
+	// pending maps active request IDs to single-buffered result channels.
+	pending map[uint64]chan fn.Result[*RSResponse]
+
+	// done closes after disconnect sets err.
+	done chan struct{}
+
+	// err stores the terminal disconnect error set before done closes.
+	err error
+}
+
 // SignCoordinator is an implementation of the signrpc.SignerClient and the
 // walletrpc.WalletKitClient interfaces that passes on all requests to a remote
 // signer. It is used by the watch-only wallet to delegate any signing or ECDH
@@ -79,6 +95,21 @@ type requestInfo struct {
 // up by the remote signer when it connects to the watch-only wallet, which
 // should execute the Run method.
 type SignCoordinator struct {
+	reqChan chan any
+
+	// stopOnce ensures quit is closed at most once by Stop so repeated or
+	// concurrent calls do not panic.
+	stopOnce sync.Once
+
+	// activeStream holds the currently attached stream generation, or nil.
+	activeStream *streamConn
+
+	// ready closes once handshake completes and resets on ready disconnect.
+	ready chan struct{}
+
+	// nextID assigns monotonic per-request IDs after handshake.
+	nextID uint64
+
 	// nextRequestID keeps track of the next request ID that should
 	// be used when sending a request to the remote signer.
 	nextRequestID atomic.Uint64
@@ -151,6 +182,9 @@ func NewSignCoordinator(requestTimeout time.Duration,
 	respsMap := &lnutils.SyncMap[uint64, requestInfo]{}
 
 	s := &SignCoordinator{
+		reqChan:         make(chan any),
+		ready:           make(chan struct{}),
+		nextID:          handshakeRequestID,
 		responses:       respsMap,
 		receiveErrChan:  make(chan error, 1),
 		clientReady:     make(chan struct{}),
@@ -168,7 +202,66 @@ func NewSignCoordinator(requestTimeout time.Duration,
 	// signer.
 	s.nextRequestID.Store(handshakeRequestID)
 
+	// Seed wg before launching runLoop so the count remains above zero for
+	// the main loop's lifetime, making wg.Add inside handleReq race-free
+	// with Stop.
+	s.wg.Add(1)
+	go s.runLoop()
+
 	return s
+}
+
+// runLoop exclusively owns coordinator state transitions until Stop closes
+// quit.
+func (s *SignCoordinator) runLoop() {
+	defer s.wg.Done()
+
+	for {
+		select {
+		case <-s.quit:
+			s.shutdownLoop()
+
+			return
+
+		default:
+		}
+
+		select {
+		case <-s.quit:
+			s.shutdownLoop()
+
+			return
+
+		case req := <-s.reqChan:
+			s.handleReq(req)
+		}
+	}
+}
+
+// shutdownLoop tears down any attached stream before runLoop exits.
+func (s *SignCoordinator) shutdownLoop() {
+}
+
+// handleReq dispatches one static request message on the main loop.
+func (s *SignCoordinator) handleReq(req any) {
+	switch req.(type) {
+	default:
+		log.Errorf("Unknown coordinator request type: %T", req)
+	}
+}
+
+// sendReq delivers req to runLoop, aborting if ctx cancels or shutdown begins.
+func (s *SignCoordinator) sendReq(ctx context.Context, req any) error {
+	select {
+	case s.reqChan <- req:
+		return nil
+
+	case <-s.quit:
+		return ErrShuttingDown
+
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Run starts the SignCoordinator and blocks until the remote signer either
@@ -252,21 +345,17 @@ func (s *SignCoordinator) Run(stream StreamServer) error {
 	}
 }
 
-// Stop shuts down the SignCoordinator and waits until the main receiving loop
-// has exited and all pending requests have been terminated.
+// Stop shuts down the SignCoordinator and waits until the main loop and all
+// tracked goroutines exit.
 func (s *SignCoordinator) Stop() {
 	log.Infof("Stopping Sign Coordinator")
 	defer log.Debugf("Sign coordinator stopped")
 
-	// We lock the mutex before closing the quit channel to ensure that we
-	// can't get a concurrent request into the SignCoordinator while we're
-	// stopping it. That will ensure that the s.wg.Wait() call below will
-	// always wait for any ongoing requests to finish before we return.
-	s.mu.Lock()
-
-	close(s.quit)
-
-	s.mu.Unlock()
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		close(s.quit)
+		s.mu.Unlock()
+	})
 
 	s.wg.Wait()
 }

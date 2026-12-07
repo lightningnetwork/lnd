@@ -448,6 +448,7 @@ func TestRPCKeyRingFinalizePsbtMultisigFallback(t *testing.T) {
 
 	t.Run("remote SignPsbt supplies missing signature", func(t *testing.T) {
 		conn := NewInboundConnection(2*time.Second, 0)
+		t.Cleanup(conn.Stop)
 		stream, runErrChan := setupNewStream(
 			t, conn.SignCoordinator, 2, 2,
 		)
@@ -525,6 +526,7 @@ func TestRPCKeyRingFinalizePsbtMultisigFallback(t *testing.T) {
 
 	t.Run("remote SignPsbt error is surfaced", func(t *testing.T) {
 		conn := NewInboundConnection(2*time.Second, 0)
+		t.Cleanup(conn.Stop)
 		stream, runErrChan := setupNewStream(
 			t, conn.SignCoordinator, 2, 2,
 		)

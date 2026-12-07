@@ -19,7 +19,7 @@ import (
 // left nil so that any additional call this test does not expect panics loudly
 // rather than silently returning a zero value.
 type createAccountWallet struct {
-	base.Interface
+	*base.Wallet
 
 	// existing maps a key scope to the account names that already exist in
 	// it, which drives the duplicate-name lookups.
@@ -53,7 +53,7 @@ func (w *createAccountWallet) AccountPropertiesByName(scope waddrmgr.KeyScope,
 // implement NextAccount, standing in for a wallet backend that cannot derive
 // new accounts.
 type lookupOnlyWallet struct {
-	base.Interface
+	*base.Wallet
 }
 
 // AccountPropertiesByName always reports the account as missing.
@@ -243,7 +243,7 @@ func TestCreateAccountSerialisesCallers(t *testing.T) {
 // serialisingWallet records created accounts and tracks how many callers are
 // ever inside CreateAccount's check-then-create section at once.
 type serialisingWallet struct {
-	base.Interface
+	*base.Wallet
 
 	mtx      sync.Mutex
 	names    []string

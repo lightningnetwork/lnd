@@ -81,13 +81,40 @@ var (
 		"the default imported account")
 )
 
+// ManagedWallet is the wallet used by BtcWallet and its internal callers.
+//
+//nolint:interfacebloat // One seam composes the roles of the adapter's wallet.
+type ManagedWallet interface {
+	base.Controller
+	base.AccountManager
+	base.AddressManager
+	base.UtxoManager
+	base.TxCreator
+	base.TxReader
+	base.TxWriter
+	base.TxSubscriber
+
+	base.TxPublisher
+	base.PsbtManager
+	base.UnsafeSigner
+
+	IsWatchOnly() bool
+}
+
+var _ ManagedWallet = (*base.Wallet)(nil)
+
 // BtcWallet is an implementation of the lnwallet.WalletController interface
 // backed by an active instance of btcwallet. At the time of the writing of
 // this documentation, this implementation requires a full btcd node to
 // operate.
 type BtcWallet struct {
-	// wallet is an active instance of btcwallet.
-	wallet base.Interface
+	// wallet temporarily embeds base.Interface alongside ManagedWallet to
+	// support remaining unmigrated *Deprecated callers until startup and
+	// wallet operations move completely to ManagedWallet.
+	wallet interface {
+		base.Interface
+		ManagedWallet
+	}
 
 	chain chain.Interface
 

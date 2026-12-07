@@ -1346,7 +1346,11 @@ func clearFinalizedInputFields(in *psbt.PInput) {
 func (b *BtcWallet) DecorateInputs(packet *psbt.Packet,
 	failOnUnknown bool) error {
 
-	return b.wallet.DecorateInputsDeprecated(packet, failOnUnknown)
+	_, err := b.wallet.DecorateInputs(
+		context.Background(), packet, !failOnUnknown,
+	)
+
+	return err
 }
 
 // lookupCustomAccountInfo returns the first custom account found across

@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/aezeed"
 	"github.com/lightningnetwork/lnd/chanbackup"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -48,6 +51,10 @@ type WalletUnlockParams struct {
 	// later when lnd actually uses it). Because unlocking involves scrypt
 	// which is resource intensive, we want to avoid doing it twice.
 	Wallet *wallet.Wallet
+
+	// ResetWalletTransactions indicates that startup must rewind wallet
+	// sync state back to the wallet birthday block after initial sync.
+	ResetWalletTransactions bool
 
 	// ChansToRestore a set of static channel backups that should be
 	// restored before the main server instance starts up.
@@ -162,6 +169,13 @@ type WalletUnlockMsg struct {
 	// resource intensive, we want to avoid doing it twice.
 	Wallet *wallet.Wallet
 
+	// Manager is the active wallet.Manager owning Wallet.
+	Manager *wallet.Manager
+
+	// ManagerConfig holds the resolved manager configuration used to open
+	// or create Wallet so custody replacements reuse the same overrides.
+	ManagerConfig wallet.ManagerConfig
+
 	// ChanBackups a set of static channel backups that should be received
 	// after the wallet has been unlocked.
 	ChanBackups ChannelsToRecover
@@ -210,6 +224,18 @@ type UnlockerService struct {
 	// LoaderOpts holds the functional options for the wallet loader.
 	loaderOpts []btcwallet.LoaderOption
 
+	// mgrCfg holds the resolved wallet.ManagerConfig injected by startup or
+	// tests.
+	mgrCfg *wallet.ManagerConfig
+
+	// openExistingKVDB probes the selected legacy wallet database.
+	//
+	// TODO(yy): remove it once kvdb is deprecated.
+	openExistingKVDB func(context.Context) (walletdb.DB, error)
+
+	// mtx guards wallet configuration across RPC calls.
+	mtx sync.Mutex
+
 	// macaroonDB is an instance of a database backend that stores all
 	// macaroon root keys. This will be nil on initialization and must be
 	// set using the SetMacaroonDB method as soon as it's available.
@@ -239,6 +265,87 @@ func New(params *chaincfg.Params, macaroonFiles []string,
 // service has been hooked to the main RPC server.
 func (u *UnlockerService) SetLoaderOpts(loaderOpts []btcwallet.LoaderOption) {
 	u.loaderOpts = loaderOpts
+}
+
+// SetManagerConfig sets the managed wallet config and the KVDB existence probe.
+// Legacy KVDB backends require openExisting to probe without creating files;
+// native SQL backends pass nil.
+func (u *UnlockerService) SetManagerConfig(mgrCfg wallet.ManagerConfig,
+	openExisting func(context.Context) (walletdb.DB, error)) {
+
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	u.mgrCfg = &mgrCfg
+	u.openExistingKVDB = openExisting
+}
+
+// resolveManagerConfig returns a copy of the injected wallet.ManagerConfig
+// populated with the active chain parameters, optional recovery window, and
+// legacy KVDB public passphrase.
+func (u *UnlockerService) resolveManagerConfig(recoveryWindow uint32,
+	pubPass []byte) (wallet.ManagerConfig, error) {
+
+	if u.mgrCfg == nil {
+		return wallet.ManagerConfig{}, errors.New(
+			"wallet manager config is not configured",
+		)
+	}
+
+	cfg := *u.mgrCfg
+	if cfg.ChainParams.Name == "" && u.netParams != nil {
+		cfg.ChainParams = *u.netParams
+	}
+	if recoveryWindow > 0 {
+		cfg.RecoveryWindow = recoveryWindow
+	}
+	// TODO(yy): remove it once kvdb is deprecated.
+	if cfg.Backend == wallet.DBBackendKVDB {
+		if len(pubPass) > 0 {
+			cfg.KVDBPubPassphrase = pubPass
+		} else if len(cfg.KVDBPubPassphrase) == 0 {
+			cfg.KVDBPubPassphrase = lnwallet.DefaultPublicPassphrase
+		}
+	}
+
+	return cfg, nil
+}
+
+// walletExists checks whether a KVDB wallet exists without initializing a new
+// database.
+func (u *UnlockerService) walletExists(ctx context.Context,
+	cfg wallet.ManagerConfig) (bool, error) {
+
+	if cfg.Backend != wallet.DBBackendKVDB {
+		return false, fmt.Errorf("unsupported wallet backend %v",
+			cfg.Backend)
+	}
+	if u.openExistingKVDB == nil {
+		return false, errors.New("missing legacy KVDB wallet probe")
+	}
+
+	db, err := u.openExistingKVDB(ctx)
+	if err != nil {
+		if os.IsNotExist(err) ||
+			errors.Is(err, walletdb.ErrDbDoesNotExist) {
+
+			return false, nil
+		}
+
+		return false, err
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	exists := false
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		exists = tx.ReadBucket(waddrmgr.NamespaceKey) != nil
+
+		return nil
+	})
+
+	return exists, err
 }
 
 // SetMacaroonDB can be used to inject the macaroon database after the unlocker
@@ -620,6 +727,304 @@ func (u *UnlockerService) InitWallet(ctx context.Context,
 	case <-ctx.Done():
 		return nil, ErrUnlockTimeout
 	}
+}
+
+// CreateDefaultWallet creates and unlocks a fresh random-seed wallet using the
+// configured storage backend and distinct public/private passphrases. This is
+// used when starting with --noseedbackup on an uninitialized database.
+func (u *UnlockerService) CreateDefaultWallet(ctx context.Context, publicPw,
+	privatePw []byte, birthday time.Time) (*wallet.Manager, *wallet.Wallet,
+	wallet.ManagerConfig, error) {
+
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	cfg, err := u.resolveManagerConfig(0, publicPw)
+	if err != nil {
+		return nil, nil, wallet.ManagerConfig{}, err
+	}
+
+	mgr, err := wallet.NewManager(ctx, cfg)
+	if err != nil {
+		return nil, nil, wallet.ManagerConfig{}, err
+	}
+	if _, err := mgr.Start(ctx); err != nil {
+		return nil, nil, wallet.ManagerConfig{}, err
+	}
+
+	recWin := uint32(0)
+	w, err := mgr.Create(wallet.CreateWalletParams{
+		Name:              lnwallet.DefaultWalletName,
+		Mode:              wallet.ModeGenSeed,
+		RecoveryWindow:    &recWin,
+		Birthday:          birthday,
+		PubPassphrase:     publicPw,
+		PrivatePassphrase: privatePw,
+	})
+	if err != nil {
+		_ = mgr.Stop()
+
+		return nil, nil, wallet.ManagerConfig{}, err
+	}
+
+	err = w.Unlock(ctx, wallet.UnlockRequest{
+		Passphrase: privatePw,
+		Timeout:    -1,
+	})
+	if err != nil {
+		_ = mgr.Stop()
+
+		return nil, nil, wallet.ManagerConfig{}, err
+	}
+
+	return mgr, w, cfg, nil
+}
+
+// buildWatchOnlyInitialAccounts converts RPC watch-only account xpubs into
+// deterministic wallet.ImportAccountParams entries for ModeShell creation.
+func buildWatchOnlyInitialAccounts(
+	initMsg *WalletInitMsg) ([]wallet.ImportAccountParams, error) {
+
+	scopes := make(
+		[]waddrmgr.ScopedIndex, 0, len(initMsg.WatchOnlyAccounts),
+	)
+	for scope := range initMsg.WatchOnlyAccounts {
+		scopes = append(scopes, scope)
+	}
+
+	sort.Slice(scopes, func(i, j int) bool {
+		if scopes[i].Scope.Purpose == scopes[j].Scope.Purpose {
+			if scopes[i].Scope.Coin == scopes[j].Scope.Coin {
+				return scopes[i].Index < scopes[j].Index
+			}
+
+			return scopes[i].Scope.Coin < scopes[j].Scope.Coin
+		}
+
+		return scopes[i].Scope.Purpose < scopes[j].Scope.Purpose
+	})
+
+	fp := wallet.MasterFingerprint(initMsg.WatchOnlyMasterFingerprint)
+	params := make([]wallet.ImportAccountParams, 0, len(scopes))
+	for _, scopedIdx := range scopes {
+		xpub := initMsg.WatchOnlyAccounts[scopedIdx]
+		if xpub.ChildIndex() < hdkeychain.HardenedKeyStart {
+			return nil, fmt.Errorf("watch-only xpub for %v/%d' "+
+				"must be hardened", scopedIdx.Scope,
+				scopedIdx.Index)
+		}
+		derivedAcct := xpub.ChildIndex() - hdkeychain.HardenedKeyStart
+		if derivedAcct != scopedIdx.Index {
+			return nil, fmt.Errorf("watch-only xpub child index "+
+				"%d does not match declared account %d",
+				derivedAcct, scopedIdx.Index)
+		}
+
+		addrSchema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
+		switch scopedIdx.Scope.Purpose {
+		case waddrmgr.KeyScopeBIP0049Plus.Purpose,
+			waddrmgr.KeyScopeBIP0086.Purpose:
+
+			addrSchema = waddrmgr.ScopeAddrMap[scopedIdx.Scope]
+		}
+
+		name := keychain.WatchOnlyAccountName(
+			scopedIdx.Scope, scopedIdx.Index,
+		)
+
+		scopeCopy := scopedIdx.Scope
+		schemaCopy := addrSchema
+		fpCopy := fp
+		params = append(params, wallet.ImportAccountParams{
+			Scope:                &scopeCopy,
+			AddrSchema:           &schemaCopy,
+			XPub:                 xpub,
+			MasterKeyFingerprint: &fpCopy,
+			Name:                 name,
+			NoChainSync: scopeCopy.Purpose ==
+				keychain.BIP0043Purpose,
+		})
+	}
+
+	return params, nil
+}
+
+// CreateInitializedWallet creates and unlocks a new wallet from an InitWallet
+// RPC message.
+func (u *UnlockerService) CreateInitializedWallet(ctx context.Context,
+	initMsg *WalletInitMsg, remoteSignerEnabled bool) (*wallet.Manager,
+	*wallet.Wallet, wallet.ManagerConfig, time.Time, error) {
+
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	password := initMsg.Passphrase
+	recWin := initMsg.RecoveryWindow
+
+	cfg, err := u.resolveManagerConfig(recWin, password)
+	if err != nil {
+		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
+	}
+
+	mgr, err := wallet.NewManager(ctx, cfg)
+	if err != nil {
+		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
+	}
+	if _, err := mgr.Start(ctx); err != nil {
+		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
+	}
+
+	var (
+		birthday     time.Time
+		createParams = wallet.CreateWalletParams{
+			Name:              lnwallet.DefaultWalletName,
+			RecoveryWindow:    &recWin,
+			PubPassphrase:     password,
+			PrivatePassphrase: password,
+		}
+	)
+
+	switch {
+	case initMsg.WalletSeed != nil:
+		birthday = initMsg.WalletSeed.BirthdayTime()
+		createParams.Mode = wallet.ModeImportSeed
+		createParams.Seed = initMsg.WalletSeed.Entropy[:]
+		createParams.Birthday = birthday
+
+	case initMsg.WalletExtendedKey != nil:
+		birthday = initMsg.ExtendedKeyBirthday
+		createParams.Mode = wallet.ModeImportExtKey
+		createParams.RootKey = initMsg.WalletExtendedKey
+		createParams.Birthday = birthday
+
+	case initMsg.WatchOnlyAccounts != nil:
+		if !remoteSignerEnabled {
+			_ = mgr.Stop()
+
+			return nil, nil, wallet.ManagerConfig{}, time.Time{},
+				fmt.Errorf("cannot initialize watch only " +
+					"wallet with remote signer config " +
+					"disabled")
+		}
+
+		initialAccounts, err := buildWatchOnlyInitialAccounts(initMsg)
+		if err != nil {
+			_ = mgr.Stop()
+
+			return nil, nil, wallet.ManagerConfig{},
+				time.Time{}, err
+		}
+
+		birthday = initMsg.WatchOnlyBirthday
+		createParams.Mode = wallet.ModeShell
+		createParams.WatchOnly = true
+		createParams.InitialAccounts = initialAccounts
+		createParams.Birthday = birthday
+
+	default:
+		_ = mgr.Stop()
+
+		return nil, nil, wallet.ManagerConfig{}, time.Time{},
+			fmt.Errorf("cannot create wallet, neither seed " +
+				"nor extended key was given")
+	}
+
+	newWallet, err := mgr.Create(createParams)
+	if err != nil {
+		_ = mgr.Stop()
+
+		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
+	}
+
+	// TODO(yy): drop the KVDB watch-only bypass and always call Unlock
+	// once KVDB is deprecated.
+	if cfg.Backend != wallet.DBBackendKVDB || !newWallet.IsWatchOnly() {
+		err = newWallet.Unlock(ctx, wallet.UnlockRequest{
+			Passphrase: password,
+			Timeout:    -1,
+		})
+		if err != nil {
+			_ = mgr.Stop()
+
+			return nil, nil, wallet.ManagerConfig{},
+				time.Time{}, err
+		}
+	}
+
+	return mgr, newWallet, cfg, birthday, nil
+}
+
+// LoadAndUnlockManaged opens an existing wallet using the supplied public and
+// private passphrases and returns the owning Manager, unlocked Wallet,
+// resolved ManagerConfig, and an error.
+func (u *UnlockerService) LoadAndUnlockManaged(publicPw, privatePw []byte,
+	recoveryWindow uint32) (*wallet.Manager, *wallet.Wallet,
+	wallet.ManagerConfig, error) {
+
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	ctx := context.Background()
+
+	cfg, err := u.resolveManagerConfig(recoveryWindow, publicPw)
+	if err != nil {
+		return nil, nil, wallet.ManagerConfig{}, err
+	}
+
+	mgr, w, err := u.openAndUnlockWallet(ctx, cfg, privatePw)
+	if err != nil {
+		return nil, nil, wallet.ManagerConfig{}, err
+	}
+
+	return mgr, w, cfg, nil
+}
+
+// openAndUnlockWallet starts the request's Manager, checks for a wallet, and
+// authenticates its passphrase. Native SQL watch-only wallets still have
+// encrypted vault material and need the private passphrase.
+func (u *UnlockerService) openAndUnlockWallet(ctx context.Context,
+	cfg wallet.ManagerConfig, password []byte) (*wallet.Manager,
+	*wallet.Wallet, error) {
+
+	// Only explicit wallet creation may initialize an absent store.
+	exists, err := u.walletExists(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !exists {
+		return nil, nil, errors.New("wallet not found")
+	}
+
+	mgr, err := wallet.NewManager(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	wallets, err := mgr.Start(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	w, err := lnwallet.SelectDefaultWallet(ctx, wallets)
+	if err != nil {
+		return nil, nil, errors.Join(err, mgr.Stop())
+	}
+
+	// TODO(yy): drop the KVDB watch-only bypass and always call Unlock
+	// once KVDB is deprecated.
+	if cfg.Backend != wallet.DBBackendKVDB || !w.IsWatchOnly() {
+		err = w.Unlock(ctx, wallet.UnlockRequest{
+			Passphrase: password,
+			Timeout:    -1,
+		})
+		if err != nil {
+			_ = mgr.Stop()
+
+			return nil, nil, err
+		}
+	}
+
+	return mgr, w, nil
 }
 
 // LoadAndUnlock creates a loader for the wallet and tries to unlock the wallet

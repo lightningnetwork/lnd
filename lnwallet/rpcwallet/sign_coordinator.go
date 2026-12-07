@@ -271,15 +271,79 @@ func (s *SignCoordinator) Stop() {
 	s.wg.Wait()
 }
 
+// receiveHandshake reads one pre-readiness message under ctx, honoring
+// shutdown.
+func (s *SignCoordinator) receiveHandshake(ctx context.Context,
+	stream StreamServer) (*RSResponse, error) {
+
+	type recvResult struct {
+		msg *RSResponse
+		err error
+	}
+	ch := make(chan recvResult, 1)
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+
+		msg, err := stream.Recv()
+		ch <- recvResult{
+			msg: msg,
+			err: err,
+		}
+	}()
+
+	select {
+	case res := <-ch:
+		return res.msg, res.err
+
+	case <-s.quit:
+		return nil, ErrShuttingDown
+
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// sendHandshake sends one pre-readiness message under ctx, honoring shutdown.
+func (s *SignCoordinator) sendHandshake(ctx context.Context,
+	stream StreamServer, req *watchonlyrpc.SignCoordinatorRequest) error {
+
+	errChan := make(chan error, 1)
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		errChan <- stream.Send(req)
+	}()
+
+	select {
+	case err := <-errChan:
+		return err
+
+	case <-s.quit:
+		return ErrShuttingDown
+
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// wrapHandshakeIOErr preserves sentinel shutdown and context errors.
+func wrapHandshakeIOErr(err error, action string) error {
+	if errors.Is(err, ErrShuttingDown) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+
+		return err
+	}
+
+	return fmt.Errorf("error %s: %w", action, err)
+}
+
 // handshake performs the initial handshake with the remote signer. This must
 // be done before any other requests are sent to the remote signer.
 func (s *SignCoordinator) handshake(stream StreamServer) error {
-	var (
-		registerChan     = make(chan *watchonlyrpc.SignerRegistration)
-		registerDoneChan = make(chan struct{})
-		errChan          = make(chan error)
-	)
-
 	// Create a context with a timeout using the context from the stream as
 	// the parent context. This ensures that we'll exit if either the stream
 	// is closed by the remote signer or if we time out.
@@ -288,82 +352,34 @@ func (s *SignCoordinator) handshake(stream StreamServer) error {
 	)
 	defer cancel()
 
-	// Read the first message in a goroutine because the Recv method blocks
-	// until the message arrives.
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-
-		msg, err := stream.Recv()
-		if err != nil {
-			select {
-			case errChan <- err:
-			case <-ctxt.Done():
-			}
-
-			return
-		}
-
-		if msg.GetRefRequestId() != handshakeRequestID {
-			err = fmt.Errorf("initial request ID must be %d, "+
-				"but is: %d", handshakeRequestID,
-				msg.GetRefRequestId())
-
-			select {
-			case errChan <- err:
-			case <-ctxt.Done():
-			}
-
-			return
-		}
-
-		switch req := msg.GetSignResponseType().(type) {
-		case *watchonlyrpc.SignCoordinatorResponse_SignerRegistration:
-			select {
-			case registerChan <- req.SignerRegistration:
-			case <-ctxt.Done():
-			}
-
-			return
-
-		default:
-			err := fmt.Errorf("expected registration message, "+
-				"but got: %T", req)
-
-			select {
-			case errChan <- err:
-			case <-ctxt.Done():
-			}
-
-			return
-		}
-	}()
-
-	// Wait for the initial message to arrive or time out if it takes too
-	// long. The initial message must be a registration message from the
-	// remote signer.
-	select {
-	case signerRegistration := <-registerChan:
-		// TODO(viktor): This could be extended to validate the version
-		// of the remote signer in the future.
-		if signerRegistration.GetRegistrationInfo() == "" {
-			return errors.New("invalid remote signer " +
-				"registration info")
-		}
-
-		// Todo(viktor): The RegistrationChallenge in the
-		// signerRegistration should likely also be signed here.
-
-	case err := <-errChan:
-		return fmt.Errorf("error receiving initial remote signer "+
-			"registration message: %v", err)
-
-	case <-s.quit:
-		return ErrShuttingDown
-
-	case <-ctxt.Done():
-		return ctxt.Err()
+	msg, err := s.receiveHandshake(ctxt, stream)
+	if err != nil {
+		return wrapHandshakeIOErr(
+			err, "receiving initial remote signer "+
+				"registration message",
+		)
 	}
+
+	if msg.GetRefRequestId() != handshakeRequestID {
+		return fmt.Errorf("initial request ID must be %d, but is: %d",
+			handshakeRequestID, msg.GetRefRequestId())
+	}
+
+	regReq, ok := msg.GetSignResponseType().(*watchonlyrpc.
+		SignCoordinatorResponse_SignerRegistration)
+	if !ok {
+		return fmt.Errorf("expected registration message, but got: %T",
+			msg.GetSignResponseType())
+	}
+
+	// TODO(viktor): This could be extended to validate the version
+	// of the remote signer in the future.
+	if regReq.SignerRegistration.GetRegistrationInfo() == "" {
+		return errors.New("invalid remote signer registration info")
+	}
+
+	// Todo(viktor): The RegistrationChallenge in the
+	// signerRegistration should likely also be signed here.
 
 	complete := &watchonlyrpc.RegistrationResponse_RegistrationComplete{
 		// TODO(viktor): The signature should be generated by signing
@@ -376,6 +392,7 @@ func (s *SignCoordinator) handshake(stream StreamServer) error {
 			RegistrationInfo: "watch-only registration info",
 		},
 	}
+
 	// Send a message to the client to indicate that the registration has
 	// successfully completed.
 	req := &watchonlyrpc.SignCoordinatorRequest_RegistrationResponse{
@@ -389,37 +406,12 @@ func (s *SignCoordinator) handshake(stream StreamServer) error {
 		SignRequestType: req,
 	}
 
-	// Send the message in a goroutine because the Send method blocks until
-	// the message is read by the client.
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-
-		err := stream.Send(regCompleteMsg)
-		if err != nil {
-			select {
-			case errChan <- err:
-			case <-ctxt.Done():
-			}
-
-			return
-		}
-
-		close(registerDoneChan)
-	}()
-
-	select {
-	case err := <-errChan:
-		return fmt.Errorf("error sending registration complete "+
-			" message to remote signer: %v", err)
-
-	case <-ctxt.Done():
-		return ctxt.Err()
-
-	case <-s.quit:
-		return ErrShuttingDown
-
-	case <-registerDoneChan:
+	err = s.sendHandshake(ctxt, stream, regCompleteMsg)
+	if err != nil {
+		return wrapHandshakeIOErr(
+			err, "sending registration complete message to remote "+
+				"signer",
+		)
 	}
 
 	return nil

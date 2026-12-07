@@ -7,7 +7,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
 	"github.com/lightningnetwork/lnd/fn/v2"
+	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
 	"github.com/stretchr/testify/mock"
@@ -15,6 +19,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // mockSCStream is a mock implementation of the
@@ -835,6 +840,219 @@ func TestRemoteSignerReconnectsBeforeSend(t *testing.T) {
 	require.True(t, controlPong)
 }
 
+// mockDoneContext mocks Context.Done so concurrency tests can coordinate
+// select entry points through testify expectations without storing a
+// context.Context struct field.
+type mockDoneContext struct {
+	mock.Mock
+}
+
+// Deadline returns the arranged deadline for the mocked context.
+func (c *mockDoneContext) Deadline() (time.Time, bool) {
+	args := c.Called()
+	deadline, _ := args.Get(0).(time.Time)
+
+	return deadline, args.Bool(1)
+}
+
+// Done returns the arranged cancellation channel for this poll.
+func (c *mockDoneContext) Done() <-chan struct{} {
+	args := c.Called()
+	ch, _ := args.Get(0).(<-chan struct{})
+
+	return ch
+}
+
+// Err returns the arranged cancellation error for the mocked context.
+func (c *mockDoneContext) Err() error {
+	args := c.Called()
+
+	return args.Error(0)
+}
+
+// Value returns the arranged value for key.
+func (c *mockDoneContext) Value(key any) any {
+	args := c.Called(key)
+
+	return args.Get(0)
+}
+
+// TestDeliveredResponseSurvivesDisconnect verifies a valid response delivered
+// just before stream closure still reaches the caller intact.
+func TestDeliveredResponseSurvivesDisconnect(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a coordinator and a valid MuSig2 session request paused right
+	// before selecting on its response channel.
+	coordinator, stream, runErr := setupSignCoordinator(t, 2, 2)
+	priv1, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	priv2, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	allKeys := [][]byte{
+		priv1.PubKey().SerializeCompressed(),
+		priv2.PubKey().SerializeCompressed(),
+	}
+	combined, err := input.MuSig2CombineKeys(
+		input.MuSig2Version100RC2,
+		[]*btcec.PublicKey{priv1.PubKey(), priv2.PubKey()}, true,
+		&input.MuSig2Tweaks{},
+	)
+	require.NoError(t, err)
+	nonces, err := musig2.GenNonces(musig2.WithPublicKey(priv1.PubKey()))
+	require.NoError(t, err)
+
+	reqMsg := &signrpc.MuSig2SessionRequest{
+		Version: signrpc.MuSig2Version_MUSIG2_VERSION_V100RC2,
+		KeyLoc: &signrpc.KeyLocator{
+			KeyFamily: 6,
+			KeyIndex:  0,
+		},
+		AllSignerPubkeys: allKeys,
+	}
+	pausedBeforeResp := make(chan struct{})
+	releaseCaller := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseCaller) })
+	t.Cleanup(release)
+	callCtx := &mockDoneContext{}
+	t.Cleanup(func() {
+		callCtx.AssertExpectations(t)
+	})
+	callCtx.On("Done").Return(t.Context().Done()).Times(3)
+	callCtx.On("Done").Run(func(mock.Arguments) {
+		close(pausedBeforeResp)
+		<-releaseCaller
+	}).Return(t.Context().Done()).Once()
+
+	result := make(chan fn.T2[*signrpc.MuSig2SessionResponse, error], 1)
+	go func() {
+		resp, err := coordinator.MuSig2CreateSession(callCtx, reqMsg)
+		result <- fn.NewT2(resp, err)
+	}()
+	req, err := getRequest(stream)
+	require.NoError(t, err)
+	<-pausedBeforeResp
+
+	// Act by delivering a valid MuSig2 session reply and immediately
+	// cancelling the stream before releasing the paused caller.
+	sessionID := input.NewMuSig2SessionID(
+		combined.FinalKey, nonces.PubNonce,
+	)
+	expectedResp := &signrpc.MuSig2SessionResponse{
+		SessionId:         sessionID[:],
+		CombinedKey:       schnorr.SerializePubKey(combined.FinalKey),
+		LocalPublicNonces: nonces.PubNonce[:],
+		Version:           signrpc.MuSig2Version_MUSIG2_VERSION_V100RC2,
+	}
+	stream.sendResponse(&watchonlyrpc.SignCoordinatorResponse{
+		RefRequestId: req.GetRequestId(),
+		SignResponseType: &watchonlyrpc.
+			SignCoordinatorResponse_MuSig2SessionResponse{
+			MuSig2SessionResponse: expectedResp,
+		},
+	})
+	stream.Cancel()
+	require.ErrorIs(t, <-runErr, ErrStreamCanceled)
+	release()
+
+	// Assert the resumed caller receives the pre-delivered session reply
+	// intact rather than disconnect failure.
+	resp, err := (<-result).Unpack()
+	require.NoError(t, err)
+	require.Equal(t, expectedResp.SessionId, resp.SessionId)
+	require.Equal(t, expectedResp.CombinedKey, resp.CombinedKey)
+	require.Equal(
+		t, expectedResp.LocalPublicNonces, resp.LocalPublicNonces,
+	)
+	require.Equal(t, expectedResp.Version, resp.Version)
+}
+
+// TestDuplicateResponseIgnored verifies duplicate replies for a settled request
+// are dropped cleanly and do not affect subsequent requests.
+func TestDuplicateResponseIgnored(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a stream for handshake, two Pings, and a duplicate.
+	coordinator, stream, _ := setupSignCoordinator(t, 3, 4)
+
+	first := make(chan fn.T2[bool, error], 1)
+	go func() {
+		pong, err := coordinator.Ping(t.Context(), time.Second)
+		first <- fn.NewT2(pong, err)
+	}()
+	req1, err := getRequest(stream)
+	require.NoError(t, err)
+	stream.pong(req1.GetRequestId())
+	firstPong, err := (<-first).Unpack()
+	require.NoError(t, err)
+	require.True(t, firstPong)
+
+	// Act by injecting a duplicate reply for the already settled first ID,
+	// then issuing a second Ping request.
+	stream.pong(req1.GetRequestId())
+
+	second := make(chan fn.T2[bool, error], 1)
+	go func() {
+		pong, err := coordinator.Ping(t.Context(), time.Second)
+		second <- fn.NewT2(pong, err)
+	}()
+	req2, err := getRequest(stream)
+	require.NoError(t, err)
+	stream.pong(req2.GetRequestId())
+
+	// Assert the duplicate did not block or interfere with the second Ping.
+	secondPong, err := (<-second).Unpack()
+	require.NoError(t, err)
+	require.True(t, secondPong)
+}
+
+// TestCanceledCallKeepsWirePayload verifies that reusing a caller's request
+// slice after cancellation cannot mutate an already-queued wire payload.
+func TestCanceledCallKeepsWirePayload(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a ready stream whose transport Send blocks behind a gate so
+	// the caller cancels after writer handoff completes.
+	coordinator, stream, _ := setupSignCoordinator(t, 2, 1)
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	stream.sendGate = gate
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := &signrpc.SignMessageReq{
+		Msg: []byte("original"),
+		KeyLoc: &signrpc.KeyLocator{
+			KeyFamily: 6,
+		},
+	}
+	result := make(chan error, 1)
+
+	// Act by cancelling the caller after writer handoff, mutating req.Msg,
+	// and letting the writer serialize the queued wire payload.
+	go func() {
+		_, err := coordinator.SignMessage(ctx, req)
+		result <- err
+	}()
+	<-stream.sendStarted
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+	copy(req.Msg, "modified")
+	release()
+
+	message, err := getRequest(stream)
+	require.NoError(t, err)
+	encoded, err := proto.Marshal(message)
+	require.NoError(t, err)
+
+	// Assert that the serialized payload still holds the original bytes.
+	var decoded watchonlyrpc.SignCoordinatorRequest
+	require.NoError(t, proto.Unmarshal(encoded, &decoded))
+	require.Equal(
+		t, "original", string(decoded.GetSignMessageReq().GetMsg()),
+	)
+}
+
 // TestRemoteSignerSecondRun verifies a competing Run is rejected during
 // handshake while the first stream remains attached.
 func TestRemoteSignerSecondRun(t *testing.T) {
@@ -925,4 +1143,116 @@ func TestWaitUntilConnectedSurvivesFailedHandshake(t *testing.T) {
 		require.NoError(t, <-waitErr)
 		stream2.Cancel()
 	})
+}
+
+// TestStalledSendTimeout verifies both caller deadline and coordinator request
+// timeout expire pre-handoff while the writer is blocked on an active stream.
+func TestStalledSendTimeout(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name           string
+		requestTimeout time.Duration
+		callTimeout    time.Duration
+		wantErr        error
+	}{
+		{
+			name:           "caller deadline shorter than timeout",
+			requestTimeout: time.Second,
+			callTimeout:    40 * time.Millisecond,
+			wantErr:        context.DeadlineExceeded,
+		},
+		{
+			name:           "request timeout shorter than deadline",
+			requestTimeout: 40 * time.Millisecond,
+			callTimeout:    time.Second,
+			wantErr:        ErrRequestTimeout,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a stream whose writer is gated on a prior
+			// request before submitting the timed call.
+			coordinator := NewSignCoordinator(
+				tc.requestTimeout, time.Second,
+			)
+			t.Cleanup(coordinator.Stop)
+			stream, _ := setupNewStream(t, coordinator, 2, 1)
+			gate := make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			t.Cleanup(release)
+			stream.sendGate = gate
+
+			go func() {
+				_, _ = coordinator.Ping(
+					t.Context(), time.Second,
+				)
+			}()
+			<-stream.sendStarted
+
+			// Act while the writer stays blocked on gate.
+			pong, err := coordinator.Ping(
+				t.Context(), tc.callTimeout,
+			)
+
+			// Assert the expected deadline source while gated.
+			require.ErrorIs(t, err, tc.wantErr)
+			require.False(t, pong)
+		})
+	}
+}
+
+// TestSignCoordinatorIgnoreStaleMarkStreamReady verifies stale or nil
+// markStreamReadyReq requests do not open readiness or panic after readiness.
+func TestSignCoordinatorIgnoreStaleMarkStreamReady(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a coordinator with no active stream and a detached streamConn
+	// representing a stale connection.
+	coordinator := NewSignCoordinator(time.Second, time.Second)
+	t.Cleanup(coordinator.Stop)
+	staleConn := &streamConn{
+		done: make(chan struct{}),
+	}
+
+	// Act by sending a readiness mark for the detached connection before
+	// any active stream is registered.
+	readyDone := make(chan struct{})
+	err := coordinator.sendReq(t.Context(), markStreamReadyReq{
+		conn: staleConn,
+		done: readyDone,
+	})
+	require.NoError(t, err)
+	<-readyDone
+
+	// Assert readiness remains unclosed when WaitUntilConnected is polled.
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(
+		t, coordinator.WaitUntilConnected(ctx),
+		context.DeadlineExceeded,
+	)
+
+	// Arrange an active stream through setupNewStream so readiness opens.
+	stream, _ := setupNewStream(t, coordinator, 1, 1)
+	require.NoError(t, coordinator.WaitUntilConnected(t.Context()))
+
+	// Act by sending additional stale and nil markStreamReadyReq requests
+	// after the active stream is already ready.
+	for _, conn := range []*streamConn{staleConn, nil} {
+		done := make(chan struct{})
+		err := coordinator.sendReq(t.Context(), markStreamReadyReq{
+			conn: conn,
+			done: done,
+		})
+		require.NoError(t, err)
+		<-done
+	}
+
+	// Assert readiness remains open and stream cancellation exits cleanly.
+	require.NoError(t, coordinator.WaitUntilConnected(t.Context()))
+	stream.Cancel()
 }

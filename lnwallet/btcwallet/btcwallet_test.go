@@ -7,11 +7,9 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chainhash/v2"
-	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
-	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wtxmgr"
@@ -358,90 +356,95 @@ func TestTransactionDetailsPage(t *testing.T) {
 	}
 }
 
-// TestCheckMempoolAcceptance asserts the CheckMempoolAcceptance behaves as
-// expected.
-func TestCheckMempoolAcceptance(t *testing.T) {
+// publishLabelWallet is a minimal mock ManagedWallet for testing post-broadcast
+// label persistence in PublishTransaction.
+type publishLabelWallet struct {
+	*wallet.Wallet
+
+	mock.Mock
+}
+
+// GetTx returns the mocked tx detail lookup result.
+func (w *publishLabelWallet) GetTx(ctx context.Context,
+	txid chainhash.Hash) (*wallet.TxDetail, error) {
+
+	args := w.Called(ctx, txid)
+	detail, _ := args.Get(0).(*wallet.TxDetail)
+
+	return detail, args.Error(1)
+}
+
+// Broadcast returns the mocked network broadcast outcome.
+func (w *publishLabelWallet) Broadcast(ctx context.Context, tx *wire.MsgTx,
+	label string) error {
+
+	args := w.Called(ctx, tx, label)
+
+	return args.Error(0)
+}
+
+// LabelTx returns the mocked label update outcome.
+func (w *publishLabelWallet) LabelTx(ctx context.Context, txid chainhash.Hash,
+	label string) error {
+
+	args := w.Called(ctx, txid, label)
+
+	return args.Error(0)
+}
+
+// TestPublishTransactionLabelOnKnownTxSuccess verifies that PublishTransaction
+// persists a non-empty label when Broadcast returns nil early without having
+// stored the label on an already-known or already-confirmed tx.
+func TestPublishTransactionLabelOnKnownTxSuccess(t *testing.T) {
 	t.Parallel()
 
-	rt := require.New(t)
+	// Arrange a valid funded tx that is already tracked without a label,
+	// where Broadcast returns nil without setting the requested label so
+	// PublishTransaction must call LabelTx afterward.
+	const label = "channel-close"
+	pkScript, err := txscript.NewScriptBuilder().
+		AddOp(txscript.OP_0).
+		AddData(make([]byte, 20)).
+		Script()
+	require.NoError(t, err)
 
-	// Create a mock chain.Interface.
-	mockChain := &lnmock.MockChain{}
-	defer mockChain.AssertExpectations(t)
-
-	// Create a test tx and a test max feerate.
-	tx := wire.NewMsgTx(2)
-	maxFeeRate := float64(0)
-
-	// Create a test wallet.
-	wallet := &BtcWallet{
-		chain: mockChain,
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0x01},
+				Index: 0,
+			},
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    50_000,
+			PkScript: pkScript,
+		}},
+	}
+	txHash := tx.TxHash()
+	knownTx := &wallet.TxDetail{
+		Hash:   txHash,
+		Status: wallet.TxStatusPublished,
+		Label:  "",
 	}
 
-	// Assert that when the chain backend doesn't support
-	// `TestMempoolAccept`, an error is returned.
-	//
-	// Mock the chain backend to not support `TestMempoolAccept`.
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		nil, rpcclient.ErrBackendVersion).Once()
+	walletMock := &publishLabelWallet{}
+	t.Cleanup(func() {
+		walletMock.AssertExpectations(t)
+	})
 
-	err := wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorIs(err, rpcclient.ErrBackendVersion)
+	walletMock.On("GetTx", mock.Anything, txHash).
+		Return(knownTx, nil).Twice()
+	walletMock.On("Broadcast", mock.Anything, tx, label).
+		Return(nil).Once()
+	walletMock.On("LabelTx", mock.Anything, txHash, label).
+		Return(nil).Once()
 
-	// Assert that when the chain backend doesn't implement
-	// `TestMempoolAccept`, an error is returned.
-	//
-	// Mock the chain backend to not support `TestMempoolAccept`.
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		nil, chain.ErrUnimplemented).Once()
+	b := &BtcWallet{wallet: walletMock}
 
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorIs(err, chain.ErrUnimplemented)
+	// Act by publishing the tx with a non-empty label.
+	err = b.PublishTransaction(tx, label)
 
-	// Assert that when the returned results are not as expected, an error
-	// is returned.
-	//
-	// Mock the chain backend to return more than one result.
-	results := []*btcjson.TestMempoolAcceptResult{
-		{Txid: "txid1", Allowed: true},
-		{Txid: "txid2", Allowed: false},
-	}
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		results, nil).Once()
-
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorContains(err, "expected 1 result from TestMempoolAccept")
-
-	// Assert that when the tx is rejected, the reason is converted to an
-	// RPC error and returned.
-	//
-	// Mock the chain backend to return one result.
-	results = []*btcjson.TestMempoolAcceptResult{{
-		Txid:         tx.TxHash().String(),
-		Allowed:      false,
-		RejectReason: "insufficient fee",
-	}}
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		results, nil).Once()
-	mockChain.On("MapRPCErr", mock.Anything).Return(
-		chain.ErrInsufficientFee).Once()
-
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.ErrorIs(err, chain.ErrInsufficientFee)
-
-	// Assert that when the tx is accepted, no error is returned.
-	//
-	// Mock the chain backend to return one result.
-	results = []*btcjson.TestMempoolAcceptResult{
-		{Txid: tx.TxHash().String(), Allowed: true},
-	}
-	mockChain.On("TestMempoolAccept", []*wire.MsgTx{tx}, maxFeeRate).Return(
-		results, nil).Once()
-
-	// Now call the method under test.
-	err = wallet.CheckMempoolAcceptance(tx)
-	rt.NoError(err)
+	// Assert publication succeeds and mock cleanup verifies LabelTx ran.
+	require.NoError(t, err)
 }

@@ -18,7 +18,6 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
-	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
@@ -33,7 +32,6 @@ import (
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
-	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 )
@@ -1655,8 +1653,8 @@ func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 // NOTE: we are mapping the errors returned from `sendrawtransaction` RPC or
 // the reject reason from `testmempoolaccept` RPC.
 func mapRpcclientError(err error) error {
-	// If we failed to publish the transaction, check whether we got an
-	// error of known type.
+	// If we failed to publish the tx, check whether we got an error of
+	// known type.
 	switch {
 	// If the wallet reports a double spend, convert it to our internal
 	// ErrDoubleSpend and return.
@@ -1679,101 +1677,105 @@ func mapRpcclientError(err error) error {
 	return err
 }
 
-// PublishTransaction performs cursory validation (dust checks, etc), then
-// finally broadcasts the passed transaction to the Bitcoin network. If
-// publishing the transaction fails, an error describing the reason is returned
-// and mapped to the wallet's internal error types. If the transaction is
-// already published to the network (either in the mempool or chain) no error
-// will be returned.
-func (b *BtcWallet) PublishTransaction(tx *wire.MsgTx, label string) error {
-	// For neutrino backend there's no mempool, so we return early by
-	// publishing the transaction.
-	if b.chain.BackEnd() == "neutrino" {
-		err := b.wallet.PublishTransaction(tx, label)
-
-		return mapRpcclientError(err)
+// isDefinitiveBroadcastRejection reports whether err represents a definitive
+// mempool or relay rejection rather than a transient transport, disabled
+// mempool, already-accepted, or readback failure where retained wallet tx
+// history should be preserved.
+func isDefinitiveBroadcastRejection(err error) bool {
+	var rpcErr chain.RPCErr
+	if !errors.As(err, &rpcErr) {
+		return false
 	}
 
-	// For non-neutrino nodes, we will first check whether the transaction
-	// can be accepted by the mempool.
-	// Use a max feerate of 0 means the default value will be used when
-	// testing mempool acceptance. The default max feerate is 0.10 BTC/kvb,
-	// or 10,000 sat/vb.
-	results, err := b.chain.TestMempoolAccept([]*wire.MsgTx{tx}, 0)
+	switch rpcErr {
+	case chain.ErrNoMemPool,
+		chain.ErrTxAlreadyInMempool,
+		chain.ErrTxAlreadyKnown,
+		chain.ErrTxAlreadyConfirmed:
+
+		return false
+	default:
+		return true
+	}
+}
+
+// cleanupRejectedBroadcast deletes an unconfirmed tx retained by a definitively
+// rejected Broadcast attempt, ignoring not-found or already-confirmed states.
+func (b *BtcWallet) cleanupRejectedBroadcast(ctx context.Context,
+	txHash chainhash.Hash, broadcastErr error) {
+
+	// Gate retained-tx cleanup to definitive relay/mempool rejections
+	// rather than transient, disabled-mempool, or already-known errors.
+	if !errors.Is(broadcastErr, base.ErrTxRetained) ||
+		!isDefinitiveBroadcastRejection(broadcastErr) {
+
+		return
+	}
+
+	err := b.wallet.DeleteUnconfirmedTx(ctx, txHash)
+	if err != nil && !errors.Is(err, base.ErrTxNotFound) &&
+		!errors.Is(err, base.ErrTxNotUnconfirmed) {
+
+		log.Errorf("Unable to delete unconfirmed tx %v: %v", txHash,
+			err)
+	}
+}
+
+// PublishTransaction performs cursory validation (dust checks, etc), then
+// finally broadcasts the passed transaction to the Bitcoin network.
+func (b *BtcWallet) PublishTransaction(tx *wire.MsgTx, label string) error {
+	ctx := context.Background()
+	txHash := tx.TxHash()
+
+	// Snapshot whether the wallet already tracks this tx as published and
+	// unmined before Broadcast, because Broadcast persists the tx first
+	// and returns ErrTxRetained on relay rejection; rollback cleanup must
+	// delete only records newly created by this attempt.
+	existing, getErr := b.wallet.GetTx(ctx, txHash)
+	if getErr != nil && !errors.Is(getErr, base.ErrTxNotFound) {
+		return getErr
+	}
+
+	hadTrackedUnminedTx := getErr == nil && existing.Block == nil &&
+		existing.Status == base.TxStatusPublished
+
+	err := b.wallet.Broadcast(ctx, tx, label)
 	if err != nil {
-		// If the chain backend doesn't support the mempool acceptance
-		// test RPC, we'll just attempt to publish the transaction.
-		if errors.Is(err, rpcclient.ErrBackendVersion) {
-			log.Warnf("TestMempoolAccept not supported by "+
-				"backend, consider upgrading %s to a newer "+
-				"version", b.chain.BackEnd())
-
-			err := b.wallet.PublishTransaction(tx, label)
-
-			return mapRpcclientError(err)
+		if !hadTrackedUnminedTx {
+			b.cleanupRejectedBroadcast(ctx, txHash, err)
 		}
 
-		return err
-	}
-
-	// Sanity check that the expected single result is returned.
-	if len(results) != 1 {
-		return fmt.Errorf("expected 1 result from TestMempoolAccept, "+
-			"instead got %v", len(results))
-	}
-
-	result := results[0]
-	log.Debugf("TestMempoolAccept result: %s",
-		lnutils.SpewLogClosure(result))
-
-	// Once mempool check passed, we can publish the transaction.
-	if result.Allowed {
-		err = b.wallet.PublishTransaction(tx, label)
-
 		return mapRpcclientError(err)
 	}
 
-	// If the check failed, there's no need to publish it. We'll handle the
-	// error and return.
-	log.Warnf("Transaction %v not accepted by mempool: %v",
-		tx.TxHash(), result.RejectReason)
+	// Preserve master's label persistence when mempool preflight reported
+	// the tx already known or already confirmed and Broadcast returned
+	// early before storing the label.
+	if label != "" {
+		detail, getErr := b.wallet.GetTx(ctx, txHash)
+		if getErr != nil {
+			if errors.Is(getErr, base.ErrTxNotFound) {
+				return nil
+			}
 
-	// We need to use the string to create an error type and map it to a
-	// btcwallet error.
-	err = b.chain.MapRPCErr(errors.New(result.RejectReason))
-
-	//nolint:ll
-	// These two errors are ignored inside `PublishTransaction`:
-	// https://github.com/btcsuite/btcwallet/blob/master/wallet/wallet.go#L3763
-	// To keep our current behavior, we need to ignore the same errors
-	// returned from TestMempoolAccept.
-	//
-	// TODO(yy): since `LightningWallet.PublishTransaction` always publish
-	// the same tx twice, we'd always get ErrTxAlreadyInMempool. We should
-	// instead create a new rebroadcaster that monitors the mempool, and
-	// only rebroadcast when the tx is evicted. This way we don't need to
-	// broadcast twice, and can instead return these errors here.
-	switch {
-	// NOTE: In addition to ignoring these errors, we need to call
-	// `PublishTransaction` again because we need to mark the label in the
-	// wallet. We can remove this exception once we have the above TODO
-	// fixed.
-	case errors.Is(err, chain.ErrTxAlreadyInMempool),
-		errors.Is(err, chain.ErrTxAlreadyKnown),
-		errors.Is(err, chain.ErrTxAlreadyConfirmed):
-
-		err := b.wallet.PublishTransaction(tx, label)
-		return mapRpcclientError(err)
+			return getErr
+		}
+		if detail.Label != label {
+			err := b.wallet.LabelTx(ctx, txHash, label)
+			if err != nil && !errors.Is(err, base.ErrTxNotFound) {
+				return err
+			}
+		}
 	}
 
-	return mapRpcclientError(err)
+	return nil
 }
 
 // neutrinoBroadcastMsg is the PackageMsg returned by the neutrino best-effort
 // path. It is deliberately not "success": a neutrino light client has no
 // mempool, so it cannot confirm the package was accepted. It broadcasts the
-// transactions and reports them as broadcast-but-unverified, which callers
-// must treat as an unverified relay attempt, not a package-accept verdict.
+// txns and reports them as broadcast-but-unverified, which callers must treat
+// as an unverified relay attempt, not a package-accept verdict.
 const neutrinoBroadcastMsg = "broadcast-unverified"
 
 // SubmitPackage submits a package of related transactions (topologically
@@ -2468,34 +2470,8 @@ func (b *BtcWallet) RemoveDescendants(tx *wire.MsgTx) error {
 	return b.wallet.RemoveDescendants(tx)
 }
 
-// CheckMempoolAcceptance is a wrapper around `TestMempoolAccept` which checks
-// the mempool acceptance of a transaction.
+// CheckMempoolAcceptance checks the mempool acceptance of a tx via the managed
+// wallet's chain backend.
 func (b *BtcWallet) CheckMempoolAcceptance(tx *wire.MsgTx) error {
-	// Use a max feerate of 0 means the default value will be used when
-	// testing mempool acceptance. The default max feerate is 0.10 BTC/kvb,
-	// or 10,000 sat/vb.
-	results, err := b.chain.TestMempoolAccept([]*wire.MsgTx{tx}, 0)
-	if err != nil {
-		return err
-	}
-
-	// Sanity check that the expected single result is returned.
-	if len(results) != 1 {
-		return fmt.Errorf("expected 1 result from TestMempoolAccept, "+
-			"instead got %v", len(results))
-	}
-
-	result := results[0]
-	log.Debugf("TestMempoolAccept result: %s",
-		lnutils.SpewLogClosure(result))
-
-	// Mempool check failed, we now map the reject reason to a proper RPC
-	// error and return it.
-	if !result.Allowed {
-		err := b.chain.MapRPCErr(errors.New(result.RejectReason))
-
-		return fmt.Errorf("mempool rejection: %w", err)
-	}
-
-	return nil
+	return b.wallet.CheckMempoolAcceptance(context.Background(), tx)
 }

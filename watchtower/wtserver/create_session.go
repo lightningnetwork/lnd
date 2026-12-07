@@ -148,6 +148,12 @@ func (s *Server) replyCreateSession(peer Peer, id *wtdb.SessionID,
 		Data:        data,
 	}
 
+	// CreateSession is always the final exchange on this connection.
+	// Release the session slot before writing the reply so an immediate
+	// reconnect from the client after reading it cannot hit
+	// ErrPeerAlreadyConnected.
+	s.releasePeer(id, peer)
+
 	err := s.sendMessage(peer, msg)
 	if err != nil {
 		log.Errorf("unable to send CreateSessionReply to %s", id)

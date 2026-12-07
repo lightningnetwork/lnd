@@ -9,6 +9,8 @@ import (
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btclog/v2"
+	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/kvdb/etcd"
 	"github.com/lightningnetwork/lnd/kvdb/postgres"
@@ -250,6 +252,19 @@ type DatabaseBackends struct {
 	// the underlying wallet database from.
 	WalletDB btcwallet.LoaderOption
 
+	// WalletDBCfg configures the managed wallet's database backend.
+	WalletDBCfg wallet.ManagerConfig
+
+	// WalletDBProbe opens an existing legacy KVDB wallet database without
+	// creating a new bbolt file. Separate from WalletDBCfg.OpenKVDB (which
+	// creates wallet.db via kvdb.GetBoltBackend when absent), this probe
+	// lets pre-unlock discovery check existence and must be closed by the
+	// caller. Nil when native SQL wallet storage is selected.
+	//
+	// TODO(yy): remove it once kvdb is deprecated so NewManager + Start
+	// handles wallet discovery directly.
+	WalletDBProbe func(context.Context) (walletdb.DB, error)
+
 	// NativeSQLStore holds a reference to the native SQL store that can
 	// be used for native SQL queries for tables that already support it.
 	// This may be nil if the use-native-sql flag was not set.
@@ -368,6 +383,23 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		}
 		closeFuncs[NSTowerServerDB] = etcdTowerServerBackend.Close
 
+		// Configure a lazy KVDB opener using the daemon lifetime
+		// context because kvdb/etcd retains the context passed to Open
+		// across the lifetime of the opened walletdb.DB handle.
+		//
+		// TODO(yy): remove it once kvdb is deprecated.
+		etcdWalletCfg := db.Etcd.
+			CloneWithSubNamespace(NSWalletDB).
+			CloneWithSingleWriter()
+		walletDBCfg := newKVDBManagerConfig(
+			func() (walletdb.DB, error) {
+				return kvdb.Open(
+					kvdb.EtcdBackendName, ctx,
+					etcdWalletCfg,
+				)
+			},
+		)
+
 		etcdWalletBackend, err := kvdb.Open(
 			kvdb.EtcdBackendName, ctx,
 			db.Etcd.
@@ -398,8 +430,10 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 			WalletDB: btcwallet.LoaderWithExternalWalletDB(
 				etcdWalletBackend,
 			),
-			Remote:     true,
-			CloseFuncs: closeFuncs,
+			WalletDBCfg:   walletDBCfg,
+			WalletDBProbe: walletDBCfg.OpenKVDB,
+			Remote:        true,
+			CloseFuncs:    closeFuncs,
 		}, nil
 
 	case PostgresBackend:
@@ -480,6 +514,16 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		}
 		closeFuncs[NSWalletDB] = postgresWalletBackend.Close
 
+		// TODO(yy): remove it once kvdb is deprecated.
+		walletDBCfg := newKVDBManagerConfig(
+			func() (walletdb.DB, error) {
+				return kvdb.Open(
+					kvdb.PostgresBackendName, ctx,
+					postgresConfigWalletDB, NSWalletDB,
+				)
+			},
+		)
+
 		var nativeSQLStore sqldb.DB
 		if db.UseNativeSQL {
 			nativePostgresStore, err := sqldb.NewPostgresStore(
@@ -521,6 +565,8 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 			WalletDB: btcwallet.LoaderWithExternalWalletDB(
 				postgresWalletBackend,
 			),
+			WalletDBCfg:    walletDBCfg,
+			WalletDBProbe:  walletDBCfg.OpenKVDB,
 			NativeSQLStore: nativeSQLStore,
 			Remote:         true,
 			CloseFuncs:     closeFuncs,
@@ -602,6 +648,17 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		}
 		closeFuncs[NSWalletDB] = sqliteWalletBackend.Close
 
+		// TODO(yy): remove it once kvdb is deprecated.
+		walletDBCfg := newKVDBManagerConfig(
+			func() (walletdb.DB, error) {
+				return kvdb.Open(
+					kvdb.SqliteBackendName, ctx,
+					sqliteConfig, walletDBPath,
+					SqliteChainDBName, NSWalletDB,
+				)
+			},
+		)
+
 		var nativeSQLStore sqldb.DB
 		if db.UseNativeSQL {
 			nativeSQLiteStore, err := sqldb.NewSqliteStore(
@@ -644,6 +701,8 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 			WalletDB: btcwallet.LoaderWithExternalWalletDB(
 				sqliteWalletBackend,
 			),
+			WalletDBCfg:    walletDBCfg,
+			WalletDBProbe:  walletDBCfg.OpenKVDB,
 			NativeSQLStore: nativeSQLStore,
 			CloseFuncs:     closeFuncs,
 		}, nil
@@ -731,6 +790,8 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		closeFuncs[NSTowerServerDB] = towerServerBackend.Close
 	}
 
+	walletDBCfg, probe := ResolveBoltWalletConfig(walletDBPath, db.Bolt)
+
 	returnEarly = false
 
 	return &DatabaseBackends{
@@ -749,8 +810,100 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		WalletDB: btcwallet.LoaderWithLocalWalletDB(
 			walletDBPath, db.Bolt.NoFreelistSync, db.Bolt.DBTimeout,
 		),
-		CloseFuncs: closeFuncs,
+		WalletDBCfg:   walletDBCfg,
+		WalletDBProbe: probe,
+		CloseFuncs:    closeFuncs,
 	}, nil
+}
+
+// newKVDBManagerConfig wraps openDB in a context-aware wallet.ManagerConfig
+// opener for a KVDB-backed wallet store.
+//
+// TODO(yy): remove it once kvdb is deprecated.
+func newKVDBManagerConfig(
+	openDB func() (walletdb.DB, error)) wallet.ManagerConfig {
+
+	return wallet.ManagerConfig{
+		Backend: wallet.DBBackendKVDB,
+		OpenKVDB: func(openCtx context.Context) (walletdb.DB, error) {
+			if err := openCtx.Err(); err != nil {
+				return nil, err
+			}
+
+			return openDB()
+		},
+	}
+}
+
+// NewBoltWalletProbe returns a non-creating Bolt opener for pre-unlock wallet
+// discovery at dataSource. Unlike Manager's OpenKVDB opener (which calls
+// kvdb.GetBoltBackend and creates wallet.db when absent), this probe opens an
+// existing Bolt file without creating or compacting it and must be closed by
+// the caller.
+//
+// TODO(yy): temporary KVDB coexistence guard; remove once KVDB is deprecated so
+// NewManager + Start handles wallet discovery directly.
+func NewBoltWalletProbe(dataSource string, noFreelistSync bool,
+	dbTimeout time.Duration) func(context.Context) (walletdb.DB, error) {
+
+	if dbTimeout == 0 {
+		dbTimeout = kvdb.DefaultDBTimeout
+	}
+
+	return func(ctx context.Context) (walletdb.DB, error) {
+		// Check cancellation before acquiring Bolt's file lock.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		return kvdb.Open(
+			kvdb.BoltBackendName, dataSource, noFreelistSync,
+			dbTimeout, true,
+		)
+	}
+}
+
+// ResolveBoltWalletConfig configures wallet storage for a local bbolt
+// directory and its non-creating discovery opener.
+//
+// TODO(yy): remove it once kvdb is deprecated.
+func ResolveBoltWalletConfig(walletDBPath string,
+	boltCfg *kvdb.BoltConfig) (wallet.ManagerConfig,
+	func(context.Context) (walletdb.DB, error)) {
+
+	var (
+		dbTimeout         = kvdb.DefaultDBTimeout
+		noFreelistSync    bool
+		autoCompact       bool
+		autoCompactMinAge time.Duration
+	)
+	if boltCfg != nil {
+		if boltCfg.DBTimeout != 0 {
+			dbTimeout = boltCfg.DBTimeout
+		}
+		noFreelistSync = boltCfg.NoFreelistSync
+		autoCompact = boltCfg.AutoCompact
+		autoCompactMinAge = boltCfg.AutoCompactMinAge
+	}
+
+	boltWalletCfg := &kvdb.BoltBackendConfig{
+		DBPath:            walletDBPath,
+		DBFileName:        WalletDBName,
+		DBTimeout:         dbTimeout,
+		NoFreelistSync:    noFreelistSync,
+		AutoCompact:       autoCompact,
+		AutoCompactMinAge: autoCompactMinAge,
+	}
+
+	probe := NewBoltWalletProbe(
+		filepath.Join(walletDBPath, WalletDBName), noFreelistSync,
+		dbTimeout,
+	)
+	mgrCfg := newKVDBManagerConfig(func() (walletdb.DB, error) {
+		return kvdb.GetBoltBackend(boltWalletCfg)
+	})
+
+	return mgrCfg, probe
 }
 
 // SignetChallengeDigest computes the 32-byte Signet challenge digest

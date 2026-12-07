@@ -34,6 +34,7 @@ import (
 	"github.com/lightningnetwork/lnd/htlcswitch/hop"
 	"github.com/lightningnetwork/lnd/input"
 	invpkg "github.com/lightningnetwork/lnd/invoices"
+	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnpeer"
 	"github.com/lightningnetwork/lnd/lntest/wait"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -8867,4 +8868,108 @@ func testResolutionSettlePersistsPreimage(t *testing.T, cacheErr error,
 	cached, ok := pCache.LookupPreimage(preimage.Hash())
 	require.True(t, ok, "preimage revealed before it was persisted")
 	require.Equal(t, preimage, cached)
+}
+
+// TestChannelLinkPropagatesIncomingNoOp checks that both packet construction
+// paths carry the incoming channel's NoOp classification to the switch.
+func TestChannelLinkPropagatesIncomingNoOp(t *testing.T) {
+	t.Parallel()
+
+	harness, err := newSingleLinkTestHarness(
+		t, btcutil.SatoshiPerBitcoin*5, 0,
+	)
+	require.NoError(t, err)
+	require.IsType(t, &channelLink{}, harness.aliceLink)
+	//nolint:forcetypeassert
+	link := harness.aliceLink.(*channelLink)
+	t.Cleanup(func() { link.cg.Quit() })
+	link.mailBox = newMemoryMailBox(&mailBoxConfig{})
+
+	// Supply the channel type for classification without running a
+	// commitment exchange. This test starts at the forwarding package.
+	state := link.channel.State()
+	state.ChanType |= channeldb.SimpleTaprootFeatureBit |
+		channeldb.TapscriptRootBit
+
+	var nextHop [8]byte
+	binary.BigEndian.PutUint64(nextHop[:], 1)
+	payload := hop.NewLegacyPayload(&sphinx.HopData{
+		NextAddress:   nextHop,
+		ForwardAmount: 10000,
+		OutgoingCltv:  testStartingHeight + 30,
+	})
+	onion, err := generateRoute(payload)
+	require.NoError(t, err)
+
+	noOpType := uint64(lnwallet.NoOpHtlcTLVEntry.TypeVal())
+	pkg := channeldb.NewFwdPkg(
+		link.ShortChanID(), 1, []channeldb.LogUpdate{
+			{UpdateMsg: &lnwire.UpdateAddHTLC{
+				ID:        0,
+				Amount:    11000,
+				Expiry:    testStartingHeight + 40,
+				OnionBlob: onion,
+				CustomRecords: lnwire.CustomRecords{
+					noOpType: nil,
+				},
+			}},
+			{UpdateMsg: &lnwire.UpdateAddHTLC{
+				ID:        1,
+				Amount:    11000,
+				Expiry:    testStartingHeight + 40,
+				OnionBlob: onion,
+			}},
+		}, nil,
+	)
+	db := testChannelStateDB(t, link.channel).GetParentDB()
+	packager := channeldb.NewChannelPackager(pkg.Source)
+	require.NoError(t, kvdb.Update(db, func(tx kvdb.RwTx) error {
+		return packager.AddFwdPkg(tx, pkg)
+	}, func() {}))
+
+	for _, tc := range []struct {
+		name   string
+		state  channeldb.FwdState
+		replay bool
+	}{
+		{name: "fresh", state: channeldb.FwdStateLockedIn},
+		{
+			name: "replay", state: channeldb.FwdStateProcessed,
+			replay: true,
+		},
+	} {
+		passed := t.Run(tc.name, func(t *testing.T) {
+			pkgs, err := link.channel.LoadFwdPkgs()
+			require.NoError(t, err)
+			require.Len(t, pkgs, 1)
+			require.Equal(t, tc.state, pkgs[0].State)
+
+			// Replace the decoder because processing consumes the
+			// cached iterators.
+			link.cfg.DecodeHopIterators =
+				newMockIteratorDecoder().DecodeHopIterators
+			var (
+				packets []*htlcPacket
+				replay  bool
+			)
+			link.cfg.ForwardPackets = func(_ <-chan struct{},
+				isReplay bool, batch ...*htlcPacket) error {
+
+				packets = append(packets, batch...)
+				replay = isReplay
+				return nil
+			}
+			link.processRemoteAdds(pkgs[0])
+
+			require.Equal(t, tc.replay, replay)
+			require.Len(t, packets, 2)
+			require.Zero(t, packets[0].incomingHTLCID)
+			require.True(t, packets[0].incomingNoOp)
+			require.EqualValues(t, 1, packets[1].incomingHTLCID)
+			require.False(t, packets[1].incomingNoOp)
+		})
+		if !passed {
+			return
+		}
+	}
 }

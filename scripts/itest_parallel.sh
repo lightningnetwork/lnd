@@ -14,7 +14,7 @@ exit_code=0
 # Run commands using xargs in parallel and capture their PIDs
 pids=()
 for ((i=0; i<PROCESSES; i++)); do 
-    scripts/itest_part.sh $i $TRANCHES $SHUFFLE_SEED $@ &
+    scripts/itest_part.sh $i $TRANCHES $SHUFFLE_SEED "$@" &
     pids+=($!)
 done
 

@@ -2,12 +2,13 @@
 
 set -euo pipefail
 
-mode=${1:?usage: ci-quarantine.sh filter|run}
+mode=${1:?usage: ci-quarantine.sh filter [matrix-leg] | run}
 case "$mode" in
     filter|run) ;;
     *) echo "Unknown quarantine mode: $mode" >&2; exit 2 ;;
 esac
 
+matrix_leg=${2:-}
 filter=
 result=0
 if [[ "$mode" == run ]]; then
@@ -18,27 +19,55 @@ while read -r package test_name target issue; do
     if [[ -z "$package" || "$package" == \#* ]]; then
         continue
     fi
-    if [[ ! "$test_name" =~ ^Test[A-Za-z0-9_]+(/[A-Za-z0-9_:]+)*$ ||
-          ! "$issue" =~ ^[0-9]+$ ||
-          ( "$target" != unit && "$target" != unit-race ) ]]; then
+    case "$target" in
+        unit|unit-race)
+            name_pattern='^Test[A-Za-z0-9_]+(/[A-Za-z0-9_:]+)*$'
+            # Anchor each segment to avoid selecting siblings.
+            separator='$/^'
+            pattern="^${test_name//\//$separator}\$"
+            selector=
+            pass_pattern="$test_name"
+            ;;
+        itest)
+            name_pattern='^[A-Za-z0-9_-]+$'
+            pattern="^TestLightningNetworkDaemon$/^tranche[0-9]+$/^[0-9]+-of-[0-9]+$/^.+$/^$test_name\$"
+            selector="$package"
+            pass_pattern="TestLightningNetworkDaemon/[^ ]+/$test_name"
+            ;;
+        *)
+            echo "Invalid quarantine target: $target" >&2
+            exit 2
+            ;;
+    esac
+    if [[ ! "$test_name" =~ $name_pattern || ! "$issue" =~ ^[0-9]+$ ]]; then
         echo "Invalid quarantine entry for $package: $test_name" >&2
         exit 2
     fi
 
-    # Go splits slash-delimited filters into separate expressions, so anchor
-    # each segment to avoid selecting sibling tests or other wallet backends.
-    separator='$/^'
-    pattern="^${test_name//\//$separator}\$"
     if [[ "$mode" == filter ]]; then
-        filter="${filter:+$filter|}$pattern"
+        if [[ "$matrix_leg" == "$selector" ]]; then
+            filter="${filter:+$filter|}$pattern"
+        fi
         continue
     fi
 
     log="quarantine-logs/${test_name//\//_}.log"
     echo "Running $package/$test_name (issue #$issue)"
-    if GOFLAGS="${GOFLAGS:+$GOFLAGS }-count=1 -v -run=$pattern" \
-        make "$target" pkg="$package" timeout=3m 2>&1 | tee "$log" &&
-        grep -Eq "^[[:space:]]*--- PASS: $test_name \(" "$log"; then
+    test_status=0
+    if [[ "$target" == itest ]]; then
+        make itest backend="${package%%-*}" dbbackend="${package#*-}" \
+            icase="^$test_name"'$$' timeout=5m 2>&1 | tee "$log" ||
+            test_status=$?
+        if [[ -d itest/.logs-tranche0 ]]; then
+            cp -R itest/.logs-tranche0 "quarantine-logs/$test_name"
+        fi
+    else
+        GOFLAGS="${GOFLAGS:+$GOFLAGS }-count=1 -v -run=$pattern" \
+            make "$target" pkg="$package" timeout=3m 2>&1 | tee "$log" ||
+            test_status=$?
+    fi
+    if (( test_status == 0 )) &&
+        grep -Eq "^[[:space:]]*--- PASS: $pass_pattern \(" "$log"; then
         outcome=passed
     else
         outcome=failed

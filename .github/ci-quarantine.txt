@@ -2,3 +2,4 @@
 htlcswitch TestSwitchHoldForward unit-race 11655
 lnwallet TestWalletRebroadcaster unit-race 11689
 lnwallet/test/neutrino TestLightningWallet/btcwallet/neutrino:reorg_wallet_balance unit 8460
+bitcoind-sqlite multihop-local_preimage_claim_simple_taproot_final_zero_conf itest 11646

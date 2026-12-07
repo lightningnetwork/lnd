@@ -109,7 +109,7 @@ ten legs run.
 | `Cross compilation` arm (`cross-compile-arm`) | | | ✅ | ✅ |
 | `Run unit tests` unit-cover, unit-module (`unit-test`) | | ✅ | ✅ | ✅ |
 | `Run unit tests` DB tags and race, 8 legs (`unit-test-merge`) | | | ✅ | ✅ |
-| `Quarantined unit tests` (`unit-test-quarantine`) | | | | ✅ |
+| `Quarantined tests` (`test-quarantine`) | | | | ✅ |
 | `Run basic itests`, 5 backends (`basic-integration-test`) | | | ✅ | ✅ |
 | `Run itests` etcd, sqlite, postgres (`integration-test`) | | | ✅ | ✅ |
 | `Run itests` rpcpolling, native SQL, 5 legs (`integration-test-nightly`) | | | | ✅ |
@@ -137,7 +137,7 @@ checks, lint, and cross-compilation test the checkout as is. Itest matrices
 use `fail-fast: false`; a failed itest job uploads its zipped logs for 5 days,
 and backwards-compatibility logs are kept for 7 days.
 
-## Quarantined unit tests
+## Quarantined tests
 
 Add a test to [the quarantine list](../.github/ci-quarantine.txt) when a
 confirmed CI flake needs a temporary exclusion. Each entry names the package,
@@ -146,7 +146,9 @@ issue. Use the name printed by `go test -v`, including any backend segment, to
 limit the exclusion to the affected case. Go applies the skip filter across
 packages, so use a test path that uniquely identifies the case.
 
-The regular CI unit jobs exclude these names. Local runs still include them.
+The regular CI unit jobs exclude the listed unit cases. Integration entries
+name the affected CI matrix leg in place of a package and contain only the
+case name. Local runs still include quarantined cases.
 The nightly quarantine job runs each entry separately, reports its outcome in
 the job summary, and uploads its output. Its results do not affect
 `CI result`. Remove the entry when the fix restores reliable coverage.

@@ -78,13 +78,13 @@
 ## Functional Enhancements
 
 * lnd now supports an [outbound remote
-  signer](https://github.com/lightningnetwork/lnd/pull/8754) (experimental).
+  signer](https://github.com/lightningnetwork/lnd/pull/8754).
   Instead of the watch-only node dialing the signer, the signer opens a single
   outbound connection to the watch-only node, so the signer needs no open
   inbound port. The watch-only node enables this with
-  `remotesigner.experimentalallowinboundconnection` and
-  `remotesigner.experimentalrpclisten`, and the signer with
-  `remotesigner.experimentalenable`. See
+  `remotesigner.allowinboundconnection` and
+  `remotesigner.rpclisten`, and the signer with
+  `watchonlynode.enable`. See
   [remote-signing.md](https://github.com/lightningnetwork/lnd/blob/master/docs/remote-signing.md)
   for setup.
 

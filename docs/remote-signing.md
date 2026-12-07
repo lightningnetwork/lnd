@@ -60,7 +60,7 @@ Be aware that the same connection has the opposite name on the other side, so
 the labels appear inverted depending on which node you are looking at. A setup
 using an "outbound" remote signer is one where the watch-only node accepts an
 *inbound* connection, which is why the option that selects it is called
-`remotesigner.experimentalallowinboundconnection` and why the watch-only node's
+`remotesigner.allowinboundconnection` and why the watch-only node's
 internals refer to it as an inbound connection. Where it matters, this document
 says which node dials rather than relying on the labels.
 
@@ -244,7 +244,7 @@ remotesigner.macaroonpath=/home/watch-only/example/signer.custom.macaroon
 # Optionally, specify that the watch-only doesn't allow any inbound connections
 # from the remote signer.
 # However, since this is the default behaviour, this isn't required.
-remotesigner.experimentalallowinboundconnection=false
+remotesigner.allowinboundconnection=false
 ```
 
 After starting "watch-only", the wallet can be created in watch-only mode by
@@ -320,7 +320,7 @@ bitcoin.mainnet=true
 bitcoin.node=nochainbackend
 
 # Specify that signer will make an outbound connection to the watch-only node.
-watchonlynode.experimentalenable=true
+watchonlynode.enable=true
 
 # The watch-only node's dedicated remote signer RPC host.
 watchonlynode.rpchost=zane.example.internal:10019
@@ -390,12 +390,12 @@ remotesigner.enable=true
 
 # Specify that the watch-only node will accept an incoming connection from the
 # remote signer.
-remotesigner.experimentalallowinboundconnection=true
+remotesigner.allowinboundconnection=true
 
 # Dedicated RPC listen address for the remote signer connection. This should
 # match the watchonlynode.rpchost configured on the signer node in
 # step 1.
-remotesigner.experimentalrpclisten=zane.example.internal:10019
+remotesigner.rpclisten=zane.example.internal:10019
 ```
 
 It is also recommended to set the following parameter, which defines the

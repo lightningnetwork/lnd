@@ -468,8 +468,8 @@ func TestRemoteSignerMandatoryMiddleware(t *testing.T) {
 	cfg.RPCMiddleware.Enable = true
 	cfg.RPCMiddleware.Mandatory = []string{"unregistered"}
 	cfg.RemoteSigner.Enable = true
-	cfg.RemoteSigner.ExperimentalAllowInboundConnection = true
-	cfg.RemoteSigner.ExperimentalRPCListeners = []string{"127.0.0.1:0"}
+	cfg.RemoteSigner.AllowInboundConnection = true
+	cfg.RemoteSigner.RPCListeners = []string{"127.0.0.1:0"}
 	mainChain := rpcperms.NewInterceptorChain(
 		rpcsLog, true, cfg.RPCMiddleware.Mandatory,
 	)

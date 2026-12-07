@@ -151,7 +151,7 @@ func TestNormalizeRemoteSignerListenAddrs(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			inboundCfg := lncfg.InboundWatchOnlyCfg{
-				ExperimentalRPCListeners: []string{
+				RPCListeners: []string{
 					test.listener,
 				},
 			}

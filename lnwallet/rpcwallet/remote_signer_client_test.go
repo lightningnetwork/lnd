@@ -995,7 +995,7 @@ func TestRemoteSignerClientBuilder(t *testing.T) {
 			t.Parallel()
 
 			cfg := lncfg.DefaultWatchOnlyNodeCfg()
-			cfg.ExperimentalEnable = test.isSignerNode
+			cfg.Enable = test.isSignerNode
 
 			builder := NewRemoteSignerClientBuilder(cfg)
 
@@ -1026,7 +1026,7 @@ func TestRemoteSignerClientBuilderErrorNamesBuildInstructions(t *testing.T) {
 	t.Parallel()
 
 	cfg := lncfg.DefaultWatchOnlyNodeCfg()
-	cfg.ExperimentalEnable = true
+	cfg.Enable = true
 
 	_, err := NewRemoteSignerClientBuilder(cfg).Build(nil)
 	require.ErrorIs(t, err, ErrSignerSubServersMissing)

@@ -12,14 +12,14 @@ import (
 func TestRemoteSignerValidateInboundRequiresListeners(t *testing.T) {
 	cfg := lncfg.DefaultRemoteSignerCfg()
 	cfg.Enable = true
-	cfg.ExperimentalAllowInboundConnection = true
+	cfg.AllowInboundConnection = true
 
 	err := cfg.Validate()
 	require.ErrorContains(
-		t, err, "remotesigner.experimentalrpclisten must be set",
+		t, err, "remotesigner.rpclisten must be set",
 	)
 
-	cfg.ExperimentalRPCListeners = []string{"localhost"}
+	cfg.RPCListeners = []string{"localhost"}
 
 	require.NoError(t, cfg.Validate())
 }

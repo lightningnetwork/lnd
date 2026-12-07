@@ -327,15 +327,15 @@ func prepareOutboundRemoteSignerTest(ht *lntest.HarnessTest,
 	// outbound connection to it.
 	rsHost := fmt.Sprintf("localhost:%d", port.NextAvailablePort())
 	rsRpcListen := fmt.Sprintf(
-		"--remotesigner.experimentalrpclisten=%s", rsHost,
+		"--remotesigner.rpclisten=%s", rsHost,
 	)
 
 	watchOnly := ht.CreateNewNode(
 		"WatchOnly", append([]string{
 			"--remotesigner.enable",
-			"--remotesigner.experimentalallowinboundconnection",
+			"--remotesigner.allowinboundconnection",
 			"--remotesigner.timeout=30s",
-			"--remotesigner.experimentalrequesttimeout=30s",
+			"--remotesigner.requesttimeout=30s",
 			rsRpcListen,
 
 			// As in prepareInboundRemoteSignerTest, tolerate
@@ -350,9 +350,9 @@ func prepareOutboundRemoteSignerTest(ht *lntest.HarnessTest,
 	// watch-only node, we must specify the watch-only node's RPC
 	// connection details in the signer's configuration.
 	signerArgs := []string{
-		"--watchonlynode.experimentalenable",
+		"--watchonlynode.enable",
 		"--watchonlynode.timeout=30s",
-		"--watchonlynode.experimentalrequesttimeout=10s",
+		"--watchonlynode.requesttimeout=10s",
 		fmt.Sprintf(
 			"--watchonlynode.rpchost=%s",
 			rsHost,
@@ -768,11 +768,11 @@ func testOutboundRSMacaroonEnforcement(ht *lntest.HarnessTest) {
 	watchOnlyArgs := []string{
 		"--rpcmiddleware.enable",
 		"--remotesigner.enable",
-		"--remotesigner.experimentalallowinboundconnection",
-		fmt.Sprintf("--remotesigner.experimentalrpclisten=%s",
+		"--remotesigner.allowinboundconnection",
+		fmt.Sprintf("--remotesigner.rpclisten=%s",
 			remoteSignerHost),
 		fmt.Sprintf("--remotesigner.timeout=%v", wait.DefaultTimeout),
-		"--remotesigner.experimentalrequesttimeout=15s",
+		"--remotesigner.requesttimeout=15s",
 
 		// As in prepareInboundRemoteSignerTest, tolerate transient
 		// pings of the signer instead of stopping the node after a
@@ -810,11 +810,11 @@ func testOutboundRSMacaroonEnforcement(ht *lntest.HarnessTest) {
 	// lacks the `remotesigner` entity required when the signer node
 	// connects to the watch-only node.
 	connectionCfg := lncfg.ConnectionCfg{
-		RPCHost:                    remoteSignerHost,
-		MacaroonPath:               watchOnly.Cfg.InvoiceMacPath,
-		TLSCertPath:                watchOnly.Cfg.TLSCertPath,
-		Timeout:                    10 * time.Second,
-		ExperimentalRequestTimeout: 10 * time.Second,
+		RPCHost:        remoteSignerHost,
+		MacaroonPath:   watchOnly.Cfg.InvoiceMacPath,
+		TLSCertPath:    watchOnly.Cfg.TLSCertPath,
+		Timeout:        10 * time.Second,
+		RequestTimeout: 10 * time.Second,
 	}
 
 	streamFeeder := rpcwallet.NewStreamFeeder(connectionCfg)
@@ -838,9 +838,9 @@ func testOutboundRSMacaroonEnforcement(ht *lntest.HarnessTest) {
 	// Finally, connect a real signer to the watch-only node so that
 	// it can start up properly.
 	signerArgs := []string{
-		"--watchonlynode.experimentalenable",
+		"--watchonlynode.enable",
 		"--watchonlynode.timeout=30s",
-		"--watchonlynode.experimentalrequesttimeout=10s",
+		"--watchonlynode.requesttimeout=10s",
 		fmt.Sprintf(
 			"--watchonlynode.rpchost=%s",
 			remoteSignerHost,

@@ -1213,13 +1213,13 @@ func makeRemoteSignerListeners(cfg *Config) ([]*ListenerWithSignal, error) {
 // port when no port is specified.
 func normalizeRemoteSignerListenAddrs(cfg *Config) ([]net.Addr, error) {
 	if cfg.RemoteSigner == nil ||
-		len(cfg.RemoteSigner.ExperimentalRPCListeners) == 0 {
+		len(cfg.RemoteSigner.RPCListeners) == 0 {
 
 		return nil, nil
 	}
 
 	addrs, err := lncfg.NormalizeAddresses(
-		cfg.RemoteSigner.ExperimentalRPCListeners,
+		cfg.RemoteSigner.RPCListeners,
 		strconv.Itoa(lncfg.DefaultRemoteSignerListenPort),
 		cfg.net.ResolveTCPAddr,
 	)

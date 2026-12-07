@@ -479,8 +479,8 @@ func RegistrationProof(ctx context.Context, challenge []byte,
 }
 
 // VerifyRegistrationProof rejects missing, changed or cross-connection proofs
-// before any signing request is accepted on the experimental stream. Invalid
-// proofs return codes.Unauthenticated.
+// before any signing request is accepted on the stream. Invalid proofs return
+// codes.Unauthenticated.
 func VerifyRegistrationProof(ctx context.Context, challenge []byte,
 	version, proof string) error {
 

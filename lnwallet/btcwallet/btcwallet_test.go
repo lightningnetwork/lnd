@@ -16,22 +16,11 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
-	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/lnmock"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
-
-// lockedOutpointWallet simulates an output held by btcwallet's memory locker.
-type lockedOutpointWallet struct {
-	*wallet.Wallet
-}
-
-// LockedOutpoint reports that the test output is already locked in memory.
-func (w *lockedOutpointWallet) LockedOutpoint(wire.OutPoint) bool {
-	return true
-}
 
 // derivePrivKeyByBIP32PathForTest resolves path via BtcWallet.resolveBIP32Path
 // and derives the corresponding private key from the internal wallet for test
@@ -45,20 +34,6 @@ func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
 	}
 
 	return w.wallet.DerivePrivKey(context.Background(), walletPath)
-}
-
-// TestLeaseOutputRejectsInMemoryLock verifies that the legacy lease path
-// preserves the in-memory double-lock guard.
-func TestLeaseOutputRejectsInMemoryLock(t *testing.T) {
-	t.Parallel()
-
-	backend := &lockedOutpointWallet{}
-	wallet := &BtcWallet{wallet: backend}
-
-	_, err := wallet.LeaseOutput(
-		wtxmgr.LockID{}, wire.OutPoint{}, time.Minute,
-	)
-	require.ErrorIs(t, err, wtxmgr.ErrOutputAlreadyLocked)
 }
 
 // TestIsSyncedWalletNotSyncedSuccess verifies that checkWalletSynced reports

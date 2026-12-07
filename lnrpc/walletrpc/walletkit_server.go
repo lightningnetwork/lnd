@@ -54,10 +54,6 @@ import (
 	"gopkg.in/macaroon-bakery.v2/bakery"
 )
 
-// noExpiryLeaseDepth reuses the wallet's no-timeout lifetime with cleanup at
-// the first confirmed spend, without adding another persisted lease policy.
-const noExpiryLeaseDepth uint32 = 1
-
 var (
 	// errLeaseSpendConfsUnsupported prevents retired request parameters
 	// from silently choosing timed leases after their fields were removed.
@@ -562,7 +558,7 @@ func (w *WalletKit) LeaseOutput(ctx context.Context,
 		if req.ExpirationSeconds != 0 {
 			return nil, errLeaseLifetimeConflict
 		}
-		releaseAfterSpendConfs = noExpiryLeaseDepth
+		releaseAfterSpendConfs = btcwallet.NoExpiryLeaseConfs
 	}
 
 	// Acquire the global coin selection lock to ensure there aren't any
@@ -612,7 +608,7 @@ func (w *WalletKit) LeaseOutput(ctx context.Context,
 	return &LeaseOutputResponse{
 		Expiration: uint64(expiration.Unix()),
 		NoExpiry: releaseAfterSpendConfs ==
-			noExpiryLeaseDepth,
+			btcwallet.NoExpiryLeaseConfs,
 	}, nil
 }
 
@@ -1783,7 +1779,7 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 		if req.LockExpirationSeconds != 0 {
 			return nil, errLeaseLifetimeConflict
 		}
-		releaseAfterSpendConfs = noExpiryLeaseDepth
+		releaseAfterSpendConfs = btcwallet.NoExpiryLeaseConfs
 	}
 
 	var customLockID *wtxmgr.LockID
@@ -2555,7 +2551,7 @@ func marshallLeases(locks []*base.ListLeasedOutputResult) []*UtxoLease {
 			Value:                uint64(lock.Value),
 			ConfirmedSpendHeight: lock.ConfirmedSpendHeight,
 			NoExpiry: lock.ReleaseAfterSpendConfs ==
-				noExpiryLeaseDepth,
+				btcwallet.NoExpiryLeaseConfs,
 		}
 	}
 

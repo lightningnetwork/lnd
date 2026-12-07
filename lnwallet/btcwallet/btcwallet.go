@@ -50,6 +50,11 @@ const (
 	// obtain unconfirmed transactions from ListTransactionDetails.
 	UnconfirmedHeight int32 = -1
 
+	// NoExpiryLeaseConfs is the single positive confirmation depth
+	// supported by btcwallet's persisted no-expiry output leases, which
+	// release once a spending tx reaches one confirmation.
+	NoExpiryLeaseConfs uint32 = 1
+
 	// walletSyncTipMaxAge is lnd's freshness limit for a synced chain tip.
 	walletSyncTipMaxAge = 2 * time.Hour
 
@@ -77,6 +82,12 @@ var (
 		waddrmgr.KeyScopeBIP0084,
 		waddrmgr.KeyScopeBIP0086,
 	}
+
+	// ErrUnsupportedLeaseSpendConfs is returned when a caller requests a
+	// ReleaseAfterSpendConfs depth other than NoExpiryLeaseConfs.
+	ErrUnsupportedLeaseSpendConfs = errors.New(
+		"unsupported release-after-spend confirmation depth",
+	)
 )
 
 // ManagedWallet is the wallet used by BtcWallet and its internal callers.
@@ -1694,82 +1705,123 @@ func (b *BtcWallet) CreateSimpleTx(inputs fn.Set[wire.OutPoint],
 	return authoredTx, nil
 }
 
+// mapLeaseError translates public wallet lease sentinel errors onto the legacy
+// wtxmgr sentinels expected by lnwallet and walletrpc callers.
+func mapLeaseError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, base.ErrUnknownOutput):
+		return fmt.Errorf("%w: %w", wtxmgr.ErrUnknownOutput, err)
+	case errors.Is(err, base.ErrOutputAlreadyLocked):
+		return fmt.Errorf("%w: %w", wtxmgr.ErrOutputAlreadyLocked, err)
+	case errors.Is(err, base.ErrOutputUnlockNotAllowed):
+		return fmt.Errorf(
+			"%w: %w", wtxmgr.ErrOutputUnlockNotAllowed, err,
+		)
+	default:
+		return err
+	}
+}
+
 // LeaseOutput locks an output to the given ID, preventing it from being
-// available for any future coin selection attempts. The absolute time of the
-// lock's expiration is returned. The expiration of the lock can be extended by
-// successive invocations of this call. Outputs can be unlocked before their
-// expiration through `ReleaseOutput`.
-//
-// If the output is not known, wtxmgr.ErrUnknownOutput is returned. If the
-// output has already been locked to a different ID, then
-// wtxmgr.ErrOutputAlreadyLocked is returned.
+// available for any future coin selection attempts.
 //
 // NOTE: This method requires the global coin selection lock to be held.
 func (b *BtcWallet) LeaseOutput(id wtxmgr.LockID, op wire.OutPoint,
 	duration time.Duration) (time.Time, error) {
 
-	// Make sure we don't attempt to double lock an output that's been
-	// locked by the in-memory implementation.
-	if b.wallet.LockedOutpoint(op) {
-		return time.Time{}, wtxmgr.ErrOutputAlreadyLocked
-	}
+	expiration, err := b.wallet.LeaseOutput(
+		context.Background(), id, op, duration,
+	)
 
-	return b.wallet.LeaseOutputDeprecated(id, op, duration)
+	return expiration, mapLeaseError(err)
 }
 
 // LeaseOutputWithOptions locks an output and applies optional persisted lease
-// behavior supported by btcwallet. It returns wtxmgr.ErrUnknownOutput if the
-// output is unknown and wtxmgr.ErrOutputAlreadyLocked if another owner holds
-// its lease.
+// behavior supported by btcwallet.
 //
 // NOTE: This method requires the global coin selection lock to be held.
 func (b *BtcWallet) LeaseOutputWithOptions(id wtxmgr.LockID,
 	op wire.OutPoint, duration time.Duration,
 	opts lnwallet.LeaseOutputOptions) (time.Time, error) {
 
-	// Make sure we don't attempt to double lock an output that's been
-	// locked by the in-memory implementation.
-	if b.wallet.LockedOutpoint(op) {
-		return time.Time{}, wtxmgr.ErrOutputAlreadyLocked
-	}
+	if opts.ReleaseAfterSpendConfs > 0 {
+		if opts.ReleaseAfterSpendConfs != NoExpiryLeaseConfs {
+			return time.Time{}, fmt.Errorf(
+				"%w: got %d, want %d",
+				ErrUnsupportedLeaseSpendConfs,
+				opts.ReleaseAfterSpendConfs, NoExpiryLeaseConfs,
+			)
+		}
 
-	if opts.ReleaseAfterSpendConfs == 0 {
-		return b.wallet.LeaseOutputDeprecated(id, op, duration)
-	}
-
-	if opts.ReleaseAfterSpendConfs != 1 {
-		return time.Time{}, fmt.Errorf(
-			"unsupported release-after-spend "+
-				"confirmation depth: %d",
-			opts.ReleaseAfterSpendConfs,
+		expiration, err := b.wallet.LeaseOutput(
+			context.Background(), id, op, 0, base.WithNoExpiry(),
 		)
+
+		return expiration, mapLeaseError(err)
 	}
 
-	w, ok := b.wallet.(*base.Wallet)
-	if !ok {
-		return time.Time{}, fmt.Errorf("unexpected wallet type %T",
-			b.wallet)
-	}
-
-	return w.LeaseOutput(
-		context.Background(), id, op, duration, base.WithNoExpiry(),
-	)
+	return b.LeaseOutput(id, op, duration)
 }
 
 // ListLeasedOutputs returns a list of all currently locked outputs.
 func (b *BtcWallet) ListLeasedOutputs() ([]*base.ListLeasedOutputResult,
 	error) {
 
-	return b.wallet.ListLeasedOutputsDeprecated()
+	ctx := context.Background()
+	leases, err := b.wallet.ListLeasedOutputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]*base.ListLeasedOutputResult, 0, len(leases))
+	for _, lease := range leases {
+		// Enrich persisted leases from parent tx history rather than
+		// current unspent credits so no-expiry reservations remain
+		// visible while an unconfirmed spending tx is in the mempool.
+		//
+		// TODO(yy): remove these per-lease lookups once btcwallet's
+		// ListLeasedOutputs returns PkScript/Value or accepts a query
+		// filter.
+		utxo, err := b.FetchOutpointInfo(&lease.OutPoint)
+		if errors.Is(err, base.ErrNotMine) ||
+			errors.Is(err, lnwallet.ErrNotMine) {
+
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		var releaseConfs uint32
+		if lease.NoExpiry {
+			releaseConfs = NoExpiryLeaseConfs
+		}
+
+		lockedOut := &wtxmgr.LockedOutput{
+			LockID:                 lease.LockID,
+			Outpoint:               lease.OutPoint,
+			Expiration:             lease.Expiration,
+			ReleaseAfterSpendConfs: releaseConfs,
+		}
+		results = append(results, &base.ListLeasedOutputResult{
+			LockedOutput: lockedOut,
+			PkScript:     utxo.PkScript,
+			Value:        int64(utxo.Value),
+		})
+	}
+
+	return results, nil
 }
 
 // ReleaseOutput unlocks an output, allowing it to be available for coin
-// selection if it remains unspent. The ID should match the one used to
-// originally lock the output.
+// selection if it remains unspent.
 //
 // NOTE: This method requires the global coin selection lock to be held.
 func (b *BtcWallet) ReleaseOutput(id wtxmgr.LockID, op wire.OutPoint) error {
-	return b.wallet.ReleaseOutputDeprecated(id, op)
+	err := b.wallet.ReleaseOutput(context.Background(), id, op)
+	return mapLeaseError(err)
 }
 
 // witnessAddressType maps a standard witness output script to its

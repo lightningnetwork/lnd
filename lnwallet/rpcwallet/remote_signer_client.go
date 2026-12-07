@@ -51,6 +51,10 @@ var (
 	// ErrRequestType is returned when the request type by the watch-only
 	// node has not been implemented by remote signer.
 	ErrRequestType = errors.New("unimplemented request by watch-only node")
+
+	// ErrSignerBusy is returned when the outbound remote signer's pending
+	// signing queue is full.
+	ErrSignerBusy = errors.New("remote signer busy")
 )
 
 const (
@@ -645,6 +649,11 @@ func (r *OutboundClient) handshake(ctx context.Context,
 }
 
 // processSignRequestsForever owns one stream's reader, router, and writer.
+//
+// Ping bypasses the 32-pending FIFO signing queue while sharing wire
+// backpressure. Full queues return busy immediately, expired jobs fail before
+// entering a backend, results stay stream-scoped, and send errors close the
+// stream.
 func (r *OutboundClient) processSignRequestsForever(ctx context.Context,
 	stream *Stream) error {
 
@@ -847,9 +856,22 @@ func (r *OutboundClient) dispatchRequest(ctx context.Context,
 	case r.signerJobChan <- job:
 		return nil
 
-	case <-ctx.Done():
-		return ctx.Err()
+	default:
 	}
+
+	r.log.WarnS(ctx, "Signer request queue full, rejecting request", nil,
+		slog.Uint64("request_id", request.GetRequestId()),
+		slog.Int("queue_capacity", maxPendingSignerRequests))
+
+	return queueStreamResponse(ctx, responses, &RSResponse{
+		RefRequestId: request.GetRequestId(),
+		SignResponseType: &watchonlyrpc.
+			SignCoordinatorResponse_SignerError{
+			SignerError: &watchonlyrpc.SignerError{
+				Error: ErrSignerBusy.Error(),
+			},
+		},
+	})
 }
 
 // formResponse processes the received request from the watch-only node, and

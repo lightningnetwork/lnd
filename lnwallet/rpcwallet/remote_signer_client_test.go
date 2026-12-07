@@ -1660,6 +1660,63 @@ func setupBlockedSignMessage(t *testing.T, backend *mockSignerServer,
 	return entered, release
 }
 
+// TestRemoteSignerBackpressure exposes queue saturation instead of stalling
+// Ping or spawning unbounded backend workers.
+func TestRemoteSignerBackpressure(t *testing.T) {
+	t.Parallel()
+
+	// Arrange enough blocked calls to occupy the single signing worker and
+	// fill the bounded work channel, leaving room for overflow and Ping.
+	signingRequests := 1 + maxPendingSignerRequests + 1
+	busyID := handshakeRequestID + uint64(signingRequests)
+	pingID := busyID + 1
+	feeder := newMockStreamFeeder(t)
+	feeder.expectStream(t, 3, signingRequests+3)
+	client := newTestRemoteSignerClientWithTimeout(
+		t, feeder, true, 10*time.Second,
+	)
+	backend, ok := client.signerServer.(*mockSignerServer)
+	require.True(t, ok)
+
+	request := newTestSignMessageReq("blocked")
+	entered, release := setupBlockedSignMessage(t, backend, request, 0x03)
+	stop := sync.OnceValue(client.Stop)
+	t.Cleanup(func() {
+		stopped := make(chan error, 1)
+		go func() {
+			stopped <- stop()
+		}()
+		<-feeder.stream.Context().Done()
+		release()
+		require.NoError(t, <-stopped)
+	})
+
+	// Act by occupying the worker and bounded queue, then sending one
+	// excess request and a control Ping.
+	for index := range signingRequests {
+		id := handshakeRequestID + uint64(index) + 1
+		require.NoError(t, feeder.stream.recvRequest(
+			newTestSignMsgReq(id, request),
+		))
+		if index == 0 {
+			<-entered
+		}
+	}
+	require.NoError(t, feeder.stream.recvRequest(newTestPingReq(pingID)))
+
+	// Assert saturation returns busy immediately while Ping still bypasses
+	// signing capacity.
+	busy := <-feeder.stream.sendChan
+	require.Equal(t, busyID, busy.GetRefRequestId())
+	require.Equal(
+		t, ErrSignerBusy.Error(), busy.GetSignerError().GetError(),
+	)
+	pong := <-feeder.stream.sendChan
+	require.Equal(t, pingID, pong.GetRefRequestId())
+	require.True(t, pong.GetPong())
+	feeder.stream.waitRecv(t, signingRequests+3)
+}
+
 // TestRemoteSignerDispatchShutdown verifies Stop drains an entered backend call
 // before returning even when the backend ignores cancellation.
 func TestRemoteSignerDispatchShutdown(t *testing.T) {

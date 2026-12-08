@@ -250,34 +250,22 @@ func (h *Handler) issueInvoice(ctx context.Context, ir *bolt12.InvoiceRequest,
 	pathKey *btcec.PublicKey, pathID []byte) (*InvoiceResult, []byte,
 	*offers.Offer, error) {
 
+	// An offer with offer_paths answers only requests that arrived on one
+	// of those paths, and an offer without them only requests that did not
+	// arrive on a path of this node. The check needs no state and runs
+	// first, so a prober cannot use the store lookup or the state of a
+	// blinded offer to link the offer to this node. Like an unknown offer,
+	// a request on a wrong path gets no reply.
+	arrivalKey, err := CheckArrivalPath(
+		ir, h.signer, h.pathIDKey, pathKey, pathID,
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
 	offer, err := h.lookupOffer(ctx, ir)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("lookup offer: %w", err)
-	}
-
-	// Only an offer with offer_paths needs the key behind the blinded node
-	// id of the arrival path. It costs an ECDH with the node key, which
-	// can be a remote signer call, so the handler derives it once.
-	arrivalKey := fn.None[KeyRef]()
-	if ir.OfferPaths.IsSome() && pathKey != nil {
-		key, err := blindedKeyRef(h.signer, pathKey)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("derive blinded "+
-				"node key: %w", err)
-		}
-
-		arrivalKey = fn.Some(key)
-	}
-
-	// An offer with offer_paths answers only requests that arrived on one
-	// of those paths, and an offer without them only requests that did not
-	// arrive on a path of this node. The check runs before the offer
-	// state check, so a prober cannot use the state of a blinded offer to
-	// link the offer to this node. Like an unknown offer, a request on a
-	// wrong path gets no reply.
-	err = CheckArrivalPath(ir, h.signer, h.pathIDKey, arrivalKey, pathID)
-	if err != nil {
-		return nil, nil, nil, err
 	}
 
 	// The reader rules run after the checks that drop a request silently,

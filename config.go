@@ -867,6 +867,11 @@ func DefaultConfig() Config {
 			HoldExpiryDelta: lncfg.DefaultHoldInvoiceExpiryDelta,
 		},
 		Routing: &lncfg.Routing{
+			Reputation: lncfg.Reputation{
+				GeneralBucketPercent:    lncfg.DefaultReputationGeneralBucketPercent,
+				CongestionBucketPercent: lncfg.DefaultReputationCongestionBucketPercent,
+				ResolutionPeriod:        lncfg.DefaultReputationResolutionPeriod,
+			},
 			BlindedPaths: lncfg.BlindedPaths{
 				MinNumRealHops:           lncfg.DefaultMinNumRealBlindedPathHops,
 				NumHops:                  lncfg.DefaultNumBlindedPathHops,

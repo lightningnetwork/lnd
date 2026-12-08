@@ -1038,18 +1038,25 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 	// switch reaches through the concrete store.
 	chanStateStore := dbs.ChanStateDB.ChannelStateDB()
 
-	// Construct the read-only local reputation subsystem, which is enabled
-	// by default. It only observes HTLC forwarding to compute and log
-	// reputation; it never affects routing (log-only). When disabled via
+	// Construct the local reputation subsystem, which is enabled by
+	// default. It observes HTLC forwarding to compute reputation and
+	// decides for each forward whether it goes ahead; unless enforcement
+	// is configured the decisions are only logged. When disabled via
 	// no-reputation, repMgrIface stays a nil interface so the switch skips
 	// the hooks entirely. Channel state is persisted through the
 	// reputation store when the native SQL store is in use; otherwise it
 	// is kept in memory only and re-accrued from live traffic on restart.
 	var repMgrIface htlcswitch.ReputationManager
 	if !cfg.Routing.NoReputation {
+		repCfg, err := reputationConfig(
+			cfg.Routing.Reputation, cc.KeyRing,
+		)
+		if err != nil {
+			return nil, err
+		}
+
 		s.reputationMgr, err = reputation.NewManager(
-			reputation.DefaultConfig(), clock.NewDefaultClock(),
-			dbs.ReputationStore,
+			repCfg, clock.NewDefaultClock(), dbs.ReputationStore,
 		)
 		if err != nil {
 			return nil, err
@@ -1057,8 +1064,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 		// Wrap the manager in a panic boundary before handing it to
 		// the switch: the hooks run on the forwarding goroutine, so a
-		// bug in the (log-only) subsystem must never take down HTLC
-		// forwarding.
+		// bug in the subsystem must never take down HTLC forwarding.
 		repMgrIface = htlcswitch.NewGuardedReputationManager(
 			s.reputationMgr,
 		)
@@ -2692,9 +2698,10 @@ func (s *server) Start(ctx context.Context) error {
 			// flight across the restart. This has to happen before
 			// the switch starts, since it re-forwards pending
 			// resolutions on start and those must find their HTLCs.
-			// The subsystem is log-only, so a failure to rebuild
-			// them is logged rather than failing the start: the
-			// HTLCs are then scored as unknown when they resolve.
+			// A failure to rebuild them is logged rather than
+			// failing the start: the HTLCs are then scored as
+			// unknown when they resolve and do not occupy their
+			// resources.
 			var selfKey [33]byte
 			copy(
 				selfKey[:],

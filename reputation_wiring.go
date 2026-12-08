@@ -3,6 +3,7 @@ package lnd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 
@@ -13,6 +14,8 @@ import (
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/htlcswitch"
 	"github.com/lightningnetwork/lnd/htlcswitch/hop"
+	"github.com/lightningnetwork/lnd/keychain"
+	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/reputation"
 	"github.com/lightningnetwork/lnd/subscribe"
@@ -87,6 +90,7 @@ type incomingHTLCInfo struct {
 	chanID      lnwire.ChannelID
 	cltv        uint32
 	accountable bool
+	limits      reputation.ChannelLimits
 }
 
 // channelIndex joins the open channels to the circuit map. Circuits key both
@@ -151,6 +155,10 @@ func indexChannels(chans []*chanstate.OpenChannel,
 			index.policies[scid] = policy
 		}
 
+		limits := reputation.ChannelLimits{
+			MaxAcceptedHTLCs: c.LocalChanCfg.MaxAcceptedHtlcs,
+			MaxInFlight:      c.LocalChanCfg.MaxPendingAmount,
+		}
 		for _, htlc := range c.ActiveHtlcs() {
 			// Circuits reference the incoming add; HTLCs we offered
 			// on this channel are the outgoing side of some other
@@ -169,6 +177,7 @@ func indexChannels(chans []*chanstate.OpenChannel,
 				accountable: htlcswitch.AccountableFromRecords(
 					htlc.CustomRecords,
 				),
+				limits: limits,
 			}
 		}
 	}
@@ -288,12 +297,14 @@ func assembleInFlightHTLCs(circuits []*htlcswitch.PaymentCircuit,
 		}
 
 		htlcs = append(htlcs, reputation.InFlightHTLC{
-			Incoming:     c.Incoming,
-			IncomingChan: info.chanID,
-			OutgoingChan: outgoingChan,
-			Fee:          fee,
-			IncomingCltv: info.cltv,
-			Accountable:  info.accountable,
+			Incoming:       c.Incoming,
+			IncomingChan:   info.chanID,
+			OutgoingChan:   outgoingChan,
+			Fee:            fee,
+			IncomingCltv:   info.cltv,
+			Accountable:    info.accountable,
+			IncomingAmt:    c.IncomingAmount,
+			IncomingLimits: info.limits,
 		})
 	}
 
@@ -339,6 +350,58 @@ func reconstructInFlightHTLCs(ctx context.Context, circuits circuitSource,
 			nextHtlcIndex: nextIndexes,
 		},
 	), nil
+}
+
+// reputationSaltTag separates the reputation salt from anything else derived
+// from the same key.
+const reputationSaltTag = "lnd reputation salt"
+
+// reputationSaltKeyLoc is the key the reputation salt is derived from. The
+// base encryption key never leaves the node, so a tagged hash of it is a
+// salt peers cannot predict that is the same after every restart and on a
+// node restored from seed.
+var reputationSaltKeyLoc = keychain.KeyLocator{
+	Family: keychain.KeyFamilyBaseEncryption,
+	Index:  0,
+}
+
+// reputationSalt derives the salt for the reputation manager's slot
+// assignment from the node's keys.
+func reputationSalt(keyRing keychain.KeyRing) ([32]byte, error) {
+	var salt [32]byte
+
+	key, err := keyRing.DeriveKey(reputationSaltKeyLoc)
+	if err != nil {
+		return salt, fmt.Errorf("unable to derive reputation salt: %w",
+			err)
+	}
+
+	h := sha256.New()
+	h.Write([]byte(reputationSaltTag))
+	h.Write(key.PubKey.SerializeCompressed())
+	copy(salt[:], h.Sum(nil))
+
+	return salt, nil
+}
+
+// reputationConfig builds the reputation manager's config from the node's
+// settings, with the salt derived from its keys.
+func reputationConfig(cfg lncfg.Reputation,
+	keyRing keychain.KeyRing) (reputation.Config, error) {
+
+	salt, err := reputationSalt(keyRing)
+	if err != nil {
+		return reputation.Config{}, err
+	}
+
+	repCfg := reputation.DefaultConfig()
+	repCfg.Enforce = cfg.Enforce
+	repCfg.GeneralBucketPercent = cfg.GeneralBucketPercent
+	repCfg.CongestionBucketPercent = cfg.CongestionBucketPercent
+	repCfg.ResolutionPeriod = cfg.ResolutionPeriod
+	repCfg.Salt = salt
+
+	return repCfg, nil
 }
 
 // channelRemover removes a channel's state from the reputation manager. It is

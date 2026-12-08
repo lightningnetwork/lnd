@@ -2,9 +2,12 @@ package lnd
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channelnotifier"
 	"github.com/lightningnetwork/lnd/chanstate"
@@ -13,6 +16,8 @@ import (
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/htlcswitch"
 	"github.com/lightningnetwork/lnd/htlcswitch/hop"
+	"github.com/lightningnetwork/lnd/lncfg"
+	"github.com/lightningnetwork/lnd/lntest/mock"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/reputation"
 	"github.com/stretchr/testify/require"
@@ -122,10 +127,25 @@ func makeChannel(scid uint64, htlcs ...chanstate.HTLC) *chanstate.OpenChannel {
 		ShortChannelID:  lnwire.NewShortChanIDFromInt(scid),
 		FundingOutpoint: wire.OutPoint{Index: uint32(scid)},
 	}
+	c.LocalChanCfg.MaxAcceptedHtlcs = testMaxAcceptedHTLCs
+	c.LocalChanCfg.MaxPendingAmount = testMaxInFlight
 	c.LocalCommitment.Htlcs = htlcs
 	c.RemoteCommitment.Htlcs = htlcs
 
 	return c
+}
+
+// testMaxAcceptedHTLCs and testMaxInFlight are the limits makeChannel gives
+// every channel.
+const (
+	testMaxAcceptedHTLCs = uint16(483)
+	testMaxInFlight      = lnwire.MilliSatoshi(1_000_000_000)
+)
+
+// testLimits are the limits the replay reports for makeChannel's channels.
+var testLimits = reputation.ChannelLimits{
+	MaxAcceptedHTLCs: testMaxAcceptedHTLCs,
+	MaxInFlight:      testMaxInFlight,
 }
 
 // chanIDOf returns the channel_id of the channel makeChannel builds for scid.
@@ -257,20 +277,24 @@ func TestAssembleInFlightHTLCs(t *testing.T) {
 	})
 	require.Equal(t, []reputation.InFlightHTLC{
 		{
-			Incoming:     inKey(1, 0),
-			IncomingChan: chanIDOf(1),
-			OutgoingChan: chanIDOf(2),
-			Fee:          100,
-			IncomingCltv: 500,
-			Accountable:  true,
+			Incoming:       inKey(1, 0),
+			IncomingChan:   chanIDOf(1),
+			OutgoingChan:   chanIDOf(2),
+			Fee:            100,
+			IncomingCltv:   500,
+			Accountable:    true,
+			IncomingAmt:    1100,
+			IncomingLimits: testLimits,
 		},
 		{
-			Incoming:     inKey(1, 1),
-			IncomingChan: chanIDOf(1),
-			OutgoingChan: chanIDOf(2),
-			Fee:          0,
-			IncomingCltv: 600,
-			Accountable:  false,
+			Incoming:       inKey(1, 1),
+			IncomingChan:   chanIDOf(1),
+			OutgoingChan:   chanIDOf(2),
+			Fee:            0,
+			IncomingCltv:   600,
+			Accountable:    false,
+			IncomingAmt:    900,
+			IncomingLimits: testLimits,
 		},
 	}, got)
 
@@ -549,4 +573,60 @@ func TestReconstructInFlightHTLCs(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Empty(t, got)
+}
+
+// TestReputationSalt checks that the salt is derived from the node's keys the
+// same way every time, and differs from the backup encryption key that is
+// derived from the same key.
+func TestReputationSalt(t *testing.T) {
+	t.Parallel()
+
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	keyRing := &mock.SecretKeyRing{RootKey: priv}
+
+	salt, err := reputationSalt(keyRing)
+	require.NoError(t, err)
+	require.NotEqual(t, [32]byte{}, salt)
+
+	again, err := reputationSalt(keyRing)
+	require.NoError(t, err)
+	require.Equal(t, salt, again)
+
+	backupKey := sha256.Sum256(priv.PubKey().SerializeCompressed())
+	require.NotEqual(t, backupKey, salt)
+
+	otherPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	other, err := reputationSalt(&mock.SecretKeyRing{RootKey: otherPriv})
+	require.NoError(t, err)
+	require.NotEqual(t, salt, other)
+}
+
+// TestReputationConfig checks that the node's settings reach the manager's
+// config.
+func TestReputationConfig(t *testing.T) {
+	t.Parallel()
+
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	keyRing := &mock.SecretKeyRing{RootKey: priv}
+
+	cfg, err := reputationConfig(lncfg.Reputation{
+		Enforce:                 true,
+		GeneralBucketPercent:    50,
+		CongestionBucketPercent: 10,
+		ResolutionPeriod:        time.Minute,
+	}, keyRing)
+	require.NoError(t, err)
+
+	want := reputation.DefaultConfig()
+	want.Enforce = true
+	want.GeneralBucketPercent = 50
+	want.CongestionBucketPercent = 10
+	want.ResolutionPeriod = time.Minute
+	want.Salt, err = reputationSalt(keyRing)
+	require.NoError(t, err)
+	require.Equal(t, want, cfg)
+	require.NoError(t, cfg.Validate())
 }

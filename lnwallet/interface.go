@@ -612,6 +612,10 @@ type WalletController interface {
 	// known to the wallet, expressed in Unix epoch time
 	IsSynced() (bool, int64, error)
 
+	// WaitForSync waits until the wallet can follow the live chain tip.
+	// It returns an error if the wallet stops or ctx is canceled.
+	WaitForSync(ctx context.Context) error
+
 	// GetRecoveryInfo returns a boolean indicating whether the wallet is
 	// started in recovery mode. It also returns a float64 indicating the
 	// recovery progress made so far.

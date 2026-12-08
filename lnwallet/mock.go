@@ -304,6 +304,11 @@ func (w *mockWalletController) IsSynced() (bool, int64, error) {
 	return true, int64(0), nil
 }
 
+// WaitForSync lets the already-synced fixture honor startup cancellation.
+func (w *mockWalletController) WaitForSync(ctx context.Context) error {
+	return ctx.Err()
+}
+
 // GetRecoveryInfo currently returns dummy values.
 func (w *mockWalletController) GetRecoveryInfo() (bool, float64, error) {
 	return true, float64(1), nil

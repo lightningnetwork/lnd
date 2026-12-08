@@ -23,6 +23,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testLocalReputationPersistence,
 	},
 	{
+		Name:     "local reputation enforcement",
+		TestFunc: testLocalReputationEnforcement,
+	},
+	{
 		Name:     "update channel status",
 		TestFunc: testUpdateChanStatus,
 	},

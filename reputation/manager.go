@@ -323,6 +323,7 @@ func (m *Manager) addHTLC(req ForwardRequest, at time.Time,
 
 	p := m.placeHTLC(inChan, outChan, req, withInFlight, at)
 	d.bucket, d.forward, d.reason = p.bucket, p.reason == "", p.reason
+	d.accountable = req.Accountable
 
 	// A refused HTLC is failed back by the switch and never becomes
 	// pending, unless the decision is not enforced or the HTLC is already
@@ -333,7 +334,6 @@ func (m *Manager) addHTLC(req ForwardRequest, at time.Time,
 
 	// The HTLC is offered as accountable if it arrived as accountable, or
 	// if it took scarce resources and the sender allows the upgrade.
-	d.accountable = req.Accountable
 	if req.UpgradeAccountability && (p.bucket == bucketProtected ||
 		p.bucket == bucketCongestion) {
 

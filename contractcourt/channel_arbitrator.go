@@ -177,16 +177,6 @@ type ChannelArbitratorConfig struct {
 	// spend his/her outgoing HTLC via the timeout path.
 	FindOutgoingHTLCDeadline func(htlc channeldb.HTLC) fn.Option[int32]
 
-	// lookupFinalHtlc retrieves durable final outcome evidence when restart
-	// recovery must distinguish a missing resolver from a completed one.
-	lookupFinalHtlc func(lnwire.ShortChannelID,
-		uint64) (*chanstate.FinalHtlcInfo, error)
-
-	// fetchResolverReports retrieves durable resolver completion evidence
-	// for channels closed before on-chain final outcomes were always
-	// stored.
-	fetchResolverReports func() ([]*channeldb.ResolverReport, error)
-
 	ChainArbitratorConfig
 }
 
@@ -375,10 +365,6 @@ type ChannelArbitrator struct {
 	// activeResolvers is a slice of any active resolvers. This is used to
 	// be able to signal them for shutdown in the case that we shutdown.
 	activeResolvers []ContractResolver
-
-	// resolversToLaunch holds freshly constructed resolvers until the
-	// transition to StateWaitingFullResolution is durable.
-	resolversToLaunch []ContractResolver
 
 	// activeResolversLock prevents simultaneous read and write to the
 	// resolvers slice.
@@ -664,90 +650,6 @@ func maybeAugmentTaprootResolvers(chanType channeldb.ChannelType,
 		htlcResolutions := contractResolutions.HtlcResolutions.IncomingHTLCs
 		augmentIncomingHtlcRes(&r.htlcResolution, htlcResolutions)
 	}
-}
-
-// hasDurableResolverOutcome reports whether durable evidence shows that an
-// earlier resolver already handled a missing HTLC candidate.
-func (c *ChannelArbitrator) hasDurableResolverOutcome(resolver ContractResolver,
-	reports []*channeldb.ResolverReport) (bool, error) {
-
-	var (
-		htlcIndex    uint64
-		outpoints    [2]wire.OutPoint
-		resolverType channeldb.ResolverType
-		incoming     bool
-	)
-	switch resolver := resolver.(type) {
-	case *htlcIncomingContestResolver:
-		htlcIndex = resolver.htlc.HtlcIndex
-		outpoints = [2]wire.OutPoint{
-			resolver.outpoint(),
-			resolver.htlcResolution.ClaimOutpoint,
-		}
-		resolverType = channeldb.ResolverTypeIncomingHtlc
-		incoming = true
-
-	case *htlcSuccessResolver:
-		htlcIndex = resolver.htlc.HtlcIndex
-		outpoints = [2]wire.OutPoint{
-			resolver.outpoint(),
-			resolver.htlcResolution.ClaimOutpoint,
-		}
-		resolverType = channeldb.ResolverTypeIncomingHtlc
-		incoming = true
-
-	case *htlcOutgoingContestResolver:
-		outpoints = [2]wire.OutPoint{
-			resolver.outpoint(),
-			resolver.htlcResolution.ClaimOutpoint,
-		}
-		resolverType = channeldb.ResolverTypeOutgoingHtlc
-
-	case *htlcTimeoutResolver:
-		outpoints = [2]wire.OutPoint{
-			resolver.outpoint(),
-			resolver.htlcResolution.ClaimOutpoint,
-		}
-		resolverType = channeldb.ResolverTypeOutgoingHtlc
-
-	default:
-		return false, nil
-	}
-
-	// HTLC indexes are unique only within a channel. An unknown SCID
-	// leaves the outpoint-keyed report as the only unambiguous evidence.
-	scid := c.cfg.ShortChanID
-	if incoming && !scid.IsDefault() && c.cfg.lookupFinalHtlc != nil {
-		info, err := c.cfg.lookupFinalHtlc(scid, htlcIndex)
-		switch {
-		case err == nil && info != nil && !info.Offchain:
-			return true, nil
-
-		case err != nil && !errors.Is(err, chanstate.ErrHtlcUnknown):
-			return false, err
-		}
-	}
-
-	for _, report := range reports {
-		if report.ResolverType != resolverType {
-			continue
-		}
-
-		// Checkpoints write the report and resolver row atomically. A
-		// report for this commitment or template claim output with no
-		// persisted row means that the resolver existed and its row was
-		// later removed. This also covers two-stage resolutions whose
-		// terminal report names a re-signed second-level output that
-		// cannot
-		// be reconstructed.
-		if report.OutPoint == outpoints[0] ||
-			report.OutPoint == outpoints[1] {
-
-			return true, nil
-		}
-	}
-
-	return false, nil
 }
 
 // augmentIncomingHtlcRes copies the logged resolution for the same claim
@@ -1499,15 +1401,15 @@ func (c *ChannelArbitrator) stateStep(
 			return StateError, closeTx, err
 		}
 
+		// A replay of this step must not replace progress that an
+		// earlier run checkpointed, so keep every resolver row that is
+		// already on disk and insert only the missing ones. Stateless
+		// resolvers (nil key) are never persisted; relaunchResolvers
+		// re-creates them.
 		persisted, err := c.log.FetchUnresolvedContracts()
 		if err != nil {
 			return StateError, closeTx, err
 		}
-
-		// Preserve checkpointed resolvers from an interrupted
-		// transition, and add only resolvers that were missing from an
-		// older partial
-		// replay.
 		persistedKeys := make(map[string]struct{}, len(persisted))
 		for _, resolver := range persisted {
 			key := resolver.ResolverKey()
@@ -1516,53 +1418,17 @@ func (c *ChannelArbitrator) stateStep(
 			}
 		}
 
-		var reports []*channeldb.ResolverReport
-		if c.cfg.IsPendingClose && c.cfg.fetchResolverReports != nil {
-			reports, err = c.cfg.fetchResolverReports()
-			switch {
-			case errors.Is(err, channeldb.ErrNoChainHashBucket):
-				reports = nil
-
-			case errors.Is(err, channeldb.ErrNoChannelSummaries):
-				reports = nil
-
-			case err != nil:
-				return StateError, closeTx, err
-			}
-		}
-
 		missing := make([]ContractResolver, 0, len(resolvers))
-		fresh := len(persisted) == 0
-		launch := make([]ContractResolver, 0, len(resolvers))
 		for _, resolver := range resolvers {
 			key := resolver.ResolverKey()
 			if key == nil {
-				if fresh {
-					launch = append(launch, resolver)
-				}
-
 				continue
 			}
 			if _, ok := persistedKeys[string(key)]; ok {
 				continue
 			}
 
-			if c.cfg.IsPendingClose {
-				completed, err := c.hasDurableResolverOutcome(
-					resolver, reports,
-				)
-				if err != nil {
-					return StateError, closeTx, err
-				}
-				if completed {
-					continue
-				}
-			}
-
 			missing = append(missing, resolver)
-			if fresh {
-				launch = append(launch, resolver)
-			}
 		}
 
 		log.Debugf("ChannelArbitrator(%v): inserting %v missing "+
@@ -1573,12 +1439,9 @@ func (c *ChannelArbitrator) stateStep(
 			return StateError, closeTx, err
 		}
 
-		if fresh {
-			c.resolversToLaunch = launch
-		} else {
-			c.resolversToLaunch = nil
-		}
-
+		// Nothing is launched here. The resolvers are started from the
+		// log once StateWaitingFullResolution is durable, see
+		// advanceState.
 		nextState = StateWaitingFullResolution
 
 	// This is our terminal state. We'll keep returning this state until
@@ -1923,19 +1786,12 @@ func (c *ChannelArbitrator) advanceState(
 		c.state = nextState
 
 		// Resolvers are persisted in StateContractClosed, but are not
-		// started until StateWaitingFullResolution is durable. A
-		// restart before the commit safely repeats insertion, while a
-		// restart after it relaunches the persisted set through the
-		// normal recovery path.
+		// started until StateWaitingFullResolution is durable, so no
+		// resolver can run while a crash would still replay the
+		// StateContractClosed step. They are always started from the
+		// log, which makes a first launch and a replay the same path.
 		if priorState == StateContractClosed &&
 			nextState == StateWaitingFullResolution {
-
-			resolvers := c.resolversToLaunch
-			c.resolversToLaunch = nil
-			if len(resolvers) > 0 {
-				c.resolveContracts(resolvers)
-				continue
-			}
 
 			if err := c.relaunchResolvers(
 				confCommitSet, triggerHeight,
@@ -3403,7 +3259,9 @@ func (c *ChannelArbitrator) handleBlockbeat(beat chainio.Blockbeat) error {
 	// If the state is StateContractClosed, StateWaitingFullResolution, or
 	// StateFullyResolved, there's no need to read the close event channel
 	// since the arbitrator can only get to this state after processing a
-	// previous close event and launched all its resolvers.
+	// previous close event. In StateContractClosed the resolvers may not
+	// have been persisted or launched yet: a failed StateContractClosed
+	// step is only retried on the next restart.
 	if c.state.IsContractClosed() {
 		log.Infof("ChannelArbitrator(%v): skipping reading close "+
 			"events in state=%v", c.cfg.ChanPoint, c.state)

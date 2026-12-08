@@ -535,19 +535,6 @@ func newActiveChannelArbitrator(channel *chanstate.OpenChannel,
 			chanStateDB := c.chanSource.ChannelStateDB()
 			return chanStateDB.FetchHistoricalChannel(&chanPoint)
 		},
-		lookupFinalHtlc: func(chanID lnwire.ShortChannelID,
-			htlcID uint64) (*chanstate.FinalHtlcInfo, error) {
-
-			chanStateDB := c.chanSource.ChannelStateDB()
-			return chanStateDB.LookupFinalHtlc(chanID, htlcID)
-		},
-		fetchResolverReports: func() (
-			[]*channeldb.ResolverReport, error) {
-
-			return c.chanSource.FetchChannelReports(
-				c.cfg.ChainHash, &chanPoint,
-			)
-		},
 		FindOutgoingHTLCDeadline: func(
 			htlc channeldb.HTLC) fn.Option[int32] {
 
@@ -1494,14 +1481,6 @@ func (c *ChainArbitrator) loadPendingCloseChannels() error {
 			},
 			FetchHistoricalChannel: func() (*chanstate.OpenChannel, error) {
 				return chanStateDB.FetchHistoricalChannel(&chanPoint)
-			},
-			lookupFinalHtlc: chanStateDB.LookupFinalHtlc,
-			fetchResolverReports: func() (
-				[]*channeldb.ResolverReport, error) {
-
-				return c.chanSource.FetchChannelReports(
-					c.cfg.ChainHash, &chanPoint,
-				)
 			},
 			FindOutgoingHTLCDeadline: func(
 				htlc channeldb.HTLC) fn.Option[int32] {

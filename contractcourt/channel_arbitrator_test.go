@@ -1829,117 +1829,6 @@ func TestChannelArbitratorSignalUpdatesLog(t *testing.T) {
 	require.Equal(t, shortChanID, boltLog.cfg.ShortChanID)
 }
 
-// TestChannelArbitratorLegacyResolverReports verifies the durable report
-// identities used to suppress resolvers that completed before the waiting
-// state was committed by an older release.
-func TestChannelArbitratorLegacyResolverReports(t *testing.T) {
-	t.Parallel()
-
-	log := &mockArbitratorLog{
-		resolvers: make(map[ContractResolver]struct{}),
-	}
-	ctx, err := createTestChannelArbitrator(t, log)
-	require.NoError(t, err)
-	ctx.chanArb.cfg.lookupFinalHtlc = func(
-		lnwire.ShortChannelID, uint64) (
-		*chanstate.FinalHtlcInfo, error) {
-
-		return nil, chanstate.ErrHtlcUnknown
-	}
-
-	primary := wire.OutPoint{Index: 2}
-	template := wire.OutPoint{Index: 3}
-	actual := wire.OutPoint{
-		Hash:  chainhash.Hash{1},
-		Index: 4,
-	}
-	htlc := channeldb.HTLC{
-		Incoming:  true,
-		Amt:       100_000,
-		HtlcIndex: 7,
-	}
-	resCfg := ResolverConfig{
-		ChannelArbitratorConfig: ctx.chanArb.cfg,
-	}
-	incoming := newIncomingContestResolver(
-		lnwallet.IncomingHtlcResolution{
-			SignedSuccessTx: &wire.MsgTx{
-				TxIn: []*wire.TxIn{{
-					PreviousOutPoint: primary,
-				}},
-				TxOut: []*wire.TxOut{{Value: 90}},
-			},
-			ClaimOutpoint: template,
-			SweepSignDesc: input.SignDescriptor{
-				Output: &wire.TxOut{Value: 90},
-			},
-		},
-		0, htlc, 0, resCfg,
-	)
-
-	reports := []*channeldb.ResolverReport{
-		{
-			OutPoint:        actual,
-			ResolverType:    channeldb.ResolverTypeIncomingHtlc,
-			ResolverOutcome: channeldb.ResolverOutcomeClaimed,
-		},
-		{
-			OutPoint:        primary,
-			ResolverType:    channeldb.ResolverTypeIncomingHtlc,
-			ResolverOutcome: channeldb.ResolverOutcomeFirstStage,
-			SpendTxID:       &actual.Hash,
-		},
-	}
-	completed, err := ctx.chanArb.hasDurableResolverOutcome(
-		incoming, reports,
-	)
-	require.NoError(t, err)
-	require.True(t, completed)
-
-	// The terminal output alone cannot identify a re-signed candidate.
-	completed, err = ctx.chanArb.hasDurableResolverOutcome(
-		incoming, reports[:1],
-	)
-	require.NoError(t, err)
-	require.False(t, completed)
-
-	outgoing := newOutgoingContestResolver(
-		lnwallet.OutgoingHtlcResolution{
-			SignedTimeoutTx: &wire.MsgTx{
-				TxIn: []*wire.TxIn{{
-					PreviousOutPoint: primary,
-				}},
-				TxOut: []*wire.TxOut{{Value: 90}},
-			},
-			ClaimOutpoint: template,
-			SweepSignDesc: input.SignDescriptor{
-				Output: &wire.TxOut{Value: 90},
-			},
-		},
-		0, channeldb.HTLC{HtlcIndex: 8}, 0, resCfg,
-	)
-	completed, err = ctx.chanArb.hasDurableResolverOutcome(
-		outgoing, []*channeldb.ResolverReport{{
-			OutPoint:        primary,
-			ResolverType:    channeldb.ResolverTypeOutgoingHtlc,
-			ResolverOutcome: channeldb.ResolverOutcomeFirstStage,
-			SpendTxID:       &actual.Hash,
-		}},
-	)
-	require.NoError(t, err)
-	require.True(t, completed)
-
-	completed, err = ctx.chanArb.hasDurableResolverOutcome(
-		outgoing, []*channeldb.ResolverReport{{
-			OutPoint:        template,
-			ResolverType:    channeldb.ResolverTypeOutgoingHtlc,
-			ResolverOutcome: channeldb.ResolverOutcomeClaimed,
-		}},
-	)
-	require.NoError(t, err)
-	require.True(t, completed)
-}
-
 // TestHtlcResolverSupplementUpdatesReport verifies that deserialized direct
 // resolvers populate report amounts when their full HTLC is supplemented.
 func TestHtlcResolverSupplementUpdatesReport(t *testing.T) {
@@ -2075,15 +1964,12 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 
 	type outgoingResolver = htlcOutgoingContestResolver
 	type restartFixture struct {
-		ctx             *chanArbTestCtx
-		backing         ArbitratorLog
-		resolver        *htlcOutgoingContestResolver
-		evidenceChecked *bool
+		ctx      *chanArbTestCtx
+		backing  ArbitratorLog
+		resolver *htlcOutgoingContestResolver
 	}
 
-	newFixture := func(t *testing.T, includeMissing,
-		useReportFallback bool) restartFixture {
-
+	newFixture := func(t *testing.T, includeMissing bool) restartFixture {
 		t.Helper()
 
 		ctx, err := createTestChannelArbitrator(
@@ -2132,7 +2018,6 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 				RemoteHtlcSet: {htlc},
 			},
 		}
-		evidenceChecked := false
 		if includeMissing {
 			missingOp := wire.OutPoint{
 				Hash:  closeTx.TxHash(),
@@ -2159,107 +2044,6 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 			commitSet.HtlcSets[RemoteHtlcSet] = append(
 				commitSet.HtlcSets[RemoteHtlcSet], missingHTLC,
 			)
-
-			completedOutgoingOp := wire.OutPoint{
-				Hash:  closeTx.TxHash(),
-				Index: 3,
-			}
-			completedOutgoingRes := lnwallet.OutgoingHtlcResolution{
-				Expiry:        htlcExpiry,
-				ClaimOutpoint: completedOutgoingOp,
-				SweepSignDesc: input.SignDescriptor{
-					Output: &wire.TxOut{},
-				},
-			}
-			completedOutgoingHTLC := channeldb.HTLC{
-				Amt:           400_000,
-				HtlcIndex:     10,
-				RHash:         lntypes.Hash{4},
-				RefundTimeout: htlcExpiry,
-				OutputIndex:   3,
-			}
-			resolutions.HtlcResolutions.OutgoingHTLCs = append(
-				resolutions.HtlcResolutions.OutgoingHTLCs,
-				completedOutgoingRes,
-			)
-			commitSet.HtlcSets[RemoteHtlcSet] = append(
-				commitSet.HtlcSets[RemoteHtlcSet],
-				completedOutgoingHTLC,
-			)
-
-			missingIncomingOp := wire.OutPoint{
-				Hash:  closeTx.TxHash(),
-				Index: 2,
-			}
-			missingIncomingRes := lnwallet.IncomingHtlcResolution{
-				ClaimOutpoint: missingIncomingOp,
-				SweepSignDesc: input.SignDescriptor{
-					Output: &wire.TxOut{},
-				},
-			}
-			missingIncomingHTLC := channeldb.HTLC{
-				Incoming:      true,
-				Amt:           300_000,
-				HtlcIndex:     9,
-				RHash:         lntypes.Hash{3},
-				RefundTimeout: htlcExpiry,
-				OutputIndex:   2,
-			}
-			resolutions.HtlcResolutions.IncomingHTLCs = append(
-				resolutions.HtlcResolutions.IncomingHTLCs,
-				missingIncomingRes,
-			)
-			commitSet.HtlcSets[RemoteHtlcSet] = append(
-				commitSet.HtlcSets[RemoteHtlcSet],
-				missingIncomingHTLC,
-			)
-			// The stored final outcome belongs to this channel.
-			scid := lnwire.NewShortChanIDFromInt(99)
-			ctx.chanArb.updateShortChanID(scid)
-			ctx.chanArb.cfg.lookupFinalHtlc = func(
-				chanID lnwire.ShortChannelID,
-				htlcID uint64) (*chanstate.FinalHtlcInfo,
-				error) {
-
-				expectedID := missingIncomingHTLC.HtlcIndex
-				if chanID != scid || htlcID != expectedID {
-					return nil, chanstate.ErrHtlcUnknown
-				}
-
-				if useReportFallback {
-					return nil, chanstate.ErrHtlcUnknown
-				}
-				evidenceChecked = true
-
-				return &chanstate.FinalHtlcInfo{
-					Settled:  true,
-					Offchain: false,
-				}, nil
-			}
-			ctx.chanArb.cfg.fetchResolverReports = func() (
-				[]*channeldb.ResolverReport, error) {
-
-				reports := []*channeldb.ResolverReport{{
-					OutPoint: completedOutgoingOp,
-					ResolverType: channeldb.
-						ResolverTypeOutgoingHtlc,
-					ResolverOutcome: channeldb.
-						ResolverOutcomeTimeout,
-				}}
-				kind := channeldb.ResolverTypeIncomingHtlc
-				if useReportFallback {
-					evidenceChecked = true
-					incoming := &channeldb.ResolverReport{
-						OutPoint:     missingIncomingOp,
-						ResolverType: kind,
-						ResolverOutcome: channeldb.
-							ResolverOutcomeClaimed,
-					}
-					reports = append(reports, incoming)
-				}
-
-				return reports, nil
-			}
 		}
 		require.NoError(t, backing.LogContractResolutions(resolutions))
 		require.NoError(t, backing.InsertConfirmedCommitSet(commitSet))
@@ -2282,10 +2066,9 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 		)
 
 		return restartFixture{
-			ctx:             ctx,
-			backing:         backing,
-			resolver:        resolver,
-			evidenceChecked: &evidenceChecked,
+			ctx:      ctx,
+			backing:  backing,
+			resolver: resolver,
 		}
 	}
 
@@ -2300,87 +2083,59 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 		})
 	}
 
-	for _, test := range []struct {
-		name              string
-		useReportFallback bool
-	}{
-		{
-			name: "current final outcome retains checkpoint",
-		},
-		{
-			name:              "legacy report retains checkpoint",
-			useReportFallback: true,
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			fixture := newFixture(t, true, test.useReportFallback)
-			start(t, fixture.ctx)
-			fixture.ctx.AssertStateTransitions(
-				StateWaitingFullResolution,
-			)
-			require.True(t, *fixture.evidenceChecked)
+	// The replay keeps the checkpointed resolver and adds only the one
+	// that is missing from the log.
+	t.Run("replay retains checkpoint and adds missing", func(t *testing.T) {
+		fixture := newFixture(t, true)
+		start(t, fixture.ctx)
+		fixture.ctx.AssertStateTransitions(
+			StateWaitingFullResolution,
+		)
 
-			err := wait.NoError(func() error {
-				arb := fixture.ctx.chanArb
-				arb.activeResolversLock.RLock()
-				defer arb.activeResolversLock.RUnlock()
+		err := wait.NoError(func() error {
+			arb := fixture.ctx.chanArb
+			arb.activeResolversLock.RLock()
+			defer arb.activeResolversLock.RUnlock()
 
-				if len(
-					arb.activeResolvers,
-				) != 2 {
+			if len(arb.activeResolvers) != 2 {
+				return fmt.Errorf("expected two active " +
+					"resolvers")
+			}
 
-					return fmt.Errorf(
-						"expected two active resolvers",
-					)
+			for _, active := range arb.activeResolvers {
+				resolver, ok := active.(*outgoingResolver)
+				if !ok {
+					return fmt.Errorf("unexpected "+
+						"resolver %T", active)
 				}
+				if resolver.htlc.HtlcIndex == 7 &&
+					!resolver.outputIncubating {
 
-				for _, active := range arb.activeResolvers {
-					resolver, ok :=
-						active.(*outgoingResolver)
-					if !ok {
-						return fmt.Errorf(
-							"unexpected resolver "+
-								"%T",
-							active,
-						)
-					}
-					if resolver.htlc.HtlcIndex == 7 &&
-						!resolver.outputIncubating {
-
-						return fmt.Errorf(
-							"checkpoint progress " +
-								"was replaced",
-						)
-					}
-				}
-
-				return nil
-			}, defaultTimeout)
-			require.NoError(t, err)
-
-			persisted, err :=
-				fixture.backing.FetchUnresolvedContracts()
-			require.NoError(t, err)
-			require.Len(t, persisted, 2)
-			var retained bool
-			for _, saved := range persisted {
-				resolver, ok := saved.(*outgoingResolver)
-				require.Truef(
-					t,
-					ok,
-					"unexpected resolver %T",
-					saved,
-				)
-				if resolver.htlc.HtlcIndex == 7 {
-					retained = resolver.outputIncubating
+					return fmt.Errorf("checkpoint " +
+						"progress was replaced")
 				}
 			}
-			require.True(t, retained)
-		})
-	}
+
+			return nil
+		}, defaultTimeout)
+		require.NoError(t, err)
+
+		persisted, err := fixture.backing.FetchUnresolvedContracts()
+		require.NoError(t, err)
+		require.Len(t, persisted, 2)
+		var retained bool
+		for _, saved := range persisted {
+			resolver, ok := saved.(*outgoingResolver)
+			require.Truef(t, ok, "unexpected resolver %T", saved)
+			if resolver.htlc.HtlcIndex == 7 {
+				retained = resolver.outputIncubating
+			}
+		}
+		require.True(t, retained)
+	})
 
 	t.Run("terminal checkpoint is cleaned", func(t *testing.T) {
-		fixture := newFixture(t, false, false)
+		fixture := newFixture(t, false)
 		fixture.resolver.markResolved()
 		require.NoError(t, fixture.backing.InsertUnresolvedContracts(
 			nil, fixture.resolver,
@@ -2403,7 +2158,7 @@ func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
 	})
 
 	t.Run("failed state commit retains checkpoint", func(t *testing.T) {
-		fixture := newFixture(t, false, false)
+		fixture := newFixture(t, false)
 		failed := make(chan struct{})
 		failLog := &failStateArbLog{
 			ArbitratorLog: fixture.ctx.log,

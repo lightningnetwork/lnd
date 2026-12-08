@@ -411,7 +411,8 @@ func TestActiveArbitratorShortChanID(t *testing.T) {
 }
 
 // TestPendingArbitratorShortChanID loads a pre-upgrade close summary and checks
-// which channel's on-chain HTLC outcome the restarted arbitrator can recognize.
+// that the restarted arbitrator, and the resolvers its log decodes, use the
+// channel's current SCID when the closed channel history is available.
 func TestPendingArbitratorShortChanID(t *testing.T) {
 	t.Parallel()
 
@@ -433,13 +434,6 @@ func TestPendingArbitratorShortChanID(t *testing.T) {
 	}
 	require.NoError(t, state.CloseChannel(&summary))
 	const knownID, unknownID = 7, 8
-	require.NoError(t, cdb.PutOnchainFinalHtlcOutcome(scid, knownID, true))
-
-	// A final outcome stored under the default SCID cannot identify the
-	// channel whose resolver recorded it.
-	require.NoError(t, cdb.PutOnchainFinalHtlcOutcome(
-		lnwire.ShortChannelID{}, unknownID, true,
-	))
 
 	// Write the legacy summary directly so the current close transaction
 	// cannot repair the fixture. The second outpoint has no history.
@@ -504,22 +498,5 @@ func TestPendingArbitratorShortChanID(t *testing.T) {
 		require.IsType(t, (*htlcSuccessResolver)(nil), resolvers[0])
 		resolver, _ := resolvers[0].(*htlcSuccessResolver)
 		require.Equal(t, want, resolver.ShortChanID)
-		resolver.Supplement(htlc)
-		done, err := arb.hasDurableResolverOutcome(resolver, nil)
-		require.NoError(t, err)
-		require.Equal(t, hasHistory, done)
-
-		// An outpoint still identifies the resolver when the SCID is
-		// unknown.
-		report := &channeldb.ResolverReport{
-			ResolverType: channeldb.ResolverTypeIncomingHtlc,
-			OutPoint:     testChanPoint1,
-		}
-		require.NoError(t, arb.cfg.PutResolverReport(nil, report))
-		reports, err := arb.cfg.fetchResolverReports()
-		require.NoError(t, err)
-		done, err = arb.hasDurableResolverOutcome(resolver, reports)
-		require.NoError(t, err)
-		require.True(t, done)
 	}
 }

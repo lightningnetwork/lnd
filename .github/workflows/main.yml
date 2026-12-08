@@ -571,7 +571,12 @@ jobs:
           done
 
       - name: Run ${{ matrix.unit_type }}
-        run: make ${{ matrix.unit_type }}
+        run: |
+          filter=$(bash scripts/ci-quarantine.sh)
+          if [[ -n "$filter" ]]; then
+            export GOFLAGS="${GOFLAGS:+$GOFLAGS }-skip=$filter"
+          fi
+          make ${{ matrix.unit_type }}
 
       # Coverage is only reported by the nightly tier, which runs the complete
       # set of coverage collecting jobs.
@@ -675,7 +680,12 @@ jobs:
 
       - name: Run ${{ matrix.name }}
         if: steps.check-label.outputs.skip != 'true'
-        run: make itest-parallel tranches=${{ env.TRANCHES }} ${{ matrix.args }} shuffleseed=${{ github.run_id }}${{ strategy.job-index }}
+        env:
+          MATRIX_LEG: ${{ matrix.name }}
+        run: |
+          export ITEST_SKIP
+          ITEST_SKIP=$(bash scripts/ci-quarantine.sh "$MATRIX_LEG")
+          make itest-parallel tranches=${{ env.TRANCHES }} ${{ matrix.args }} shuffleseed=${{ github.run_id }}${{ strategy.job-index }}
 
       # Coverage is only reported by the nightly tier. The cover=1 arguments
       # are kept in the merge tier as they are part of the check names.
@@ -761,7 +771,12 @@ jobs:
 
       - name: Run ${{ matrix.name }}
         if: steps.check-label.outputs.skip != 'true'
-        run: make itest-parallel tranches=${{ env.SMALL_TRANCHES }} ${{ matrix.args }} shuffleseed=${{ github.run_id }}${{ strategy.job-index }}
+        env:
+          MATRIX_LEG: ${{ matrix.name }}
+        run: |
+          export ITEST_SKIP
+          ITEST_SKIP=$(bash scripts/ci-quarantine.sh "$MATRIX_LEG")
+          make itest-parallel tranches=${{ env.SMALL_TRANCHES }} ${{ matrix.args }} shuffleseed=${{ github.run_id }}${{ strategy.job-index }}
 
       - name: Zip log files on failure
         if: ${{ failure() && steps.check-label.outputs.skip != 'true' }}
@@ -999,10 +1014,12 @@ jobs:
   backwards-compatibility-test:
     name: Backwards compatibility test
     needs: ci-gate
-    # Run nightly while this test is flaky. Once the next stable LND image is
-    # published, update LND_LATEST_VERSION in scripts/bw-compatibility-test/.env
+    # This job is quarantined in .github/ci-quarantine.txt. Once the next
+    # stable LND image is published, update LND_LATEST_VERSION in
+    # scripts/bw-compatibility-test/.env
     # and verify the upgrade with `make backwards-compat-test`. Then restore
-    # the merge tier condition, remove continue-on-error, and add this job back
+    # the merge tier condition, remove the quarantine entry and
+    # continue-on-error, and add this job back
     # to CI result's needs and to both merge_jobs and nightly_jobs.
     if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
     continue-on-error: true
@@ -1011,10 +1028,21 @@ jobs:
       - name: Git checkout
         uses: actions/checkout@v5
 
+      - name: Check compatibility test quarantine
+        id: quarantine
+        run: |
+          entry=$(bash scripts/ci-quarantine.sh backwards-compatibility-test)
+          if [[ -n "$entry" ]]; then
+            echo "Backwards compatibility test is quarantined."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 🐳 Set up Docker Buildx
+        if: steps.quarantine.outputs.skip != 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: 🛡️ Backwards compatibility test
+        if: steps.quarantine.outputs.skip != 'true'
         run: make backwards-compat-test
 
       - name: 📋 Upload node logs on failure

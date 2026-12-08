@@ -136,6 +136,21 @@ checks, lint, and cross-compilation test the checkout as is. Itest matrices
 use `fail-fast: false`; a failed itest job uploads its zipped logs for 5 days,
 and backwards-compatibility logs are kept for 7 days.
 
+## Quarantined tests
+
+The [quarantine list](../.github/ci-quarantine.txt) records cases temporarily
+excluded from PR, merge-queue, and nightly CI. Each entry names the unit package, integration matrix leg, or standalone job, followed by the
+test, suite, and tracking issue.
+
+For unit tests, use the exact name printed by `go test -v`, including the
+backend segment when applicable. Go applies the skip filter across packages,
+so the test path must uniquely identify the case. For integration tests, use
+the case name and the affected matrix leg. A standalone job entry skips its
+test command and setup steps.
+
+Local runs still include quarantined cases. Remove an entry once the fix
+restores reliable coverage.
+
 ## Releasing a held PR
 
 Label changes don't start `main.yml` runs: `on: pull_request` can't filter by

@@ -3809,7 +3809,7 @@ func (r *rpcServer) SubscribePeerEvents(req *lnrpc.PeerEventSubscription,
 // on-chain key scopes are queried because WalletBalance ignores internal
 // BIP0043 channel-key accounts.
 func (r *rpcServer) listWalletBalanceAccounts(
-	account string) ([]*waddrmgr.AccountProperties, error) {
+	account string) ([]*wallet.AccountInfo, error) {
 
 	// Preserve direct name-filtered lookup without constraining the key
 	// scope when the caller requests a specific account.
@@ -3819,7 +3819,7 @@ func (r *rpcServer) listWalletBalanceAccounts(
 
 	// Enumerate only the default on-chain scopes so internal BIP0043
 	// channel-key scopes are never loaded during balance queries.
-	var accounts []*waddrmgr.AccountProperties
+	var accounts []*wallet.AccountInfo
 	for _, scope := range waddrmgr.DefaultKeyScopes {
 		scopeAccounts, err := r.server.cc.Wallet.ListAccounts(
 			"", &scope,

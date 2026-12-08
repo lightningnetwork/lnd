@@ -107,7 +107,7 @@ func (w *WalletController) AddressInfo(
 
 // ListAccounts currently returns a dummy value.
 func (w *WalletController) ListAccounts(string,
-	*waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+	*waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
 
 	return nil, nil
 }
@@ -126,14 +126,14 @@ func (w *WalletController) ListAddresses(string,
 
 // CreateAccount currently returns a dummy value.
 func (w *WalletController) CreateAccount(waddrmgr.KeyScope,
-	string) (*waddrmgr.AccountProperties, error) {
+	string) (*base.AccountInfo, error) {
 
 	return nil, nil
 }
 
 // ImportAccount currently returns a dummy value.
 func (w *WalletController) ImportAccount(string, *hdkeychain.ExtendedKey,
-	uint32, *waddrmgr.AddressType, bool) (*waddrmgr.AccountProperties,
+	uint32, *waddrmgr.AddressType, bool) (*base.AccountInfo,
 	[]address.Address, []address.Address, error) {
 
 	return nil, nil, nil, nil

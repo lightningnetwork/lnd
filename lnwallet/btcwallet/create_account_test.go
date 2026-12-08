@@ -1,6 +1,7 @@
 package btcwallet
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,192 +12,254 @@ import (
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
-// createAccountWallet is a minimal fake of btcwallet's base.Interface covering
-// only the calls CreateAccount makes. The embedded interface is deliberately
-// left nil so that any additional call this test does not expect panics loudly
-// rather than silently returning a zero value.
+// createAccountWallet is a mock ManagedWallet covering only the calls
+// CreateAccount makes. The embedded wallet is deliberately left nil so any
+// unexpected call fails loudly rather than returning zero values.
 type createAccountWallet struct {
 	*base.Wallet
 
-	// existing maps a key scope to the account names that already exist in
-	// it, which drives the duplicate-name lookups.
-	existing map[waddrmgr.KeyScope][]string
-
-	// createdScope and createdName record the arguments of the NextAccount
-	// call so the test can assert the scope was forwarded unchanged.
-	createdScope waddrmgr.KeyScope
-	createdName  string
-
-	// nextAccountErr, when set, is returned by NextAccount.
-	nextAccountErr error
+	mock.Mock
 }
 
-// AccountPropertiesByName reports whether the named account exists in the given
-// scope, mirroring waddrmgr's not-found error so that the caller's
-// waddrmgr.IsError check behaves as it does against a real wallet.
-func (w *createAccountWallet) AccountPropertiesByName(scope waddrmgr.KeyScope,
-	name string) (*waddrmgr.AccountProperties, error) {
+// ListAccountsByName delegates cross-scope account lookup to mock.Mock.
+func (w *createAccountWallet) ListAccountsByName(ctx context.Context,
+	name string) ([]base.AccountInfo, error) {
 
-	if slices.Contains(w.existing[scope], name) {
-		return &waddrmgr.AccountProperties{
-			AccountName: name,
-		}, nil
+	args := w.Called(ctx, name)
+	accounts, _ := args.Get(0).([]base.AccountInfo)
+
+	return accounts, args.Error(1)
+}
+
+// NewAccount delegates custom account creation to mock.Mock.
+func (w *createAccountWallet) NewAccount(ctx context.Context,
+	params base.NewAccountParams) (*base.AccountInfo, error) {
+
+	args := w.Called(ctx, params)
+	info, _ := args.Get(0).(*base.AccountInfo)
+
+	return info, args.Error(1)
+}
+
+// newMockCreateAccountWallet constructs a BtcWallet backed by a strict mock
+// managed wallet whose expectations are asserted on test cleanup.
+func newMockCreateAccountWallet(
+	t *testing.T) (*BtcWallet, *createAccountWallet) {
+
+	t.Helper()
+
+	walletMock := &createAccountWallet{}
+	t.Cleanup(func() {
+		walletMock.AssertExpectations(t)
+	})
+
+	w := &BtcWallet{
+		wallet: walletMock,
 	}
 
-	return nil, newAccountNotFoundError(name)
+	return w, walletMock
 }
 
-// lookupOnlyWallet answers the duplicate-name lookups but deliberately does not
-// implement NextAccount, standing in for a wallet backend that cannot derive
-// new accounts.
-type lookupOnlyWallet struct {
-	*base.Wallet
-}
-
-// AccountPropertiesByName always reports the account as missing.
-func (w *lookupOnlyWallet) AccountPropertiesByName(_ waddrmgr.KeyScope,
-	name string) (*waddrmgr.AccountProperties, error) {
-
-	return nil, newAccountNotFoundError(name)
-}
-
-// NextAccount records the requested scope and name.
-func (w *createAccountWallet) NextAccount(scope waddrmgr.KeyScope,
-	name string) (uint32, error) {
-
-	if w.nextAccountErr != nil {
-		return 0, w.nextAccountErr
-	}
-
-	w.createdScope = scope
-	w.createdName = name
-
-	return 7, nil
-}
-
-// AccountProperties returns the properties of the freshly created account.
-func (w *createAccountWallet) AccountProperties(_ waddrmgr.KeyScope,
-	account uint32) (*waddrmgr.AccountProperties, error) {
-
-	return &waddrmgr.AccountProperties{
-		AccountNumber: account,
-		AccountName:   w.createdName,
-	}, nil
-}
-
-// TestCreateAccount asserts the guard rails around creating a wallet-owned
-// account: the wallet's own reserved account names cannot be taken, a name may
-// not be reused, and the requested key scope is what the account is created in.
-func TestCreateAccount(t *testing.T) {
+// TestCreateAccountSuccess verifies that valid custom accounts are created in
+// the requested key scope with the expected AccountInfo metadata.
+func TestCreateAccountSuccess(t *testing.T) {
 	t.Parallel()
 
 	const accountName = "custom"
+	acctNum := base.AccountNumber(7)
 
 	tests := []struct {
 		name        string
 		accountName string
 		keyScope    waddrmgr.KeyScope
-		existing    map[waddrmgr.KeyScope][]string
-		expectedErr string
-	}{{
-		name:        "taproot account created",
-		accountName: accountName,
-		keyScope:    waddrmgr.KeyScopeBIP0086,
-	}, {
-		name:        "witness pubkey account created",
-		accountName: accountName,
-		keyScope:    waddrmgr.KeyScopeBIP0084,
-	}, {
-		name:        "empty name rejected",
-		accountName: "",
-		keyScope:    waddrmgr.KeyScopeBIP0086,
-		expectedErr: "account name is required",
-	}, {
-		name:        "default account name reserved",
-		accountName: lnwallet.DefaultAccountName,
-		keyScope:    waddrmgr.KeyScopeBIP0086,
-		expectedErr: "reserved by the wallet",
-	}, {
-		name:        "imported account name reserved",
-		accountName: waddrmgr.ImportedAddrAccountName,
-		keyScope:    waddrmgr.KeyScopeBIP0086,
-		expectedErr: "reserved by the wallet",
-	}, {
-		name:        "duplicate in requested scope rejected",
-		accountName: accountName,
-		keyScope:    waddrmgr.KeyScopeBIP0086,
-		existing: map[waddrmgr.KeyScope][]string{
-			waddrmgr.KeyScopeBIP0086: {accountName},
+	}{
+		{
+			name:        "taproot account created",
+			accountName: accountName,
+			keyScope:    waddrmgr.KeyScopeBIP0086,
 		},
-		expectedErr: "already exists",
-	}, {
-		// A name that exists under a different scope must also be
-		// rejected: coin selection resolves a custom account name to
-		// whichever scope matches first, so allowing the same name
-		// twice would make later funding calls ambiguous.
-		name:        "duplicate in other scope rejected",
-		accountName: accountName,
-		keyScope:    waddrmgr.KeyScopeBIP0086,
-		existing: map[waddrmgr.KeyScope][]string{
-			waddrmgr.KeyScopeBIP0084: {accountName},
+		{
+			name:        "witness pubkey account created",
+			accountName: accountName,
+			keyScope:    waddrmgr.KeyScopeBIP0084,
 		},
-		expectedErr: "already exists",
-	}}
+	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			fake := &createAccountWallet{existing: test.existing}
-			w := &BtcWallet{wallet: fake}
+			// Arrange a mock managed wallet expecting the
+			// duplicate-name lookup and NewAccount creation call.
+			w, walletMock := newMockCreateAccountWallet(t)
 
+			walletMock.On("ListAccountsByName",
+				mock.Anything, test.accountName,
+			).Return(nil, nil).Once()
+
+			schema := waddrmgr.ScopeAddrMap[test.keyScope]
+			newParams := base.NewAccountParams{
+				Scope: test.keyScope,
+				Name:  test.accountName,
+			}
+			retInfo := &base.AccountInfo{
+				AccountNumber: &acctNum,
+				AccountName:   test.accountName,
+				KeyScope:      test.keyScope,
+				AddrSchema:    schema,
+			}
+			walletMock.On("NewAccount",
+				mock.Anything, newParams,
+			).Return(retInfo, nil).Once()
+
+			// Act by creating the custom account under test.
 			props, err := w.CreateAccount(
 				test.keyScope, test.accountName,
 			)
 
-			if test.expectedErr != "" {
-				require.ErrorContains(t, err, test.expectedErr)
-				require.Nil(t, props)
-
-				// A rejected request must not have reached the
-				// wallet.
-				require.Empty(t, fake.createdName)
-
-				return
-			}
-
+			// Assert the created account info matches the returned
+			// wallet metadata and all mock calls occurred once.
 			require.NoError(t, err)
-			require.Equal(t, test.accountName, props.AccountName)
-			require.Equal(t, test.keyScope, fake.createdScope)
-			require.Equal(t, test.accountName, fake.createdName)
+			require.Equal(t, retInfo, props)
 		})
 	}
 }
 
-// TestCreateAccountUnsupportedWallet asserts that a wallet backend which cannot
-// derive new accounts is reported as such instead of panicking.
-func TestCreateAccountUnsupportedWallet(t *testing.T) {
+// TestCreateAccountInvalidNameError verifies that empty and reserved account
+// names are rejected before any wallet lookup or creation call is issued.
+func TestCreateAccountInvalidNameError(t *testing.T) {
 	t.Parallel()
 
-	w := &BtcWallet{wallet: &lookupOnlyWallet{}}
+	tests := []struct {
+		name        string
+		accountName string
+		expectedErr string
+	}{
+		{
+			name:        "empty name rejected",
+			accountName: "",
+			expectedErr: "account name is required",
+		},
+		{
+			name:        "default account name reserved",
+			accountName: lnwallet.DefaultAccountName,
+			expectedErr: "reserved by the wallet",
+		},
+		{
+			name:        "imported account name reserved",
+			accountName: waddrmgr.ImportedAddrAccountName,
+			expectedErr: "reserved by the wallet",
+		},
+	}
 
-	_, err := w.CreateAccount(waddrmgr.KeyScopeBIP0086, "custom")
-	require.ErrorContains(t, err, "does not support creating accounts")
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a strict mock wallet with no expected calls
+			// so validation failures cannot touch the store.
+			w, _ := newMockCreateAccountWallet(t)
+
+			// Act by attempting to create the disallowed account
+			// name.
+			props, err := w.CreateAccount(
+				waddrmgr.KeyScopeBIP0086, test.accountName,
+			)
+
+			// Assert the validation error is returned and no wallet
+			// calls were invoked.
+			require.ErrorContains(t, err, test.expectedErr)
+			require.Nil(t, props)
+		})
+	}
+}
+
+// TestCreateAccountDuplicateNameError verifies that account names already used
+// in the requested scope or another key scope are rejected without calling
+// NewAccount.
+func TestCreateAccountDuplicateNameError(t *testing.T) {
+	t.Parallel()
+
+	const accountName = "custom"
+
+	tests := []struct {
+		name          string
+		existingScope waddrmgr.KeyScope
+	}{
+		{
+			name:          "duplicate in requested scope rejected",
+			existingScope: waddrmgr.KeyScopeBIP0086,
+		},
+		{
+			// Reject names already used in another key scope so
+			// later coin selection never becomes ambiguous.
+			name:          "duplicate in other scope rejected",
+			existingScope: waddrmgr.KeyScopeBIP0084,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a mock wallet that returns the existing
+			// account and expects no NewAccount calls.
+			w, walletMock := newMockCreateAccountWallet(t)
+
+			schema := waddrmgr.ScopeAddrMap[test.existingScope]
+			existingAcctNum := base.AccountNumber(1)
+			existing := []base.AccountInfo{
+				{
+					AccountNumber: &existingAcctNum,
+					AccountName:   accountName,
+					KeyScope:      test.existingScope,
+					AddrSchema:    schema,
+				},
+			}
+			walletMock.On("ListAccountsByName",
+				mock.Anything, accountName,
+			).Return(existing, nil).Once()
+
+			// Act by attempting to create the conflicting account.
+			props, err := w.CreateAccount(
+				waddrmgr.KeyScopeBIP0086, accountName,
+			)
+
+			// Assert duplicate rejection without invoking
+			// NewAccount.
+			require.ErrorContains(t, err, "already exists")
+			require.Nil(t, props)
+		})
+	}
 }
 
 // TestCreateAccountWalletError asserts that a failure from the underlying
-// wallet is surfaced with the account name attached.
+// managed wallet is surfaced with the account name attached.
 func TestCreateAccountWalletError(t *testing.T) {
 	t.Parallel()
 
+	// Arrange a mock wallet whose NewAccount call returns walletErr after
+	// confirming no conflicting account name exists.
 	walletErr := errors.New("wallet is locked")
-	fake := &createAccountWallet{nextAccountErr: walletErr}
-	w := &BtcWallet{wallet: fake}
+	w, walletMock := newMockCreateAccountWallet(t)
 
+	walletMock.On("ListAccountsByName", mock.Anything, "custom").
+		Return(nil, nil).Once()
+	newParams := base.NewAccountParams{
+		Scope: waddrmgr.KeyScopeBIP0086,
+		Name:  "custom",
+	}
+	walletMock.On("NewAccount", mock.Anything, newParams).
+		Return(nil, walletErr).Once()
+
+	// Act by calling CreateAccount for "custom".
 	_, err := w.CreateAccount(waddrmgr.KeyScopeBIP0086, "custom")
+
+	// Assert walletErr is wrapped with the requested account name.
 	require.ErrorIs(t, err, walletErr)
 	require.ErrorContains(t, err, "custom")
 }
@@ -204,29 +267,25 @@ func TestCreateAccountWalletError(t *testing.T) {
 // TestCreateAccountSerialisesCallers asserts that concurrent CreateAccount
 // calls do not overlap.
 //
-// The duplicate-name check and the creation are separate database
-// transactions, and btcwallet's own check is per-scope, so two overlapping
-// calls could both pass the check and both create — leaving one name in two
-// key scopes, the exact ambiguity the check exists to prevent. The wallet
-// fake reports the greatest number of calls it ever saw inside the critical
-// section, which is 1 only while the caller serialises them.
+// The duplicate-name check and account creation run in separate database
+// transactions, so CreateAccount must serialize callers to keep the same name
+// from being created in two scopes concurrently.
 func TestCreateAccountSerialisesCallers(t *testing.T) {
 	t.Parallel()
 
 	const callers = 8
 
+	// Arrange a fake wallet that measures maximum concurrent callers.
 	fake := &serialisingWallet{}
 	w := &BtcWallet{wallet: fake}
 
+	// Act by launching concurrent CreateAccount calls with distinct names.
 	var wg sync.WaitGroup
 	for i := range callers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 
-			// Distinct names: a shared name would be rejected by
-			// the duplicate check, which is a different property
-			// from the one under test here.
 			_, _ = w.CreateAccount(
 				waddrmgr.KeyScopeBIP0086,
 				fmt.Sprintf("custom-%d", i),
@@ -235,8 +294,12 @@ func TestCreateAccountSerialisesCallers(t *testing.T) {
 	}
 	wg.Wait()
 
-	require.Equal(t, 1, fake.maxInFlight(),
-		"CreateAccount calls must not overlap")
+	// Assert that only one caller entered the check-then-create critical
+	// section at a time and all accounts were created.
+	require.Equal(
+		t, 1, fake.maxInFlight(),
+		"CreateAccount calls must not overlap",
+	)
 	require.Equal(t, callers, fake.created)
 }
 
@@ -252,11 +315,10 @@ type serialisingWallet struct {
 	maxSeen  int
 }
 
-// AccountPropertiesByName marks the caller as in-flight, pauses long enough
-// for any unsynchronised peer to overlap with it, and reports whether the
-// account exists.
-func (w *serialisingWallet) AccountPropertiesByName(_ waddrmgr.KeyScope,
-	name string) (*waddrmgr.AccountProperties, error) {
+// ListAccountsByName marks the caller as in-flight, pauses long enough for any
+// unsynchronised peer to overlap with it, and reports whether name exists.
+func (w *serialisingWallet) ListAccountsByName(_ context.Context,
+	name string) ([]base.AccountInfo, error) {
 
 	w.enter()
 	defer w.exit()
@@ -267,10 +329,15 @@ func (w *serialisingWallet) AccountPropertiesByName(_ waddrmgr.KeyScope,
 	defer w.mtx.Unlock()
 
 	if slices.Contains(w.names, name) {
-		return &waddrmgr.AccountProperties{AccountName: name}, nil
+		return []base.AccountInfo{
+			{
+				AccountName: name,
+				KeyScope:    waddrmgr.KeyScopeBIP0086,
+			},
+		}, nil
 	}
 
-	return nil, newAccountNotFoundError(name)
+	return nil, nil
 }
 
 // enter records one more caller inside the section.
@@ -300,11 +367,10 @@ func (w *serialisingWallet) maxInFlight() int {
 	return w.maxSeen
 }
 
-// NextAccount records the new account. It is instrumented like the lookup so
-// the test observes the whole check-then-create section: a lock around only
-// the lookup would otherwise pass while leaving the real window open.
-func (w *serialisingWallet) NextAccount(_ waddrmgr.KeyScope,
-	name string) (uint32, error) {
+// NewAccount records the new account while holding the same instrumentation as
+// ListAccountsByName so the test observes the full check-then-create window.
+func (w *serialisingWallet) NewAccount(_ context.Context,
+	params base.NewAccountParams) (*base.AccountInfo, error) {
 
 	w.enter()
 	defer w.exit()
@@ -314,21 +380,14 @@ func (w *serialisingWallet) NextAccount(_ waddrmgr.KeyScope,
 	w.mtx.Lock()
 	defer w.mtx.Unlock()
 
-	w.names = append(w.names, name)
+	w.names = append(w.names, params.Name)
 	w.created++
 
-	return uint32(w.created), nil
-}
+	acctNum := base.AccountNumber(w.created)
 
-// AccountProperties returns the properties of the created account.
-func (w *serialisingWallet) AccountProperties(_ waddrmgr.KeyScope,
-	account uint32) (*waddrmgr.AccountProperties, error) {
-
-	w.mtx.Lock()
-	defer w.mtx.Unlock()
-
-	return &waddrmgr.AccountProperties{
-		AccountNumber: account,
-		AccountName:   w.names[len(w.names)-1],
+	return &base.AccountInfo{
+		AccountNumber: &acctNum,
+		AccountName:   params.Name,
+		KeyScope:      params.Scope,
 	}, nil
 }

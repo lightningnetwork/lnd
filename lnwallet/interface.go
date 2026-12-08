@@ -39,9 +39,9 @@ const (
 // WalletController supports.
 type AddressType uint8
 
-// AccountAddressMap maps the account properties to an array of
-// address properties.
-type AccountAddressMap map[*waddrmgr.AccountProperties][]AddressProperty
+// AccountAddressMap maps the account metadata to an array of address
+// properties.
+type AccountAddressMap map[*base.AccountInfo][]AddressProperty
 
 const (
 	// UnknownAddressType represents an output with an unknown or non-standard
@@ -325,7 +325,7 @@ type WalletController interface {
 	// ListAccounts retrieves all accounts belonging to the wallet by
 	// default. A name and key scope filter can be provided to filter
 	// through all of the wallet accounts and return only those matching.
-	ListAccounts(string, *waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties,
+	ListAccounts(string, *waddrmgr.KeyScope) ([]*base.AccountInfo,
 		error)
 
 	// RequiredReserve returns the minimum amount of satoshis that should be
@@ -357,7 +357,7 @@ type WalletController interface {
 	// NOTE: The wallet must be unlocked, as deriving the account key
 	// requires access to the master private key.
 	CreateAccount(keyScope waddrmgr.KeyScope,
-		name string) (*waddrmgr.AccountProperties, error)
+		name string) (*base.AccountInfo, error)
 
 	// ImportAccount imports an account backed by an account extended public
 	// key. The master key fingerprint denotes the fingerprint of the root
@@ -380,7 +380,7 @@ type WalletController interface {
 	// (nested pubkeys externally, witness pubkeys internally).
 	ImportAccount(name string, accountPubKey *hdkeychain.ExtendedKey,
 		masterKeyFingerprint uint32, addrType *waddrmgr.AddressType,
-		dryRun bool) (*waddrmgr.AccountProperties, []address.Address,
+		dryRun bool) (*base.AccountInfo, []address.Address,
 		[]address.Address, error)
 
 	// ImportPublicKey imports a single derived public key into the wallet.

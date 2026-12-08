@@ -240,7 +240,7 @@ func (r *RPCKeyRing) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 //
 // NOTE: This is a part of the WalletController interface.
 func (r *RPCKeyRing) CreateAccount(waddrmgr.KeyScope,
-	string) (*waddrmgr.AccountProperties, error) {
+	string) (*basewallet.AccountInfo, error) {
 
 	return nil, ErrRemoteSigningAccountCreation
 }

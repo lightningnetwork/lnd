@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -651,125 +652,133 @@ func (b *BtcWallet) AddressInfo(a address.Address) (*base.AddressInfo, error) {
 	return &info, nil
 }
 
+// listAccountByNameAndScope fetches a single named account in keyScope.
+func (b *BtcWallet) listAccountByNameAndScope(ctx context.Context, name string,
+	keyScope waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
+
+	selector := base.NewAccountSelectorByName(keyScope, name)
+	account, err := b.wallet.GetAccount(ctx, selector)
+	if err != nil {
+		return nil, err
+	}
+
+	return []*base.AccountInfo{account}, nil
+}
+
+// listAccountsByScope returns all accounts in keyScope.
+func (b *BtcWallet) listAccountsByScope(ctx context.Context,
+	keyScope waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
+
+	accounts, err := b.wallet.ListAccountsByScope(ctx, keyScope)
+	if err != nil {
+		return nil, err
+	}
+
+	res := make([]*base.AccountInfo, 0, len(accounts))
+	for i := range accounts {
+		acctCopy := accounts[i]
+		res = append(res, &acctCopy)
+	}
+
+	return res, nil
+}
+
 // ListAccounts retrieves all accounts belonging to the wallet by default. A
 // name and key scope filter can be provided to filter through all of the wallet
 // accounts and return only those matching.
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) ListAccounts(name string,
-	keyScope *waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+	keyScope *waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
 
-	var res []*waddrmgr.AccountProperties
+	ctx := context.Background()
+
 	switch {
-	// If both the name and key scope filters were provided, we'll return
-	// the existing account matching those.
 	case name != "" && keyScope != nil:
-		account, err := b.wallet.AccountPropertiesByName(*keyScope, name)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, account)
+		return b.listAccountByNameAndScope(ctx, name, *keyScope)
 
-	// Only the name filter was provided.
 	case name != "" && keyScope == nil:
-		// If the name corresponds to the default or imported accounts,
-		// we'll return them for all our supported key scopes.
-		if name == lnwallet.DefaultAccountName ||
-			name == waddrmgr.ImportedAddrAccountName {
+		return b.listAccountsByName(ctx, name)
 
-			for _, defaultScope := range LndDefaultKeyScopes {
-				a, err := b.wallet.AccountPropertiesByName(
-					defaultScope, name,
-				)
-				if err != nil {
-					return nil, err
-				}
-				res = append(res, a)
-			}
-
-			break
-		}
-
-		// In theory, there should be only one custom account for the
-		// given name. However, due to a lack of check, users could
-		// create custom accounts with various key scopes. This
-		// behaviour has been fixed but, we return all potential custom
-		// accounts with the given name.
-		for _, scope := range waddrmgr.DefaultKeyScopes {
-			a, err := b.wallet.AccountPropertiesByName(
-				scope, name,
-			)
-			switch {
-			case waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound):
-				continue
-
-			// In the specific case of a wallet initialized only by
-			// importing account xpubs (watch only wallets), it is
-			// possible that some keyscopes will be 'unknown' by the
-			// wallet (depending on the xpubs given to initialize
-			// it). If the keyscope is not found, just skip it.
-			case waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound):
-				continue
-
-			case err != nil:
-				return nil, err
-			}
-
-			res = append(res, a)
-		}
-		if len(res) == 0 {
-			return nil, newAccountNotFoundError(name)
-		}
-
-	// Only the key scope filter was provided, so we'll return all accounts
-	// matching it.
 	case name == "" && keyScope != nil:
-		accounts, err := b.wallet.Accounts(*keyScope)
-		if err != nil {
-			return nil, err
-		}
-		for _, account := range accounts.Accounts {
-			res = append(res, &account.AccountProperties)
-		}
+		return b.listAccountsByScope(ctx, *keyScope)
 
-	// Neither of the filters were provided, so return all accounts for our
-	// supported key scopes.
-	case name == "" && keyScope == nil:
-		for _, defaultScope := range LndDefaultKeyScopes {
-			accounts, err := b.wallet.Accounts(defaultScope)
-			if err != nil {
-				return nil, err
-			}
-			for _, account := range accounts.Accounts {
-				res = append(res, &account.AccountProperties)
-			}
-		}
+	default:
+		return b.listAllAccounts(ctx)
+	}
+}
 
-		accounts, err := b.wallet.Accounts(waddrmgr.KeyScope{
-			Purpose: keychain.BIP0043Purpose,
-			Coin:    b.cfg.CoinType,
-		})
-		if err != nil {
-			return nil, err
+// listAccountsByName retrieves accounts matching name across all applicable key
+// scopes when no explicit keyScope filter is supplied.
+func (b *BtcWallet) listAccountsByName(ctx context.Context,
+	name string) ([]*base.AccountInfo, error) {
+
+	accounts, err := b.wallet.ListAccountsByName(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+
+	allowedScopes := waddrmgr.DefaultKeyScopes
+	if name == lnwallet.DefaultAccountName {
+		allowedScopes = LndDefaultKeyScopes
+	}
+
+	res := make([]*base.AccountInfo, 0, len(allowedScopes))
+	for _, scope := range allowedScopes {
+		for i := range accounts {
+			if accounts[i].KeyScope == scope {
+				acctCopy := accounts[i]
+				res = append(res, &acctCopy)
+			}
 		}
-		for _, account := range accounts.Accounts {
-			res = append(res, &account.AccountProperties)
+	}
+	if len(res) == 0 {
+		return nil, newAccountNotFoundError(name)
+	}
+
+	return res, nil
+}
+
+// listAllAccounts returns the default, imported, and
+// purpose-1017 accounts across the wallet.
+func (b *BtcWallet) listAllAccounts(
+	ctx context.Context) ([]*base.AccountInfo, error) {
+
+	allAccounts, err := b.wallet.ListAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var res []*base.AccountInfo
+	for i := range allAccounts {
+		scope := allAccounts[i].KeyScope
+		if slices.Contains(LndDefaultKeyScopes, scope) {
+			res = append(res, &allAccounts[i])
+		}
+	}
+
+	for i := range allAccounts {
+		if allAccounts[i].KeyScope == b.chainKeyScope {
+			res = append(res, &allAccounts[i])
 		}
 	}
 
 	return res, nil
 }
 
-// newAccountNotFoundError returns an error indicating that the manager didn't
-// find the specific account. This error is used to be compatible with the old
-// 'LookupAccount' behaviour previously used.
+// newAccountNotFoundError returns an error matching both
+// base.ErrAccountNotFound and legacy waddrmgr.ErrAccountNotFound.
+//
+// TODO(yy): remove the legacy waddrmgr.ManagerError wrapper once kvdb is
+// deprecated and keep base.ErrAccountNotFound.
 func newAccountNotFoundError(name string) error {
 	str := fmt.Sprintf("account name '%s' not found", name)
 
-	return waddrmgr.ManagerError{
-		ErrorCode:   waddrmgr.ErrAccountNotFound,
-		Description: str,
-	}
+	return fmt.Errorf("%w: %w", base.ErrAccountNotFound,
+		waddrmgr.ManagerError{
+			ErrorCode:   waddrmgr.ErrAccountNotFound,
+			Description: str,
+		})
 }
 
 // RequiredReserve returns the minimum amount of satoshis that should be
@@ -822,8 +831,12 @@ func (b *BtcWallet) ListAddresses(name string,
 
 	for _, accntDetails := range accounts {
 		accntScope := accntDetails.KeyScope
+		if accntDetails.AccountNumber == nil {
+			continue
+		}
 		managedAddrs, err := b.wallet.AccountManagedAddresses(
-			accntDetails.KeyScope, accntDetails.AccountNumber,
+			accntDetails.KeyScope,
+			uint32(*accntDetails.AccountNumber),
 		)
 		if err != nil {
 			return nil, err
@@ -907,15 +920,6 @@ func (b *BtcWallet) ListAddresses(name string,
 	return addresses, nil
 }
 
-// accountCreator is the subset of btcwallet's wallet API needed to derive a
-// brand new account from the wallet's master key. It is declared here because
-// btcwallet's base.Interface does not include NextAccount yet.
-type accountCreator interface {
-	// NextAccount creates the next account within the given key scope and
-	// returns its account number.
-	NextAccount(scope waddrmgr.KeyScope, name string) (uint32, error)
-}
-
 // CreateAccount creates a new account within the given key scope, deriving the
 // account's keys from the wallet's master key.
 //
@@ -931,7 +935,7 @@ type accountCreator interface {
 //
 // This is a part of the WalletController interface.
 func (b *BtcWallet) CreateAccount(keyScope waddrmgr.KeyScope,
-	name string) (*waddrmgr.AccountProperties, error) {
+	name string) (*base.AccountInfo, error) {
 
 	if name == "" {
 		return nil, errors.New("account name is required")
@@ -948,143 +952,158 @@ func (b *BtcWallet) CreateAccount(keyScope waddrmgr.KeyScope,
 	}
 
 	// Everything below reads and then mutates the account namespace, and
-	// btcwallet cannot do that in one database transaction, so hold the
-	// lock across both. It only serialises callers within this process;
-	// nothing stops a second process driving the same wallet, but lnd is
-	// the sole writer of its own.
+	// btcwallet cannot do that in one database tx, so hold the lock across
+	// both. It only serialises callers within this process; nothing stops
+	// a second process driving the same wallet, but lnd is the sole writer
+	// of its own.
 	b.accountMtx.Lock()
 	defer b.accountMtx.Unlock()
 
 	// Reject a duplicate name in *any* key scope, not just the requested
-	// one. Coin selection resolves a custom account name through
-	// lookupFirstCustomAccount, which returns whichever scope happens to
-	// match first, so the same name existing under two scopes would make
-	// every later funding call for that name ambiguous. btcwallet's own
-	// duplicate check is per-scope, so it would not catch that.
+	// one. Coin selection resolves a custom account name across key
+	// scopes and picks whichever scope matches first, so the same name
+	// existing under two scopes would make later funding calls for that
+	// name ambiguous. btcwallet's own duplicate check is per-scope, so it
+	// would not catch that.
 	_, err := b.ListAccounts(name, nil)
 	switch {
 	case err == nil:
 		return nil, fmt.Errorf("account %v already exists", name)
 
 	// The name is free in every scope, which is what we want.
-	case waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound):
+	case keychain.IsAccountNotFoundErr(err):
 
 	default:
 		return nil, err
 	}
 
-	// btcwallet's base.Interface does not expose NextAccount yet, even
-	// though the concrete *wallet.Wallet implements it. Assert for the
-	// capability instead of widening the interface, so lnd doesn't need to
-	// carry a forked btcwallet: a replace directive here would not
-	// propagate to modules that depend on lnd, and would have to be
-	// duplicated by every one of them. This assertion can be dropped once
-	// NextAccount is part of base.Interface upstream.
-	creator, ok := b.wallet.(accountCreator)
-	if !ok {
-		return nil, fmt.Errorf("wallet of type %T does not support "+
-			"creating accounts", b.wallet)
-	}
-
-	account, err := creator.NextAccount(keyScope, name)
+	acctInfo, err := b.wallet.NewAccount(
+		context.Background(), base.NewAccountParams{
+			Scope: keyScope,
+			Name:  name,
+		},
+	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create account %v: %w",
 			name, err)
 	}
 
-	props, err := b.wallet.AccountProperties(keyScope, account)
-	if err != nil {
-		return nil, fmt.Errorf("unable to fetch properties of new "+
-			"account %v: %w", name, err)
+	return acctInfo, nil
+}
+
+// deriveDryRunBranchAddrs derives the first count addresses along branch for an
+// account extended public key using addrType and netParams without mutating
+// wallet state.
+func deriveDryRunBranchAddrs(accountPubKey *hdkeychain.ExtendedKey,
+	branch uint32, count uint32, addrType waddrmgr.AddressType,
+	netParams *chaincfg.Params) ([]address.Address, error) {
+
+	switch addrType {
+	case waddrmgr.WitnessPubKey, waddrmgr.NestedWitnessPubKey,
+		waddrmgr.TaprootPubKey:
+
+	default:
+		return nil, fmt.Errorf("unsupported dry-run address type %v",
+			addrType)
 	}
 
-	return props, nil
+	branchKey, err := accountPubKey.Derive(branch)
+	if err != nil {
+		return nil, err
+	}
+
+	addrs := make([]address.Address, 0, count)
+	for i := range count {
+		childKey, err := branchKey.Derive(i)
+		if err != nil {
+			if errors.Is(err, hdkeychain.ErrInvalidChild) {
+				continue
+			}
+
+			return nil, err
+		}
+		pubKey, err := childKey.ECPubKey()
+		if err != nil {
+			return nil, err
+		}
+
+		addr, err := addrType.AddrFromPubKeyBytes(
+			pubKey.SerializeCompressed(), netParams,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		addrs = append(addrs, addr)
+	}
+
+	return addrs, nil
 }
 
 // ImportAccount imports an account backed by an account extended public key.
-// The master key fingerprint denotes the fingerprint of the root key
-// corresponding to the account public key (also known as the key with
-// derivation path m/). This may be required by some hardware wallets for proper
-// identification and signing.
-//
-// The address type can usually be inferred from the key's version, but may be
-// required for certain keys to map them into the proper scope.
-//
-// For custom accounts, we will first check if there is no account with the same
-// name (even with a different key scope). No custom account should have various
-// key scopes as it will result in non-deterministic behaviour.
-//
-// For BIP-0044 keys, an address type must be specified as we intend to not
-// support importing BIP-0044 keys into the wallet using the legacy
-// pay-to-pubkey-hash (P2PKH) scheme. A nested witness address type will force
-// the standard BIP-0049 derivation scheme, while a witness address type will
-// force the standard BIP-0084 derivation scheme.
-//
-// For BIP-0049 keys, an address type must also be specified to make a
-// distinction between the standard BIP-0049 address schema (nested witness
-// pubkeys everywhere) and our own BIP-0049Plus address schema (nested pubkeys
-// externally, witness pubkeys internally).
 //
 // This is a part of the WalletController interface.
-func (b *BtcWallet) ImportAccount(name string, accountPubKey *hdkeychain.ExtendedKey,
-	masterKeyFingerprint uint32, addrType *waddrmgr.AddressType,
-	dryRun bool) (*waddrmgr.AccountProperties, []address.Address,
-	[]address.Address, error) {
+func (b *BtcWallet) ImportAccount(name string,
+	accountPubKey *hdkeychain.ExtendedKey, masterKeyFingerprint uint32,
+	addrType *waddrmgr.AddressType, dryRun bool) (*base.AccountInfo,
+	[]address.Address, []address.Address, error) {
 
-	// This shares the account namespace with CreateAccount and does the
-	// same check-then-act against it, so it takes the same lock; see the
-	// field's documentation.
+	if addrType == nil {
+		return nil, nil, nil, errors.New(
+			"address type must be specified",
+		)
+	}
+
 	b.accountMtx.Lock()
 	defer b.accountMtx.Unlock()
 
-	// For custom accounts, we first check if there is no existing account
-	// with the same name.
 	if name != lnwallet.DefaultAccountName &&
 		name != waddrmgr.ImportedAddrAccountName {
 
 		_, err := b.ListAccounts(name, nil)
 		if err == nil {
 			return nil, nil, nil,
-				fmt.Errorf("account '%s' already exists",
-					name)
+				fmt.Errorf("account '%s' already exists", name)
 		}
-		if !waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound) {
+		if !keychain.IsAccountNotFoundErr(err) {
 			return nil, nil, nil, err
 		}
+	}
+
+	ctx := context.Background()
+	fp := base.MasterFingerprint(masterKeyFingerprint)
+	importParams := base.ImportAccountParams{
+		XPub:                 accountPubKey,
+		MasterKeyFingerprint: &fp,
+		Name:                 name,
+		AddrType:             *addrType,
+	}
+
+	accountInfo, err := b.wallet.ImportAccount(ctx, importParams, dryRun)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	if !dryRun {
-		accountProps, err := b.wallet.ImportAccountDeprecated(
-			name, accountPubKey, masterKeyFingerprint, addrType,
-		)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return accountProps, nil, nil, nil
+		return accountInfo, nil, nil, nil
 	}
 
-	// Derive addresses from both the external and internal branches of the
-	// account. There's no risk of address inflation as this is only done
-	// for dry runs.
-	accountProps, extAddrs, intAddrs, err := b.wallet.ImportAccountDryRun(
-		name, accountPubKey, masterKeyFingerprint, addrType,
-		dryRunImportAccountNumAddrs,
+	externalAddrs, err := deriveDryRunBranchAddrs(
+		accountPubKey, 0, dryRunImportAccountNumAddrs,
+		accountInfo.AddrSchema.ExternalAddrType, b.netParams,
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	internalAddrs, err := deriveDryRunBranchAddrs(
+		accountPubKey, 1, dryRunImportAccountNumAddrs,
+		accountInfo.AddrSchema.InternalAddrType, b.netParams,
 	)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	externalAddrs := make([]address.Address, len(extAddrs))
-	for i := 0; i < len(extAddrs); i++ {
-		externalAddrs[i] = extAddrs[i].Address()
-	}
-
-	internalAddrs := make([]address.Address, len(intAddrs))
-	for i := 0; i < len(intAddrs); i++ {
-		internalAddrs[i] = intAddrs[i].Address()
-	}
-
-	return accountProps, externalAddrs, internalAddrs, nil
+	return accountInfo, externalAddrs, internalAddrs, nil
 }
 
 // ImportPublicKey imports a single derived public key into the wallet. The

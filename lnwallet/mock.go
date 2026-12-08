@@ -118,7 +118,7 @@ func (w *mockWalletController) AddressInfo(
 
 // ListAccounts currently returns a dummy value.
 func (w *mockWalletController) ListAccounts(string,
-	*waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+	*waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
 
 	return nil, nil
 }
@@ -137,14 +137,14 @@ func (w *mockWalletController) ListAddresses(string,
 
 // CreateAccount currently returns a dummy value.
 func (w *mockWalletController) CreateAccount(waddrmgr.KeyScope,
-	string) (*waddrmgr.AccountProperties, error) {
+	string) (*base.AccountInfo, error) {
 
 	return nil, nil
 }
 
 // ImportAccount currently returns a dummy value.
 func (w *mockWalletController) ImportAccount(string, *hdkeychain.ExtendedKey,
-	uint32, *waddrmgr.AddressType, bool) (*waddrmgr.AccountProperties,
+	uint32, *waddrmgr.AddressType, bool) (*base.AccountInfo,
 	[]address.Address, []address.Address, error) {
 
 	return nil, nil, nil, nil

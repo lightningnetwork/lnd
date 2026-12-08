@@ -803,7 +803,7 @@ func newIncomingContestResolverFromReader(r io.Reader, resCfg ResolverConfig) (
 //
 // NOTE: Part of the htlcContractResolver interface.
 func (h *htlcIncomingContestResolver) Supplement(htlc channeldb.HTLC) {
-	h.htlc = htlc
+	h.htlcSuccessResolver.Supplement(htlc)
 }
 
 // SupplementDeadline does nothing for an incoming htlc resolver.

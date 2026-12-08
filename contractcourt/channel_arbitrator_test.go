@@ -1982,6 +1982,22 @@ func TestHtlcResolverSupplementUpdatesReport(t *testing.T) {
 	require.Equal(
 		t, htlc.Amt.ToSatoshis(), success.currentReport.Amount,
 	)
+
+	incomingContest := newIncomingContestResolver(
+		lnwallet.IncomingHtlcResolution{
+			ClaimOutpoint: wire.OutPoint{Index: 3},
+			SweepSignDesc: input.SignDescriptor{
+				Output: &wire.TxOut{},
+			},
+		},
+		0, channeldb.HTLC{}, 0, resCfg,
+	)
+	innerReport := &incomingContest.htlcSuccessResolver.currentReport
+	require.Zero(t, innerReport.Amount)
+	require.Zero(t, innerReport.LimboBalance)
+	incomingContest.Supplement(htlc)
+	require.Equal(t, htlc.Amt.ToSatoshis(), innerReport.Amount)
+	require.Equal(t, htlc.Amt.ToSatoshis(), innerReport.LimboBalance)
 }
 
 // TestChannelArbitratorRestartWaitingOffersAnchor verifies that a restart from

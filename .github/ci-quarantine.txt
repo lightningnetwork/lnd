@@ -1,5 +1,5 @@
-# Package Test name (including subtest path) Make target Tracking issue
-htlcswitch TestSwitchHoldForward unit-race 11655
-lnwallet TestWalletRebroadcaster unit-race 11689
+# Package or matrix leg | Test name or subtest path | Suite | Tracking issue
+htlcswitch TestSwitchHoldForward unit 11655
+lnwallet TestWalletRebroadcaster unit 11689
 lnwallet/test/neutrino TestLightningWallet/btcwallet/neutrino:reorg_wallet_balance unit 8460
 bitcoind-sqlite multihop-local_preimage_claim_simple_taproot_final_zero_conf itest 11646

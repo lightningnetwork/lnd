@@ -58,7 +58,7 @@ read, the run stays held.
 | `held` | New PRs, and PRs with `ci-hold` | Use no runners until a maintainer looks at the PR. `CI result` fails. | 2 |
 | `pr` | PR pushes, reopen, draft and ready toggles | Fast checks: static checks, lint, commits, cross-compilation, fast unit tests, release notes. | 13 (11 as draft, 6 docs-only; 1 fewer on external PRs) |
 | `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: adds the full unit matrix, Linux itests, ARM build, backwards compatibility. | 29 (31 on a member PR, 30 on an external PR) |
-| `nightly` | 03:00 UTC daily and manual dispatch, on master | Everything: adds the remaining DB itest variants, Windows and macOS itests, coverage. | 37 (38 scheduled, including `Report nightly result`) |
+| `nightly` | 03:00 UTC daily and manual dispatch, on master | Everything: adds the remaining DB itest variants, Windows and macOS itests, coverage. | 36 (37 scheduled, including `Report nightly result`) |
 
 Runner counts are jobs per run, including `CI gate` and `CI result` (plus
 `Report nightly result` in `nightly.yml` on scheduled runs). External PRs skip
@@ -109,7 +109,6 @@ ten legs run.
 | `Cross compilation` arm (`cross-compile-arm`) | | | ✅ | ✅ |
 | `Run unit tests` unit-cover, unit-module (`unit-test`) | | ✅ | ✅ | ✅ |
 | `Run unit tests` DB tags and race, 8 legs (`unit-test-merge`) | | | ✅ | ✅ |
-| `Quarantined tests` (`test-quarantine`) | | | | ✅ |
 | `Run basic itests`, 5 backends (`basic-integration-test`) | | | ✅ | ✅ |
 | `Run itests` etcd, sqlite, postgres (`integration-test`) | | | ✅ | ✅ |
 | `Run itests` rpcpolling, native SQL, 5 legs (`integration-test-nightly`) | | | | ✅ |
@@ -139,19 +138,17 @@ and backwards-compatibility logs are kept for 7 days.
 
 ## Quarantined tests
 
-Add a test to [the quarantine list](../.github/ci-quarantine.txt) when a
-confirmed CI flake needs a temporary exclusion. Each entry names the package,
-the exact Go test or subtest path, the nightly Make target, and the tracking
-issue. Use the name printed by `go test -v`, including any backend segment, to
-limit the exclusion to the affected case. Go applies the skip filter across
-packages, so use a test path that uniquely identifies the case.
+The [quarantine list](../.github/ci-quarantine.txt) records cases temporarily
+excluded from PR, merge-queue, and nightly CI. Each entry names the unit
+package or integration matrix leg, the test, the suite, and the tracking issue.
 
-The regular CI unit jobs exclude the listed unit cases. Integration entries
-name the affected CI matrix leg in place of a package and contain only the
-case name. Local runs still include quarantined cases.
-The nightly quarantine job runs each entry separately, reports its outcome in
-the job summary, and uploads its output. Its results do not affect
-`CI result`. Remove the entry when the fix restores reliable coverage.
+For unit tests, use the exact name printed by `go test -v`, including the
+backend segment when applicable. Go applies the skip filter across packages,
+so the test path must uniquely identify the case. For integration tests, use
+the case name and the affected matrix leg.
+
+Local runs still include quarantined cases. Remove an entry once the fix
+restores reliable coverage.
 
 ## Releasing a held PR
 

@@ -572,7 +572,7 @@ jobs:
 
       - name: Run ${{ matrix.unit_type }}
         run: |
-          filter=$(bash scripts/ci-quarantine.sh filter)
+          filter=$(bash scripts/ci-quarantine.sh)
           if [[ -n "$filter" ]]; then
             export GOFLAGS="${GOFLAGS:+$GOFLAGS }-skip=$filter"
           fi
@@ -593,36 +593,6 @@ jobs:
           flag-name: 'unit'
           format: 'golang'
           parallel: true
-
-  # Report known flakes without affecting the required CI result.
-  test-quarantine:
-    name: Quarantined tests
-    needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Setup go ${{ env.GO_VERSION }}
-        uses: ./.github/actions/setup-go
-        with:
-          go-version: '${{ env.GO_VERSION }}'
-          key-prefix: unit-test
-
-      - name: Install bitcoind
-        run: ./scripts/install_bitcoind.sh $BITCOIN_VERSION
-
-      - name: Run quarantined tests
-        continue-on-error: true
-        run: bash scripts/ci-quarantine.sh run
-
-      - name: Upload quarantine logs
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: quarantined-test-logs
-          path: quarantine-logs/
 
   ########################
   # run the remaining unit tests (merge and nightly tiers)
@@ -800,7 +770,7 @@ jobs:
           MATRIX_LEG: ${{ matrix.name }}
         run: |
           export ITEST_SKIP
-          ITEST_SKIP=$(bash scripts/ci-quarantine.sh filter "$MATRIX_LEG")
+          ITEST_SKIP=$(bash scripts/ci-quarantine.sh "$MATRIX_LEG")
           make itest-parallel tranches=${{ env.SMALL_TRANCHES }} ${{ matrix.args }} shuffleseed=${{ github.run_id }}${{ strategy.job-index }}
 
       - name: Zip log files on failure

@@ -2027,3 +2027,69 @@ func testPartiallySpecifiedBlindedPath(ht *lntest.HarnessTest) {
 	// Check that Frank can pay the invoice.
 	ht.CompletePaymentRequests(frank, []string{invoice.PaymentRequest})
 }
+
+// testBlindedMultiPartSendToRoute tests that one payer can send two parts of
+// one payment to a blinded path with SendToRouteV2.
+func testBlindedMultiPartSendToRoute(ht *lntest.HarnessTest) {
+	ctx, testCase := newBlindedForwardTest(ht)
+	defer testCase.cleanup()
+
+	testCase.setupNetwork(ctx, false)
+
+	// The total is the amount of Dave's blinded invoice. Send it in two
+	// parts over the same route.
+	const (
+		totalAmt = 10_000_000
+		partAmt  = totalAmt / 2
+	)
+	blindedPath := testCase.buildBlindedPath()
+	route := testCase.createRouteToBlinded(partAmt, blindedPath)
+
+	// The final hop declares the payment total, so the router treats each
+	// attempt as a shard.
+	finalHop := route.Hops[len(route.Hops)-1]
+	finalHop.TotalAmtMsat = totalAmt
+
+	hash := sha256.Sum256(testCase.preimage[:])
+	sendReq := &routerrpc.SendToRouteRequest{
+		PaymentHash: hash[:],
+		Route:       route,
+		SkipTempErr: true,
+	}
+
+	// Dave holds the first part until the second part arrives, so send
+	// the first part in a goroutine.
+	alice := testCase.alice
+	firstPart := make(chan *lnrpc.HTLCAttempt, 1)
+	go func() {
+		firstPart <- alice.RPC.SendToRouteV2(sendReq)
+	}()
+
+	// Wait until the first part is on Alice's channel before the second
+	// part is sent.
+	ht.AssertOutgoingHTLCActive(alice, testCase.channels[0], hash[:])
+
+	secondAttempt := alice.RPC.SendToRouteV2(sendReq)
+	require.Nil(ht, secondAttempt.Failure)
+	require.Equal(ht, lnrpc.HTLCAttempt_SUCCEEDED, secondAttempt.Status)
+
+	var firstAttempt *lnrpc.HTLCAttempt
+	select {
+	case firstAttempt = <-firstPart:
+	case <-time.After(defaultTimeout):
+		require.Fail(ht, "timeout waiting for the first part")
+	}
+	require.Nil(ht, firstAttempt.Failure)
+	require.Equal(ht, lnrpc.HTLCAttempt_SUCCEEDED, firstAttempt.Status)
+
+	// Dave's invoice is settled with the full amount. It stays in
+	// PENDING_SETTLE until both HTLCs are resolved, so wait for it.
+	dave := testCase.dave
+	invoice := dave.RPC.LookupInvoice(hash[:])
+	ht.AssertInvoiceSettled(dave, invoice.PaymentAddr)
+
+	// The rounding of the blinded path fees can give Dave a few msat
+	// more than the total, so compare whole satoshis.
+	invoice = dave.RPC.LookupInvoice(hash[:])
+	require.EqualValues(ht, totalAmt/1000, invoice.AmtPaidSat)
+}

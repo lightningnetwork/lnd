@@ -4,6 +4,7 @@ import (
 	"io"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -111,14 +112,14 @@ func (h *htlcOutgoingContestResolver) Resolve() (ContractResolver, error) {
 
 	// We'll quickly check to see if the output has already been spent.
 	select {
-	// If the output has already been spent, then we can stop early and
-	// sweep the pre-image from the output.
+	// If the output has already been spent, handle the spend directly or
+	// hand off to the timeout resolver if it did not reveal the preimage.
 	case commitSpend, ok := <-spendNtfn.Spend:
 		if !ok {
 			return nil, errResolverShuttingDown
 		}
 
-		return nil, h.claimCleanUp(commitSpend)
+		return h.handleCommitSpend(commitSpend)
 
 	// If it hasn't, then we'll watch for both the expiration, and the
 	// sweeping out this output.
@@ -172,23 +173,42 @@ func (h *htlcOutgoingContestResolver) Resolve() (ContractResolver, error) {
 				return h.htlcTimeoutResolver, nil
 			}
 
-		// The output has been spent! This means the preimage has been
-		// revealed on-chain.
+		// The output has been spent! Check whether it revealed the
+		// preimage or was spent via another path (such as our own
+		// timeout tx).
 		case commitSpend, ok := <-spendNtfn.Spend:
 			if !ok {
 				return nil, errResolverShuttingDown
 			}
 
-			// The only way this output can be spent by the remote
-			// party is by revealing the preimage. So we'll perform
-			// our duties to clean up the contract once it has been
-			// claimed.
-			return nil, h.claimCleanUp(commitSpend)
+			return h.handleCommitSpend(commitSpend)
 
 		case <-h.quit:
 			return nil, errResolverShuttingDown
 		}
 	}
+}
+
+// handleCommitSpend processes a confirmed spend of the HTLC output observed
+// while the outgoing contest resolver is still active. A spend carrying the
+// preimage resolves the HTLC directly; any other spend (such as our own
+// timeout transaction from an earlier run or a race with Launch) hands off to
+// the timeout resolver, which handles non-preimage spends.
+func (h *htlcOutgoingContestResolver) handleCommitSpend(
+	commitSpend *chainntnfs.SpendDetail) (ContractResolver, error) {
+
+	if !isPreimageSpend(
+		h.isTaproot(), commitSpend, !h.isRemoteCommitOutput(),
+	) {
+
+		h.log.Infof("HTLC spent without preimage in tx=%v, "+
+			"transforming into timeout resolver",
+			commitSpend.SpenderTxHash)
+
+		return h.htlcTimeoutResolver, nil
+	}
+
+	return nil, h.claimCleanUp(commitSpend)
 }
 
 // report returns a report on the resolution state of the contract.

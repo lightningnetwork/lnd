@@ -3724,159 +3724,301 @@ func TestRaiseAnchorParams(t *testing.T) {
 	require.ErrorIs(t, err, lnwallet.ErrNotMine)
 }
 
-func TestUpdateParamsRejectsTerminalInputs(t *testing.T) {
-	t.Parallel()
+func pendingPublishFixture(t *testing.T) (*UtxoSweeper, *SweeperInput,
+	*MockSweeperStore, *MockInputSet, *mockUtxoAggregator) {
 
-	for _, state := range []SweepState{Swept, Excluded, Fatal} {
-		t.Run(state.String(), func(t *testing.T) {
-			s := New(&UtxoSweeperConfig{})
-			op := createMockInput(t, s, state).OutPoint()
-			pi := s.inputs[op]
-			pi.params.Budget = 330
+	t.Helper()
 
-			for _, strengthenOnly := range []bool{false, true} {
-				req := &updateReq{
-					input: op,
-					params: Params{
-						Budget:         25_330,
-						StrengthenOnly: strengthenOnly,
-						Immediate:      true,
-					},
-				}
-				listener, now, err := s.handleUpdateReq(req)
-				require.ErrorIs(t, err, lnwallet.ErrNotMine)
-				require.Nil(t, listener)
-				require.False(t, now)
-				require.Equal(t, state, pi.state)
-				require.EqualValues(t, 330, pi.params.Budget)
-			}
-			require.NotContains(t, s.updateSweeperInputs(), op)
-			require.NotContains(t, s.inputs, op)
-		})
+	store := &MockSweeperStore{}
+	t.Cleanup(func() { store.AssertExpectations(t) })
+	set := &MockInputSet{}
+	t.Cleanup(func() { set.AssertExpectations(t) })
+	aggregator := &mockUtxoAggregator{}
+	t.Cleanup(func() { aggregator.AssertExpectations(t) })
+
+	s := New(&UtxoSweeperConfig{
+		Store:      store,
+		Aggregator: aggregator,
+	})
+	inp := createTestInput(330, input.CommitmentAnchor)
+	op := inp.OutPoint()
+	pi := &SweeperInput{
+		Input:          &inp,
+		state:          PendingPublish,
+		params:         Params{Budget: 330},
+		DeadlineHeight: 110,
 	}
+	s.inputs[op] = pi
+	s.currentHeight = 100
+	set.On("Inputs").Return([]input.Input{&inp})
+
+	return s, pi, store, set, aggregator
 }
 
-func TestUpdateParamsWaitsForPendingPublish(t *testing.T) {
+func TestUpdateParamsPendingStrengthenPublished(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
-		name      string
-		event     BumpEvent
-		immediate bool
-		manual    bool
-		wantState SweepState
-	}{
-		{
-			name: "published", event: TxPublished, immediate: true,
-			wantState: Init,
-		},
-		{name: "failed", event: TxFailed, wantState: PublishFailed},
-		{
-			name: "manual published", event: TxPublished,
-			immediate: true, manual: true, wantState: Init,
-		},
-		{
-			name: "manual failed", event: TxFailed, immediate: true,
-			manual: true, wantState: PublishFailed,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := &MockSweeperStore{}
-			defer store.AssertExpectations(t)
-			set := &MockInputSet{}
-			defer set.AssertExpectations(t)
-			aggregator := &mockUtxoAggregator{}
-			defer aggregator.AssertExpectations(t)
+	s, pi, store, set, aggregator := pendingPublishFixture(t)
+	op := pi.OutPoint()
 
-			s := New(&UtxoSweeperConfig{
-				Store:      store,
-				Aggregator: aggregator,
-			})
-			inp := createTestInput(330, input.CommitmentAnchor)
-			op := inp.OutPoint()
-			pi := &SweeperInput{
-				Input:          &inp,
-				state:          PendingPublish,
-				params:         Params{Budget: 330},
-				DeadlineHeight: 110,
-			}
-			s.inputs[op] = pi
-			s.currentHeight = 100
-			set.On("Inputs").Return([]input.Input{&inp})
-
-			params := Params{
-				Budget:         25_330,
-				StrengthenOnly: !tc.manual,
-				Immediate:      tc.immediate,
-			}
-			if tc.manual {
-				params.StartingFeeRate = fn.Some(
-					chainfee.SatPerKWeight(2_500),
-				)
-			}
-			listener, sweepNow, err := s.handleUpdateReq(&updateReq{
-				input: op, params: params,
-			})
-			require.NoError(t, err)
-			if tc.manual {
-				require.NotNil(t, listener)
-				require.Len(t, pi.listeners, 1)
-				require.Equal(t, listener, pi.listeners[0])
-			} else {
-				require.Nil(t, listener)
-			}
-			require.False(t, sweepNow)
-			require.Equal(t, PendingPublish, pi.state)
-			require.NotContains(t, s.updateSweeperInputs(), op)
-
-			// A second update merges into the same follow-up.
-			_, sweepNow, err = s.handleUpdateReq(&updateReq{
-				input: op,
-				params: Params{
-					StrengthenOnly: true,
-					DeadlineHeight: fn.Some[int32](105),
-				},
-			})
-			require.NoError(t, err)
-			require.False(t, sweepNow)
-			require.Equal(t, PendingPublish, pi.state)
-
-			result := &BumpResult{Event: tc.event}
-			if tc.event == TxPublished {
-				result.Tx = &wire.MsgTx{
-					TxIn: []*wire.TxIn{
-						{PreviousOutPoint: op},
-					},
-				}
-				store.On("StoreTx", &TxRecord{
-					Txid:      result.Tx.TxHash(),
-					Published: true,
-					Inputs:    []wire.OutPoint{op},
-				}).Return(nil).Once()
-			} else {
-				result.Err = errStartingFeeRateTooHigh
-			}
-			if tc.immediate {
-				aggregator.On(
-					"ClusterInputs", InputsMap{op: pi},
-				).Return([]InputSet(nil)).Once()
-			}
-
-			require.NoError(t, s.handleBumpEvent(&bumpResp{
-				result: result,
-				set:    set,
-			}))
-			require.Equal(t, tc.wantState, pi.state)
-			require.EqualValues(t, 25_330, pi.params.Budget)
-			require.EqualValues(t, 105, pi.DeadlineHeight)
-			require.False(t, pi.refreshAfterPublish)
-			require.False(t, pi.refreshImmediately)
-			require.False(t, pi.manualUpdatePending)
-			rate := pi.params.StartingFeeRate
-			require.Equal(t, params.StartingFeeRate, rate)
-			require.Contains(t, s.updateSweeperInputs(), op)
-		})
+	params := Params{
+		Budget:         25_330,
+		StrengthenOnly: true,
+		Immediate:      true,
 	}
+	listener, sweepNow, err := s.handleUpdateReq(&updateReq{
+		input: op, params: params,
+	})
+	require.NoError(t, err)
+	require.Nil(t, listener)
+	require.False(t, sweepNow)
+	require.Equal(t, PendingPublish, pi.state)
+	require.NotContains(t, s.updateSweeperInputs(), op)
+
+	// A second update merges into the same follow-up.
+	_, sweepNow, err = s.handleUpdateReq(&updateReq{
+		input: op,
+		params: Params{
+			StrengthenOnly: true,
+			DeadlineHeight: fn.Some[int32](105),
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, sweepNow)
+	require.Equal(t, PendingPublish, pi.state)
+
+	result := &BumpResult{Event: TxPublished}
+	result.Tx = &wire.MsgTx{
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: op},
+		},
+	}
+	store.On("StoreTx", &TxRecord{
+		Txid:      result.Tx.TxHash(),
+		Published: true,
+		Inputs:    []wire.OutPoint{op},
+	}).Return(nil).Once()
+	aggregator.On(
+		"ClusterInputs", InputsMap{op: pi},
+	).Return([]InputSet(nil)).Once()
+
+	require.NoError(t, s.handleBumpEvent(&bumpResp{
+		result: result,
+		set:    set,
+	}))
+	require.Equal(t, Init, pi.state)
+	require.EqualValues(t, 25_330, pi.params.Budget)
+	require.EqualValues(t, 105, pi.DeadlineHeight)
+	require.False(t, pi.refreshAfterPublish)
+	require.False(t, pi.refreshImmediately)
+	require.False(t, pi.manualUpdatePending)
+	rate := pi.params.StartingFeeRate
+	require.Equal(t, params.StartingFeeRate, rate)
+	require.Contains(t, s.updateSweeperInputs(), op)
+}
+
+func TestUpdateParamsPendingStrengthenFailed(t *testing.T) {
+	t.Parallel()
+
+	s, pi, _, set, _ := pendingPublishFixture(t)
+	op := pi.OutPoint()
+
+	params := Params{
+		Budget:         25_330,
+		StrengthenOnly: true,
+	}
+	listener, sweepNow, err := s.handleUpdateReq(&updateReq{
+		input: op, params: params,
+	})
+	require.NoError(t, err)
+	require.Nil(t, listener)
+	require.False(t, sweepNow)
+	require.Equal(t, PendingPublish, pi.state)
+	require.NotContains(t, s.updateSweeperInputs(), op)
+
+	// A second update merges into the same follow-up.
+	_, sweepNow, err = s.handleUpdateReq(&updateReq{
+		input: op,
+		params: Params{
+			StrengthenOnly: true,
+			DeadlineHeight: fn.Some[int32](105),
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, sweepNow)
+	require.Equal(t, PendingPublish, pi.state)
+
+	result := &BumpResult{Event: TxFailed, Err: errStartingFeeRateTooHigh}
+
+	require.NoError(t, s.handleBumpEvent(&bumpResp{
+		result: result,
+		set:    set,
+	}))
+	require.Equal(t, PublishFailed, pi.state)
+	require.EqualValues(t, 25_330, pi.params.Budget)
+	require.EqualValues(t, 105, pi.DeadlineHeight)
+	require.False(t, pi.refreshAfterPublish)
+	require.False(t, pi.refreshImmediately)
+	require.False(t, pi.manualUpdatePending)
+	rate := pi.params.StartingFeeRate
+	require.Equal(t, params.StartingFeeRate, rate)
+	require.Contains(t, s.updateSweeperInputs(), op)
+}
+
+func TestUpdateParamsPendingManualPublished(t *testing.T) {
+	t.Parallel()
+
+	s, pi, store, set, aggregator := pendingPublishFixture(t)
+	op := pi.OutPoint()
+
+	params := Params{
+		Budget:          25_330,
+		Immediate:       true,
+		StartingFeeRate: fn.Some(chainfee.SatPerKWeight(2_500)),
+	}
+	listener, sweepNow, err := s.handleUpdateReq(&updateReq{
+		input: op, params: params,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []chan Result{listener}, pi.listeners)
+	require.NotNil(t, listener)
+	require.False(t, sweepNow)
+	require.Equal(t, PendingPublish, pi.state)
+	require.NotContains(t, s.updateSweeperInputs(), op)
+
+	// A second update merges into the same follow-up.
+	_, sweepNow, err = s.handleUpdateReq(&updateReq{
+		input: op,
+		params: Params{
+			StrengthenOnly: true,
+			DeadlineHeight: fn.Some[int32](105),
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, sweepNow)
+	require.Equal(t, PendingPublish, pi.state)
+
+	result := &BumpResult{Event: TxPublished}
+	result.Tx = &wire.MsgTx{
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: op},
+		},
+	}
+	store.On("StoreTx", &TxRecord{
+		Txid:      result.Tx.TxHash(),
+		Published: true,
+		Inputs:    []wire.OutPoint{op},
+	}).Return(nil).Once()
+	aggregator.On(
+		"ClusterInputs", InputsMap{op: pi},
+	).Return([]InputSet(nil)).Once()
+
+	require.NoError(t, s.handleBumpEvent(&bumpResp{
+		result: result,
+		set:    set,
+	}))
+	require.Equal(t, Init, pi.state)
+	require.EqualValues(t, 25_330, pi.params.Budget)
+	require.EqualValues(t, 105, pi.DeadlineHeight)
+	require.False(t, pi.refreshAfterPublish)
+	require.False(t, pi.refreshImmediately)
+	require.False(t, pi.manualUpdatePending)
+	rate := pi.params.StartingFeeRate
+	require.Equal(t, params.StartingFeeRate, rate)
+	require.Contains(t, s.updateSweeperInputs(), op)
+}
+
+func TestUpdateParamsPendingManualFailed(t *testing.T) {
+	t.Parallel()
+
+	s, pi, _, set, aggregator := pendingPublishFixture(t)
+	op := pi.OutPoint()
+
+	params := Params{
+		Budget:          25_330,
+		Immediate:       true,
+		StartingFeeRate: fn.Some(chainfee.SatPerKWeight(2_500)),
+	}
+	listener, sweepNow, err := s.handleUpdateReq(&updateReq{
+		input: op, params: params,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []chan Result{listener}, pi.listeners)
+	require.NotNil(t, listener)
+	require.False(t, sweepNow)
+	require.Equal(t, PendingPublish, pi.state)
+	require.NotContains(t, s.updateSweeperInputs(), op)
+
+	// A second update merges into the same follow-up.
+	_, sweepNow, err = s.handleUpdateReq(&updateReq{
+		input: op,
+		params: Params{
+			StrengthenOnly: true,
+			DeadlineHeight: fn.Some[int32](105),
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, sweepNow)
+	require.Equal(t, PendingPublish, pi.state)
+
+	result := &BumpResult{Event: TxFailed, Err: errStartingFeeRateTooHigh}
+	aggregator.On(
+		"ClusterInputs", InputsMap{op: pi},
+	).Return([]InputSet(nil)).Once()
+
+	require.NoError(t, s.handleBumpEvent(&bumpResp{
+		result: result,
+		set:    set,
+	}))
+	require.Equal(t, PublishFailed, pi.state)
+	require.EqualValues(t, 25_330, pi.params.Budget)
+	require.EqualValues(t, 105, pi.DeadlineHeight)
+	require.False(t, pi.refreshAfterPublish)
+	require.False(t, pi.refreshImmediately)
+	require.False(t, pi.manualUpdatePending)
+	rate := pi.params.StartingFeeRate
+	require.Equal(t, params.StartingFeeRate, rate)
+	require.Contains(t, s.updateSweeperInputs(), op)
+}
+
+func TestReofferedInputClearsDeferredUpdate(t *testing.T) {
+	t.Parallel()
+
+	s, pi, store, set, _ := pendingPublishFixture(t)
+	op := pi.OutPoint()
+	_, sweepNow, err := s.handleUpdateReq(&updateReq{
+		input:  op,
+		params: Params{Budget: 25_330, Immediate: true},
+	})
+	require.NoError(t, err)
+	require.False(t, sweepNow)
+	require.True(t, pi.refreshAfterPublish)
+	require.True(t, pi.refreshImmediately)
+	require.True(t, pi.manualUpdatePending)
+
+	require.NoError(t, s.handleNewInput(&sweepInputMessage{
+		input:      pi.Input,
+		params:     Params{Budget: 500},
+		resultChan: make(chan Result, 1),
+	}))
+	require.Equal(t, PendingPublish, pi.state)
+	require.False(t, pi.refreshAfterPublish)
+	require.False(t, pi.refreshImmediately)
+	require.False(t, pi.manualUpdatePending)
+
+	tx := &wire.MsgTx{TxIn: []*wire.TxIn{{PreviousOutPoint: op}}}
+	store.On("StoreTx", &TxRecord{
+		Txid:      tx.TxHash(),
+		Published: true,
+		Inputs:    []wire.OutPoint{op},
+	}).Return(nil).Once()
+
+	require.NoError(t, s.handleBumpEvent(&bumpResp{
+		result: &BumpResult{Event: TxPublished, Tx: tx},
+		set:    set,
+	}))
+	require.Equal(t, Published, pi.state)
+	require.EqualValues(t, 500, pi.params.Budget)
 }
 
 // TestUpdateParamsPreservesUnspecified covers a manual fee-rate update

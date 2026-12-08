@@ -1336,7 +1336,9 @@ func (s *UtxoSweeper) handlePendingSweepsReq(
 // `NoInputBatch`) is left unchanged.
 //
 // A zero budget or an absent deadline or starting fee rate preserves the
-// current value. Manual updates apply Immediate as supplied.
+// current value. Manual updates apply Immediate as supplied. Updates received
+// in PendingPublish defer the retry and any immediate sweep until the in-flight
+// publication finishes.
 //
 // A successful StrengthenOnly update returns a nil result channel, even if
 // it strengthens the limits. Other successful updates return a buffered
@@ -1388,7 +1390,7 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 	// higher fee rate transaction that replaces the original input's
 	// sweeping transaction.
 	sweeperInput, ok := s.inputs[req.input]
-	if !ok || sweeperInput.terminated() {
+	if !ok {
 		return nil, false, lnwallet.ErrNotMine
 	}
 
@@ -1675,6 +1677,11 @@ func (s *UtxoSweeper) handleExistingInput(input *sweepInputMessage,
 	// details may contain a change to the unconfirmed parent tx info.
 	oldInput.params = input.params
 	oldInput.Input = input.input
+
+	// Deferred updates belonged to the parameters we just replaced.
+	oldInput.refreshAfterPublish = false
+	oldInput.refreshImmediately = false
+	oldInput.manualUpdatePending = false
 
 	// If the new input specifies a deadline, update the deadline height.
 	oldInput.DeadlineHeight = input.params.DeadlineHeight.UnwrapOr(

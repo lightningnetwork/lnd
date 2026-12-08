@@ -10,6 +10,21 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 )
 
+// FundingIntentNotFoundError identifies an absent entry in the wallet's
+// funding-intent map. It is not evidence about a finalized channel.
+type FundingIntentNotFoundError [32]byte
+
+// Error preserves the diagnostic for callers that log cancellation failures.
+func (e FundingIntentNotFoundError) Error() string {
+	return fmt.Sprintf("no funding intent found for pendingChannelID(%x)",
+		e[:])
+}
+
+// MissingFundingIntent returns the pending ID whose lookup proved absence.
+func (e FundingIntentNotFoundError) MissingFundingIntent() [32]byte {
+	return [32]byte(e)
+}
+
 // ReservationError wraps certain errors returned during channel reservation
 // that can be sent across the wire to the remote peer. Errors not being
 // ReservationErrors will not be sent to the remote in case of a failed channel

@@ -147,8 +147,8 @@ func (w *WalletController) ImportPublicKey(*btcec.PublicKey,
 }
 
 // ImportTaprootScript currently returns a dummy value.
-func (w *WalletController) ImportTaprootScript(waddrmgr.KeyScope,
-	*waddrmgr.Tapscript) (waddrmgr.ManagedAddress, error) {
+func (w *WalletController) ImportTaprootScript(
+	*waddrmgr.Tapscript) (*base.AddressInfo, error) {
 
 	return nil, nil
 }

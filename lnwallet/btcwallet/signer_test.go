@@ -3,7 +3,6 @@ package btcwallet
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -273,8 +272,6 @@ func TestScriptImport(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, firstAddressTaproot, firstDerivedAddr.String())
 
-	scope := waddrmgr.KeyScopeBIP0086
-
 	// Let's create a taproot script output now. This is a hash lock with a
 	// simple preimage of "foobar".
 	builder := txscript.NewScriptBuilder()
@@ -304,13 +301,20 @@ func TestScriptImport(t *testing.T) {
 		taprootKey1.SerializeCompressed(),
 	)
 
-	addr1, err := w.ImportTaprootScript(scope, tapscript1)
+	addr1, err := w.ImportTaprootScript(tapscript1)
 	require.NoError(t, err)
 
-	require.Equal(t, testTapscriptAddr, addr1.Address().String())
-	pkScript, err := txscript.PayToAddrScript(addr1.Address())
+	require.Equal(t, testTapscriptAddr, addr1.Addr.String())
+	pkScript, err := txscript.PayToAddrScript(addr1.Addr)
 	require.NoError(t, err)
 	require.Equal(t, testTapscriptPkScript, pkScript)
+
+	// Wait for initial block catch-up to reach the regtest tip so the
+	// wallet's live mempool watches are active before broadcasting.
+	require.Eventually(t, func() bool {
+		synced, _, syncErr := w.IsSynced()
+		return syncErr == nil && synced
+	}, time.Minute, 50*time.Millisecond)
 
 	// Send some coins to the taproot address now and wait until they are
 	// seen as unconfirmed.
@@ -329,19 +333,48 @@ func TestScriptImport(t *testing.T) {
 	}, time.Minute, 50*time.Millisecond)
 	require.Equal(t, testTapscriptPkScript, utxos[0].PkScript)
 
-	// Now, as a last test, make sure that when we try adding an address
-	// with partial script reveal, we get an error that the address already
-	// exists.
+	// Re-importing the same Taproot output script with a partial reveal
+	// retains the canonical stored address metadata idempotently on SQL.
 	inclusionProof := leaf2.TapHash()
 	tapscript2 := input.TapscriptPartialReveal(
 		testPubKey, leaf1, inclusionProof[:],
 	)
-	_, err = w.ImportTaprootScript(scope, tapscript2)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), fmt.Sprintf(
-		"address for script hash/key %x already exists",
-		schnorr.SerializePubKey(testTaprootKey),
-	))
+	addr2, err := w.ImportTaprootScript(tapscript2)
+	require.NoError(t, err)
+	require.Equal(t, testTapscriptAddr, addr2.Addr.String())
+
+	// Arrange a distinct hash-lock Taproot leaf paired with a sibling
+	// inclusion proof to construct an unstored partial-reveal script
+	// whose derived P2TR address differs from testTapscriptAddr.
+	builder = txscript.NewScriptBuilder()
+	builder.AddOp(txscript.OP_DUP)
+	builder.AddOp(txscript.OP_HASH160)
+	builder.AddData(address.Hash160([]byte("barbaz")))
+	builder.AddOp(txscript.OP_EQUALVERIFY)
+	script3, err := builder.Script()
+	require.NoError(t, err)
+	leaf3 := txscript.NewBaseTapLeaf(script3)
+
+	siblingProof := leaf1.TapHash()
+	tapscript3 := input.TapscriptPartialReveal(
+		testPubKey, leaf3, siblingProof[:],
+	)
+	taprootKey3, err := tapscript3.TaprootKey()
+	require.NoError(t, err)
+	expectedAddr3, err := address.NewAddressTaproot(
+		schnorr.SerializePubKey(taprootKey3), netParams,
+	)
+	require.NoError(t, err)
+	require.NotEqual(t, testTapscriptAddr, expectedAddr3.String())
+
+	// Act by importing the fresh partial-reveal Taproot script into the
+	// wallet.
+	addr3, err := w.ImportTaprootScript(tapscript3)
+
+	// Assert the import succeeds and derives the exact P2TR address
+	// committed to the revealed leaf and sibling proof.
+	require.NoError(t, err)
+	require.Equal(t, expectedAddr3.String(), addr3.Addr.String())
 }
 
 func newTestWallet(t *testing.T, netParams *chaincfg.Params,

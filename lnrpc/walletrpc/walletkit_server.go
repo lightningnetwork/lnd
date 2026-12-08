@@ -3524,14 +3524,13 @@ func (w *WalletKit) ImportTapscript(_ context.Context,
 		return nil, fmt.Errorf("invalid script")
 	}
 
-	taprootScope := waddrmgr.KeyScopeBIP0086
-	addr, err := w.cfg.Wallet.ImportTaprootScript(taprootScope, tapscript)
+	addr, err := w.cfg.Wallet.ImportTaprootScript(tapscript)
 	if err != nil {
 		return nil, fmt.Errorf("error importing script into wallet: %w",
 			err)
 	}
 
 	return &ImportTapscriptResponse{
-		P2TrAddress: addr.Address().String(),
+		P2TrAddress: addr.Addr.String(),
 	}, nil
 }

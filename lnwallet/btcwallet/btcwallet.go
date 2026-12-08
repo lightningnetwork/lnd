@@ -1102,22 +1102,21 @@ func (b *BtcWallet) ImportPublicKey(pubKey *btcec.PublicKey,
 
 // ImportTaprootScript imports a user-provided taproot script into the address
 // manager. The imported script will act as a pay-to-taproot address.
-func (b *BtcWallet) ImportTaprootScript(scope waddrmgr.KeyScope,
-	tapscript *waddrmgr.Tapscript) (waddrmgr.ManagedAddress, error) {
+func (b *BtcWallet) ImportTaprootScript(
+	tapscript *waddrmgr.Tapscript) (*base.AddressInfo, error) {
 
-	// We want to be able to import script addresses into a watch-only
-	// wallet, which is only possible if we don't encrypt the script with
-	// the private key encryption key. By specifying the script as being
-	// "not secret", we can also decrypt the script in a watch-only wallet.
-	const isSecretScript = false
+	if tapscript == nil {
+		return nil, errors.New("tapscript cannot be nil")
+	}
 
-	// Currently, only v1 (Taproot) scripts are supported. We don't even
-	// know what a v2 witness version would look like at this point.
-	const witnessVersionTaproot byte = 1
-
-	return b.wallet.ImportTaprootScriptDeprecated(
-		scope, tapscript, nil, witnessVersionTaproot, isSecretScript,
+	info, err := b.wallet.ImportTaprootScript(
+		context.Background(), *tapscript,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	return &info, nil
 }
 
 // isInternalScopeKVDBAddr reports whether addr belongs to a non-default

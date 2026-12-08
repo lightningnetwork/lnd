@@ -324,6 +324,69 @@ func (b *BtcWallet) deriveKeyByLocator(
 	)
 }
 
+// resolveSigningKey resolves the BIP-32 derivation path, deriving the base
+// public key only when needBasePub is true (for revocation double tweaks)
+// without exporting private key material from the wallet.
+func (b *BtcWallet) resolveSigningKey(ctx context.Context,
+	keyDesc *keychain.KeyDescriptor, needBasePub bool) (base.BIP32Path,
+	*btcec.PublicKey, error) {
+
+	if !keyDesc.KeyLocator.IsEmpty() || keyDesc.PubKey == nil {
+		path := keychain.LightningBIP32Path(
+			b.chainKeyScope, keyDesc.KeyLocator,
+		)
+
+		pubKey := keyDesc.PubKey
+		if needBasePub && pubKey == nil {
+			var err error
+			pubKey, err = b.deriveSpendablePubKeyByBIP32Path(
+				ctx, path,
+			)
+			if err != nil {
+				return base.BIP32Path{}, nil, err
+			}
+		}
+
+		return path, pubKey, nil
+	}
+
+	hash160 := address.Hash160(keyDesc.PubKey.SerializeCompressed())
+	addr, err := address.NewAddressWitnessPubKeyHash(hash160, b.netParams)
+	if err != nil {
+		return base.BIP32Path{}, nil, err
+	}
+
+	addrInfo, err := b.wallet.GetAddressInfo(ctx, base.GetAddressInfoQuery{
+		Addr:        addr,
+		SkipBalance: true,
+	})
+	switch {
+	case errors.Is(err, base.ErrAddressNotFound):
+		path := keychain.LightningBIP32Path(
+			b.chainKeyScope, keyDesc.KeyLocator,
+		)
+
+		return path, keyDesc.PubKey, nil
+
+	case err != nil:
+		return base.BIP32Path{}, nil, err
+
+	case addrInfo.Derivation != nil:
+		path, err := b.verifiedSpendableBIP32Path(
+			ctx, addrInfo.Derivation, addrInfo.PubKey,
+		)
+		if err != nil {
+			return base.BIP32Path{}, nil, err
+		}
+
+		return path, addrInfo.PubKey, nil
+
+	default:
+		return base.BIP32Path{}, nil, fmt.Errorf("address %v "+
+			"has no derivation path", addr)
+	}
+}
+
 // fetchPrivKey attempts to retrieve the raw private key corresponding to the
 // passed public key if populated, or the key descriptor path (if non-empty).
 func (b *BtcWallet) fetchPrivKey(
@@ -407,42 +470,6 @@ func buildKeyTweak(basePub *btcec.PublicKey, singleTweak []byte,
 	)
 }
 
-// maybeTweakPrivKey examines the single and double tweak parameters on the
-// passed sign descriptor and may perform a mapping on the passed private key
-// in order to utilize the tweaks, if populated. If both tweak parameters are
-// set, then both are applied in the following order:
-//
-//	a) double tweak
-//	b) single tweak
-func maybeTweakPrivKey(signDesc *input.SignDescriptor,
-	privKey *btcec.PrivateKey) (*btcec.PrivateKey, error) {
-
-	var retPriv *btcec.PrivateKey
-
-	switch {
-	// If both tweak parameters are set, apply the double tweak first
-	// (revocation), then the single tweak (HTLC index).
-	case signDesc.DoubleTweak != nil && signDesc.SingleTweak != nil:
-		retPriv = input.DeriveRevocationPrivKey(
-			privKey, signDesc.DoubleTweak,
-		)
-		retPriv = input.TweakPrivKey(retPriv, signDesc.SingleTweak)
-
-	case signDesc.SingleTweak != nil:
-		retPriv = input.TweakPrivKey(privKey, signDesc.SingleTweak)
-
-	case signDesc.DoubleTweak != nil:
-		retPriv = input.DeriveRevocationPrivKey(
-			privKey, signDesc.DoubleTweak,
-		)
-
-	default:
-		retPriv = privKey
-	}
-
-	return retPriv, nil
-}
-
 // SignOutputRaw generates a signature for the passed transaction according to
 // the data within the passed SignDescriptor.
 //
@@ -450,19 +477,19 @@ func maybeTweakPrivKey(signDesc *input.SignDescriptor,
 func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 	signDesc *input.SignDescriptor) (input.Signature, error) {
 
+	ctx := context.Background()
 	witnessScript := signDesc.WitnessScript
 
-	// First attempt to fetch the private key which corresponds to the
-	// specified public key.
-	privKey, err := b.fetchPrivKey(&signDesc.KeyDesc)
+	path, basePub, err := b.resolveSigningKey(
+		ctx, &signDesc.KeyDesc, signDesc.DoubleTweak != nil,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	// If a tweak (single or double) is specified, then we'll need to use
-	// this tweak to derive the final private key to be used for signing
-	// this output.
-	privKey, err = maybeTweakPrivKey(signDesc, privKey)
+	tweak, err := buildKeyTweak(
+		basePub, signDesc.SingleTweak, signDesc.DoubleTweak,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -470,47 +497,55 @@ func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 	// In case of a taproot output any signature is always a Schnorr
 	// signature, based on the new tapscript sighash algorithm.
 	if txscript.IsPayToTaproot(signDesc.Output.PkScript) {
-		sigHashes := txscript.NewTxSigHashes(
-			tx, signDesc.PrevOutputFetcher,
-		)
+		// Prefer PrevOutputFetcher over a caller-supplied SigHashes
+		// cache because callers may pass a v0-only cache that omits
+		// Taproot sighash fields.
+		sigHashes := signDesc.SigHashes
+		if signDesc.PrevOutputFetcher != nil {
+			sigHashes = txscript.NewTxSigHashes(
+				tx, signDesc.PrevOutputFetcher,
+			)
+		}
 
 		// Are we spending a script path or the key path? The API is
-		// slightly different, so we need to account for that to get the
-		// raw signature.
-		var rawSig []byte
+		// slightly different, so we need to account for that to get
+		// the raw signature.
+		var details base.TaprootSpendDetails
 		switch signDesc.SignMethod {
-		case input.TaprootKeySpendBIP0086SignMethod,
-			input.TaprootKeySpendSignMethod:
+		case input.TaprootKeySpendBIP0086SignMethod:
+			details = base.TaprootSpendDetails{
+				SpendPath: base.KeyPathSpend,
+			}
 
-			// This function tweaks the private key using the tap
-			// root key supplied as the tweak.
-			rawSig, err = txscript.RawTxInTaprootSignature(
-				tx, sigHashes, signDesc.InputIndex,
-				signDesc.Output.Value, signDesc.Output.PkScript,
-				signDesc.TapTweak, signDesc.HashType,
-				privKey,
-			)
-			if err != nil {
-				return nil, err
+		case input.TaprootKeySpendSignMethod:
+			details = base.TaprootSpendDetails{
+				SpendPath: base.KeyPathSpend,
+				Tweak:     signDesc.TapTweak,
 			}
 
 		case input.TaprootScriptSpendSignMethod:
-			leaf := txscript.TapLeaf{
-				LeafVersion: txscript.BaseLeafVersion,
-				Script:      witnessScript,
-			}
-			rawSig, err = txscript.RawTxInTapscriptSignature(
-				tx, sigHashes, signDesc.InputIndex,
-				signDesc.Output.Value, signDesc.Output.PkScript,
-				leaf, signDesc.HashType, privKey,
-			)
-			if err != nil {
-				return nil, err
+			details = base.TaprootSpendDetails{
+				SpendPath:     base.ScriptPathSpend,
+				WitnessScript: witnessScript,
 			}
 
 		default:
 			return nil, fmt.Errorf("unknown sign method: %v",
 				signDesc.SignMethod)
+		}
+
+		rawSig, err := b.wallet.ComputeRawSig(ctx, &base.RawSigParams{
+			Tx:         tx,
+			InputIndex: signDesc.InputIndex,
+			Output:     signDesc.Output,
+			SigHashes:  sigHashes,
+			HashType:   signDesc.HashType,
+			Path:       path,
+			Tweak:      tweak,
+			Details:    details,
+		})
+		if err != nil {
+			return nil, err
 		}
 
 		// The signature returned above might have a sighash flag
@@ -527,19 +562,23 @@ func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 		return sig, nil
 	}
 
-	// TODO(roasbeef): generate sighash midstate if not present?
-
-	amt := signDesc.Output.Value
-	sig, err := txscript.RawTxInWitnessSignature(
-		tx, signDesc.SigHashes, signDesc.InputIndex, amt,
-		witnessScript, signDesc.HashType, privKey,
-	)
+	rawSig, err := b.wallet.ComputeRawSig(ctx, &base.RawSigParams{
+		Tx:         tx,
+		InputIndex: signDesc.InputIndex,
+		Output:     signDesc.Output,
+		SigHashes:  signDesc.SigHashes,
+		HashType:   signDesc.HashType,
+		Path:       path,
+		Tweak:      tweak,
+		Details: base.SegwitV0SpendDetails{
+			WitnessScript: witnessScript,
+		},
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	// Chop off the sighash flag at the end of the signature.
-	return ecdsa.ParseDERSignature(sig[:len(sig)-1])
+	return ecdsa.ParseDERSignature(rawSig)
 }
 
 // taprootComputeSigHashes resolves the sighash cache for a tweaked Taproot

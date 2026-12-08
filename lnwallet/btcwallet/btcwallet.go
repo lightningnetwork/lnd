@@ -38,9 +38,6 @@ import (
 )
 
 const (
-	defaultAccount  = uint32(waddrmgr.DefaultAccountNum)
-	importedAccount = uint32(waddrmgr.ImportedAddrAccount)
-
 	// dryRunImportAccountNumAddrs represents the number of addresses we'll
 	// derive for an imported account's external and internal branch when a
 	// dry run is attempted.

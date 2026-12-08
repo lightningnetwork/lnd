@@ -16,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -1499,7 +1500,12 @@ func TestFinalizePsbtSurfacesSigningError(t *testing.T) {
 	require.ErrorIs(t, err, wallet.ErrSigningKeyMismatch)
 	require.Contains(t, err.Error(), "prior BIP32 signing error")
 
-	// Input 1 must still have been signed despite input 0's error.
+	// FinalizePsbt operates on a working copy so the caller's packet stays
+	// untouched on failure; invoking signNonWalletInputs directly verifies
+	// that input 1 still gets signed despite input 0's error.
+	require.Len(t, packet.Inputs[1].PartialSigs, 1)
+	err = w.signNonWalletInputs(packet)
+	require.ErrorIs(t, err, wallet.ErrSigningKeyMismatch)
 	require.Len(t, packet.Inputs[1].PartialSigs, 2)
 }
 
@@ -1602,4 +1608,176 @@ func TestSignPsbtMultipleLocalOriginsSuccess(t *testing.T) {
 	err = w.FinalizePsbt(packet, lnwallet.DefaultAccountName)
 	require.NoError(t, err)
 	assertFinalizedPsbtCleanAndValid(t, packet, prevOuts)
+}
+
+// TestFinalizePsbtWatchOnlyAccountSuccess verifies that FinalizePsbt
+// finalizes and verifies supplied signatures on a watch-only/imported account
+// through the unlocked wallet for both WitnessUtxo and full-parent
+// NonWitnessUtxo inputs.
+func TestFinalizePsbtWatchOnlyAccountSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an external P2WPKH spend signature and both BIP-174 UTXO
+	// forms (compact WitnessUtxo and full parent NonWitnessUtxo).
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	pubBytes := privKey.PubKey().SerializeCompressed()
+	pkScript, err := txscript.NewScriptBuilder().
+		AddOp(txscript.OP_0).
+		AddData(address.Hash160(pubBytes)).
+		Script()
+	require.NoError(t, err)
+
+	prevOut := &wire.TxOut{Value: 50_000, PkScript: pkScript}
+	parentTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0x01},
+				Index: 0,
+			},
+		}},
+		TxOut: []*wire.TxOut{prevOut},
+	}
+
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  parentTx.TxHash(),
+				Index: 0,
+			},
+		}},
+		TxOut: []*wire.TxOut{{Value: 40_000, PkScript: pkScript}},
+	}
+
+	sigHashes := txscript.NewTxSigHashes(
+		tx, txscript.NewCannedPrevOutputFetcher(
+			prevOut.PkScript, prevOut.Value,
+		),
+	)
+	sig, err := txscript.RawTxInWitnessSignature(
+		tx, sigHashes, 0, prevOut.Value, prevOut.PkScript,
+		txscript.SigHashAll, privKey,
+	)
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name           string
+		witnessUtxo    *wire.TxOut
+		nonWitnessUtxo *wire.MsgTx
+	}{
+		{
+			name:        "witness utxo",
+			witnessUtxo: prevOut,
+		},
+		{
+			name:           "full parent non-witness utxo",
+			nonWitnessUtxo: parentTx,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange an unlocked spendable wallet and a fresh
+			// packet holding the supplied partial signature and
+			// configured UTXO record.
+			w, _ := newTestWallet(t, netParams, seedBytes)
+			packet, err := psbt.NewFromUnsignedTx(tx.Copy())
+			require.NoError(t, err)
+
+			packet.Inputs[0].WitnessUtxo = tc.witnessUtxo
+			packet.Inputs[0].NonWitnessUtxo = tc.nonWitnessUtxo
+			packet.Inputs[0].PartialSigs = []*psbt.PartialSig{{
+				PubKey:    pubBytes,
+				Signature: sig,
+			}}
+
+			// Act by finalizing the already-signed PSBT through
+			// the imported watch-only account path.
+			err = w.FinalizePsbt(
+				packet, waddrmgr.ImportedAddrAccountName,
+			)
+
+			// Assert finalization succeeds through btcwallet and
+			// extracts the witness without a legacy scriptSig.
+			require.NoError(t, err)
+			require.True(t, packet.IsComplete())
+
+			finalTx, err := psbt.Extract(packet)
+			require.NoError(t, err)
+			require.Empty(t, finalTx.TxIn[0].SignatureScript)
+			require.Equal(
+				t, wire.TxWitness{sig, pubBytes},
+				finalTx.TxIn[0].Witness,
+			)
+		})
+	}
+}
+
+// TestFinalizePsbtWatchOnlyAccountInvalidSigError verifies that FinalizePsbt
+// on a watch-only/imported account delegates final-script verification to
+// btcwallet, rejecting a structurally valid witness signature committed to the
+// wrong output value while leaving the original packet unfinalized.
+func TestFinalizePsbtWatchOnlyAccountInvalidSigError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an unlocked spendable wallet and a P2WPKH PSBT carrying a
+	// structurally valid signature over a mismatched input amount.
+	w, _ := newTestWallet(t, netParams, seedBytes)
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	pubBytes := privKey.PubKey().SerializeCompressed()
+	pkScript, err := txscript.NewScriptBuilder().
+		AddOp(txscript.OP_0).
+		AddData(address.Hash160(pubBytes)).
+		Script()
+	require.NoError(t, err)
+
+	prevOut := &wire.TxOut{Value: 50_000, PkScript: pkScript}
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0x02},
+				Index: 0,
+			},
+		}},
+		TxOut: []*wire.TxOut{{Value: 40_000, PkScript: pkScript}},
+	}
+
+	wrongAmount := prevOut.Value - 1_000
+	sigHashes := txscript.NewTxSigHashes(
+		tx, txscript.NewCannedPrevOutputFetcher(
+			prevOut.PkScript, wrongAmount,
+		),
+	)
+	sig, err := txscript.RawTxInWitnessSignature(
+		tx, sigHashes, 0, wrongAmount, prevOut.PkScript,
+		txscript.SigHashAll, privKey,
+	)
+	require.NoError(t, err)
+
+	packet, err := psbt.NewFromUnsignedTx(tx)
+	require.NoError(t, err)
+
+	packet.Inputs[0].WitnessUtxo = prevOut
+	packet.Inputs[0].PartialSigs = []*psbt.PartialSig{{
+		PubKey:    pubBytes,
+		Signature: sig,
+	}}
+
+	// Act by attempting to finalize the watch-only account PSBT with the
+	// mismatched signature.
+	err = w.FinalizePsbt(packet, waddrmgr.ImportedAddrAccountName)
+
+	// Assert btcwallet rejects the final script and leaves the caller's
+	// packet unfinalized.
+	require.ErrorIs(t, err, wallet.ErrInvalidFinalScript)
+	require.False(t, packet.IsComplete())
+	require.Nil(t, packet.Inputs[0].FinalScriptWitness)
 }

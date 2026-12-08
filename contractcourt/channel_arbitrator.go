@@ -37,6 +37,11 @@ var (
 	// close a channel that's already in the process of doing so.
 	errAlreadyForceClosed = errors.New("channel is already in the " +
 		"process of being force closed")
+
+	// ErrNoForceCloseToResume is returned when a resume request targets a
+	// channel that has not entered the commitment publication state.
+	ErrNoForceCloseToResume = errors.New("channel has no force close to " +
+		"resume")
 )
 
 const (
@@ -49,6 +54,12 @@ const (
 	// See BOLT 03 for more details:
 	// https://github.com/lightning/bolts/blob/master/03-transactions.md
 	AnchorOutputValue = btcutil.Amount(330)
+
+	// prepareCommitmentPublishTimeout bounds how long an auxiliary
+	// lifecycle barrier may block the channel arbitrator's event loop
+	// before failing the attempt so blockbeats and chain events continue
+	// to be processed.
+	prepareCommitmentPublishTimeout = 30 * time.Second
 )
 
 // WitnessSubscription represents an intent to be notified once new witnesses
@@ -1102,6 +1113,28 @@ func (c *ChannelArbitrator) stateStep(
 
 		log.Infof("ChannelArbitrator(%v): force closing "+
 			"chan", c.cfg.ChanPoint)
+
+		// An auxiliary lifecycle may need to publish externally
+		// managed funding before lnd can safely spend it. Run this
+		// barrier before ForceCloseChan removes the link or marks the
+		// commitment broadcast, bounded by a timeout so a stalled
+		// barrier cannot block blockbeats or breach handling.
+		lifecycle, lifecycleErr := c.cfg.AuxChannelLifecycle.
+			UnwrapOrErr(errNoAuxChannelLifecycle)
+		if lifecycleErr == nil {
+			quitCtx, quitCancel := lnutils.ContextFromQuit(c.quit)
+			ctx, cancel := context.WithTimeout(
+				quitCtx, prepareCommitmentPublishTimeout,
+			)
+			err := lifecycle.PrepareCommitmentPublish(
+				ctx, c.cfg.ChanPoint,
+			)
+			cancel()
+			quitCancel()
+			if err != nil {
+				return StateError, closeTx, err
+			}
+		}
 
 		// Now that we have all the actions decided for the set of
 		// HTLC's, we'll broadcast the commitment transaction, and
@@ -3088,14 +3121,30 @@ func (c *ChannelArbitrator) channelAttendant(bestHeight int32,
 			log.Infof("ChannelArbitrator(%v): received force "+
 				"close request", c.cfg.ChanPoint)
 
-			if c.state != StateDefault {
+			var closeErr error
+			resumeBroadcast := false
+			if closeReq.resume {
+				switch c.state {
+				case StateDefault:
+					closeErr = ErrNoForceCloseToResume
+
+				case StateBroadcastCommit:
+					resumeBroadcast = true
+				}
+			} else if c.state != StateDefault {
+				closeErr = errAlreadyForceClosed
+			}
+
+			if closeErr != nil ||
+				(c.state != StateDefault && !resumeBroadcast) {
+
 				select {
 				case closeReq.closeTx <- nil:
 				case <-c.quit:
 				}
 
 				select {
-				case closeReq.errResp <- errAlreadyForceClosed:
+				case closeReq.errResp <- closeErr:
 				case <-c.quit:
 				}
 

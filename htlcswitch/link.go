@@ -441,6 +441,24 @@ type channelLink struct {
 	// UpdateAddHTLC.
 	isIncomingAddBlocked atomic.Bool
 
+	// externalCloseMu serializes externalCloseHold and
+	// externalCloseDesynced so releasing the hold can never miss a
+	// concurrent ignored remote commitment message.
+	externalCloseMu sync.Mutex
+
+	// externalCloseHold is independent of ordinary directional flushing.
+	// Its owner restores it before starting a replacement link.
+	externalCloseHold bool
+
+	// externalCloseDesynced records that at least one remote commitment
+	// message was ignored while externalCloseFrozen was active, requiring
+	// one re-synchronizing disconnect if the hold is later released.
+	externalCloseDesynced bool
+
+	// externalCloseResync wakes htlcManager when a hold is released after
+	// remote updates were ignored so it can re-sync cleanly via reconnect.
+	externalCloseResync chan struct{}
+
 	// flushHooks is a hookMap that is triggered when we reach a channel
 	// state with no live HTLCs.
 	flushHooks hookMap
@@ -576,6 +594,7 @@ func NewChannelLink(cfg ChannelLinkConfig,
 		incomingCommitHooks: newHookMap(),
 		quiescer:            qsm,
 		quiescenceReqs:      quiescenceReqs,
+		externalCloseResync: make(chan struct{}, 1),
 		htlcManagerDone:     make(chan struct{}),
 		cg:                  fn.NewContextGuard(),
 	}
@@ -796,11 +815,63 @@ func (l *channelLink) DisableAdds(linkDirection LinkDirection) bool {
 // IsFlushing returns true when UpdateAddHtlc's are disabled in the direction of
 // the argument.
 func (l *channelLink) IsFlushing(linkDirection LinkDirection) bool {
+	if l.isExternalCloseHeld() {
+		return true
+	}
 	if linkDirection == Outgoing {
 		return l.isOutgoingAddBlocked.Load()
 	}
 
 	return l.isIncomingAddBlocked.Load()
+}
+
+// isExternalCloseHeld reports whether the local external-close hold is active.
+func (l *channelLink) isExternalCloseHeld() bool {
+	l.externalCloseMu.Lock()
+	held := l.externalCloseHold
+	l.externalCloseMu.Unlock()
+
+	return held
+}
+
+// SetExternalCloseHold blocks new adds while an external settlement drains
+// and preserves the clean commitment used for its payout. Only the external
+// owner may release this hold, after durably aborting an unsigned payout.
+// The store does not join an in-flight update. Before reading balances, wait
+// for OnFlushedOnce's callback on the message loop or for the returned loop
+// exit signal. A shutdown request alone does not establish that barrier.
+//
+// Because this hold is a local, restart-durable commitment barrier rather than
+// a wire-level BOLT 2 stfu session, coordinating peers should enable the hold
+// on both sides (or quiesce via stfu beforehand when available). While the
+// clean commitment is frozen, remote commitment mutations (such as an unaware
+// initiator's routine update_fee/commit_sig) are ignored locally rather than
+// triggering an immediate local disconnect; however, a peer waiting for
+// revoke_and_ack is still expected to hit its own pending-commitment timeout
+// and periodically disconnect/reconnect until the hold is released or the
+// channel closes externally. Releasing the hold after any remote commitment
+// message was ignored triggers one re-synchronizing disconnect so
+// channel_reestablish restores matching commitment state.
+func (l *channelLink) SetExternalCloseHold(hold bool) <-chan struct{} {
+	l.externalCloseMu.Lock()
+	l.externalCloseHold = hold
+	needResync := !hold && l.externalCloseDesynced
+	l.externalCloseMu.Unlock()
+
+	if needResync && l.externalCloseResync != nil {
+		select {
+		case l.externalCloseResync <- struct{}{}:
+		default:
+		}
+	}
+
+	return l.htlcManagerDone
+}
+
+// externalCloseFrozen reports whether further commitment changes would move
+// the link past its clean external payout. Outstanding updates must drain.
+func (l *channelLink) externalCloseFrozen() bool {
+	return l.isExternalCloseHeld() && l.channel.IsChannelClean()
 }
 
 // OnFlushedOnce adds a hook that will be called the next time the channel
@@ -1532,6 +1603,13 @@ func (l *channelLink) htlcManager(ctx context.Context) {
 					"req: %v", err)
 			}
 
+		// If an external close hold was released after remote
+		// commitment updates were ignored while frozen, perform one
+		// re-synchronizing disconnect so channel_reestablish restores
+		// matching commitment state with the peer.
+		case <-l.externalCloseResync:
+			l.maybeResyncAfterExternalCloseHold()
+
 		case <-l.cg.Done():
 			return
 		}
@@ -1904,6 +1982,29 @@ func (l *channelLink) handleUpstreamMsg(ctx context.Context,
 
 	var err error
 
+	// A clean external payout has no outstanding updates to acknowledge.
+	// Reestablishment and chain monitoring are independent of this gate.
+	kind := msg.MsgType()
+	isCommitMsg := kind.IsChannelUpdate() ||
+		kind == lnwire.MsgCommitSig ||
+		kind == lnwire.MsgRevokeAndAck
+	if isCommitMsg {
+		ignore, resync := l.checkExternalCloseGate(kind)
+		if ignore {
+			return
+		}
+		if resync {
+			l.failf(LinkFailureError{
+				code:          ErrInvalidUpdate,
+				FailureAction: LinkFailureDisconnect,
+				Warning:       true,
+			}, "resynchronizing channel after ignored updates "+
+				"during external close hold")
+
+			return
+		}
+	}
+
 	switch msg := msg.(type) {
 	case *lnwire.UpdateAddHTLC:
 		err = l.processRemoteUpdateAddHTLC(msg)
@@ -1963,6 +2064,66 @@ func (l *channelLink) handleUpstreamMsg(ctx context.Context,
 		l.log.Errorf("failed to process remote %v: %v", msg.MsgType(),
 			err)
 	}
+}
+
+// checkExternalCloseGate atomically evaluates the external-close hold and
+// desync state under externalCloseMu so releasing the hold concurrently with
+// an incoming commitment message can never lose the resync signal.
+func (l *channelLink) checkExternalCloseGate(
+	kind lnwire.MessageType) (bool, bool) {
+
+	clean := l.channel.IsChannelClean()
+
+	l.externalCloseMu.Lock()
+	defer l.externalCloseMu.Unlock()
+
+	if l.externalCloseHold && clean {
+		// Drop commitment mutations locally without disconnecting
+		// immediately; an unaware peer awaiting revoke_and_ack may
+		// still time out and reconnect periodically while the hold is
+		// active.
+		first := !l.externalCloseDesynced
+		l.externalCloseDesynced = true
+		if first && l.log != nil {
+			l.log.Warnf("ignoring remote %v while external close "+
+				"is held", kind)
+		}
+
+		return true, false
+	}
+
+	if !l.externalCloseHold && l.externalCloseDesynced {
+		l.externalCloseDesynced = false
+
+		return false, true
+	}
+
+	return false, false
+}
+
+// maybeResyncAfterExternalCloseHold disconnects once after an external close
+// hold is released if any remote commitment message was ignored while frozen,
+// preventing a stale or mismatched commitment sequence from being applied.
+func (l *channelLink) maybeResyncAfterExternalCloseHold() bool {
+	l.externalCloseMu.Lock()
+	resync := !l.externalCloseHold && l.externalCloseDesynced
+	if resync {
+		l.externalCloseDesynced = false
+	}
+	l.externalCloseMu.Unlock()
+
+	if !resync {
+		return false
+	}
+
+	l.failf(LinkFailureError{
+		code:          ErrInvalidUpdate,
+		FailureAction: LinkFailureDisconnect,
+		Warning:       true,
+	}, "resynchronizing channel after ignored updates during external "+
+		"close hold")
+
+	return true
 }
 
 // handleStfu implements the top-level logic for handling the Stfu message from
@@ -2096,6 +2257,10 @@ func (l *channelLink) updateCommitTxOrFail(ctx context.Context) bool {
 // commitment to their commitment chain which includes all the latest updates
 // we've received+processed up to this point.
 func (l *channelLink) updateCommitTx(ctx context.Context) error {
+	if l.externalCloseFrozen() {
+		return nil
+	}
+
 	// Preemptively write all pending keystones to disk, just in case the
 	// HTLCs we have in memory are included in the subsequent attempt to
 	// sign a commitment state.
@@ -4041,6 +4206,10 @@ func (l *channelLink) handleQuiescenceReq(req StfuReq) error {
 // decide whether we should send an `update_fee` msg to update the commitment's
 // feerate.
 func (l *channelLink) handleUpdateFee(ctx context.Context) error {
+	if l.isExternalCloseHeld() {
+		return nil
+	}
+
 	// If we're not the initiator of the channel, we don't control the fees,
 	// so we can ignore this.
 	if !l.channel.IsInitiator() {

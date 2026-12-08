@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/snacl"
@@ -877,4 +878,56 @@ func TestChainSourceStarterRetrySuccess(t *testing.T) {
 	require.Equal(t, expectedSource, resolvedCfg.ChainSource)
 	require.Equal(t, 2, starterCalls)
 	require.NoError(t, mgr.Stop())
+}
+
+// TestCreateInitializedWalletInvalidWatchOnlyNoSQLFile verifies that an
+// invalid watch-only InitWallet request is rejected before opening wallet
+// storage so no empty wallet.sqlite file is left on disk.
+func TestCreateInitializedWalletInvalidWatchOnlyNoSQLFile(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a native SQLite wallet config and a depth-3 watch-only xpub
+	// submitted while remote signing is disabled.
+	testDir := t.TempDir()
+	sqlitePath := filepath.Join(testDir, lncfg.SqliteWalletDBName)
+
+	masterKey, err := hdkeychain.NewMaster(testEntropy[:], testNetParams)
+	require.NoError(t, err)
+	purposeKey, err := masterKey.Derive(
+		hdkeychain.HardenedKeyStart + 84,
+	)
+	require.NoError(t, err)
+	coinKey, err := purposeKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctKey, err := coinKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctXPub, err := acctKey.Neuter()
+	require.NoError(t, err)
+
+	service := walletunlocker.New(testNetParams, nil)
+	service.SetManagerConfig(wallet.ManagerConfig{
+		Backend:     wallet.DBBackendSQLite,
+		DataSource:  sqlitePath,
+		ChainParams: *testNetParams,
+	}, nil)
+
+	watchOnlyAccounts := map[waddrmgr.ScopedIndex]*hdkeychain.ExtendedKey{
+		{
+			Scope: waddrmgr.KeyScopeBIP0084,
+			Index: 0,
+		}: acctXPub,
+	}
+	initMsg := &walletunlocker.WalletInitMsg{
+		Passphrase:        testPassword,
+		WatchOnlyAccounts: watchOnlyAccounts,
+	}
+
+	// Attempt initialization with remote signer disabled.
+	_, _, _, _, err = service.CreateInitializedWallet(
+		t.Context(), initMsg, false,
+	)
+
+	// Assert the request fails before creating any SQLite database file.
+	require.ErrorContains(t, err, "remote signer config disabled")
+	require.NoFileExists(t, sqlitePath)
 }

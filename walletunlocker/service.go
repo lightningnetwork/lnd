@@ -21,6 +21,7 @@ import (
 	"github.com/lightningnetwork/lnd/chanbackup"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
+	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/macaroons"
@@ -491,7 +492,7 @@ func (u *UnlockerService) walletExists(ctx context.Context,
 		return exists, err
 	}
 
-	return false, fmt.Errorf("unsupported wallet backend %v", cfg.Backend)
+	return lncfg.HasNativeSQLWallet(ctx, cfg.Backend, cfg.DataSource)
 }
 
 // WalletExists returns whether a wallet exists on the configured storage
@@ -984,34 +985,14 @@ func buildWatchOnlyInitialAccounts(
 	return params, nil
 }
 
-// CreateInitializedWallet creates and unlocks a new wallet from an InitWallet
-// RPC message.
-func (u *UnlockerService) CreateInitializedWallet(ctx context.Context,
-	initMsg *WalletInitMsg, remoteSignerEnabled bool) (*wallet.Manager,
-	*wallet.Wallet, wallet.ManagerConfig, time.Time, error) {
-
-	u.mtx.Lock()
-	defer u.mtx.Unlock()
+// buildCreateWalletParams validates an initialization request and builds the
+// corresponding wallet.CreateWalletParams without touching wallet storage.
+func buildCreateWalletParams(initMsg *WalletInitMsg,
+	remoteSignerEnabled bool) (wallet.CreateWalletParams, time.Time,
+	error) {
 
 	password := initMsg.Passphrase
 	recWin := initMsg.RecoveryWindow
-
-	cfg, err := u.resolveManagerConfig(recWin, password)
-	if err != nil {
-		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
-	}
-
-	if err := u.ensureChainSource(&cfg); err != nil {
-		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
-	}
-
-	mgr, err := wallet.NewManager(ctx, cfg)
-	if err != nil {
-		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
-	}
-	if _, err := mgr.Start(ctx); err != nil {
-		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
-	}
 
 	var (
 		birthday     time.Time
@@ -1038,9 +1019,7 @@ func (u *UnlockerService) CreateInitializedWallet(ctx context.Context,
 
 	case initMsg.WatchOnlyAccounts != nil:
 		if !remoteSignerEnabled {
-			_ = mgr.Stop()
-
-			return nil, nil, wallet.ManagerConfig{}, time.Time{},
+			return wallet.CreateWalletParams{}, time.Time{},
 				fmt.Errorf("cannot initialize watch only " +
 					"wallet with remote signer config " +
 					"disabled")
@@ -1048,10 +1027,7 @@ func (u *UnlockerService) CreateInitializedWallet(ctx context.Context,
 
 		initialAccounts, err := buildWatchOnlyInitialAccounts(initMsg)
 		if err != nil {
-			_ = mgr.Stop()
-
-			return nil, nil, wallet.ManagerConfig{},
-				time.Time{}, err
+			return wallet.CreateWalletParams{}, time.Time{}, err
 		}
 
 		birthday = initMsg.WatchOnlyBirthday
@@ -1061,11 +1037,48 @@ func (u *UnlockerService) CreateInitializedWallet(ctx context.Context,
 		createParams.Birthday = birthday
 
 	default:
-		_ = mgr.Stop()
-
-		return nil, nil, wallet.ManagerConfig{}, time.Time{},
+		return wallet.CreateWalletParams{}, time.Time{},
 			fmt.Errorf("cannot create wallet, neither seed " +
 				"nor extended key was given")
+	}
+
+	return createParams, birthday, nil
+}
+
+// CreateInitializedWallet creates and unlocks a new wallet from an InitWallet
+// RPC message.
+func (u *UnlockerService) CreateInitializedWallet(ctx context.Context,
+	initMsg *WalletInitMsg, remoteSignerEnabled bool) (*wallet.Manager,
+	*wallet.Wallet, wallet.ManagerConfig, time.Time, error) {
+
+	createParams, birthday, err := buildCreateWalletParams(
+		initMsg, remoteSignerEnabled,
+	)
+	if err != nil {
+		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
+	}
+
+	u.mtx.Lock()
+	defer u.mtx.Unlock()
+
+	password := initMsg.Passphrase
+	recWin := initMsg.RecoveryWindow
+
+	cfg, err := u.resolveManagerConfig(recWin, password)
+	if err != nil {
+		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
+	}
+
+	if err := u.ensureChainSource(&cfg); err != nil {
+		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
+	}
+
+	mgr, err := wallet.NewManager(ctx, cfg)
+	if err != nil {
+		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
+	}
+	if _, err := mgr.Start(ctx); err != nil {
+		return nil, nil, wallet.ManagerConfig{}, time.Time{}, err
 	}
 
 	newWallet, err := mgr.Create(createParams)

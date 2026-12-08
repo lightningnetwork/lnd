@@ -31,6 +31,7 @@ import (
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
+	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/rpcwallet"
 	"github.com/lightningnetwork/lnd/macaroons"
@@ -780,8 +781,14 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 	ltndLog.InfoS(ctx, "Waiting for chain backend to finish sync",
 		slog.Int64("start_height", int64(bestHeight)))
 
+	syncCtx, syncCancel := lnutils.ContextFromQuit(
+		interceptor.ShutdownChannel(),
+	)
+	defer syncCancel()
+
 	interrupted, err := waitForWalletSynced(
-		ctx, activeChainControl.Wallet, interceptor.ShutdownChannel(),
+		syncCtx, activeChainControl.Wallet,
+		interceptor.ShutdownChannel(),
 	)
 	if err != nil {
 		return mkErr("error syncing wallet during startup", err)
@@ -852,67 +859,31 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 	return nil
 }
 
-// startupWalletSyncer abstracts the wallet sync-status check polled during
-// daemon startup.
-type startupWalletSyncer interface {
-	// IsSynced reports whether the wallet has caught up to the active chain
-	// tip along with the best block timestamp it has processed.
-	IsSynced() (bool, int64, error)
+// isShutdownClosed reports whether shutdownChan has been closed.
+func isShutdownClosed(shutdownChan <-chan struct{}) bool {
+	select {
+	case <-shutdownChan:
+		return true
+	default:
+		return false
+	}
 }
 
-// waitForWalletSynced polls walletSyncer until IsSynced reports true or
-// shutdownChan closes. It returns interrupted=true when shutdown terminates the
-// wait cleanly.
-func waitForWalletSynced(ctx context.Context, walletSyncer startupWalletSyncer,
+// waitForWalletSynced waits for readiness and maps daemon shutdown to a clean
+// interruption, including when it races a successful readiness notification.
+func waitForWalletSynced(ctx context.Context,
+	walletSyncer lnwallet.WalletController,
 	shutdownChan <-chan struct{}) (bool, error) {
 
-	type syncResult struct {
-		synced        bool
-		bestBlockTime int64
-		err           error
+	err := walletSyncer.WaitForSync(ctx)
+	if isShutdownClosed(shutdownChan) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("wait for wallet sync: %w", err)
 	}
 
-	syncedResChan := make(chan syncResult, 1)
-	for {
-		// Query IsSynced in a separate goroutine so daemon shutdown can
-		// interrupt a blocking chain backend call immediately.
-		go func() {
-			synced, bestBlockTime, err := walletSyncer.IsSynced()
-			syncedResChan <- syncResult{
-				synced:        synced,
-				bestBlockTime: bestBlockTime,
-				err:           err,
-			}
-		}()
-
-		select {
-		case <-shutdownChan:
-			return true, nil
-
-		case res := <-syncedResChan:
-			if res.err != nil {
-				return false, fmt.Errorf("unable to "+
-					"determine if wallet is synced: %w",
-					res.err)
-			}
-
-			ltndLog.DebugS(ctx, "Syncing to block chain",
-				"best_block_time",
-				time.Unix(res.bestBlockTime, 0),
-				"is_synced", res.synced)
-
-			if res.synced {
-				return false, nil
-			}
-
-			select {
-			case <-shutdownChan:
-				return true, nil
-
-			case <-time.After(time.Second):
-			}
-		}
-	}
+	return false, nil
 }
 
 // bakeMacaroon creates a new macaroon with newest version and the given

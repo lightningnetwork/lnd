@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-matrix_leg=${1:-}
+requested_scope=${1:-}
 filter=
 
 while read -r scope test_name target issue; do
@@ -22,6 +22,11 @@ while read -r scope test_name target issue; do
             pattern="^TestLightningNetworkDaemon$/^tranche[0-9]+$/^[0-9]+-of-[0-9]+$/^.+$/^$test_name\$"
             selector="$scope"
             ;;
+        job)
+            name_pattern='^[A-Za-z0-9_-]+$'
+            pattern="$test_name"
+            selector="$scope"
+            ;;
         *)
             echo "Invalid quarantine target: $target" >&2
             exit 2
@@ -32,7 +37,7 @@ while read -r scope test_name target issue; do
         exit 2
     fi
 
-    if [[ "$matrix_leg" == "$selector" ]]; then
+    if [[ "$requested_scope" == "$selector" ]]; then
         filter="${filter:+$filter|}$pattern"
     fi
 done < .github/ci-quarantine.txt

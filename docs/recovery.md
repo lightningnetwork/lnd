@@ -150,21 +150,15 @@ lnd successfully initialized!
 
 In `lnd`'s logs, you should see something along the lines of (irrelevant lines skipped):
 ```text
-[INF] LNWL: Opened wallet
 [INF] LTND: Wallet recovery mode enabled with address lookahead of 2500 addresses
-[INF] LNWL: RECOVERY MODE ENABLED -- rescanning for used addresses with recovery_window=2500
 [INF] CHBU: Updating backup file at test_lnd3/data/chain/bitcoin/simnet/channel.backup
 [INF] CHBU: Swapping old multi backup file from test_lnd3/data/chain/bitcoin/simnet/temp-dont-use.backup to test_lnd3/data/chain/bitcoin/simnet/channel.backup
-[INF] LNWL: Seed birthday surpassed, starting recovery of wallet from height=748 hash=3032830c812a4a6ea305d8ead13b52e9e69d6400ff3c997970b6f76fbc770920 with recovery-window=2500
-[INF] LNWL: Scanning 1 blocks for recoverable addresses
-[INF] LNWL: Recovered addresses from blocks 748-748
-[INF] LNWL: Started rescan from block 3032830c812a4a6ea305d8ead13b52e9e69d6400ff3c997970b6f76fbc770920 (height 748) for 800 addresses
-[INF] LNWL: Catching up block hashes to height 748, this might take a while
-[INF] LNWL: Done catching up block hashes
-[INF] LNWL: Finished rescan for 800 addresses (synced to block 3032830c812a4a6ea305d8ead13b52e9e69d6400ff3c997970b6f76fbc770920, height 748)
+[INF] BTWL: Wallet is in syncing mode: from height 748 to 1000 (gap=253)
+[INF] BTWL: Wallet is synced to chain tip: height=1000
+[INF] LTND: Chain backend is fully synced! end_height=1000
 ```
 
-That final line indicates the rescan is complete! If not all funds have
+Those final lines indicate the initial scan is complete! If not all funds have
 appeared, then the user may need to _repeat_ the process with a higher recovery
 window. Depending on how old the wallet is (the cipher seed stores the wallet's
 birthday!) and how many addresses were used, the rescan may take anywhere from
@@ -194,21 +188,33 @@ rescan.
 
 The recovery methods described above assume a clean slate for a node, so
 there's no existing UTXO or key data in the node's database. However, there are
-times when an _existing_ node may want to _manually_ rescan the chain. We have
-a command line flag for that! Just start `lnd` and add the following flag:
+times when an _existing_ node may want to _manually_ rescan the chain.
+The deprecated `--reset-wallet-transactions` flag is still available for
+an in-place rescan.
 ```shell
 $  lnd --reset-wallet-transactions
 ```
 
-The `--reset-wallet-transactions` flag will _reset_ the best synced height of
-the wallet back to its birthday, or genesis if the birthday isn't known (for
-some older wallets).
+The `--reset-wallet-transactions` flag (a deprecated workaround for legacy
+wallet tx-history bugs) will clear unconfirmed wallet txns and _reset_ the
+best synced height of the wallet back to its birthday, or genesis if the
+birthday isn't known (for some older wallets), preserving keys, address labels,
+and confirmed tx metadata. To remove a single unconfirmed tx without a full
+rescan, use `lncli wallet removetx <txid>`. Unlike the legacy transaction drop
+that ran directly during unlock, the reset now runs after initial chain sync
+completes (right before the peer server starts), and is also scheduled when
+unlocking via `lncli changepassword` while `--reset-wallet-transactions` is
+enabled.
 
-Just run `lnd` with the flag, unlock it, then the wallet should begin
-rescanning. An entry resembling the following will show up in the logs once it's
-complete:
+Just run `lnd` with the flag, unlock it (or run `lncli changepassword`), then
+the wallet will complete initial sync, clear unconfirmed txns, rewind to its
+birthday, and begin rescanning. Entries resembling the following will show up
+in the logs as the rewind starts and finishes:
 ```text
-[INF] LNWL: Finished rescan for 800 addresses (synced to block 3032830c812a4a6ea305d8ead13b52e9e69d6400ff3c997970b6f76fbc770920, height 748)
+[WRN] LTND: Clearing unconfirmed wallet txns and rewinding wallet to birthday block for rescan; remember to disable reset-wallet-transactions on next startup
+[INF] BTWL: Rewinding sync status from 1000 to 748 for rescan
+[INF] BTWL: Wallet is synced to chain tip: height=1000
+[INF] LTND: Chain backend is fully synced! end_height=1000
 ```
 
 **Remember to remove the flag once the rescan was completed successfully to

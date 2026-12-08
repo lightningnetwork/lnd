@@ -456,6 +456,45 @@ func TestStopDaemonFailsOnRecoveryQueryError(t *testing.T) {
 	}
 }
 
+// TestStopDaemonStartupRescanPendingError verifies StopDaemon rejects shutdown
+// with FailedPrecondition while a startup birthday rewind is queued, without
+// requiring a published recovery reader.
+func TestStopDaemonStartupRescanPendingError(t *testing.T) {
+	// Arrange an rpcServer with a queued startup rescan and nil reader.
+	var interceptor signal.Interceptor
+	require.Eventually(t, func() bool {
+		var err error
+		interceptor, err = signal.Intercept()
+
+		return err == nil
+	}, time.Second, time.Millisecond)
+	t.Cleanup(func() {
+		interceptor.RequestShutdown()
+		<-interceptor.ShutdownChannel()
+	})
+
+	r := &rpcServer{
+		interceptor: interceptor,
+	}
+	r.startupRescanPending.Store(true)
+
+	// Act by requesting daemon shutdown before a recovery reader is set.
+	response, err := r.StopDaemon(t.Context(), &lnrpc.StopRequest{})
+
+	// Assert FailedPrecondition is returned and no shutdown is signaled.
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Nil(t, response)
+
+	select {
+	case <-interceptor.ShutdownChannel():
+		require.FailNow(
+			t, "rejected shutdown reached signal handler",
+		)
+
+	case <-time.After(10 * time.Millisecond):
+	}
+}
+
 // TestRemoteSignerMandatoryMiddleware proves unregistered main-chain mandatory
 // middleware cannot block authenticated registration on the dedicated server.
 func TestRemoteSignerMandatoryMiddleware(t *testing.T) {

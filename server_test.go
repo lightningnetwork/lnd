@@ -11,7 +11,9 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/aliasmgr"
 	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/channeldb"
@@ -20,11 +22,13 @@ import (
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lntest/mock"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/peer"
 	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/signal"
 	"github.com/lightningnetwork/lnd/tor"
+	testifymock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -629,4 +633,119 @@ func TestPrunePersistentPeerConnection(t *testing.T) {
 	s.persistentPeers[pubKey] = true
 	s.prunePersistentPeerConnection(key)
 	require.Contains(t, s.persistentPeers, pubKey)
+}
+
+// startupResetWalletMock mocks btcwallet.ManagedWallet operations for testing
+// startup unconfirmed tx cleanup.
+type startupResetWalletMock struct {
+	btcwallet.ManagedWallet
+
+	testifymock.Mock
+}
+
+// ListTxns delegates to the configured mock expectation.
+func (w *startupResetWalletMock) ListTxns(ctx context.Context,
+	query wallet.TxQuery) ([]*wallet.TxDetail, error) {
+
+	args := w.Called(ctx, query)
+	txns, _ := args.Get(0).([]*wallet.TxDetail)
+
+	return txns, args.Error(1)
+}
+
+// DeleteUnconfirmedTx delegates to the configured mock expectation.
+func (w *startupResetWalletMock) DeleteUnconfirmedTx(ctx context.Context,
+	hash chainhash.Hash) error {
+
+	args := w.Called(ctx, hash)
+
+	return args.Error(0)
+}
+
+// TestClearUnconfirmedWalletTxnsSuccess verifies that unconfirmed tx cleanup
+// deletes unmined txns and tolerates already-removed descendants when resetting
+// wallet tx history.
+func TestClearUnconfirmedWalletTxnsSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an unconfirmed parent and an already-removed descendant tx
+	// returned by ListTxns for UnconfirmedHeight.
+	parentHash := chainhash.Hash{0x01}
+	childHash := chainhash.Hash{0x02}
+
+	walletMock := &startupResetWalletMock{}
+	t.Cleanup(func() {
+		walletMock.AssertExpectations(t)
+	})
+
+	query := wallet.TxQuery{
+		StartHeight: btcwallet.UnconfirmedHeight,
+		EndHeight:   btcwallet.UnconfirmedHeight,
+	}
+	txns := []*wallet.TxDetail{
+		{
+			Hash: parentHash,
+		},
+		{
+			Hash: childHash,
+		},
+	}
+
+	walletMock.On(
+		"ListTxns", testifymock.Anything, query,
+	).Return(txns, nil).Once()
+	walletMock.On(
+		"DeleteUnconfirmedTx", testifymock.Anything, parentHash,
+	).Return(nil).Once()
+	walletMock.On(
+		"DeleteUnconfirmedTx", testifymock.Anything, childHash,
+	).Return(wallet.ErrTxNotFound).Once()
+
+	quit := make(chan struct{})
+
+	// Clear unconfirmed txns before the startup birthday rewind.
+	interrupted, err := clearUnconfirmedWalletTxns(
+		t.Context(), walletMock, quit,
+	)
+
+	// Assert cleanup finishes without error or shutdown interruption.
+	require.NoError(t, err)
+	require.False(t, interrupted)
+}
+
+// TestClearUnconfirmedWalletTxnsError verifies that clearUnconfirmedWalletTxns
+// propagates unexpected deletion errors without silently ignoring them.
+func TestClearUnconfirmedWalletTxnsError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an unconfirmed tx whose deletion fails with a store error.
+	txHash := chainhash.Hash{0x04}
+	deleteErr := errors.New("store write failed")
+
+	walletMock := &startupResetWalletMock{}
+	t.Cleanup(func() {
+		walletMock.AssertExpectations(t)
+	})
+
+	query := wallet.TxQuery{
+		StartHeight: btcwallet.UnconfirmedHeight,
+		EndHeight:   btcwallet.UnconfirmedHeight,
+	}
+	walletMock.On(
+		"ListTxns", testifymock.Anything, query,
+	).Return([]*wallet.TxDetail{{Hash: txHash}}, nil).Once()
+	walletMock.On(
+		"DeleteUnconfirmedTx", testifymock.Anything, txHash,
+	).Return(deleteErr).Once()
+
+	quit := make(chan struct{})
+
+	// Attempt to clear unconfirmed txns when deletion fails.
+	interrupted, err := clearUnconfirmedWalletTxns(
+		t.Context(), walletMock, quit,
+	)
+
+	// Assert the unexpected deletion error is returned.
+	require.ErrorIs(t, err, deleteErr)
+	require.False(t, interrupted)
 }

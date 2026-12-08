@@ -502,6 +502,8 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 			activeMgr = mgr
 			resolvedMgrCfg = resolvedCfg
 			walletInitParams.Wallet = w
+			walletInitParams.ResetWalletTransactions =
+				d.cfg.ResetWalletTransactions
 		} else {
 			mgr, w, resolvedCfg, err :=
 				d.pwService.CreateDefaultWallet(
@@ -547,6 +549,8 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 		resolvedMgrCfg = resolvedCfg
 		privateWalletPw = pwBytes
 		walletInitParams.Wallet = unlockedWallet
+		walletInitParams.ResetWalletTransactions =
+			d.cfg.ResetWalletTransactions
 
 	// If none of the automatic startup options are selected, we fall back
 	// to the default behavior of waiting for the wallet creation/unlocking
@@ -1754,12 +1758,13 @@ func waitForWalletPassword(ctx context.Context, cfg *Config,
 	// unlocked. So we'll just return these passphrases.
 	case unlockMsg := <-pwService.UnlockMsgs:
 		return &walletunlocker.WalletUnlockParams{
-			Password:        unlockMsg.Passphrase,
-			RecoveryWindow:  unlockMsg.RecoveryWindow,
-			Wallet:          unlockMsg.Wallet,
-			ChansToRestore:  unlockMsg.ChanBackups,
-			StatelessInit:   unlockMsg.StatelessInit,
-			MacResponseChan: pwService.MacResponseChan,
+			Password:                unlockMsg.Passphrase,
+			RecoveryWindow:          unlockMsg.RecoveryWindow,
+			Wallet:                  unlockMsg.Wallet,
+			ResetWalletTransactions: cfg.ResetWalletTransactions,
+			ChansToRestore:          unlockMsg.ChanBackups,
+			StatelessInit:           unlockMsg.StatelessInit,
+			MacResponseChan:         pwService.MacResponseChan,
 		}, unlockMsg.Manager, unlockMsg.ManagerConfig, nil
 
 	// If we got a shutdown signal we just return with an error immediately

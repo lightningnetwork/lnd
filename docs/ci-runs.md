@@ -244,7 +244,7 @@ but can dispatch the workflow.
 ## Setup and caches
 
 Most build jobs check free root disk space (pruning unused runner toolsets only
-when available space is below 30 GB), install Go 1.27.4 through
+when available space is below 30 GB), install Go 1.27.5 through
 `.github/actions/setup-go`, and set `GOTMPDIR` to a directory under
 `$RUNNER_TEMP`, because `/tmp` on the `ubuntu-26.04` image is a small tmpfs.
 Nothing on a runner survives the job; reuse comes from Actions caches.

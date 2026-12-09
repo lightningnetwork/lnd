@@ -123,12 +123,16 @@ type SingleSigner struct {
 	KeyLoc  keychain.KeyLocator
 
 	*input.MusigSessionManager
+
+	// shrincsKeys holds the SHRINCS keys of the signer.
+	shrincsKeys *input.ShrincsSignerCache
 }
 
 func NewSingleSigner(privkey *btcec.PrivateKey) *SingleSigner {
 	signer := &SingleSigner{
-		Privkey: privkey,
-		KeyLoc:  idKeyLoc,
+		Privkey:     privkey,
+		KeyLoc:      idKeyLoc,
+		shrincsKeys: input.NewShrincsSignerCache(),
 	}
 
 	keyFetcher := func(*keychain.KeyDescriptor) (*btcec.PrivateKey, error) {
@@ -138,6 +142,75 @@ func NewSingleSigner(privkey *btcec.PrivateKey) *SingleSigner {
 
 	return signer
 }
+
+// shrincsSigner returns the SHRINCS key of the signer for a key locator. The
+// key is derived from the private key of the signer and the locator.
+func (s *SingleSigner) shrincsSigner(keyLoc keychain.KeyLocator,
+	treeDepth uint8) (*input.ShrincsKey, error) {
+
+	if s.shrincsKeys == nil {
+		return nil, input.ErrNoShrincsSigner
+	}
+
+	return s.shrincsKeys.Signer(
+		keyLoc, treeDepth, func() (*btcec.PrivateKey, error) {
+			h := sha256.New()
+			h.Write(s.Privkey.Serialize())
+			fmt.Fprintf(h, "%d/%d", keyLoc.Family, keyLoc.Index)
+			priv, _ := btcec.PrivKeyFromBytes(h.Sum(nil))
+
+			return priv, nil
+		},
+	)
+}
+
+// ShrincsPubKey returns the public key of the SHRINCS key for a key locator.
+//
+// NOTE: This is part of the input.ShrincsSigner interface.
+func (s *SingleSigner) ShrincsPubKey(keyLoc keychain.KeyLocator,
+	treeDepth uint8) (input.ShrincsPubKey, error) {
+
+	signer, err := s.shrincsSigner(keyLoc, treeDepth)
+	if err != nil {
+		return input.ShrincsPubKey{}, err
+	}
+
+	return signer.PubKey(), nil
+}
+
+// SignShrincs signs a digest with the SHRINCS key for a key locator.
+//
+// NOTE: This is part of the input.ShrincsSigner interface.
+func (s *SingleSigner) SignShrincs(keyLoc keychain.KeyLocator,
+	treeDepth uint8, counter uint64, digest []byte) ([]byte, error) {
+
+	signer, err := s.shrincsSigner(keyLoc, treeDepth)
+	if err != nil {
+		return nil, err
+	}
+
+	return input.SignShrincsDigest(signer, counter, digest)
+}
+
+// SignShrincsNext signs a digest with the SHRINCS key for a key locator, with
+// the next state counter of the key, which the signer keeps in memory.
+//
+// NOTE: This is part of the input.ShrincsSigner interface.
+func (s *SingleSigner) SignShrincsNext(keyLoc keychain.KeyLocator,
+	treeDepth uint8, digest []byte) ([]byte, error) {
+
+	signer, err := s.shrincsSigner(keyLoc, treeDepth)
+	if err != nil {
+		return nil, err
+	}
+
+	return input.SignShrincsDigest(
+		signer, s.shrincsKeys.NextCounter(keyLoc, treeDepth), digest,
+	)
+}
+
+// A compile time check to ensure SingleSigner implements ShrincsSigner.
+var _ input.ShrincsSigner = (*SingleSigner)(nil)
 
 // SignOutputRaw generates a signature for the passed transaction using the
 // stored private key.

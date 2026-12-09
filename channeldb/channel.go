@@ -195,6 +195,11 @@ const (
 	// TaprootFinalBit indicates that this is a MuSig2 channel using the
 	// final/production taproot scripts and feature bits 80/81.
 	TaprootFinalBit = cstate.TaprootFinalBit
+
+	// ShrincsFundingBit indicates that the funding output of this
+	// channel is a P2MR output that both parties spend with a SHRINCS
+	// signature each.
+	ShrincsFundingBit = cstate.ShrincsFundingBit
 )
 
 // ChannelStateBounds are the parameters from OpenChannel and AcceptChannel
@@ -1157,6 +1162,36 @@ func deserializeLogUpdates(r *bytes.Reader) ([]LogUpdate, error) {
 
 // AppendRemoteCommitChain appends a new CommitDiff to the remote party's
 // commitment chain.
+// ReserveShrincsCounter takes the next unused state counter of the local
+// SHRINCS funding key of the channel, and stores the counter after it.
+func (c *ChannelStateDB) ReserveShrincsCounter(
+	channel *OpenChannel) (uint64, error) {
+
+	var counter uint64
+	err := kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
+		chanBucket, err := fetchChanBucketRw(
+			tx, channel.IdentityPub, &channel.FundingOutpoint,
+			channel.ChainHash,
+		)
+		if err != nil {
+			return err
+		}
+
+		counter, err = cstate.ReserveShrincsCounter(
+			chanBucket, channel,
+		)
+
+		return err
+	}, func() {
+		counter = 0
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	return counter, nil
+}
+
 func (c *ChannelStateDB) AppendRemoteCommitChain(channel *OpenChannel,
 	diff *CommitDiff) error {
 
@@ -1223,6 +1258,7 @@ func (c *ChannelStateDB) AppendRemoteCommitChain(channel *OpenChannel,
 		if err := cstate.SerializeCommitDiff(&b2, diff); err != nil {
 			return err
 		}
+
 		return chanBucket.Put(commitDiffKey, b2.Bytes())
 	}, func() {})
 }

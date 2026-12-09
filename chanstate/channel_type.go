@@ -74,6 +74,13 @@ const (
 	// final/production taproot scripts and feature bits 80/81. This MUST
 	// be set along with the SimpleTaprootFeatureBit.
 	TaprootFinalBit ChannelType = 1 << 12
+
+	// ShrincsFundingBit indicates that the funding output of this
+	// channel is a P2MR output, which both parties spend with a SHRINCS
+	// signature each. No elliptic curve key guards the funding output.
+	// The commitments use the anchor output format, so this MUST be set
+	// along with the AnchorOutputsBit and the ZeroHtlcTxFeeBit.
+	ShrincsFundingBit ChannelType = 1 << 13
 )
 
 // IsSingleFunder returns true if the channel type if one of the known single
@@ -148,6 +155,12 @@ func (c ChannelType) IsTaproot() bool {
 // root commitment.
 func (c ChannelType) HasTapscriptRoot() bool {
 	return c&TapscriptRootBit == TapscriptRootBit
+}
+
+// HasShrincsFunding returns true if the funding output of the channel is spent
+// with SHRINCS signatures.
+func (c ChannelType) HasShrincsFunding() bool {
+	return c&ShrincsFundingBit == ShrincsFundingBit
 }
 
 // IsTaprootFinal returns true if the channel is using final/production taproot

@@ -289,6 +289,21 @@ const (
 	//counterparty's who broadcasts a revoked production taproot commitment
 	//transaction.
 	WitnessType_TAPROOT_COMMITMENT_REVOKE_FINAL WitnessType = 42
+	//
+	//A witness that allows us to spend our to_local output on our own
+	//commitment transaction of a channel with SHRINCS funding keys, after its
+	//relative timelock has expired.
+	WitnessType_SHRINCS_LOCAL_COMMIT_SPEND WitnessType = 43
+	//
+	//A witness that allows us to spend our to_remote output on the commitment
+	//transaction of the remote party of a channel with SHRINCS funding keys,
+	//after one confirmation.
+	WitnessType_SHRINCS_REMOTE_COMMIT_SPEND WitnessType = 44
+	//
+	//A witness that allows us to sweep the to_local output of a revoked
+	//commitment transaction of the remote party of a channel with SHRINCS
+	//funding keys.
+	WitnessType_SHRINCS_COMMITMENT_REVOKE WitnessType = 45
 )
 
 // Enum value maps for WitnessType.
@@ -337,6 +352,9 @@ var (
 		40: "TAPROOT_HTLC_OFFERED_REMOTE_TIMEOUT_FINAL",
 		41: "TAPROOT_HTLC_ACCEPTED_REMOTE_SUCCESS_FINAL",
 		42: "TAPROOT_COMMITMENT_REVOKE_FINAL",
+		43: "SHRINCS_LOCAL_COMMIT_SPEND",
+		44: "SHRINCS_REMOTE_COMMIT_SPEND",
+		45: "SHRINCS_COMMITMENT_REVOKE",
 	}
 	WitnessType_value = map[string]int32{
 		"UNKNOWN_WITNESS":                                    0,
@@ -382,6 +400,9 @@ var (
 		"TAPROOT_HTLC_OFFERED_REMOTE_TIMEOUT_FINAL":          40,
 		"TAPROOT_HTLC_ACCEPTED_REMOTE_SUCCESS_FINAL":         41,
 		"TAPROOT_COMMITMENT_REVOKE_FINAL":                    42,
+		"SHRINCS_LOCAL_COMMIT_SPEND":                         43,
+		"SHRINCS_REMOTE_COMMIT_SPEND":                        44,
+		"SHRINCS_COMMITMENT_REVOKE":                          45,
 	}
 )
 
@@ -5327,7 +5348,7 @@ const file_walletrpc_walletkit_proto_rawDesc = "" +
 	"\x13WITNESS_PUBKEY_HASH\x10\x01\x12\x1e\n" +
 	"\x1aNESTED_WITNESS_PUBKEY_HASH\x10\x02\x12%\n" +
 	"!HYBRID_NESTED_WITNESS_PUBKEY_HASH\x10\x03\x12\x12\n" +
-	"\x0eTAPROOT_PUBKEY\x10\x04*\xb7\f\n" +
+	"\x0eTAPROOT_PUBKEY\x10\x04*\x97\r\n" +
 	"\vWitnessType\x12\x13\n" +
 	"\x0fUNKNOWN_WITNESS\x10\x00\x12\x18\n" +
 	"\x14COMMITMENT_TIME_LOCK\x10\x01\x12\x17\n" +
@@ -5372,7 +5393,10 @@ const file_walletrpc_walletkit_proto_rawDesc = "" +
 	"0TAPROOT_HTLC_ACCEPTED_SUCCESS_SECOND_LEVEL_FINAL\x10'\x12-\n" +
 	")TAPROOT_HTLC_OFFERED_REMOTE_TIMEOUT_FINAL\x10(\x12.\n" +
 	"*TAPROOT_HTLC_ACCEPTED_REMOTE_SUCCESS_FINAL\x10)\x12#\n" +
-	"\x1fTAPROOT_COMMITMENT_REVOKE_FINAL\x10**V\n" +
+	"\x1fTAPROOT_COMMITMENT_REVOKE_FINAL\x10*\x12\x1e\n" +
+	"\x1aSHRINCS_LOCAL_COMMIT_SPEND\x10+\x12\x1f\n" +
+	"\x1bSHRINCS_REMOTE_COMMIT_SPEND\x10,\x12\x1d\n" +
+	"\x19SHRINCS_COMMITMENT_REVOKE\x10-*V\n" +
 	"\x11ChangeAddressType\x12#\n" +
 	"\x1fCHANGE_ADDRESS_TYPE_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18CHANGE_ADDRESS_TYPE_P2TR\x10\x012\x81\x13\n" +

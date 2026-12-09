@@ -123,6 +123,13 @@ func calculateFees(utxos []wallet.Coin, feeRate chainfee.SatPerKWeight,
 				txscript.SigHashDefault,
 			)
 
+		// A P2MR output of the wallet is spent with a SHRINCS
+		// signature of the key of its address.
+		case txscript.IsPayToMerkleRoot(utxo.PkScript):
+			weightEstimate.AddWitnessInput(
+				input.ShrincsWalletWitnessSize,
+			)
+
 		default:
 			return 0, 0, &errUnsupportedInput{utxo.PkScript}
 		}

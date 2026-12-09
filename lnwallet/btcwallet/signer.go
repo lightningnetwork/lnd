@@ -45,6 +45,8 @@ func (b *BtcWallet) FetchOutpointInfo(prevOut *wire.OutPoint) (*lnwallet.Utxo,
 		addressType = lnwallet.NestedWitnessPubKey
 	case txscript.IsPayToTaproot(txOut.PkScript):
 		addressType = lnwallet.TaprootPubkey
+	case txscript.IsPayToMerkleRoot(txOut.PkScript):
+		addressType = lnwallet.ShrincsMerkleRoot
 	}
 
 	return &lnwallet.Utxo{
@@ -383,6 +385,28 @@ func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 // This is a part of the WalletController interface.
 func (b *BtcWallet) ComputeInputScript(tx *wire.MsgTx,
 	signDesc *input.SignDescriptor) (*input.Script, error) {
+
+	// The underlying wallet has no key for an output of one of our P2MR
+	// addresses. It is spent with the SHRINCS key of the address, whose
+	// locator the wallet stores with the address.
+	if txscript.IsPayToMerkleRoot(signDesc.Output.PkScript) {
+		walletAddr, err := b.shrincsWalletAddr(signDesc.Output.PkScript)
+		if err != nil {
+			return nil, err
+		}
+
+		witness, err := input.ShrincsWalletSpendWitness(
+			b, walletAddr, tx, signDesc.Output,
+			signDesc.InputIndex, signDesc.PrevOutputFetcher,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		return &input.Script{
+			Witness: witness,
+		}, nil
+	}
 
 	// If a tweak (single or double) is specified, then we'll need to use
 	// this tweak to derive the final private key to be used for signing

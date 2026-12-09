@@ -304,6 +304,10 @@ const (
 	//commitment transaction of the remote party of a channel with SHRINCS
 	//funding keys.
 	WitnessType_SHRINCS_COMMITMENT_REVOKE WitnessType = 45
+	//
+	//A witness that spends an output of a P2MR address of the wallet, with the
+	//SHRINCS key of the address.
+	WitnessType_SHRINCS_WALLET_SPEND WitnessType = 46
 )
 
 // Enum value maps for WitnessType.
@@ -355,6 +359,7 @@ var (
 		43: "SHRINCS_LOCAL_COMMIT_SPEND",
 		44: "SHRINCS_REMOTE_COMMIT_SPEND",
 		45: "SHRINCS_COMMITMENT_REVOKE",
+		46: "SHRINCS_WALLET_SPEND",
 	}
 	WitnessType_value = map[string]int32{
 		"UNKNOWN_WITNESS":                                    0,
@@ -403,6 +408,7 @@ var (
 		"SHRINCS_LOCAL_COMMIT_SPEND":                         43,
 		"SHRINCS_REMOTE_COMMIT_SPEND":                        44,
 		"SHRINCS_COMMITMENT_REVOKE":                          45,
+		"SHRINCS_WALLET_SPEND":                               46,
 	}
 )
 
@@ -5348,7 +5354,7 @@ const file_walletrpc_walletkit_proto_rawDesc = "" +
 	"\x13WITNESS_PUBKEY_HASH\x10\x01\x12\x1e\n" +
 	"\x1aNESTED_WITNESS_PUBKEY_HASH\x10\x02\x12%\n" +
 	"!HYBRID_NESTED_WITNESS_PUBKEY_HASH\x10\x03\x12\x12\n" +
-	"\x0eTAPROOT_PUBKEY\x10\x04*\x97\r\n" +
+	"\x0eTAPROOT_PUBKEY\x10\x04*\xb1\r\n" +
 	"\vWitnessType\x12\x13\n" +
 	"\x0fUNKNOWN_WITNESS\x10\x00\x12\x18\n" +
 	"\x14COMMITMENT_TIME_LOCK\x10\x01\x12\x17\n" +
@@ -5396,7 +5402,8 @@ const file_walletrpc_walletkit_proto_rawDesc = "" +
 	"\x1fTAPROOT_COMMITMENT_REVOKE_FINAL\x10*\x12\x1e\n" +
 	"\x1aSHRINCS_LOCAL_COMMIT_SPEND\x10+\x12\x1f\n" +
 	"\x1bSHRINCS_REMOTE_COMMIT_SPEND\x10,\x12\x1d\n" +
-	"\x19SHRINCS_COMMITMENT_REVOKE\x10-*V\n" +
+	"\x19SHRINCS_COMMITMENT_REVOKE\x10-\x12\x18\n" +
+	"\x14SHRINCS_WALLET_SPEND\x10.*V\n" +
 	"\x11ChangeAddressType\x12#\n" +
 	"\x1fCHANGE_ADDRESS_TYPE_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18CHANGE_ADDRESS_TYPE_P2TR\x10\x012\x81\x13\n" +

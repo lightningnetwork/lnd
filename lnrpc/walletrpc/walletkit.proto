@@ -1353,6 +1353,12 @@ enum WitnessType {
     funding keys.
     */
     SHRINCS_COMMITMENT_REVOKE = 45;
+
+    /*
+    A witness that spends an output of a P2MR address of the wallet, with the
+    SHRINCS key of the address.
+    */
+    SHRINCS_WALLET_SPEND = 46;
 }
 
 message PendingSweep {

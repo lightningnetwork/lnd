@@ -110,6 +110,9 @@ func MarshalUtxos(utxos []*lnwallet.Utxo, activeNetParams *chaincfg.Params) (
 		case lnwallet.TaprootPubkey:
 			addrType = AddressType_TAPROOT_PUBKEY
 
+		case lnwallet.ShrincsMerkleRoot:
+			addrType = AddressType_SHRINCS_MERKLE_ROOT
+
 		case lnwallet.UnknownAddressType:
 			continue
 
@@ -174,7 +177,10 @@ func MarshallOutputType(o txscript.ScriptClass) OutputScriptType {
 		return OutputScriptType_SCRIPT_TYPE_NULLDATA
 	case txscript.NonStandardTy:
 		return OutputScriptType_SCRIPT_TYPE_NON_STANDARD
-	case txscript.WitnessUnknownTy:
+	// There is no output script type for P2MR outputs yet. A witness
+	// program of a version that the type doesn't know is what they are to
+	// a client of the RPC.
+	case txscript.WitnessUnknownTy, txscript.WitnessV2P2MRTy:
 		return OutputScriptType_SCRIPT_TYPE_WITNESS_UNKNOWN
 	case txscript.WitnessV1TaprootTy:
 		return OutputScriptType_SCRIPT_TYPE_WITNESS_V1_TAPROOT

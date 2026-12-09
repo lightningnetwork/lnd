@@ -97,6 +97,8 @@ func createWalletTxInput(utxo *lnwallet.Utxo) (input.Input, error) {
 	case lnwallet.TaprootPubkey:
 		witnessType = input.TaprootPubKeySpend
 		signDesc.HashType = txscript.SigHashDefault
+	case lnwallet.ShrincsMerkleRoot:
+		witnessType = input.ShrincsWalletSpend
 	default:
 		return nil, fmt.Errorf("unknown address type %v",
 			utxo.AddressType)

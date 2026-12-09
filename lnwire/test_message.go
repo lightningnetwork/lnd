@@ -100,6 +100,9 @@ func (a *AcceptChannel) RandTestMessage(t *rapid.T) Message {
 		ChannelType:           channelType,
 		LeaseExpiry:           leaseExpiry,
 		LocalNonce:            localNonce,
+		ShrincsFundingKey:     RandShrincsPubKey(t),
+		ShrincsCommitKey:      RandShrincsCommitKey(t),
+		ShrincsRevocationHash: RandShrincsRevHash(t),
 		ExtraData:             RandExtraOpaqueData(t, nil),
 	}
 }
@@ -326,6 +329,7 @@ func (c *ChannelReady) RandTestMessage(t *rapid.T) Message {
 	msg := &ChannelReady{
 		ChanID:                 RandChannelID(t),
 		NextPerCommitmentPoint: RandPubKey(t),
+		ShrincsRevocationHash:  RandShrincsRevHash(t),
 		ExtraData:              RandExtraOpaqueData(t, nil),
 	}
 
@@ -879,7 +883,8 @@ func (c *ClosingSigned) RandTestMessage(t *rapid.T) Message {
 		FeeSatoshis: btcutil.Amount(
 			rapid.Int64Range(0, 1000000).Draw(t, "feeSatoshis"),
 		),
-		ExtraData: RandExtraOpaqueData(t, nil),
+		ShrincsSig: RandShrincsSig(t),
+		ExtraData:  RandExtraOpaqueData(t, nil),
 	}
 
 	if usePartialSig {
@@ -929,6 +934,7 @@ func (c *CommitSig) RandTestMessage(t *rapid.T) Message {
 		sigWithNonce := RandPartialSigWithNonce(t)
 		sig.PartialSig = MaybePartialSigWithNonce(sigWithNonce)
 	}
+	sig.ShrincsSig = RandShrincsSig(t)
 
 	return sig
 }
@@ -1265,6 +1271,7 @@ func (f *FundingCreated) RandTestMessage(t *rapid.T) Message {
 		FundingPoint:     RandOutPoint(t),
 		CommitSig:        commitSig,
 		PartialSig:       partialSig,
+		ShrincsSig:       RandShrincsSig(t),
 		ExtraData:        RandExtraOpaqueData(t, nil),
 	}
 }
@@ -1281,8 +1288,9 @@ func (f *FundingSigned) RandTestMessage(t *rapid.T) Message {
 	usePartialSig := rapid.Bool().Draw(t, "usePartialSig")
 
 	msg := &FundingSigned{
-		ChanID:    RandChannelID(t),
-		ExtraData: RandExtraOpaqueData(t, nil),
+		ChanID:     RandChannelID(t),
+		ShrincsSig: RandShrincsSig(t),
+		ExtraData:  RandExtraOpaqueData(t, nil),
 	}
 
 	if usePartialSig {
@@ -1664,6 +1672,9 @@ func (o *OpenChannel) RandTestMessage(t *rapid.T) Message {
 		ChannelType:           channelType,
 		LeaseExpiry:           leaseExpiry,
 		LocalNonce:            localNonce,
+		ShrincsFundingKey:     RandShrincsPubKey(t),
+		ShrincsCommitKey:      RandShrincsCommitKey(t),
+		ShrincsRevocationHash: RandShrincsRevHash(t),
 		ExtraData:             RandExtraOpaqueData(t, nil),
 	}
 }
@@ -1931,6 +1942,8 @@ func (c *RevokeAndAck) RandTestMessage(t *rapid.T) Message {
 			NoncesMap: nonces,
 		})
 	}
+
+	msg.ShrincsRevocationHash = RandShrincsRevHash(t)
 
 	return msg
 }
@@ -2219,4 +2232,66 @@ func genValidHostname(t *rapid.T) string {
 	}
 
 	return string(hostname)
+}
+
+// RandShrincsPubKey generates an optional SHRINCS public key record.
+func RandShrincsPubKey(t *rapid.T) OptShrincsPubKeyTLV {
+	if !rapid.Bool().Draw(t, "includeShrincsKey") {
+		var none OptShrincsPubKeyTLV
+		return none
+	}
+
+	var key ShrincsPubKey
+	copy(key[:], rapid.SliceOfN(
+		rapid.Byte(), ShrincsPubKeySize, ShrincsPubKeySize,
+	).Draw(t, "shrincsKey"))
+
+	return SomeShrincsPubKey(key)
+}
+
+// RandShrincsCommitKey generates an optional SHRINCS commitment public key
+// record.
+func RandShrincsCommitKey(t *rapid.T) OptShrincsCommitKeyTLV {
+	if !rapid.Bool().Draw(t, "includeShrincsCommitKey") {
+		var none OptShrincsCommitKeyTLV
+		return none
+	}
+
+	var key ShrincsPubKey
+	copy(key[:], rapid.SliceOfN(
+		rapid.Byte(), ShrincsPubKeySize, ShrincsPubKeySize,
+	).Draw(t, "shrincsCommitKey"))
+
+	return SomeShrincsCommitKey(key)
+}
+
+// RandShrincsRevHash generates an optional revocation hash record.
+func RandShrincsRevHash(t *rapid.T) OptShrincsRevHashTLV {
+	if !rapid.Bool().Draw(t, "includeShrincsRevHash") {
+		return SomeShrincsRevHash(nil)
+	}
+
+	var hash [32]byte
+	copy(hash[:], rapid.SliceOfN(rapid.Byte(), 32, 32).Draw(
+		t, "shrincsRevHash",
+	))
+
+	return SomeShrincsRevHash(&hash)
+}
+
+// RandShrincsSig generates an optional SHRINCS signature record with a
+// signature of a valid size.
+func RandShrincsSig(t *rapid.T) OptShrincsSigTLV {
+	if !rapid.Bool().Draw(t, "includeShrincsSig") {
+		var none OptShrincsSigTLV
+		return none
+	}
+
+	size := rapid.IntRange(
+		MinShrincsSigSize, MaxShrincsSigSize,
+	).Draw(t, "shrincsSigSize")
+
+	return SomeShrincsSig(
+		rapid.SliceOfN(rapid.Byte(), size, size).Draw(t, "shrincsSig"),
+	)
 }

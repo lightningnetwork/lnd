@@ -42,6 +42,12 @@ type RevokeAndAck struct {
 	// nonces, keyed by TXID. This is used for splice nonce coordination.
 	LocalNonces OptLocalNonces
 
+	// ShrincsRevocationHash is the revocation hash of the commitment
+	// transaction that NextRevocationKey is for: the hash of the per
+	// commitment secret behind that point. It is only set for channels
+	// with SHRINCS funding keys.
+	ShrincsRevocationHash OptShrincsRevHashTLV
+
 	// ExtraData is the set of data that was appended to this message to
 	// fill out the full maximum transport message size. These fields can
 	// be used to specify optional data such as custom TLV fields.
@@ -85,10 +91,11 @@ func (c *RevokeAndAck) Decode(r io.Reader, pver uint32) error {
 	var (
 		localNonce      = c.LocalNonce.Zero()
 		localNoncesData LocalNoncesData
+		revHash         = c.ShrincsRevocationHash.Zero()
 	)
 
 	typeMap, err := tlvRecords.ExtractRecords(
-		&localNonce, &localNoncesData,
+		&localNonce, &localNoncesData, &revHash,
 	)
 	if err != nil {
 		return err
@@ -100,6 +107,9 @@ func (c *RevokeAndAck) Decode(r io.Reader, pver uint32) error {
 	}
 	if val, ok := typeMap[(LocalNoncesRecordTypeDef)(nil).TypeVal()]; ok && val == nil { //nolint:ll
 		c.LocalNonces = SomeLocalNonces(localNoncesData)
+	}
+	if val, ok := typeMap[revHash.TlvType()]; ok && val == nil {
+		c.ShrincsRevocationHash = tlv.SomeRecordT(revHash)
 	}
 
 	if len(tlvRecords) != 0 {
@@ -114,12 +124,15 @@ func (c *RevokeAndAck) Decode(r io.Reader, pver uint32) error {
 //
 // This is part of the lnwire.Message interface.
 func (c *RevokeAndAck) Encode(w *bytes.Buffer, pver uint32) error {
-	recordProducers := make([]tlv.RecordProducer, 0, 2)
+	recordProducers := make([]tlv.RecordProducer, 0, 3)
 	c.LocalNonce.WhenSome(func(localNonce Musig2NonceTLV) {
 		recordProducers = append(recordProducers, &localNonce)
 	})
 	c.LocalNonces.WhenSome(func(ln LocalNoncesData) {
 		recordProducers = append(recordProducers, &ln)
+	})
+	c.ShrincsRevocationHash.WhenSome(func(hash ShrincsRevHashTLV) {
+		recordProducers = append(recordProducers, &hash)
 	})
 	err := EncodeMessageExtraData(&c.ExtraData, recordProducers...)
 	if err != nil {

@@ -1315,7 +1315,18 @@ func (lc *LightningChannel) createSignDesc() error {
 	localKey := chanState.LocalChanCfg.MultiSigKey.PubKey
 	remoteKey := chanState.RemoteChanCfg.MultiSigKey.PubKey
 
-	if chanState.ChanType.IsTaproot() {
+	//nolint:gocritic
+	if chanState.ChanType.HasShrincsFunding() {
+		// The funding output is spent with SHRINCS signatures, so the
+		// sign descriptor only serves for its output.
+		fundingOutput, err := shrincsFundingOutput(
+			chanState.ShrincsFunding, chanState.Capacity,
+		)
+		if err != nil {
+			return err
+		}
+		fundingPkScript = fundingOutput.PkScript
+	} else if chanState.ChanType.IsTaproot() {
 		fundingPkScript, _, err = input.GenTaprootFundingScript(
 			localKey, remoteKey, int64(lc.channelState.Capacity),
 			chanState.TapscriptRoot,
@@ -2399,6 +2410,19 @@ func NewBreachRetribution(chanState *chanstate.OpenChannel, stateNum uint64,
 		&chanState.LocalChanCfg, &chanState.RemoteChanCfg,
 	)
 
+	// The to_local output of a commitment of a channel with SHRINCS
+	// funding keys commits to the hash of the secret that the remote
+	// party revealed when it revoked the commitment.
+	if chanState.ChanType.HasShrincsFunding() {
+		keyRing.Shrincs, err = NewShrincsCommitKeys(
+			chanState.ShrincsFunding, lntypes.Remote,
+			input.ShrincsRevocationHash(revocationPreimage[:]),
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Next, reconstruct the scripts as they were present at this state
 	// number so we can have the proper witness script to sign and include
 	// within the final witness.
@@ -2424,9 +2448,9 @@ func NewBreachRetribution(chanState *chanstate.OpenChannel, stateNum uint64,
 		},
 	)(auxResult.AuxLeaves)
 	isRemoteInitiator := !chanState.IsInitiator
-	ourScript, ourDelay, err := CommitScriptToRemote(
-		chanState.ChanType, isRemoteInitiator, keyRing.ToRemoteKey,
-		leaseExpiry, remoteAuxLeaf,
+	ourScript, ourDelay, err := KeyRingScriptToRemote(
+		chanState.ChanType, isRemoteInitiator, keyRing, leaseExpiry,
+		remoteAuxLeaf,
 	)
 	if err != nil {
 		return nil, err
@@ -2438,9 +2462,9 @@ func NewBreachRetribution(chanState *chanstate.OpenChannel, stateNum uint64,
 		},
 	)(auxResult.AuxLeaves)
 	theirDelay := uint32(chanState.RemoteChanCfg.CsvDelay)
-	theirScript, err := CommitScriptToSelf(
-		chanState.ChanType, isRemoteInitiator, keyRing.ToLocalKey,
-		keyRing.RevocationKey, theirDelay, leaseExpiry, localAuxLeaf,
+	theirScript, err := KeyRingScriptToSelf(
+		chanState.ChanType, isRemoteInitiator, keyRing, theirDelay,
+		leaseExpiry, localAuxLeaf,
 	)
 	if err != nil {
 		return nil, err
@@ -2528,6 +2552,18 @@ func NewBreachRetribution(chanState *chanstate.OpenChannel, stateNum uint64,
 			}
 		}
 
+		// For a channel with SHRINCS funding keys, our SHRINCS
+		// commitment key spends the output.
+		shrincsDesc, err := shrincsCommitSignDesc(
+			chanState, ourScript, input.ScriptPathDelay, ourAmt,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if shrincsDesc != nil {
+			br.LocalOutputSignDesc = shrincsDesc
+		}
+
 		// At this point, we'll check to see if we need any extra
 		// resolution data for this output.
 		//
@@ -2609,6 +2645,21 @@ func NewBreachRetribution(chanState *chanstate.OpenChannel, stateNum uint64,
 			if err != nil {
 				return nil, err
 			}
+		}
+
+		// For a channel with SHRINCS funding keys, the revocation
+		// path takes a signature of our SHRINCS commitment key, and
+		// the secret that the remote party revealed.
+		shrincsDesc, err := shrincsCommitSignDesc(
+			chanState, theirScript, input.ScriptPathRevocation,
+			theirAmt,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if shrincsDesc != nil {
+			shrincsDesc.DoubleTweak = commitmentSecret
+			br.RemoteOutputSignDesc = shrincsDesc
 		}
 
 		// At this point, we'll check to see if we need any extra
@@ -3212,9 +3263,14 @@ func (lc *LightningChannel) fetchCommitmentView(
 	fee := lc.channelState.Capacity - totalOut
 
 	var witnessWeight int64
-	if lc.channelState.ChanType.IsTaproot() {
+	switch {
+	case lc.channelState.ChanType.HasShrincsFunding():
+		witnessWeight = input.ShrincsCommitmentTxWitnessWeight
+
+	case lc.channelState.ChanType.IsTaproot():
 		witnessWeight = input.TaprootKeyPathWitnessSize
-	} else {
+
+	default:
 		witnessWeight = input.WitnessCommitmentTxWeight
 	}
 
@@ -4434,6 +4490,11 @@ type CommitSigs struct {
 	// transactions.
 	PartialSig lnwire.OptPartialSigWithNonceTLV
 
+	// ShrincsSig is the SHRINCS signature for the commitment transaction.
+	// It is only set for channels with SHRINCS funding keys, where it
+	// takes the place of the commitment signature.
+	ShrincsSig []byte
+
 	// AuxSigBlob is the blob containing all the auxiliary signatures for
 	// this new commitment state.
 	AuxSigBlob tlv.Blob
@@ -4480,6 +4541,7 @@ func (lc *LightningChannel) SignNextCommitment(
 	var (
 		sig        lnwire.Sig
 		partialSig *lnwire.PartialSigWithNonce
+		shrincsSig []byte
 		htlcSigs   []lnwire.Sig
 	)
 
@@ -4529,6 +4591,16 @@ func (lc *LightningChannel) SignNextCommitment(
 		&commitPoint, lntypes.Remote, lc.channelState.ChanType,
 		&lc.channelState.LocalChanCfg, &lc.channelState.RemoteChanCfg,
 	)
+
+	// The to_local output of a commitment of a channel with SHRINCS
+	// funding keys commits to the revocation hash that the remote party
+	// sent along with its commitment point.
+	if lc.channelState.ChanType.HasShrincsFunding() {
+		keyRing.Shrincs, err = lc.remoteNextShrincsCommitKeys()
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	// Create a new commitment view which will calculate the evaluated
 	// state of the remote node's new commitment including our latest added
@@ -4601,7 +4673,21 @@ func (lc *LightningChannel) SignNextCommitment(
 	// the HTLC signatures to be processed.
 	//
 	// TODO(roasbeef): abstract into CommitSigner interface?
-	if lc.channelState.ChanType.IsTaproot() {
+	//
+	//nolint:gocritic
+	if lc.channelState.ChanType.HasShrincsFunding() {
+		// The commitment spends the funding output with a SHRINCS
+		// signature of each party. The encoded normal ECDSA signature
+		// will be just blank. The signature can't be a stateless one:
+		// the fee of the commitment doesn't pay for it.
+		shrincsSig, err = lc.signShrincsFunding(
+			newCommitView.txn, false,
+		)
+		if err != nil {
+			close(cancelChan)
+			return nil, err
+		}
+	} else if lc.channelState.ChanType.IsTaproot() {
 		// In this case, we'll send out a partial signature as this is
 		// a musig2 channel. The encoded normal ECDSA signature will be
 		// just blank.
@@ -4689,6 +4775,10 @@ func (lc *LightningChannel) SignNextCommitment(
 		return nil, err
 	}
 
+	// The SHRINCS signature is part of the message we store, so that a
+	// retransmission sends the same signature again.
+	commitDiff.CommitSig.ShrincsSig = lnwire.SomeShrincsSig(shrincsSig)
+
 	err = lc.channelState.AppendRemoteCommitChain(commitDiff)
 	if err != nil {
 		return nil, err
@@ -4713,6 +4803,7 @@ func (lc *LightningChannel) SignNextCommitment(
 			CommitSig:  sig,
 			HtlcSigs:   htlcSigs,
 			PartialSig: lnwire.MaybePartialSigWithNonce(partialSig),
+			ShrincsSig: shrincsSig,
 			AuxSigBlob: auxSigBlob,
 		},
 		PendingHTLCs: commitDiff.Commitment.Htlcs,
@@ -4979,6 +5070,9 @@ func (lc *LightningChannel) ProcessChanSyncMsg(ctx context.Context,
 					HtlcSigs:      newCommit.HtlcSigs,
 					PartialSig:    newCommit.PartialSig,
 					CustomRecords: customRecords,
+					ShrincsSig: lnwire.SomeShrincsSig(
+						newCommit.ShrincsSig,
+					),
 				}
 
 				updates = append(updates, commitSig)
@@ -5819,6 +5913,18 @@ func (lc *LightningChannel) ReceiveNewCommitment(commitSigs *CommitSigs) error {
 		&lc.channelState.LocalChanCfg, &lc.channelState.RemoteChanCfg,
 	)
 
+	// The to_local output of our commitment of a channel with SHRINCS
+	// funding keys commits to the hash of our per commitment secret.
+	if lc.channelState.ChanType.HasShrincsFunding() {
+		keyRing.Shrincs, err = NewShrincsCommitKeys(
+			lc.channelState.ShrincsFunding, lntypes.Local,
+			input.ShrincsRevocationHash(commitSecret[:]),
+		)
+		if err != nil {
+			return err
+		}
+	}
+
 	// With the current commitment point re-calculated, construct the new
 	// commitment view which includes all the entries (pending or committed)
 	// we know of in the remote node's HTLC log, but only our local changes
@@ -5875,8 +5981,23 @@ func (lc *LightningChannel) ReceiveNewCommitment(commitSigs *CommitSigs) error {
 	// To do that we'll, construct the sighash of the commitment
 	// transaction corresponding to this newly proposed state update.  If
 	// this is a taproot channel, then in order to validate the sighash,
-	// we'll need to call into the relevant tapscript methods.
-	if lc.channelState.ChanType.IsTaproot() {
+	// we'll need to call into the relevant tapscript methods. For a
+	// channel with SHRINCS funding keys, the signature is the SHRINCS
+	// signature of the remote party, which must be one the fee of the
+	// commitment pays for.
+	//
+	//nolint:gocritic,nestif
+	if lc.channelState.ChanType.HasShrincsFunding() {
+		err := lc.verifyShrincsFunding(
+			localCommitTx, commitSigs.ShrincsSig, true,
+		)
+		if err != nil {
+			close(cancelChan)
+
+			return fmt.Errorf("invalid shrincs signature for "+
+				"commitment %d: %w", nextHeight, err)
+		}
+	} else if lc.channelState.ChanType.IsTaproot() {
 		localSession := lc.musigSessions.LocalSession
 
 		partialSig, err := commitSigs.PartialSig.UnwrapOrErrV(
@@ -6025,8 +6146,13 @@ func (lc *LightningChannel) ReceiveNewCommitment(commitSigs *CommitSigs) error {
 	// The signature checks out, so we can now add the new commitment to
 	// our local commitment chain. For regular channels, we can just
 	// serialize the ECDSA sig. For taproot channels, we'll serialize the
-	// partial sig that includes the nonce that was used for signing.
-	if lc.channelState.ChanType.IsTaproot() {
+	// partial sig that includes the nonce that was used for signing. For
+	// channels with SHRINCS funding keys, we store the SHRINCS signature.
+	//
+	//nolint:gocritic
+	if lc.channelState.ChanType.HasShrincsFunding() {
+		localCommitmentView.sig = commitSigs.ShrincsSig
+	} else if lc.channelState.ChanType.IsTaproot() {
 		partialSig, err := commitSigs.PartialSig.UnwrapOrErrV(
 			errNoPartialSig,
 		)
@@ -6330,6 +6456,15 @@ func (lc *LightningChannel) ReceiveRevocation(revMsg *lnwire.RevokeAndAck) (
 		return nil, nil, fmt.Errorf("revocation key mismatch")
 	}
 
+	// For a channel with SHRINCS funding keys, the secret must also be
+	// the one behind the revocation hash of the commitment it revokes.
+	// With any other secret we could not claim the to_local output of
+	// that commitment, should the remote party broadcast it.
+	nextRevHash, err := lc.verifyShrincsRevocation(revMsg)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// Ensure that the new pre-image can be placed in preimage store.
 	store := lc.channelState.RevocationStore
 	revocation, err := chainhash.NewHash(revMsg.Revocation[:])
@@ -6349,6 +6484,7 @@ func (lc *LightningChannel) ReceiveRevocation(revMsg *lnwire.RevokeAndAck) (
 	lc.channelState.RemoteNextRevocation = fn.Some(
 		*revMsg.NextRevocationKey,
 	)
+	lc.advanceShrincsRevHashes(nextRevHash)
 
 	lc.log.Tracef("remote party accepted state transition, revoked height "+
 		"%v, now at %v",
@@ -6588,6 +6724,29 @@ func (lc *LightningChannel) NextRevocationKey() (*btcec.PublicKey, error) {
 	}
 
 	return input.ComputeCommitmentPoint(revocation[:]), nil
+}
+
+// NextRevocationHash returns the revocation hash for the _next_ commitment
+// height of a channel with SHRINCS funding keys: the hash of the secret
+// behind the point that NextRevocationKey returns. The remote party needs
+// both to extend our commitment chain. For any other channel it returns nil.
+func (lc *LightningChannel) NextRevocationHash() (*[32]byte, error) {
+	lc.RLock()
+	defer lc.RUnlock()
+
+	if !lc.channelState.ChanType.HasShrincsFunding() {
+		return nil, nil
+	}
+
+	nextHeight := lc.currentHeight + 1
+	producer := lc.channelState.RevocationProducer
+	revocation, err := producer.AtIndex(nextHeight)
+	if err != nil {
+		return nil, err
+	}
+	revHash := input.ShrincsRevocationHash(revocation[:])
+
+	return &revHash, nil
 }
 
 // InitNextRevocation inserts the passed commitment point as the _next_
@@ -7411,6 +7570,12 @@ func GetSignedCommitTx(inputs SignedCommitTxInputs,
 // getSignedCommitTx method takes the latest commitment transaction and
 // populates it with witness data.
 func (lc *LightningChannel) getSignedCommitTx() (*wire.MsgTx, error) {
+	// The commitment of a channel with SHRINCS funding keys carries a
+	// SHRINCS signature of each party.
+	if lc.channelState.ChanType.HasShrincsFunding() {
+		return lc.getShrincsSignedCommitTx()
+	}
+
 	// Fetch the current commitment transaction, along with their signature
 	// for the transaction.
 	localCommit := lc.channelState.LocalCommitment
@@ -7526,6 +7691,20 @@ func NewUnilateralCloseSummary(chanState *chanstate.OpenChannel,
 		&chanState.LocalChanCfg, &chanState.RemoteChanCfg,
 	)
 
+	// Our output on the commitment of the remote party of a channel with
+	// SHRINCS funding keys pays to our SHRINCS commitment key. Only that
+	// output is of interest here, and it doesn't depend on the revocation
+	// hash of the commitment, which is left blank.
+	if chanState.ChanType.HasShrincsFunding() {
+		var err error
+		keyRing.Shrincs, err = NewShrincsCommitKeys(
+			chanState.ShrincsFunding, commitType, [32]byte{},
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	auxResult, err := fn.MapOptionZ(
 		leafStore, func(s AuxLeafStore) fn.Result[CommitDiffAuxResult] {
 			return s.FetchLeavesFromCommit(
@@ -7572,9 +7751,9 @@ func NewUnilateralCloseSummary(chanState *chanstate.OpenChannel,
 			return l.RemoteAuxLeaf
 		},
 	)(auxResult.AuxLeaves)
-	selfScript, maturityDelay, err := CommitScriptToRemote(
-		chanState.ChanType, isRemoteInitiator, keyRing.ToRemoteKey,
-		leaseExpiry, remoteAuxLeaf,
+	selfScript, maturityDelay, err := KeyRingScriptToRemote(
+		chanState.ChanType, isRemoteInitiator, keyRing, leaseExpiry,
+		remoteAuxLeaf,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create self commit "+
@@ -7641,6 +7820,19 @@ func NewUnilateralCloseSummary(chanState *chanstate.OpenChannel,
 			if err != nil {
 				return nil, err
 			}
+		}
+
+		// For a channel with SHRINCS funding keys, our SHRINCS
+		// commitment key spends the output.
+		shrincsDesc, err := shrincsCommitSignDesc(
+			chanState, selfScript, input.ScriptPathSuccess,
+			localBalance,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if shrincsDesc != nil {
+			commitResolution.SelfOutputSignDesc = *shrincsDesc
 		}
 
 		// At this point, we'll check to see if we need any extra
@@ -8895,6 +9087,18 @@ func NewLocalForceCloseSummary(chanState *chanstate.OpenChannel,
 		&chanState.LocalChanCfg, &chanState.RemoteChanCfg,
 	)
 
+	// The to_local output of our commitment of a channel with SHRINCS
+	// funding keys commits to the hash of our per commitment secret.
+	if chanState.ChanType.HasShrincsFunding() {
+		keyRing.Shrincs, err = NewShrincsCommitKeys(
+			chanState.ShrincsFunding, lntypes.Local,
+			input.ShrincsRevocationHash(revocation[:]),
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	auxResult, err := fn.MapOptionZ(
 		leafStore, func(s AuxLeafStore) fn.Result[CommitDiffAuxResult] {
 			return s.FetchLeavesFromCommit(
@@ -8918,9 +9122,9 @@ func NewLocalForceCloseSummary(chanState *chanstate.OpenChannel,
 			return l.LocalAuxLeaf
 		},
 	)(auxResult.AuxLeaves)
-	toLocalScript, err := CommitScriptToSelf(
-		chanState.ChanType, chanState.IsInitiator, keyRing.ToLocalKey,
-		keyRing.RevocationKey, csvTimeout, leaseExpiry, localAuxLeaf,
+	toLocalScript, err := KeyRingScriptToSelf(
+		chanState.ChanType, chanState.IsInitiator, keyRing, csvTimeout,
+		leaseExpiry, localAuxLeaf,
 	)
 	if err != nil {
 		return nil, err
@@ -8998,6 +9202,18 @@ func NewLocalForceCloseSummary(chanState *chanstate.OpenChannel,
 			if err != nil {
 				return nil, err
 			}
+		}
+
+		// For a channel with SHRINCS funding keys, our SHRINCS
+		// commitment key spends the output once its delay has passed.
+		shrincsDesc, err := shrincsCommitSignDesc(
+			chanState, toLocalScript, scriptPath, localBalance,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if shrincsDesc != nil {
+			commitResolution.SelfOutputSignDesc = *shrincsDesc
 		}
 
 		// At this point, we'll check to see if we need any extra
@@ -9266,7 +9482,18 @@ func (lc *LightningChannel) CreateCloseProposal(proposedFee btcutil.Amount,
 	// If we have a co-op close musig session, then this is a taproot
 	// channel, so we'll generate a _partial_ signature.
 	var sig input.Signature
-	if opts.musigSession != nil {
+	//nolint:gocritic
+	if lc.channelState.ChanType.HasShrincsFunding() {
+		// The closing transaction spends the funding output with a
+		// SHRINCS signature of each party. Its fee is agreed on with
+		// the signature, so it can be a stateless one: a channel
+		// whose key has no stateful signatures left can still be
+		// closed this way.
+		sig, err = lc.signShrincsFunding(closeTx, true)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+	} else if opts.musigSession != nil {
 		sig, err = opts.musigSession.SignCommit(closeTx)
 		if err != nil {
 			return nil, nil, 0, err
@@ -9391,8 +9618,33 @@ func (lc *LightningChannel) CompleteCooperativeClose(
 
 	// Next, we'll complete the co-op close transaction. Depending on the
 	// set of options, we'll either do a regular p2wsh spend, or construct
-	// the final schnorr signature from a set of partial sigs.
-	if opts.musigSession != nil {
+	// the final schnorr signature from a set of partial sigs. For a
+	// channel with SHRINCS funding keys, the witness holds the SHRINCS
+	// signature of each party.
+	//
+	//nolint:gocritic
+	if lc.channelState.ChanType.HasShrincsFunding() {
+		if localSig == nil || remoteSig == nil {
+			return nil, 0, fmt.Errorf("missing shrincs signature " +
+				"for co-op close")
+		}
+
+		err := lc.verifyShrincsFunding(
+			closeTx, remoteSig.Serialize(), false,
+		)
+		if err != nil {
+			return nil, 0, fmt.Errorf("invalid shrincs signature "+
+				"for co-op close: %w", err)
+		}
+
+		witness, err := lc.shrincsFundingWitness(
+			localSig.Serialize(), remoteSig.Serialize(),
+		)
+		if err != nil {
+			return nil, 0, err
+		}
+		closeTx.TxIn[0].Witness = witness
+	} else if opts.musigSession != nil {
 		// For taproot channels, we'll use the attached session to
 		// combine the two partial signatures into a proper schnorr
 		// signature.
@@ -9430,8 +9682,12 @@ func (lc *LightningChannel) CompleteCooperativeClose(
 
 	// Validate the finalized transaction to ensure the output script is
 	// properly met, and that the remote peer supplied a valid signature.
+	//
+	// The funding output of a channel with SHRINCS funding keys is a P2MR
+	// output, whose rules are not part of the standard flags.
 	vm, err := txscript.NewEngine(
-		prevOut.PkScript, closeTx, 0, txscript.StandardVerifyFlags, nil,
+		prevOut.PkScript, closeTx, 0,
+		input.ShrincsVerifyFlags, nil,
 		hashCache, prevOut.Value, prevOutputFetcher,
 	)
 	if err != nil {
@@ -9643,9 +9899,14 @@ func NewAnchorResolution(chanState *chanstate.OpenChannel,
 	}
 
 	var witnessWeight int64
-	if chanState.ChanType.IsTaproot() {
+	switch {
+	case chanState.ChanType.HasShrincsFunding():
+		witnessWeight = input.ShrincsCommitmentTxWitnessWeight
+
+	case chanState.ChanType.IsTaproot():
 		witnessWeight = input.TaprootKeyPathWitnessSize
-	} else {
+
+	default:
 		witnessWeight = input.WitnessCommitmentTxWeight
 	}
 
@@ -10083,6 +10344,15 @@ func (lc *LightningChannel) generateRevocation(height uint64) (*lnwire.RevokeAnd
 	revocationMsg.ChanID = lnwire.NewChanIDFromOutPoint(
 		lc.channelState.FundingOutpoint,
 	)
+
+	// For a channel with SHRINCS funding keys, the remote party also
+	// needs the revocation hash of the commitment that the next
+	// commitment point is for.
+	if lc.channelState.ChanType.HasShrincsFunding() {
+		revHash := input.ShrincsRevocationHash(nextCommitSecret[:])
+		revocationMsg.ShrincsRevocationHash =
+			lnwire.SomeShrincsRevHash(&revHash)
+	}
 
 	// If this is a taproot channel, then we also need to generate the
 	// verification nonce for this target state.

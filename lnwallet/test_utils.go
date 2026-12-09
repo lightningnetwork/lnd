@@ -250,10 +250,47 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 	}
 	aliceCommitPoint := input.ComputeCommitmentPoint(aliceFirstRevoke[:])
 
+	aliceSigner := input.NewMockSigner(aliceKeys, nil)
+	bobSigner := input.NewMockSigner(bobKeys, nil)
+
+	// A channel with SHRINCS funding keys needs the SHRINCS keys of both
+	// parties, which fix the funding output and, with the revocation
+	// hashes of the first commitments, the outputs of those commitments.
+	var (
+		aliceShrincs, bobShrincs *chanstate.ShrincsFunding
+		commitOpts               []CreateCommitOpt
+	)
+	if chanType.HasShrincsFunding() {
+		aliceShrincs, bobShrincs, err = newTestShrincsFunding(
+			aliceSigner, bobSigner, aliceFirstRevoke[:],
+			bobFirstRevoke[:],
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		aliceCommitKeys, err := NewShrincsCommitKeys(
+			aliceShrincs, lntypes.Local, bobShrincs.RemoteRevHash,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		bobCommitKeys, err := NewShrincsCommitKeys(
+			aliceShrincs, lntypes.Remote,
+			aliceShrincs.RemoteRevHash,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		commitOpts = append(commitOpts, WithShrincsCommitKeys(
+			aliceCommitKeys, bobCommitKeys,
+		))
+	}
+
 	aliceCommitTx, bobCommitTx, err := CreateCommitmentTxns(
 		aliceBalanceBeforeFees, bobBalance, &aliceCfg, &bobCfg,
 		aliceCommitPoint, bobCommitPoint, *fundingTxIn, chanType,
-		isAliceInitiator, 0,
+		isAliceInitiator, 0, commitOpts...,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -368,8 +405,8 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 		bobChannelState.TapscriptRoot = someRoot
 	}
 
-	aliceSigner := input.NewMockSigner(aliceKeys, nil)
-	bobSigner := input.NewMockSigner(bobKeys, nil)
+	aliceChannelState.ShrincsFunding = aliceShrincs
+	bobChannelState.ShrincsFunding = bobShrincs
 
 	// TODO(roasbeef): make mock version of pre-image store
 
@@ -416,6 +453,17 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 	)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// The first commitments are final now, so each side of a channel
+	// with SHRINCS funding keys can sign the one of the other.
+	if chanType.HasShrincsFunding() {
+		err := signTestShrincsCommits(
+			channelAlice, channelBob, aliceSigner, bobSigner,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	addr := &net.TCPAddr{
@@ -480,23 +528,35 @@ func initRevocationWindows(chanA, chanB *LightningChannel) error {
 		}
 	}
 
-	aliceNextRevoke, err := chanA.NextRevocationKey()
-	if err != nil {
-		return err
-	}
-	if err := chanB.InitNextRevocation(*aliceNextRevoke); err != nil {
+	if err := initNextRevocation(chanA, chanB); err != nil {
 		return err
 	}
 
-	bobNextRevoke, err := chanB.NextRevocationKey()
+	return initNextRevocation(chanB, chanA)
+}
+
+// initNextRevocation hands the next commitment point of the sender to the
+// receiver, as channel_ready does. For a channel with SHRINCS funding keys
+// the point comes with the revocation hash of the same commitment.
+func initNextRevocation(sender, receiver *LightningChannel) error {
+	nextRevoke, err := sender.NextRevocationKey()
 	if err != nil {
 		return err
 	}
-	if err := chanA.InitNextRevocation(*bobNextRevoke); err != nil {
+	nextRevHash, err := sender.NextRevocationHash()
+	if err != nil {
 		return err
 	}
+	if nextRevHash == nil {
+		return receiver.InitNextRevocation(*nextRevoke)
+	}
 
-	return nil
+	receiver.Lock()
+	defer receiver.Unlock()
+
+	return receiver.channelState.InsertNextShrincsRevocation(
+		*nextRevoke, *nextRevHash,
+	)
 }
 
 // pubkeyFromHex parses a Bitcoin public key from a hex encoded string.
@@ -683,4 +743,101 @@ func NewDefaultAuxSignerMock(t *testing.T) *MockAuxSigner {
 	).Return(nil)
 
 	return auxSigner
+}
+
+// testShrincsTreeDepth is the depth of the stateful trees of the SHRINCS
+// funding keys of test channels. A key of depth 6 signs 64 commitments.
+var testShrincsTreeDepth uint8 = 6
+
+// newTestShrincsFunding gives both sides of a test channel their SHRINCS
+// funding and commitment keys, and the revocation hash of the first
+// commitment of the other side, as the funding flow does.
+func newTestShrincsFunding(aliceSigner, bobSigner *input.MockSigner,
+	aliceFirstSecret, bobFirstSecret []byte) (*chanstate.ShrincsFunding,
+	*chanstate.ShrincsFunding, error) {
+
+	fundingKeyLoc := keychain.KeyLocator{
+		Family: keychain.KeyFamilyShrincsFunding,
+	}
+	commitKeyLoc := keychain.KeyLocator{
+		Family: keychain.KeyFamilyShrincsCommit,
+	}
+
+	type keys struct {
+		funding, commit input.ShrincsPubKey
+	}
+	derive := func(signer *input.MockSigner) (keys, error) {
+		funding, err := signer.ShrincsPubKey(
+			fundingKeyLoc, testShrincsTreeDepth,
+		)
+		if err != nil {
+			return keys{}, err
+		}
+		commit, err := signer.ShrincsPubKey(
+			commitKeyLoc, input.ShrincsCommitTreeDepth,
+		)
+
+		return keys{funding: funding, commit: commit}, err
+	}
+
+	aliceKeys, err := derive(aliceSigner)
+	if err != nil {
+		return nil, nil, err
+	}
+	bobKeys, err := derive(bobSigner)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	newFunding := func(local, remote keys,
+		remoteFirstSecret []byte) *chanstate.ShrincsFunding {
+
+		return &chanstate.ShrincsFunding{
+			LocalKeyLoc:       fundingKeyLoc,
+			LocalKey:          local.funding,
+			RemoteKey:         remote.funding,
+			TreeDepth:         testShrincsTreeDepth,
+			LocalCommitKeyLoc: commitKeyLoc,
+			LocalCommitKey:    local.commit,
+			RemoteCommitKey:   remote.commit,
+			RemoteRevHash: input.ShrincsRevocationHash(
+				remoteFirstSecret,
+			),
+		}
+	}
+
+	return newFunding(aliceKeys, bobKeys, bobFirstSecret),
+		newFunding(bobKeys, aliceKeys, aliceFirstSecret), nil
+}
+
+// signTestShrincsCommits makes each side of a test channel sign the first
+// commitment of the other with the first state counter of its SHRINCS
+// funding key, as the funding flow does.
+func signTestShrincsCommits(alice, bob *LightningChannel,
+	aliceSigner, bobSigner *input.MockSigner) error {
+
+	sign := func(signer *input.MockSigner, signerChan,
+		otherChan *LightningChannel) error {
+
+		signerState := signerChan.channelState
+		otherState := otherChan.channelState
+
+		sig, err := signShrincsFunding(
+			signer, signerState.ShrincsFunding, 0,
+			otherState.LocalCommitment.CommitTx,
+			signerChan.signDesc.Output,
+		)
+		if err != nil {
+			return err
+		}
+		otherState.LocalCommitment.CommitSig = sig
+		signerState.ShrincsFunding.NextCounter = 1
+
+		return nil
+	}
+	if err := sign(aliceSigner, alice, bob); err != nil {
+		return err
+	}
+
+	return sign(bobSigner, bob, alice)
 }

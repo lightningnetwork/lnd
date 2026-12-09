@@ -2,6 +2,7 @@ package lnwallet
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -98,6 +99,117 @@ type CommitmentKeyRing struct {
 	// If this is our commitment, it means the remote node can sign for
 	// this key in case of a breach.
 	RevocationKey *btcec.PublicKey
+
+	// Shrincs holds what the to_local and to_remote outputs of the
+	// commitment transaction commit to for a channel with SHRINCS funding
+	// keys, in place of the elliptic curve keys above. It doesn't follow
+	// from the commitment point, so DeriveCommitmentKeys leaves it nil.
+	Shrincs *ShrincsCommitKeys
+}
+
+// ShrincsCommitKeys is what the to_local and to_remote outputs of a
+// commitment transaction of a channel with SHRINCS funding keys commit to.
+// The keys are the same for every commitment. What makes a to_local output
+// revocable is the revocation hash of its commitment.
+type ShrincsCommitKeys struct {
+	// ToLocalKey is the SHRINCS commitment key of the owner of the
+	// commitment transaction, which spends the to_local output after its
+	// delay.
+	ToLocalKey input.ShrincsPubKey
+
+	// ToRemoteKey is the SHRINCS commitment key of the other party. It
+	// spends the to_remote output, and together with the per commitment
+	// secret also the to_local output of a revoked commitment.
+	ToRemoteKey input.ShrincsPubKey
+
+	// RevocationHash is the hash of the per commitment secret of the
+	// commitment transaction.
+	RevocationHash [32]byte
+}
+
+// NewShrincsCommitKeys returns what the to_local and to_remote outputs of a
+// commitment transaction of the given party commit to, for the revocation
+// hash of that commitment.
+func NewShrincsCommitKeys(shrincsFunding *chanstate.ShrincsFunding,
+	whoseCommit lntypes.ChannelParty,
+	revocationHash [32]byte) (*ShrincsCommitKeys, error) {
+
+	if shrincsFunding == nil {
+		return nil, chanstate.ErrNoShrincsFunding
+	}
+
+	keys := &ShrincsCommitKeys{
+		ToLocalKey:     shrincsFunding.LocalCommitKey,
+		ToRemoteKey:    shrincsFunding.RemoteCommitKey,
+		RevocationHash: revocationHash,
+	}
+	if whoseCommit.IsRemote() {
+		keys.ToLocalKey, keys.ToRemoteKey =
+			keys.ToRemoteKey, keys.ToLocalKey
+	}
+
+	return keys, nil
+}
+
+// errNoShrincsCommitKeys is returned when the script of a commitment output
+// of a channel with SHRINCS funding keys is needed for a key ring without
+// SHRINCS keys.
+var errNoShrincsCommitKeys = errors.New("key ring without shrincs commitment " +
+	"keys")
+
+// KeyRingScriptToSelf constructs the script of the to_local output of the
+// commitment transaction that the key ring is for. For a channel with
+// SHRINCS funding keys, that is a P2MR output of the SHRINCS keys of the key
+// ring. For every other channel it is what CommitScriptToSelf gives for the
+// elliptic curve keys of the key ring.
+func KeyRingScriptToSelf(chanType channeldb.ChannelType, initiator bool,
+	keyRing *CommitmentKeyRing, csvDelay, leaseExpiry uint32,
+	auxLeaf input.AuxTapLeaf) (input.ScriptDescriptor, error) {
+
+	if !chanType.HasShrincsFunding() {
+		return CommitScriptToSelf(
+			chanType, initiator, keyRing.ToLocalKey,
+			keyRing.RevocationKey, csvDelay, leaseExpiry, auxLeaf,
+		)
+	}
+
+	if keyRing.Shrincs == nil {
+		return nil, errNoShrincsCommitKeys
+	}
+
+	return input.NewShrincsLocalCommitScript(
+		csvDelay, keyRing.Shrincs.ToLocalKey,
+		keyRing.Shrincs.ToRemoteKey, keyRing.Shrincs.RevocationHash,
+	)
+}
+
+// KeyRingScriptToRemote constructs the script of the to_remote output of the
+// commitment transaction that the key ring is for, as KeyRingScriptToSelf
+// does for the to_local output. The second return value is the CSV delay of
+// the output.
+func KeyRingScriptToRemote(chanType channeldb.ChannelType, initiator bool,
+	keyRing *CommitmentKeyRing, leaseExpiry uint32,
+	auxLeaf input.AuxTapLeaf) (input.ScriptDescriptor, uint32, error) {
+
+	if !chanType.HasShrincsFunding() {
+		return CommitScriptToRemote(
+			chanType, initiator, keyRing.ToRemoteKey, leaseExpiry,
+			auxLeaf,
+		)
+	}
+
+	if keyRing.Shrincs == nil {
+		return nil, 0, errNoShrincsCommitKeys
+	}
+
+	script, err := input.NewShrincsRemoteCommitScript(
+		keyRing.Shrincs.ToRemoteKey,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return script, 1, nil
 }
 
 // DeriveCommitmentKeys generates a new commitment key set using the base points
@@ -497,6 +609,11 @@ func SecondLevelHtlcScript(chanType channeldb.ChannelType, initiator bool,
 // CommitWeight returns the base commitment weight before adding HTLCs.
 func CommitWeight(chanType channeldb.ChannelType) lntypes.WeightUnit {
 	switch {
+	// The funding input of a commitment of a channel with SHRINCS funding
+	// keys carries two SHRINCS signatures.
+	case chanType.HasShrincsFunding():
+		return input.ShrincsCommitWeight
+
 	case chanType.IsTaproot():
 		return input.TaprootCommitWeight
 
@@ -1057,10 +1174,9 @@ func CreateCommitTx(chanType channeldb.ChannelType,
 	localAuxLeaf := fn.MapOption(func(l CommitAuxLeaves) input.AuxTapLeaf {
 		return l.LocalAuxLeaf
 	})(auxLeaves)
-	toLocalScript, err := CommitScriptToSelf(
-		chanType, initiator, keyRing.ToLocalKey, keyRing.RevocationKey,
-		uint32(localChanCfg.CsvDelay), leaseExpiry,
-		fn.FlattenOption(localAuxLeaf),
+	toLocalScript, err := KeyRingScriptToSelf(
+		chanType, initiator, keyRing, uint32(localChanCfg.CsvDelay),
+		leaseExpiry, fn.FlattenOption(localAuxLeaf),
 	)
 	if err != nil {
 		return nil, err
@@ -1070,8 +1186,8 @@ func CreateCommitTx(chanType channeldb.ChannelType,
 	remoteAuxLeaf := fn.MapOption(func(l CommitAuxLeaves) input.AuxTapLeaf {
 		return l.RemoteAuxLeaf
 	})(auxLeaves)
-	toRemoteScript, _, err := CommitScriptToRemote(
-		chanType, initiator, keyRing.ToRemoteKey, leaseExpiry,
+	toRemoteScript, _, err := KeyRingScriptToRemote(
+		chanType, initiator, keyRing, leaseExpiry,
 		fn.FlattenOption(remoteAuxLeaf),
 	)
 	if err != nil {
@@ -1420,6 +1536,19 @@ func findOutputIndexesFromRemote(revocationPreimage *chainhash.Hash,
 		&chanState.LocalChanCfg, &chanState.RemoteChanCfg,
 	)
 
+	// The to_local output of a commitment of a channel with SHRINCS
+	// funding keys commits to the hash of the secret that we now hold.
+	if chanState.ChanType.HasShrincsFunding() {
+		var err error
+		keyRing.Shrincs, err = NewShrincsCommitKeys(
+			chanState.ShrincsFunding, lntypes.Remote,
+			input.ShrincsRevocationHash(revocationPreimage[:]),
+		)
+		if err != nil {
+			return ourIndex, theirIndex, err
+		}
+	}
+
 	// Since it's remote commitment chain, we'd used the mirrored values.
 	//
 	// We use the remote's channel config for the csv delay.
@@ -1461,9 +1590,9 @@ func findOutputIndexesFromRemote(revocationPreimage *chainhash.Hash,
 			return l.LocalAuxLeaf
 		},
 	)(auxResult.AuxLeaves)
-	theirScript, err := CommitScriptToSelf(
-		chanState.ChanType, isRemoteInitiator, keyRing.ToLocalKey,
-		keyRing.RevocationKey, theirDelay, leaseExpiry, localAuxLeaf,
+	theirScript, err := KeyRingScriptToSelf(
+		chanState.ChanType, isRemoteInitiator, keyRing, theirDelay,
+		leaseExpiry, localAuxLeaf,
 	)
 	if err != nil {
 		return ourIndex, theirIndex, err
@@ -1476,9 +1605,9 @@ func findOutputIndexesFromRemote(revocationPreimage *chainhash.Hash,
 			return l.RemoteAuxLeaf
 		},
 	)(auxResult.AuxLeaves)
-	ourScript, _, err := CommitScriptToRemote(
-		chanState.ChanType, isRemoteInitiator, keyRing.ToRemoteKey,
-		leaseExpiry, remoteAuxLeaf,
+	ourScript, _, err := KeyRingScriptToRemote(
+		chanState.ChanType, isRemoteInitiator, keyRing, leaseExpiry,
+		remoteAuxLeaf,
 	)
 	if err != nil {
 		return ourIndex, theirIndex, err

@@ -1476,6 +1476,17 @@ func (l *LightningWallet) initOurContribution(reservation *ChannelReservation,
 	reservation.ourContribution.CommitmentParams.DustLimit =
 		DustLimitUnknownWitness()
 
+	// A channel with SHRINCS funding keys needs a SHRINCS key of ours,
+	// which the remote party learns with our contribution.
+	if reservation.partialState.ChanType.HasShrincsFunding() {
+		err := l.initShrincsFunding(
+			reservation, keyRing, firstPreimage[:],
+		)
+		if err != nil {
+			return err
+		}
+	}
+
 	// If taproot channels are active, then we'll generate our verification
 	// nonce here. We'll use this nonce to verify the signature for our
 	// local commitment transaction. If we need to force close, then this
@@ -1557,6 +1568,12 @@ func (l *LightningWallet) handleFundingCancelRequest(req *fundingReserveCancelMs
 type createCommitOpts struct {
 	localAuxLeaves  fn.Option[CommitAuxLeaves]
 	remoteAuxLeaves fn.Option[CommitAuxLeaves]
+
+	// localShrincsKeys and remoteShrincsKeys are what the outputs of
+	// the commitment of each party commit to, for a channel with SHRINCS
+	// funding keys.
+	localShrincsKeys  *ShrincsCommitKeys
+	remoteShrincsKeys *ShrincsCommitKeys
 }
 
 // defaultCommitOpts returns a new createCommitOpts with default values.
@@ -1572,6 +1589,18 @@ func WithAuxLeaves(localLeaves,
 	return func(o *createCommitOpts) {
 		o.localAuxLeaves = localLeaves
 		o.remoteAuxLeaves = remoteLeaves
+	}
+}
+
+// WithShrincsCommitKeys is a functional option that sets what the outputs of
+// the commitment transaction of each party commit to, for a channel with
+// SHRINCS funding keys.
+func WithShrincsCommitKeys(localKeys,
+	remoteKeys *ShrincsCommitKeys) CreateCommitOpt {
+
+	return func(o *createCommitOpts) {
+		o.localShrincsKeys = localKeys
+		o.remoteShrincsKeys = remoteKeys
 	}
 }
 
@@ -1604,6 +1633,8 @@ func CreateCommitmentTxns(localBalance, remoteBalance btcutil.Amount,
 		remoteCommitPoint, lntypes.Remote, chanType, ourChanCfg,
 		theirChanCfg,
 	)
+	localCommitmentKeys.Shrincs = options.localShrincsKeys
+	remoteCommitmentKeys.Shrincs = options.remoteShrincsKeys
 
 	ourCommitTx, err := CreateCommitTx(
 		chanType, fundingTxIn, localCommitmentKeys, ourChanCfg,
@@ -1674,6 +1705,13 @@ func (l *LightningWallet) handleContributionMsg(req *addContributionMsg) {
 	// parameters.
 	if !pendingReservation.validateReserveBounds() {
 		req.err <- fmt.Errorf("invalid reserve and dust bounds")
+		return
+	}
+
+	// With the SHRINCS key of the remote party, the funding output of a
+	// channel with SHRINCS funding keys is known.
+	if err := l.bindShrincsFunding(pendingReservation); err != nil {
+		req.err <- err
 		return
 	}
 
@@ -1824,6 +1862,7 @@ func genMusigSession(ourContribution, theirContribution *ChannelContribution,
 // for their version of the commitment transaction. For regular channels, this
 // will be a normal ECDSA signature. For taproot channels, this will instead be
 // a musig2 partial signature that also includes the nonce used to generate it.
+// For channels with SHRINCS funding keys, it is a SHRINCS signature.
 func (l *LightningWallet) signCommitTx(pendingReservation *ChannelReservation,
 	commitTx *wire.MsgTx, fundingOutput *wire.TxOut,
 	fundingWitnessScript []byte) (input.Signature, error) {
@@ -1836,6 +1875,17 @@ func (l *LightningWallet) signCommitTx(pendingReservation *ChannelReservation,
 		err            error
 	)
 	switch {
+	// The funding output of a channel with SHRINCS funding keys is spent
+	// with a SHRINCS signature of each party, and with nothing else.
+	case pendingReservation.partialState.ChanType.HasShrincsFunding():
+		sigTheirCommit, err = l.signShrincsCommit(
+			pendingReservation, commitTx, fundingOutput,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("unable to sign commitment "+
+				"with shrincs key: %w", err)
+		}
+
 	// For regular channels, we can just send over a normal ECDSA signature
 	// w/o any extra steps.
 	case !pendingReservation.partialState.ChanType.IsTaproot():
@@ -2016,6 +2066,7 @@ func (l *LightningWallet) handleChanPointReady(req *continueContributionMsg) {
 		pendingReservation.partialState.ChanType,
 		pendingReservation.partialState.IsInitiator, leaseExpiry,
 		WithAuxLeaves(localAuxLeaves, remoteAuxLeaves),
+		l.firstShrincsCommitKeys(pendingReservation),
 	)
 	if err != nil {
 		req.err <- err
@@ -2146,6 +2197,13 @@ func (l *LightningWallet) handleSingleContribution(req *addSingleContributionMsg
 		return
 	}
 
+	// With the SHRINCS key of the remote party, the funding output of a
+	// channel with SHRINCS funding keys is known.
+	if err := l.bindShrincsFunding(pendingReservation); err != nil {
+		req.err <- err
+		return
+	}
+
 	// Initialize an empty sha-chain for them, tracking the current pending
 	// revocation hash (we don't yet know the preimage so we can't add it
 	// to the chain).
@@ -2237,6 +2295,11 @@ func (l *LightningWallet) verifyCommitSig(res *ChannelReservation,
 	channelValue := int64(res.partialState.Capacity)
 
 	switch {
+	// For a channel with SHRINCS funding keys, the signature is the
+	// SHRINCS signature of the remote party.
+	case res.partialState.ChanType.HasShrincsFunding():
+		return l.verifyShrincsCommit(res, commitSig, commitTx)
+
 	// If this isn't a taproot channel, then we'll construct a segwit v0
 	// p2wsh sighash.
 	case !res.partialState.ChanType.IsTaproot():
@@ -2487,6 +2550,7 @@ func (l *LightningWallet) handleSingleFunderSigs(req *addSingleFunderSigsMsg) {
 		*fundingTxIn, chanType,
 		pendingReservation.partialState.IsInitiator, leaseExpiry,
 		WithAuxLeaves(localAuxLeaves, remoteAuxLeaves),
+		l.firstShrincsCommitKeys(pendingReservation),
 	)
 	if err != nil {
 		req.err <- err
@@ -2543,7 +2607,12 @@ func (l *LightningWallet) handleSingleFunderSigs(req *addSingleFunderSigsMsg) {
 		fundingWitnessScript []byte
 		fundingTxOut         *wire.TxOut
 	)
-	if chanType.IsTaproot() {
+	//nolint:gocritic
+	if chanType.HasShrincsFunding() {
+		fundingTxOut, err = shrincsFundingOutput(
+			chanState.ShrincsFunding, chanState.Capacity,
+		)
+	} else if chanType.IsTaproot() {
 		//nolint:ll
 		fundingWitnessScript, fundingTxOut, err = input.GenTaprootFundingScript(
 			ourKey.PubKey, theirKey.PubKey, channelValue,
@@ -2695,7 +2764,16 @@ func (l *LightningWallet) ValidateChannel(channelState *chanstate.OpenChannel,
 	// chanvalidate package can check it for correctness against the
 	// funding transaction, and also commitment validity.
 	var fundingScript []byte
-	if channelState.ChanType.IsTaproot() {
+	//nolint:gocritic
+	if channelState.ChanType.HasShrincsFunding() {
+		fundingOutput, err := shrincsFundingOutput(
+			channelState.ShrincsFunding, channel.Capacity,
+		)
+		if err != nil {
+			return err
+		}
+		fundingScript = fundingOutput.PkScript
+	} else if channelState.ChanType.IsTaproot() {
 		fundingScript, _, err = input.GenTaprootFundingScript(
 			localKey, remoteKey, int64(channel.Capacity),
 			channelState.TapscriptRoot,

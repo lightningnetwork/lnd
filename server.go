@@ -6164,12 +6164,15 @@ func (s *server) SendToPeer(pubKey [33]byte,
 // Specifically, the script generated is a version 0, pay-to-witness-pubkey-hash
 // (p2wkh) output.
 func newSweepPkScriptGen(
-	wallet lnwallet.WalletController,
+	wallet *lnwallet.LightningWallet,
 	netParams *chaincfg.Params) func() fn.Result[lnwallet.AddrWithKey] {
 
 	return func() fn.Result[lnwallet.AddrWithKey] {
+		// A node that opens channels with SHRINCS funding keys sweeps
+		// to P2MR addresses, so the funds of such a channel are never
+		// behind an elliptic curve key.
 		sweepAddr, err := wallet.NewAddress(
-			lnwallet.TaprootPubkey, false,
+			wallet.OwnAddrType(), false,
 			lnwallet.DefaultAccountName,
 		)
 		if err != nil {

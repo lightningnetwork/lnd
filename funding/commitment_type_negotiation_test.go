@@ -439,6 +439,86 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			expectsErr: errUnsupportedChannelType,
 		},
 
+		// Test cases for channels with SHRINCS funding keys, which
+		// need an explicit channel type and the feature bit on both
+		// sides.
+		{
+			name: "explicit shrincs funding",
+			channelFeatures: lnwire.NewRawFeatureVector(
+				lnwire.ShrincsFundingChansRequired,
+			),
+			localFeatures: lnwire.NewRawFeatureVector(
+				lnwire.AnchorsZeroFeeHtlcTxOptional,
+				lnwire.ShrincsFundingChansOptional,
+			),
+			remoteFeatures: lnwire.NewRawFeatureVector(
+				lnwire.AnchorsZeroFeeHtlcTxOptional,
+				lnwire.ShrincsFundingChansOptional,
+			),
+			expectsCommitType: lnwallet.CommitmentTypeShrincs,
+			expectsChanType: (*lnwire.ChannelType)(
+				lnwire.NewRawFeatureVector(
+					lnwire.ShrincsFundingChansRequired,
+				),
+			),
+			expectsErr: nil,
+		},
+		{
+			name: "explicit shrincs funding missing remote " +
+				"support",
+			channelFeatures: lnwire.NewRawFeatureVector(
+				lnwire.ShrincsFundingChansRequired,
+			),
+			localFeatures: lnwire.NewRawFeatureVector(
+				lnwire.AnchorsZeroFeeHtlcTxOptional,
+				lnwire.ShrincsFundingChansOptional,
+			),
+			remoteFeatures: lnwire.NewRawFeatureVector(
+				lnwire.AnchorsZeroFeeHtlcTxOptional,
+			),
+			expectsErr: errUnsupportedChannelType,
+		},
+		{
+			name: "explicit shrincs funding missing local " +
+				"support",
+			channelFeatures: lnwire.NewRawFeatureVector(
+				lnwire.ShrincsFundingChansRequired,
+			),
+			localFeatures: lnwire.NewRawFeatureVector(
+				lnwire.AnchorsZeroFeeHtlcTxOptional,
+			),
+			remoteFeatures: lnwire.NewRawFeatureVector(
+				lnwire.AnchorsZeroFeeHtlcTxOptional,
+				lnwire.ShrincsFundingChansOptional,
+			),
+			expectsErr: errUnsupportedChannelType,
+		},
+		{
+			// The channel type is never picked without an
+			// explicit request, also when both sides support it.
+			name: "shrincs funding is not the default",
+			localFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyOptional,
+				lnwire.AnchorsZeroFeeHtlcTxOptional,
+				lnwire.SimpleTaprootChannelsOptionalFinal,
+				lnwire.ShrincsFundingChansOptional,
+			),
+			remoteFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyOptional,
+				lnwire.AnchorsZeroFeeHtlcTxOptional,
+				lnwire.SimpleTaprootChannelsOptionalFinal,
+				lnwire.ShrincsFundingChansOptional,
+			),
+			expectsCommitType: lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx, //nolint:ll
+			expectsChanType: (*lnwire.ChannelType)(
+				lnwire.NewRawFeatureVector(
+					lnwire.StaticRemoteKeyRequired,
+					lnwire.AnchorsZeroFeeHtlcTxRequired,
+				),
+			),
+			expectsErr: nil,
+		},
+
 		// Test cases for default negotiation ignoring taproot feature
 		// bits. Taproot channels require an explicit channel type.
 		{

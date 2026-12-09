@@ -387,9 +387,15 @@ func NewSpendRequest(op *wire.OutPoint, pkScript []byte) (SpendRequest, error) {
 	// TODO(guggero): For script path spends we can derive the pkScript from
 	// the witness, since we have the full control block and the spent
 	// script available.
-	if outputScript.Class() == txscript.WitnessV1TaprootTy {
+	//
+	// The same goes for P2MR outputs: the witness that spends one is
+	// that of a Taproot script path spend without the internal key.
+	scriptClass := outputScript.Class()
+	if scriptClass == txscript.WitnessV1TaprootTy ||
+		scriptClass == txscript.WitnessV2P2MRTy {
+
 		if op == nil {
-			return r, fmt.Errorf("cannot register witness v1 " +
+			return r, fmt.Errorf("cannot register taproot " +
 				"spend request without outpoint")
 		}
 

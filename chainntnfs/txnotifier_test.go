@@ -8,6 +8,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/stretchr/testify/require"
@@ -2653,4 +2654,35 @@ func (c *mockHintCache) spendRestartStart(
 	hint, err := c.QuerySpendHintWithOrigin(spendRequest)
 
 	return restartStart(heightHint, hint, err)
+}
+
+// TestNewSpendRequestMerkleRoot checks that a spend request for a P2MR output
+// is matched by its outpoint, as one for a taproot output is: the notifier
+// doesn't derive the script of either from the witness that spends it.
+func TestNewSpendRequestMerkleRoot(t *testing.T) {
+	t.Parallel()
+
+	p2mrScript := append(
+		[]byte{txscript.OP_2, txscript.OP_DATA_32},
+		bytes.Repeat([]byte{0x79}, 32)...,
+	)
+	require.True(t, txscript.IsPayToMerkleRoot(p2mrScript))
+
+	op := wire.OutPoint{Index: 3}
+	req, err := chainntnfs.NewSpendRequest(&op, p2mrScript)
+	require.NoError(t, err)
+	require.Equal(t, op, req.OutPoint)
+	require.Equal(t, chainntnfs.ZeroTaprootPkScript, req.PkScript)
+
+	// The request is the one that a taproot output at the same outpoint
+	// gives, which is the key the notifier looks spends up with.
+	p2trScript := bytes.Clone(p2mrScript)
+	p2trScript[0] = txscript.OP_1
+	p2trReq, err := chainntnfs.NewSpendRequest(&op, p2trScript)
+	require.NoError(t, err)
+	require.Equal(t, p2trReq, req)
+
+	// Without an outpoint there is nothing to match a spend by.
+	_, err = chainntnfs.NewSpendRequest(nil, p2mrScript)
+	require.Error(t, err)
 }

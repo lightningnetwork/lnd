@@ -255,12 +255,15 @@ func testMPPReleasedSiblingRestart(ht *lntest.HarnessTest) {
 	// Arrange one real channel and onion router. A long commit interval
 	// batches the ordinary shards with the closed-set shard. First pay an
 	// AMP set normally, retaining the parent's existing AMP semantics.
+	// Bob reports the PENDING_SETTLE state this test asserts.
 	points, nodes := ht.CreateSimpleNetwork(
 		[][]string{
 			{
 				"--channel-commit-interval=5s",
 			},
-			nil,
+			{
+				"--invoices.usestatuspendingsettle",
+			},
 		},
 		lntest.OpenChannelParams{
 			Amt: 100_000,

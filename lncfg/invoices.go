@@ -39,6 +39,11 @@ const (
 //nolint:ll
 type Invoices struct {
 	HoldExpiryDelta uint32 `long:"holdexpirydelta" description:"The number of blocks before a hold invoice's htlc expires that the invoice should be canceled to prevent a force close. Force closes will not be prevented if this value is not greater than DefaultIncomingBroadcastDelta."`
+
+	// UseStatusPendingSettle indicates whether invoice RPCs should report
+	// the invoice state PENDING_SETTLE and the invoice HTLC states
+	// PENDING_SETTLE and FAILED.
+	UseStatusPendingSettle bool `long:"usestatuspendingsettle" description:"If true, invoice RPCs report the PENDING_SETTLE and FAILED states. By default, pending states map to ACCEPTED and failed HTLCs map to CANCELED. Single-invoice subscriptions in the default mode send the initial state and skip later pending-settle updates."`
 }
 
 // Validate checks that the various invoice config options are sane.

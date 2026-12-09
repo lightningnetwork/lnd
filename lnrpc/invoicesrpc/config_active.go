@@ -81,4 +81,8 @@ type Config struct {
 	// Bolt12Backend is always set because DecodeOffer needs no offer
 	// store.
 	Bolt12Backend Bolt12Backend
+
+	// UseStatusPendingSettle indicates whether the invoice RPCs should
+	// report PENDING_SETTLE and FAILED to clients that understand them.
+	UseStatusPendingSettle bool
 }

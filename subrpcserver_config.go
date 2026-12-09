@@ -289,6 +289,12 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 			subCfgValue.FieldByName("GetAlias").Set(
 				reflect.ValueOf(aliasMgr.GetPeerAlias),
 			)
+			// Share the root RPC's wire policy with the tagged
+			// invoice subserver.
+			usePendingSettle := cfg.Invoices.UseStatusPendingSettle
+			subCfgValue.FieldByName("UseStatusPendingSettle").Set(
+				reflect.ValueOf(usePendingSettle),
+			)
 
 			parseAuxData := func(m proto.Message) error {
 				return fn.MapOptionZ(

@@ -1824,7 +1824,11 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 		// swept so we can focus on testing HTLCs.
 		fmt.Sprintf("--bitcoin.defaultremotedelay=%v", cltvDelta*10),
 	}
-	cfgs := [][]string{cfg, cfg, cfg}
+	// Carol reports the PENDING_SETTLE state this test asserts.
+	carolCfg := append(
+		append([]string{}, cfg...), "--invoices.usestatuspendingsettle",
+	)
+	cfgs := [][]string{cfg, cfg, carolCfg}
 
 	openChannelParams := lntest.OpenChannelParams{
 		Amt: invoiceAmt * 100,

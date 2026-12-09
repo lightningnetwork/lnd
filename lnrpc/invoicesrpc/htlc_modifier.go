@@ -17,18 +17,23 @@ type htlcModifier struct {
 	// chainParams is required to properly marshall an invoice for RPC.
 	chainParams *chaincfg.Params
 
+	// usePendingSettle indicates whether the invoice sent to the client
+	// may carry the PENDING_SETTLE and FAILED states.
+	usePendingSettle bool
+
 	// serverStream is a bidirectional RPC server stream to send invoices to
 	// a client and receive accept responses from the client.
 	serverStream Invoices_HtlcModifierServer
 }
 
 // newHtlcModifier creates a new RPC invoice HTLC modifier handler.
-func newHtlcModifier(params *chaincfg.Params,
+func newHtlcModifier(params *chaincfg.Params, usePendingSettle bool,
 	serverStream Invoices_HtlcModifierServer) *htlcModifier {
 
 	return &htlcModifier{
-		chainParams:  params,
-		serverStream: serverStream,
+		chainParams:      params,
+		usePendingSettle: usePendingSettle,
+		serverStream:     serverStream,
 	}
 }
 
@@ -44,7 +49,9 @@ func (r *htlcModifier) onIntercept(
 	}
 
 	// Convert the invoice to an RPC invoice.
-	rpcInvoice, err := CreateRPCInvoice(&req.Invoice, r.chainParams)
+	rpcInvoice, err := CreateRPCInvoiceWithStatus(
+		&req.Invoice, r.chainParams, r.usePendingSettle,
+	)
 	if err != nil {
 		return nil, err
 	}

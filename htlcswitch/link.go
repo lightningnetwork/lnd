@@ -338,6 +338,17 @@ type ChannelLinkConfig struct {
 	// etc.) must finish their operations under this timeout value,
 	// otherwise the node will disconnect.
 	QuiescenceTimeout time.Duration
+
+	// OnShrincsKeyLow is called once the local SHRINCS funding key of the
+	// channel has no more stateful signatures left than the reserve that
+	// is held back for closing the channel. The callee is expected to
+	// start a cooperative close, and must not block. It is called at most
+	// once for a link. If nil, a key that runs low goes unnoticed.
+	OnShrincsKeyLow func(chanPoint wire.OutPoint, left, reserve uint64)
+
+	// ShrincsCloseReserve is the configured reserve of stateful
+	// signatures of a SHRINCS funding key. Zero selects the default.
+	ShrincsCloseReserve uint64
 }
 
 // channelLink is the service which drives a channel's commitment update
@@ -354,6 +365,11 @@ type channelLink struct {
 	// failed should be set to true in case a link error happens, making
 	// sure we don't process any more updates.
 	failed bool
+
+	// shrincsKeyLowReported is set once the link has reported that the
+	// local SHRINCS funding key of the channel is down to its reserve of
+	// stateful signatures. It is only used by the htlcManager goroutine.
+	shrincsKeyLowReported bool
 
 	// keystoneBatch represents a volatile list of keystones that must be
 	// written before attempting to sign the next commitment txn. These
@@ -1428,6 +1444,10 @@ func (l *channelLink) htlcManager(ctx context.Context) {
 	l.cfg.NotifyActiveChannel(l.ChannelPoint())
 	defer l.cfg.NotifyInactiveChannel(l.ChannelPoint())
 
+	// The SHRINCS funding key of the channel may have run low before the
+	// link went down the last time.
+	l.checkShrincsKeyReserve()
+
 	for {
 		// We must always check if we failed at some point processing
 		// the last update before processing the next.
@@ -2077,6 +2097,31 @@ func (l *channelLink) ackDownStreamPackets() error {
 	return nil
 }
 
+// checkShrincsKeyReserve reports a local SHRINCS funding key that has no more
+// stateful signatures left than its reserve, so that the channel is closed
+// cooperatively while there are signatures to resolve its HTLCs with. A key
+// that runs out can't sign another commitment for the remote party, which
+// leaves nothing but a force close.
+func (l *channelLink) checkShrincsKeyReserve() {
+	if l.cfg.OnShrincsKeyLow == nil || l.shrincsKeyLowReported {
+		return
+	}
+
+	left, reserve, ok := l.channel.ShrincsKeyReserve(
+		l.cfg.ShrincsCloseReserve,
+	)
+	if !ok || left > reserve {
+		return
+	}
+
+	l.log.Warnf("SHRINCS funding key has %d stateful signatures left, "+
+		"no more than its reserve of %d: requesting a cooperative "+
+		"close of the channel", left, reserve)
+
+	l.shrincsKeyLowReported = true
+	l.cfg.OnShrincsKeyLow(l.ChannelPoint(), left, reserve)
+}
+
 // updateCommitTxOrFail updates the commitment tx and if that fails, it fails
 // the link.
 func (l *channelLink) updateCommitTxOrFail(ctx context.Context) bool {
@@ -2147,6 +2192,9 @@ func (l *channelLink) updateCommitTx(ctx context.Context) error {
 	} else if err != nil {
 		return err
 	}
+
+	// The signature used up a one-time key of a SHRINCS funding key.
+	l.checkShrincsKeyReserve()
 
 	if err := l.ackDownStreamPackets(); err != nil {
 		return err

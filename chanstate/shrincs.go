@@ -185,6 +185,13 @@ func fetchShrincsRevHashes(chanBucket kvdb.RBucket,
 	return nil
 }
 
+// Capacity returns the number of stateful signatures that the local SHRINCS
+// funding key makes over its lifetime: one for every one-time key of its
+// tree.
+func (s *ShrincsFunding) Capacity() uint64 {
+	return uint64(1) << s.TreeDepth
+}
+
 // ErrNoShrincsFunding is returned when a SHRINCS operation is attempted on a
 // channel without SHRINCS funding keys.
 var ErrNoShrincsFunding = fmt.Errorf("channel has no shrincs funding keys")

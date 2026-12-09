@@ -959,6 +959,26 @@ func (c *OpenChannel) ReserveShrincsCounter() (uint64, error) {
 	return c.Db.ReserveShrincsCounter(c)
 }
 
+// ShrincsSignaturesLeft returns the number of stateful signatures that the
+// local SHRINCS funding key of the channel has left: the one-time keys of its
+// tree that no state counter was reserved for yet. It returns false for a
+// channel without SHRINCS funding keys.
+func (c *OpenChannel) ShrincsSignaturesLeft() (uint64, bool) {
+	c.RLock()
+	defer c.RUnlock()
+
+	if c.ShrincsFunding == nil {
+		return 0, false
+	}
+
+	capacity := c.ShrincsFunding.Capacity()
+	if c.ShrincsFunding.NextCounter >= capacity {
+		return 0, true
+	}
+
+	return capacity - c.ShrincsFunding.NextCounter, true
+}
+
 // RemoteCommitChainTip returns the "tip" of the current remote commitment
 // chain. This value will be non-nil iff, we've created a new commitment for
 // the remote party that they haven't yet ACK'd. In this case, their commitment

@@ -217,6 +217,10 @@ type OpenChannel struct {
 	// funding output.
 	TapscriptRoot fn.Option[chainhash.Hash]
 
+	// ShrincsFunding holds the SHRINCS keys of the funding output. It is
+	// nil unless the channel type has the ShrincsFundingBit.
+	ShrincsFunding *ShrincsFunding
+
 	// CustomBlob is an optional blob that can be used to store information
 	// specific to a custom channel type. This information is only created
 	// at channel funding time, and after wards is to be considered
@@ -598,6 +602,27 @@ func (c *OpenChannel) SecondCommitmentPoint() (*btcec.PublicKey, error) {
 	return input.ComputeCommitmentPoint(revocation[:]), nil
 }
 
+// SecondRevocationHash returns the revocation hash of our second commitment,
+// the one that SecondCommitmentPoint is for, for a channel with SHRINCS
+// funding keys. The remote party needs both to sign that commitment. For any
+// other channel it returns nil.
+func (c *OpenChannel) SecondRevocationHash() (*[32]byte, error) {
+	c.RLock()
+	defer c.RUnlock()
+
+	if c.ShrincsFunding == nil {
+		return nil, nil
+	}
+
+	revocation, err := c.RevocationProducer.AtIndex(1)
+	if err != nil {
+		return nil, err
+	}
+	revHash := input.ShrincsRevocationHash(revocation[:])
+
+	return &revHash, nil
+}
+
 // ChanSyncMsg returns the ChannelReestablish message that should be sent upon
 // reconnection with the remote peer that we're maintaining this channel with.
 // The information contained within this message is necessary to re-sync our
@@ -919,6 +944,21 @@ func (c *OpenChannel) AppendRemoteCommitChain(diff *CommitDiff) error {
 	return c.Db.AppendRemoteCommitChain(c, diff)
 }
 
+// ReserveShrincsCounter takes the next unused state counter of the local
+// SHRINCS funding key of the channel. The counter on disk moves past it before
+// this returns, so a signature with the returned counter can be released
+// right away. A counter that ends up unused is lost, which is safe.
+func (c *OpenChannel) ReserveShrincsCounter() (uint64, error) {
+	c.Lock()
+	defer c.Unlock()
+
+	if c.ShrincsFunding == nil {
+		return 0, ErrNoShrincsFunding
+	}
+
+	return c.Db.ReserveShrincsCounter(c)
+}
+
 // RemoteCommitChainTip returns the "tip" of the current remote commitment
 // chain. This value will be non-nil iff, we've created a new commitment for
 // the remote party that they haven't yet ACK'd. In this case, their commitment
@@ -951,6 +991,24 @@ func (c *OpenChannel) RemoteUnsignedLocalUpdates() ([]LogUpdate, error) {
 func (c *OpenChannel) InsertNextRevocation(revKey btcec.PublicKey) error {
 	c.Lock()
 	defer c.Unlock()
+
+	return c.Db.InsertNextRevocation(c, revKey)
+}
+
+// InsertNextShrincsRevocation does what InsertNextRevocation does for a
+// channel with SHRINCS funding keys: the next commitment point of the remote
+// party comes with the revocation hash of the same commitment, and both are
+// stored together.
+func (c *OpenChannel) InsertNextShrincsRevocation(revKey btcec.PublicKey,
+	revHash [32]byte) error {
+
+	c.Lock()
+	defer c.Unlock()
+
+	if c.ShrincsFunding == nil {
+		return ErrNoShrincsFunding
+	}
+	c.ShrincsFunding.RemoteNextRevHash = fn.Some(revHash)
 
 	return c.Db.InsertNextRevocation(c, revKey)
 }
@@ -1190,6 +1248,7 @@ func (c *OpenChannel) Copy() *OpenChannel {
 		RevocationKeyLocator:    c.RevocationKeyLocator,
 		confirmedScid:           c.confirmedScid,
 		TapscriptRoot:           c.TapscriptRoot,
+		ShrincsFunding:          c.ShrincsFunding.Copy(),
 		Db:                      c.Db,
 	}
 

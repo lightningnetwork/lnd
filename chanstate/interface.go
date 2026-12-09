@@ -251,6 +251,12 @@ type OpenChannelCommitmentMutationStore interface {
 	// commitment state, before transmitting it to the remote party.
 	AppendRemoteCommitChain(channel *OpenChannel, diff *CommitDiff) error
 
+	// ReserveShrincsCounter takes the next unused state counter of the
+	// local SHRINCS funding key of the channel, and stores the counter
+	// after it. Once this returns, no other signature gets the returned
+	// counter, also after a restart.
+	ReserveShrincsCounter(channel *OpenChannel) (uint64, error)
+
 	// RemoteCommitChainTip returns the "tip" of the current remote
 	// commitment chain.
 	RemoteCommitChainTip(channel *OpenChannel) (*CommitDiff, error)

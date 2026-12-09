@@ -112,6 +112,9 @@ type BtcWallet struct {
 
 	blockCache *blockcache.BlockCache
 
+	// shrincsSigners holds the SHRINCS funding keys of the wallet.
+	shrincsSigners *input.ShrincsSignerCache
+
 	*input.MusigSessionManager
 }
 
@@ -182,6 +185,8 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 		netParams:     cfg.NetParams,
 		chainKeyScope: chainKeyScope,
 		blockCache:    blockCache,
+
+		shrincsSigners: input.NewShrincsSignerCache(),
 	}
 
 	finalWallet.MusigSessionManager = input.NewMusigSessionManager(

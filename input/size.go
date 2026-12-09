@@ -266,6 +266,143 @@ const (
 	TaprootCommitWeight = (BaseTaprootCommitmentTxWeight +
 		WitnessHeaderSize + TaprootKeyPathWitnessSize)
 
+	// ShrincsFundingMaxTreeDepth is the largest depth of the stateful
+	// tree of a SHRINCS funding key. It bounds the size of the SHRINCS
+	// signatures that the parties of a channel exchange.
+	ShrincsFundingMaxTreeDepth = 22
+
+	// ShrincsFundingMaxSigSize 887 bytes
+	//	- indicator: 1 byte
+	//	- randomness: 16 bytes
+	//	- leaf index: 3 bytes
+	//	- wots+c counter: 2 bytes
+	//	- wots+c chains: 32 * 16 bytes
+	//	- authentication path: 22 * 16 bytes
+	//	- sighash type: 1 byte
+	//
+	// This is the stateful signature of a key with a tree of depth
+	// ShrincsFundingMaxTreeDepth, the largest signature a channel party
+	// may send for a commitment.
+	ShrincsFundingMaxSigSize = 1 + 16 + 3 + 2 + 32*16 +
+		ShrincsFundingMaxTreeDepth*16 + 1
+
+	// ShrincsFundingLeafScriptSize 102 bytes
+	//	- OP_DATA_49: 1 byte
+	//	- scheme flag and key: 49 bytes
+	//	- OP_CHECKSIGVERIFY: 1 byte
+	//	- OP_DATA_49: 1 byte
+	//	- scheme flag and key: 49 bytes
+	//	- OP_CHECKSIG: 1 byte
+	ShrincsFundingLeafScriptSize = 1 + 49 + 1 + 1 + 49 + 1
+
+	// ShrincsFundingWitnessSize 1918 bytes
+	//	- number_of_witness_elements: 1 byte
+	//	- sig_len: 3 bytes
+	//	- sig: 887 bytes
+	//	- sig_len: 3 bytes
+	//	- sig: 887 bytes
+	//	- script_len: 1 byte
+	//	- script: 102 bytes
+	//	- control_block_len: 1 byte
+	//	- control_block: 33 bytes
+	//
+	// This is the largest witness that spends the funding output of a
+	// channel with SHRINCS funding keys, with stateful signatures.
+	ShrincsFundingWitnessSize = 1 + 2*(3+ShrincsFundingMaxSigSize) +
+		1 + ShrincsFundingLeafScriptSize + 1 + 33
+
+	// ShrincsCommitSigSize 726 bytes
+	//	- indicator: 1 byte
+	//	- randomness: 16 bytes
+	//	- leaf index: 2 bytes
+	//	- wots+c counter: 2 bytes
+	//	- wots+c chains: 32 * 16 bytes
+	//	- authentication path: 12 * 16 bytes
+	//	- sighash type: 1 byte
+	//
+	// This is the stateful signature of a SHRINCS commitment key, whose
+	// tree has depth ShrincsCommitTreeDepth.
+	ShrincsCommitSigSize = 1 + 16 + 2 + 2 + 32*16 +
+		ShrincsCommitTreeDepth*16 + 1
+
+	// ShrincsToLocalScriptSize 57 bytes
+	//	- OP_DATA: 1 byte (to_self_delay length)
+	//	- to_self_delay: 3 bytes
+	//	- OP_CHECKSEQUENCEVERIFY: 1 byte
+	//	- OP_DROP: 1 byte
+	//	- OP_DATA_49: 1 byte
+	//	- scheme flag and key: 49 bytes
+	//	- OP_CHECKSIG: 1 byte
+	ShrincsToLocalScriptSize = 1 + 3 + 1 + 1 + 1 + 49 + 1
+
+	// ShrincsToLocalWitnessSize 822 bytes
+	//	- number_of_witness_elements: 1 byte
+	//	- sig_len: 3 bytes
+	//	- sig: 726 bytes
+	//	- script_len: 1 byte
+	//	- script: 57 bytes
+	//	- control_block_len: 1 byte
+	//	- control_block: 33 bytes
+	ShrincsToLocalWitnessSize = 1 + 3 + ShrincsCommitSigSize + 1 +
+		ShrincsToLocalScriptSize + 1 + 33
+
+	// ShrincsToLocalRevokeScriptSize 86 bytes
+	//	- OP_SHA256: 1 byte
+	//	- OP_DATA_32: 1 byte
+	//	- revocation hash: 32 bytes
+	//	- OP_EQUALVERIFY: 1 byte
+	//	- OP_DATA_49: 1 byte
+	//	- scheme flag and key: 49 bytes
+	//	- OP_CHECKSIG: 1 byte
+	ShrincsToLocalRevokeScriptSize = 1 + 1 + 32 + 1 + 1 + 49 + 1
+
+	// ShrincsToLocalRevokeWitnessSize 884 bytes
+	//	- number_of_witness_elements: 1 byte
+	//	- sig_len: 3 bytes
+	//	- sig: 726 bytes
+	//	- secret_len: 1 byte
+	//	- per commitment secret: 32 bytes
+	//	- script_len: 1 byte
+	//	- script: 86 bytes
+	//	- control_block_len: 1 byte
+	//	- control_block: 33 bytes
+	ShrincsToLocalRevokeWitnessSize = 1 + 3 + ShrincsCommitSigSize + 1 +
+		32 + 1 + ShrincsToLocalRevokeScriptSize + 1 + 33
+
+	// ShrincsToRemoteScriptSize 53 bytes
+	//	- OP_DATA_49: 1 byte
+	//	- scheme flag and key: 49 bytes
+	//	- OP_CHECKSIGVERIFY: 1 byte
+	//	- OP_1: 1 byte
+	//	- OP_CHECKSEQUENCEVERIFY: 1 byte
+	ShrincsToRemoteScriptSize = 1 + 49 + 1 + 1 + 1
+
+	// ShrincsToRemoteWitnessSize 818 bytes
+	//	- number_of_witness_elements: 1 byte
+	//	- sig_len: 3 bytes
+	//	- sig: 726 bytes
+	//	- script_len: 1 byte
+	//	- script: 53 bytes
+	//	- control_block_len: 1 byte
+	//	- control_block: 33 bytes
+	ShrincsToRemoteWitnessSize = 1 + 3 + ShrincsCommitSigSize + 1 +
+		ShrincsToRemoteScriptSize + 1 + 33
+
+	// ShrincsCommitmentTxWitnessWeight 1920 weight
+	//
+	// The weight that the witness of the funding input adds to the
+	// commitment transaction of a channel with SHRINCS funding keys.
+	ShrincsCommitmentTxWitnessWeight = WitnessHeaderSize +
+		ShrincsFundingWitnessSize
+
+	// ShrincsCommitWeight 2820 weight
+	//
+	// The weight of the commitment transaction of a channel with SHRINCS
+	// funding keys: an anchor commitment whose funding input carries two
+	// SHRINCS signatures.
+	ShrincsCommitWeight = (BaseAnchorCommitmentTxWeight +
+		ShrincsCommitmentTxWitnessWeight)
+
 	// HTLCWeight 172 weight.
 	HTLCWeight = witnessScaleFactor * HTLCSize
 

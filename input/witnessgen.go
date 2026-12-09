@@ -302,6 +302,21 @@ const (
 	// taproot commitment transaction (using production
 	// scripts).
 	TaprootCommitmentRevokeFinal StandardWitnessType = 41
+
+	// ShrincsLocalCommitSpend is a witness that allows us to spend our
+	// to_local output on our own commitment transaction of a channel with
+	// SHRINCS funding keys, after its relative timelock has expired.
+	ShrincsLocalCommitSpend StandardWitnessType = 42
+
+	// ShrincsRemoteCommitSpend is a witness that allows us to spend our
+	// to_remote output on the commitment transaction of the remote party
+	// of a channel with SHRINCS funding keys, after one confirmation.
+	ShrincsRemoteCommitSpend StandardWitnessType = 43
+
+	// ShrincsCommitmentRevoke is a witness that allows us to sweep the
+	// to_local output of a revoked commitment transaction of the remote
+	// party of a channel with SHRINCS funding keys.
+	ShrincsCommitmentRevoke StandardWitnessType = 44
 )
 
 // String returns a human readable version of the target WitnessType.
@@ -434,6 +449,15 @@ func (wt StandardWitnessType) String() string {
 
 	case TaprootCommitmentRevokeFinal:
 		return "TaprootCommitmentRevokeFinal"
+
+	case ShrincsLocalCommitSpend:
+		return "ShrincsLocalCommitSpend"
+
+	case ShrincsRemoteCommitSpend:
+		return "ShrincsRemoteCommitSpend"
+
+	case ShrincsCommitmentRevoke:
+		return "ShrincsCommitmentRevoke"
 
 	default:
 		return fmt.Sprintf("Unknown WitnessType: %v", uint32(wt))
@@ -583,6 +607,30 @@ func (wt StandardWitnessType) WitnessGenerator(signer Signer,
 			fallthrough
 		case NestedWitnessKeyHash:
 			return signer.ComputeInputScript(tx, desc)
+
+		case ShrincsLocalCommitSpend, ShrincsRemoteCommitSpend:
+			witness, err := ShrincsCommitSpendDelay(
+				signer, desc, tx,
+			)
+			if err != nil {
+				return nil, err
+			}
+
+			return &Script{
+				Witness: witness,
+			}, nil
+
+		case ShrincsCommitmentRevoke:
+			witness, err := ShrincsCommitSpendRevoke(
+				signer, desc, tx,
+			)
+			if err != nil {
+				return nil, err
+			}
+
+			return &Script{
+				Witness: witness,
+			}, nil
 
 		case TaprootLocalCommitSpend, TaprootLocalCommitSpendFinal:
 			// Production (Final) taproot witness types share the
@@ -990,6 +1038,17 @@ func (wt StandardWitnessType) SizeUpperBound() (lntypes.WeightUnit,
 
 	case TaprootCommitmentRevoke, TaprootCommitmentRevokeFinal:
 		return TaprootToLocalRevokeWitnessSize, false, nil
+
+	// Sweeping the outputs of a commitment of a channel with SHRINCS
+	// funding keys.
+	case ShrincsLocalCommitSpend:
+		return ShrincsToLocalWitnessSize, false, nil
+
+	case ShrincsRemoteCommitSpend:
+		return ShrincsToRemoteWitnessSize, false, nil
+
+	case ShrincsCommitmentRevoke:
+		return ShrincsToLocalRevokeWitnessSize, false, nil
 	}
 
 	return 0, false, fmt.Errorf("unexpected witness type: %v", wt)

@@ -367,6 +367,12 @@ func PutChanInfo(chanBucket kvdb.RwBucket, channel *OpenChannel) error {
 		return err
 	}
 
+	// The state counter of a SHRINCS funding key also has a key of its
+	// own, which is the one that signatures reserve counters from.
+	if err := PutShrincsCounter(chanBucket, channel); err != nil {
+		return err
+	}
+
 	// Finally, add optional shutdown scripts for the local and remote peer
 	// if they are present.
 	if err := putOptionalUpfrontShutdownScript(
@@ -455,6 +461,7 @@ func FetchChanInfo(chanBucket kvdb.RBucket, channel *OpenChannel) error {
 	if err := DecodeOpenChannelTlvData(r, channel); err != nil {
 		return fmt.Errorf("unable to decode aux data: %w", err)
 	}
+	fetchShrincsCounter(chanBucket, channel)
 
 	// Finally, read the optional shutdown scripts.
 	if err := getOptionalUpfrontShutdownScript(
@@ -620,6 +627,10 @@ type openChannelTlvData struct {
 	// Note: if not set, it means either the channel has not been
 	// closed yet, or it was closed before this field was introduced.
 	closeConfirmationHeight tlv.OptionalRecordT[tlv.TlvType9, uint32]
+
+	// shrincsFunding is the serialized SHRINCS funding state of a channel
+	// with SHRINCS funding keys.
+	shrincsFunding tlv.OptionalRecordT[tlv.TlvType10, []byte]
 }
 
 // encode serializes the openChannelTlvData to the given io.Writer.
@@ -647,6 +658,11 @@ func (c *openChannelTlvData) encode(w io.Writer) error {
 			tlvRecords = append(tlvRecords, h.Record())
 		},
 	)
+	c.shrincsFunding.WhenSome(
+		func(s tlv.RecordT[tlv.TlvType10, []byte]) {
+			tlvRecords = append(tlvRecords, s.Record())
+		},
+	)
 
 	tlv.SortRecords(tlvRecords)
 
@@ -665,6 +681,7 @@ func (c *openChannelTlvData) decode(r io.Reader) error {
 	tapscriptRoot := c.tapscriptRoot.Zero()
 	blob := c.customBlob.Zero()
 	closeConfHeight := c.closeConfirmationHeight.Zero()
+	shrincsFunding := c.shrincsFunding.Zero()
 
 	// Create the tlv stream.
 	tlvStream, err := tlv.NewStream(
@@ -677,6 +694,7 @@ func (c *openChannelTlvData) decode(r io.Reader) error {
 		blob.Record(),
 		c.confirmationHeight.Record(),
 		closeConfHeight.Record(),
+		shrincsFunding.Record(),
 	)
 	if err != nil {
 		return err
@@ -699,6 +717,9 @@ func (c *openChannelTlvData) decode(r io.Reader) error {
 	if _, ok := tlvs[closeConfHeight.TlvType()]; ok {
 		c.closeConfirmationHeight = tlv.SomeRecordT(closeConfHeight)
 	}
+	if _, ok := tlvs[shrincsFunding.TlvType()]; ok {
+		c.shrincsFunding = tlv.SomeRecordT(shrincsFunding)
+	}
 
 	return nil
 }
@@ -713,7 +734,17 @@ func DecodeOpenChannelTlvData(r io.Reader, channel *OpenChannel) error {
 
 	amendOpenChannelTlvData(channel, auxData)
 
-	return nil
+	return fn.MapOptionZ(
+		auxData.shrincsFunding.ValOpt(), func(b []byte) error {
+			shrincsFunding, err := decodeShrincsFunding(b)
+			if err != nil {
+				return err
+			}
+			channel.ShrincsFunding = shrincsFunding
+
+			return nil
+		},
+	)
 }
 
 // EncodeOpenChannelTlvData extracts and encodes auxiliary TLV data from an open
@@ -791,6 +822,13 @@ func extractOpenChannelTlvData(channel *OpenChannel) openChannelTlvData {
 			tlv.NewPrimitiveRecord[tlv.TlvType9](h),
 		)
 	})
+	if channel.ShrincsFunding != nil {
+		auxData.shrincsFunding = tlv.SomeRecordT(
+			tlv.NewPrimitiveRecord[tlv.TlvType10](
+				encodeShrincsFunding(channel.ShrincsFunding),
+			),
+		)
+	}
 
 	return auxData
 }

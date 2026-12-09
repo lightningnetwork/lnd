@@ -1,7 +1,9 @@
 package btcwallet
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -20,8 +22,10 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/input"
+	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/stretchr/testify/require"
@@ -648,4 +652,91 @@ func TestSignCompactWithAddrError(t *testing.T) {
 		require.ErrorAs(t, signErr, &mgrErr)
 		require.Equal(t, waddrmgr.ErrAddressNotFound, mgrErr.ErrorCode)
 	})
+}
+
+// TestShrincsSignerCounters checks the SHRINCS signatures for which the
+// wallet keeps the state counter itself: every signature takes the next
+// counter of its key, the counter is stored before the signature is made,
+// and a key that has used up its stateful signatures signs statelessly.
+func TestShrincsSignerCounters(t *testing.T) {
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	const treeDepth = 2
+	keyLoc := keychain.KeyLocator{
+		Family: keychain.KeyFamilyShrincsCommit,
+		Index:  1,
+	}
+	otherKeyLoc := keychain.KeyLocator{
+		Family: keychain.KeyFamilyShrincsCommit,
+		Index:  2,
+	}
+
+	pubKey, err := w.ShrincsPubKey(keyLoc, treeDepth)
+	require.NoError(t, err)
+	otherPubKey, err := w.ShrincsPubKey(otherKeyLoc, treeDepth)
+	require.NoError(t, err)
+	require.NotEqual(t, pubKey, otherPubKey)
+
+	storedCounter := func(keyLoc keychain.KeyLocator) uint64 {
+		var key [9]byte
+		binary.BigEndian.PutUint32(key[0:4], uint32(keyLoc.Family))
+		binary.BigEndian.PutUint32(key[4:8], keyLoc.Index)
+		key[8] = treeDepth
+
+		var counter uint64
+		err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+			bucket := tx.ReadBucket(shrincsCounterBucket)
+			if bucket == nil {
+				return nil
+			}
+			if stored := bucket.Get(key[:]); len(stored) == 8 {
+				counter = binary.BigEndian.Uint64(stored)
+			}
+
+			return nil
+		})
+		require.NoError(t, err)
+
+		return counter
+	}
+	require.Zero(t, storedCounter(keyLoc))
+
+	digest := bytes.Repeat([]byte{0x05}, 32)
+
+	// A key of depth 2 makes four stateful signatures. Signing the same
+	// digest again takes another one-time key every time.
+	seenSigs := make(map[string]struct{})
+	for i := range uint64(1 << treeDepth) {
+		sig, err := w.SignShrincsNext(keyLoc, treeDepth, digest)
+		require.NoError(t, err)
+		require.False(t, txscript.IsStatelessShrincsSig(sig))
+		require.True(t, input.VerifyShrincsDigest(digest, sig, pubKey))
+		require.EqualValues(t, i+1, storedCounter(keyLoc))
+
+		// It is the signature that the counter in the database
+		// stands for.
+		want, err := w.SignShrincs(keyLoc, treeDepth, i, digest)
+		require.NoError(t, err)
+		require.Equal(t, want, sig)
+
+		_, seen := seenSigs[string(sig)]
+		require.False(t, seen)
+		seenSigs[string(sig)] = struct{}{}
+	}
+
+	// The fifth signature is a stateless one, which is still valid.
+	sig, err := w.SignShrincsNext(keyLoc, treeDepth, digest)
+	require.NoError(t, err)
+	require.True(t, txscript.IsStatelessShrincsSig(sig))
+	require.True(t, input.VerifyShrincsDigest(digest, sig, pubKey))
+
+	// Another key has a counter of its own.
+	require.Zero(t, storedCounter(otherKeyLoc))
+	sig, err = w.SignShrincsNext(otherKeyLoc, treeDepth, digest)
+	require.NoError(t, err)
+	require.False(t, txscript.IsStatelessShrincsSig(sig))
+	require.True(t, input.VerifyShrincsDigest(digest, sig, otherPubKey))
+	require.EqualValues(t, 1, storedCounter(otherKeyLoc))
+	require.EqualValues(t, 5, storedCounter(keyLoc))
 }

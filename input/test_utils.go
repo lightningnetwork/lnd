@@ -2,8 +2,10 @@ package input
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sync"
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -279,3 +281,92 @@ func pubkeyToHex(key *btcec.PublicKey) string {
 func privkeyToHex(key *btcec.PrivateKey) string {
 	return hex.EncodeToString(key.Serialize())
 }
+
+// mockShrincsCaches holds the SHRINCS keys of mock signers, which are often
+// created as struct literals.
+var (
+	mockShrincsCaches   = make(map[*MockSigner]*ShrincsSignerCache)
+	mockShrincsCachesMu sync.Mutex
+)
+
+// shrincsSigner returns the SHRINCS key of the mock signer for a key locator.
+// The key is derived from the first private key of the signer.
+func (m *MockSigner) shrincsSigner(keyLoc keychain.KeyLocator,
+	treeDepth uint8) (*ShrincsKey, error) {
+
+	if len(m.Privkeys) == 0 {
+		return nil, fmt.Errorf("mock signer without private keys")
+	}
+
+	mockShrincsCachesMu.Lock()
+	cache, ok := mockShrincsCaches[m]
+	if !ok {
+		cache = NewShrincsSignerCache()
+		mockShrincsCaches[m] = cache
+	}
+	mockShrincsCachesMu.Unlock()
+
+	return cache.Signer(
+		keyLoc, treeDepth, func() (*btcec.PrivateKey, error) {
+			h := sha256.New()
+			h.Write(m.Privkeys[0].Serialize())
+			h.Write([]byte(fmt.Sprintf("%d/%d", keyLoc.Family,
+				keyLoc.Index)))
+			priv, _ := btcec.PrivKeyFromBytes(h.Sum(nil))
+
+			return priv, nil
+		},
+	)
+}
+
+// ShrincsPubKey returns the public key of the SHRINCS key for a key locator.
+//
+// NOTE: This is part of the ShrincsSigner interface.
+func (m *MockSigner) ShrincsPubKey(keyLoc keychain.KeyLocator,
+	treeDepth uint8) (ShrincsPubKey, error) {
+
+	signer, err := m.shrincsSigner(keyLoc, treeDepth)
+	if err != nil {
+		return ShrincsPubKey{}, err
+	}
+
+	return signer.PubKey(), nil
+}
+
+// SignShrincs signs a digest with the SHRINCS key for a key locator.
+//
+// NOTE: This is part of the ShrincsSigner interface.
+func (m *MockSigner) SignShrincs(keyLoc keychain.KeyLocator, treeDepth uint8,
+	counter uint64, digest []byte) ([]byte, error) {
+
+	signer, err := m.shrincsSigner(keyLoc, treeDepth)
+	if err != nil {
+		return nil, err
+	}
+
+	return SignShrincsDigest(signer, counter, digest)
+}
+
+// SignShrincsNext signs a digest with the SHRINCS key for a key locator, with
+// the next state counter of the key, which the mock signer keeps in memory.
+//
+// NOTE: This is part of the ShrincsSigner interface.
+func (m *MockSigner) SignShrincsNext(keyLoc keychain.KeyLocator,
+	treeDepth uint8, digest []byte) ([]byte, error) {
+
+	signer, err := m.shrincsSigner(keyLoc, treeDepth)
+	if err != nil {
+		return nil, err
+	}
+
+	mockShrincsCachesMu.Lock()
+	cache := mockShrincsCaches[m]
+	mockShrincsCachesMu.Unlock()
+
+	return SignShrincsDigest(
+		signer, cache.NextCounter(keyLoc, treeDepth), digest,
+	)
+}
+
+// A compile time check to ensure MockSigner implements ShrincsSigner.
+var _ ShrincsSigner = (*MockSigner)(nil)

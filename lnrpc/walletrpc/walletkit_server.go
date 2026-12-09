@@ -289,6 +289,9 @@ var (
 		input.TaprootHtlcOfferedRemoteTimeoutFinal:         WitnessType_TAPROOT_HTLC_OFFERED_REMOTE_TIMEOUT_FINAL,
 		input.TaprootHtlcAcceptedRemoteSuccessFinal:        WitnessType_TAPROOT_HTLC_ACCEPTED_REMOTE_SUCCESS_FINAL,
 		input.TaprootCommitmentRevokeFinal:                 WitnessType_TAPROOT_COMMITMENT_REVOKE_FINAL,
+		input.ShrincsLocalCommitSpend:                      WitnessType_SHRINCS_LOCAL_COMMIT_SPEND,
+		input.ShrincsRemoteCommitSpend:                     WitnessType_SHRINCS_REMOTE_COMMIT_SPEND,
+		input.ShrincsCommitmentRevoke:                      WitnessType_SHRINCS_COMMITMENT_REVOKE,
 	}
 )
 

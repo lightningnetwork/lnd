@@ -121,8 +121,10 @@ func (s *Server) handleStateUpdate(peer Peer, id *wtdb.SessionID,
 		}
 	}
 
+	isFinal := update.IsComplete == 1 || failCode != wtwire.CodeOK
+
 	return s.replyStateUpdate(
-		peer, id, failCode, lastApplied,
+		peer, id, failCode, lastApplied, isFinal,
 	)
 }
 
@@ -131,11 +133,19 @@ func (s *Server) handleStateUpdate(peer Peer, id *wtdb.SessionID,
 // Otherwise, this method returns a connection error to ensure we don't continue
 // communication with the client.
 func (s *Server) replyStateUpdate(peer Peer, id *wtdb.SessionID,
-	code wtwire.StateUpdateCode, lastApplied uint16) error {
+	code wtwire.StateUpdateCode, lastApplied uint16,
+	isFinal bool) error {
 
 	msg := &wtwire.StateUpdateReply{
 		Code:        code,
 		LastApplied: lastApplied,
+	}
+
+	// If this reply terminates the connection, release the session slot
+	// before sending it so an immediate client reconnect with the same
+	// session id cannot race with handleClient teardown.
+	if isFinal {
+		s.releasePeer(id, peer)
 	}
 
 	err := s.sendMessage(peer, msg)

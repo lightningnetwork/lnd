@@ -227,7 +227,7 @@ func (s *Server) handleClient(peer Peer) {
 		peer.Close()
 		return
 	}
-	defer s.removePeer(&id, peer.RemoteAddr())
+	defer s.removePeer(&id, peer)
 
 	msg, err := s.readMessage(peer)
 	if err != nil {
@@ -382,19 +382,26 @@ func (s *Server) addPeer(id *wtdb.SessionID, peer Peer) error {
 	return nil
 }
 
-// removePeer deletes a client from the server's client map. If a peer is found,
-// this method will close the peer's connection.
-func (s *Server) removePeer(id *wtdb.SessionID, addr net.Addr) {
-	log.Infof("Releasing incoming peer %s@%s", id, addr)
-
+// releasePeer removes the peer from the server's active client map if it is
+// still the registered peer for id, without closing the connection. Releasing
+// the session slot before writing a terminal reply prevents an immediate
+// client reconnect with the same session id from racing with handleClient
+// teardown and being rejected with ErrPeerAlreadyConnected.
+func (s *Server) releasePeer(id *wtdb.SessionID, peer Peer) {
 	s.clientMtx.Lock()
-	peer, ok := s.clients[*id]
-	delete(s.clients, *id)
-	s.clientMtx.Unlock()
-
-	if ok {
-		peer.Close()
+	if cur, ok := s.clients[*id]; ok && cur == peer {
+		log.Infof("Releasing incoming peer %s@%s", id,
+			peer.RemoteAddr())
+		delete(s.clients, *id)
 	}
+	s.clientMtx.Unlock()
+}
+
+// removePeer deletes a client from the server's client map if it is still the
+// registered peer for id, and closes the peer's connection.
+func (s *Server) removePeer(id *wtdb.SessionID, peer Peer) {
+	s.releasePeer(id, peer)
+	peer.Close()
 }
 
 // removeAllPeers iterates through the server's current set of peers and closes

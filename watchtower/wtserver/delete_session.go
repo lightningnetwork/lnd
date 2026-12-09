@@ -38,6 +38,11 @@ func (s *Server) replyDeleteSession(peer Peer, id *wtdb.SessionID,
 		Code: code,
 	}
 
+	// DeleteSession is always the final exchange on this connection.
+	// Release the session slot before writing the reply so an immediate
+	// reconnect cannot hit ErrPeerAlreadyConnected.
+	s.releasePeer(id, peer)
+
 	err := s.sendMessage(peer, msg)
 	if err != nil {
 		log.Errorf("Unable to send DeleteSessionReply to %s", id)

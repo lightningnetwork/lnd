@@ -3,6 +3,7 @@ package wtserver_test
 import (
 	"bytes"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -923,4 +924,224 @@ func assertConnClosed(t *testing.T, peer *wtmock.MockPeer, duration time.Duratio
 	case <-time.After(duration):
 		t.Fatalf("expected connection to be closed")
 	}
+}
+
+// blockingReplyPeer wraps a MockPeer so that after writing the Nth outgoing
+// message (the terminal reply), Write blocks until release is closed. This
+// deterministically models a client reading a terminal reply and immediately
+// reconnecting with the same SessionID before the server's handleClient
+// goroutine returns from sendMessage and runs its deferred cleanup.
+type blockingReplyPeer struct {
+	*wtmock.MockPeer
+
+	blockOnWrite int
+	writes       int
+	wroteCh      chan struct{}
+	release      chan struct{}
+	releaseOnce  sync.Once
+}
+
+// unblock releases any blocked Write call idempotently.
+func (p *blockingReplyPeer) unblock() {
+	p.releaseOnce.Do(func() {
+		close(p.release)
+	})
+}
+
+// Write forwards the message to the underlying MockPeer and, on the target
+// write, signals wroteCh and waits on release before returning.
+func (p *blockingReplyPeer) Write(b []byte) (int, error) {
+	p.writes++
+	n, err := p.MockPeer.Write(b)
+	if err == nil && p.writes == p.blockOnWrite {
+		close(p.wroteCh)
+		<-p.release
+	}
+
+	return n, err
+}
+
+// TestServerImmediateReconnectAfterTerminalReply verifies that a client which
+// immediately reconnects with the same SessionID upon receiving a terminal
+// reply (CreateSessionReply, StateUpdateReply with IsComplete=1, or
+// DeleteSessionReply) is not spuriously rejected with ErrPeerAlreadyConnected
+// while the previous connection's handler is still returning, and that the
+// previous handler's deferred teardown does not evict the new peer.
+func TestServerImmediateReconnectAfterTerminalReply(t *testing.T) {
+	t.Parallel()
+
+	const timeoutDuration = 500 * time.Millisecond
+
+	s := initServer(t, nil, timeoutDuration)
+
+	localPub := randPubKey(t)
+	peerPub := randPubKey(t)
+
+	initMsg := wtwire.NewInitMessage(
+		lnwire.NewRawFeatureVector(), testnetChainHash,
+	)
+	createMsg := &wtwire.CreateSession{
+		BlobType:     blob.TypeAltruistCommit,
+		MaxUpdates:   4,
+		SweepFeeRate: 10000,
+	}
+
+	// Step 1: CreateSession on peer1, pausing peer1 inside Write of
+	// CreateSessionReply before handleClient returns.
+	peer1Base := wtmock.NewMockPeer(localPub, peerPub, nil, 0)
+	peer1 := &blockingReplyPeer{
+		MockPeer:     peer1Base,
+		blockOnWrite: 2, // 1: Init, 2: CreateSessionReply
+		wroteCh:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	t.Cleanup(peer1.unblock)
+	s.InboundPeerConnected(peer1)
+	sendMsg(t, initMsg, peer1Base, timeoutDuration)
+	recvReply(t, "MsgInit", peer1Base, timeoutDuration)
+	sendMsg(t, createMsg, peer1Base, timeoutDuration)
+
+	reply := recvReply(
+		t, "MsgCreateSessionReply", peer1Base, timeoutDuration,
+	)
+	require.Equal(
+		t, &wtwire.CreateSessionReply{
+			Code: wtwire.CodeOK,
+			Data: []byte{},
+		}, reply,
+	)
+
+	select {
+	case <-peer1.wroteCh:
+	case <-time.After(2 * timeoutDuration):
+		require.FailNow(t, "peer1 did not reach reply write block")
+	}
+
+	// Step 2: While peer1's handleClient is still blocked inside Write,
+	// immediately reconnect as peer2 with the same SessionID and send
+	// StateUpdate(seqnum=1, IsComplete=1).
+	peer2Base := wtmock.NewMockPeer(localPub, peerPub, nil, 0)
+	peer2 := &blockingReplyPeer{
+		MockPeer:     peer2Base,
+		blockOnWrite: 2, // 1: Init, 2: StateUpdateReply
+		wroteCh:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	t.Cleanup(peer2.unblock)
+	s.InboundPeerConnected(peer2)
+	sendMsg(t, initMsg, peer2Base, timeoutDuration)
+	recvReply(t, "MsgInit", peer2Base, timeoutDuration)
+
+	// Unblock peer1 now and confirm peer1 closes cleanly without disturbing
+	// peer2's active session.
+	peer1.unblock()
+	assertConnClosed(t, peer1Base, 2*timeoutDuration)
+
+	sendMsg(t, &wtwire.StateUpdate{
+		SeqNum:        1,
+		LastApplied:   0,
+		IsComplete:    1,
+		EncryptedBlob: testBlob,
+	}, peer2Base, timeoutDuration)
+
+	reply = recvReply(
+		t, "MsgStateUpdateReply", peer2Base, timeoutDuration,
+	)
+	require.IsType(t, &wtwire.StateUpdateReply{}, reply)
+	require.Equal(
+		t, &wtwire.StateUpdateReply{
+			Code:        wtwire.CodeOK,
+			LastApplied: 1,
+		}, reply,
+	)
+
+	select {
+	case <-peer2.wroteCh:
+	case <-time.After(2 * timeoutDuration):
+		require.FailNow(t, "peer2 did not reach reply write block")
+	}
+
+	// Step 3: While peer2 is still blocked inside Write of its final
+	// StateUpdateReply, immediately reconnect as peer3 with the same
+	// SessionID, send a non-final StateUpdate(seqnum=2), unblock peer2, and
+	// then send StateUpdate(seqnum=3, IsComplete=1) on peer3.
+	peer3Base := wtmock.NewMockPeer(localPub, peerPub, nil, 0)
+	peer3 := &blockingReplyPeer{
+		MockPeer:     peer3Base,
+		blockOnWrite: 3, // 1: Init, 2: reply #2, 3: reply #3 (final)
+		wroteCh:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	t.Cleanup(peer3.unblock)
+	s.InboundPeerConnected(peer3)
+	sendMsg(t, initMsg, peer3Base, timeoutDuration)
+	recvReply(t, "MsgInit", peer3Base, timeoutDuration)
+
+	// Unblock peer2; its deferred cleanup must not evict peer3.
+	peer2.unblock()
+	assertConnClosed(t, peer2Base, 2*timeoutDuration)
+
+	sendMsg(t, &wtwire.StateUpdate{
+		SeqNum:        2,
+		LastApplied:   1,
+		IsComplete:    0,
+		EncryptedBlob: testBlob,
+	}, peer3Base, timeoutDuration)
+	reply = recvReply(
+		t, "MsgStateUpdateReply", peer3Base, timeoutDuration,
+	)
+	require.Equal(
+		t, &wtwire.StateUpdateReply{
+			Code:        wtwire.CodeOK,
+			LastApplied: 2,
+		}, reply,
+	)
+
+	// A concurrent duplicate peer while peer3 is mid-stream must still be
+	// rejected.
+	dupPeer := wtmock.NewMockPeer(localPub, peerPub, nil, 0)
+	s.InboundPeerConnected(dupPeer)
+	assertConnClosed(t, dupPeer, 2*timeoutDuration)
+
+	sendMsg(t, &wtwire.StateUpdate{
+		SeqNum:        3,
+		LastApplied:   2,
+		IsComplete:    1,
+		EncryptedBlob: testBlob,
+	}, peer3Base, timeoutDuration)
+	reply = recvReply(
+		t, "MsgStateUpdateReply", peer3Base, timeoutDuration,
+	)
+	require.Equal(
+		t, &wtwire.StateUpdateReply{
+			Code:        wtwire.CodeOK,
+			LastApplied: 3,
+		}, reply,
+	)
+
+	select {
+	case <-peer3.wroteCh:
+	case <-time.After(2 * timeoutDuration):
+		require.FailNow(t, "peer3 did not reach reply write block")
+	}
+
+	// Step 4: While peer3 is still blocked inside Write of its final
+	// StateUpdateReply, immediately reconnect as peer4 and send
+	// DeleteSession.
+	peer4Base := wtmock.NewMockPeer(localPub, peerPub, nil, 0)
+	s.InboundPeerConnected(peer4Base)
+	sendMsg(t, initMsg, peer4Base, timeoutDuration)
+	recvReply(t, "MsgInit", peer4Base, timeoutDuration)
+
+	peer3.unblock()
+	assertConnClosed(t, peer3Base, 2*timeoutDuration)
+
+	sendMsg(t, &wtwire.DeleteSession{}, peer4Base, timeoutDuration)
+	reply = recvReply(
+		t, "MsgDeleteSessionReply", peer4Base, timeoutDuration,
+	)
+	require.Equal(
+		t, &wtwire.DeleteSessionReply{Code: wtwire.CodeOK}, reply,
+	)
+	assertConnClosed(t, peer4Base, 2*timeoutDuration)
 }

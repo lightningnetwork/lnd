@@ -1015,6 +1015,13 @@ func (s *UtxoSweeper) sweep(set InputSet,
 		return err
 	}
 
+	hasWalletInputs := false
+	if walletSet, ok := set.(interface {
+		WalletInputOutpoints() []wire.OutPoint
+	}); ok {
+		hasWalletInputs = len(walletSet.WalletInputOutpoints()) > 0
+	}
+
 	// Create a fee bump request and ask the publisher to broadcast it. The
 	// publisher will then take over and start monitoring the tx for
 	// potential fee bump.
@@ -1026,6 +1033,7 @@ func (s *UtxoSweeper) sweep(set InputSet,
 		MaxFeeRate:      s.cfg.MaxFeeRate.FeePerKWeight(),
 		StartingFeeRate: set.StartingFeeRate(),
 		Immediate:       set.Immediate(),
+		HasWalletInputs: hasWalletInputs,
 		// TODO(yy): pass the strategy here.
 	}
 

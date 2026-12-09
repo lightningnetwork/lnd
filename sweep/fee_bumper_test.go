@@ -2560,9 +2560,17 @@ func TestReplacementRejectionKeepsOldTx(t *testing.T) {
 				}
 				mockNoInputSpends(m, remoteReq.Inputs)
 				// Initial publication needs both signatures
-				// before its replacement is rejected.
+				// before its replacement is rejected. Fee
+				// rejections also retry the capped candidate
+				// during checkCap.
 				computeCalls, rawCalls := 3, 2
 				if testCase.removed {
+					computeCalls++
+					rawCalls++
+				}
+				if testCase.checkCap &&
+					isMempoolFeeError(testCase.reject) {
+
 					computeCalls++
 					rawCalls++
 				}
@@ -2672,9 +2680,15 @@ func TestReplacementRejectionKeepsOldTx(t *testing.T) {
 			} else {
 				record.tx = oldTx
 			}
+			checkCalls := 1
+			if testCase.checkCap &&
+				isMempoolFeeError(testCase.reject) {
+
+				checkCalls = 2
+			}
 			m.wallet.On(
 				"CheckMempoolAcceptance", mock.Anything,
-			).Return(testCase.reject).Once()
+			).Return(testCase.reject).Times(checkCalls)
 			if errors.Is(testCase.reject, chain.ErrMissingInputs) {
 				for i, inp := range req.Inputs {
 					spendChan := make(
@@ -5412,4 +5426,541 @@ func createTestInputWithLocktime(value int64, witnessType input.WitnessType,
 	)
 
 	return inp
+}
+
+// TestTxPublisherZeroDeltaStartAtMax verifies that when the budget-derived
+// maximum fee rate caps the estimated fee rate across a multi-block deadline,
+// TxPublisher publishes immediately at the budget ceiling instead of failing
+// initialization with a zero-delta error.
+func TestTxPublisherZeroDeltaStartAtMax(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a publisher at height 100 with a 10-block deadline (width=9)
+	// and a small budget whose max fee rate is strictly below the
+	// estimator's returned fee rate.
+	tp, m := createTestPublisherNoAux(t)
+	tp.currentHeight.Store(100)
+
+	inp := createTestInput(100_000, input.WitnessKeyHash)
+	req := &BumpRequest{
+		DeliveryAddress: changePkScript,
+		Inputs:          []input.Input{&inp},
+		Budget:          btcutil.Amount(1_000),
+		MaxFeeRate:      chainfee.SatPerKWeight(50_000),
+		DeadlineHeight:  110,
+		StartingFeeRate: fn.None[chainfee.SatPerKWeight](),
+		Immediate:       true,
+	}
+
+	maxFeeRateAllowed, err := req.MaxFeeRateAllowed()
+	require.NoError(t, err)
+	require.Greater(t, maxFeeRateAllowed, chainfee.SatPerKWeight(253))
+
+	// Return a deadline estimate higher than maxFeeRateAllowed so the fee
+	// function caps the starting fee rate at the budget maximum with zero
+	// delta.
+	m.estimator.On("EstimateFeePerKW", uint32(10)).Return(
+		maxFeeRateAllowed*2, nil,
+	).Once()
+	m.estimator.On("RelayFeePerKW").Return(
+		chainfee.SatPerKWeight(253),
+	).Once()
+	m.signer.On(
+		"ComputeInputScript", mock.Anything, mock.Anything,
+	).Return(&input.Script{}, nil).Once()
+	m.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(nil).Once()
+	m.wallet.On(
+		"PublishTransaction", mock.Anything, mock.Anything,
+	).Return(nil).Once()
+
+	// Broadcast the immediate request so TxPublisher initializes the
+	// zero-delta fee curve and publishes the sweep transaction at once.
+	results := tp.Broadcast(req)
+
+	// Assert the sweep publishes immediately at maxFeeRateAllowed within
+	// budget without failing fee-function initialization.
+	select {
+	case res := <-results:
+		require.NoError(t, res.Err)
+		require.Equal(t, TxPublished, res.Event)
+		require.Equal(t, maxFeeRateAllowed, res.FeeRate)
+		require.LessOrEqual(t, res.Fee, req.Budget)
+	case <-time.After(time.Second):
+		require.Fail(t, "timed out waiting for immediate publish")
+	}
+}
+
+// TestTxPublisherWalletFundedZeroDeltaDefers verifies that a wallet-funded
+// sweep whose estimated fee rate exceeds its budget-derived maximum with more
+// than one block remaining defers synchronously with ErrZeroFeeRateDelta
+// rather than spending confirmed wallet UTXOs in an under-priced tx.
+func TestTxPublisherWalletFundedZeroDeltaDefers(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a wallet-funded request at height 100 with a 10-block
+	// deadline (width=9) whose budget max fee rate is below the estimate.
+	tp, m := createTestPublisherNoAux(t)
+	tp.currentHeight.Store(100)
+
+	inp := createTestInput(100_000, input.WitnessKeyHash)
+	req := &BumpRequest{
+		DeliveryAddress: changePkScript,
+		Inputs:          []input.Input{&inp},
+		Budget:          btcutil.Amount(1_000),
+		MaxFeeRate:      chainfee.SatPerKWeight(50_000),
+		DeadlineHeight:  110,
+		StartingFeeRate: fn.None[chainfee.SatPerKWeight](),
+		Immediate:       true,
+		HasWalletInputs: true,
+	}
+
+	maxFeeRateAllowed, err := req.MaxFeeRateAllowed()
+	require.NoError(t, err)
+	require.Greater(t, maxFeeRateAllowed, chainfee.SatPerKWeight(253))
+
+	// Return an estimate above maxFeeRateAllowed so the fee curve starts
+	// capped with zero delta across width=9.
+	m.estimator.On("EstimateFeePerKW", uint32(10)).Return(
+		maxFeeRateAllowed*2, nil,
+	).Once()
+	m.estimator.On("RelayFeePerKW").Return(
+		chainfee.SatPerKWeight(253),
+	).Once()
+
+	// Broadcast the immediate wallet-funded request and expect synchronous
+	// deferral before any signing or mempool broadcast occurs.
+	results := tp.Broadcast(req)
+
+	// Verify Broadcast buffered a retryable ErrZeroFeeRateDelta result
+	// immediately so the sweeper can release wallet reservations in the
+	// same round.
+	select {
+	case res := <-results:
+		require.Equal(t, TxFailed, res.Event)
+		require.ErrorIs(t, res.Err, ErrZeroFeeRateDelta)
+		require.Nil(t, res.Tx)
+	default:
+		require.Fail(t, "expected synchronous ErrZeroFeeRateDelta")
+	}
+}
+
+// TestTxPublisherWalletFundedAtDeadlinePublishes verifies that a wallet-funded
+// sweep with confTarget <= 1 (width == 0, delta == 0) still publishes at its
+// budget ceiling when the deadline is reached.
+func TestTxPublisherWalletFundedAtDeadlinePublishes(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a wallet-funded request at height 100 with deadline 101
+	// (confTarget=1, width=0, delta=0).
+	tp, m := createTestPublisherNoAux(t)
+	tp.currentHeight.Store(100)
+
+	inp := createTestInput(100_000, input.WitnessKeyHash)
+	req := &BumpRequest{
+		DeliveryAddress: changePkScript,
+		Inputs:          []input.Input{&inp},
+		Budget:          btcutil.Amount(1_000),
+		MaxFeeRate:      chainfee.SatPerKWeight(50_000),
+		DeadlineHeight:  101,
+		StartingFeeRate: fn.None[chainfee.SatPerKWeight](),
+		Immediate:       true,
+		HasWalletInputs: true,
+	}
+
+	maxFeeRateAllowed, err := req.MaxFeeRateAllowed()
+	require.NoError(t, err)
+
+	m.signer.On(
+		"ComputeInputScript", mock.Anything, mock.Anything,
+	).Return(&input.Script{}, nil).Once()
+	m.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(nil).Once()
+	m.wallet.On(
+		"PublishTransaction", mock.Anything, mock.Anything,
+	).Return(nil).Once()
+
+	// Broadcast the wallet-funded request at the deadline and expect it to
+	// publish at maxFeeRateAllowed rather than deferring on zero delta.
+	results := tp.Broadcast(req)
+
+	// Verify publication succeeds immediately at the budget ceiling.
+	select {
+	case res := <-results:
+		require.NoError(t, res.Err)
+		require.Equal(t, TxPublished, res.Event)
+		require.Equal(t, maxFeeRateAllowed, res.FeeRate)
+	default:
+		require.Fail(t, "expected immediate deadline publish")
+	}
+}
+
+// capRetryFixture holds a published fresh CommitmentRevoke sweep whose next
+// block bump advances directly to maxFeeRateAllowed.
+type capRetryFixture struct {
+	tp                *TxPublisher
+	mocks             *mockers
+	record            *monitorRecord
+	results           <-chan *BumpResult
+	initialTxid       chainhash.Hash
+	maxFeeRateAllowed chainfee.SatPerKWeight
+}
+
+// setupCapRetryPublisher publishes a fresh CommitmentRevoke sweep at height 100
+// with a 2-block deadline (height 102) and low initial fee rate so the first
+// bump at height 101 steps directly to maxFeeRateAllowed.
+func setupCapRetryPublisher(t *testing.T,
+	store SweeperStore) *capRetryFixture {
+
+	t.Helper()
+
+	tp, m := createTestPublisherNoAux(t)
+	if store != nil {
+		tp.cfg.Store = store
+	}
+	tp.currentHeight.Store(100)
+
+	inp := createTestInput(100_000, input.CommitmentRevoke)
+	req := &BumpRequest{
+		DeliveryAddress: changePkScript,
+		Inputs:          []input.Input{&inp},
+		Budget:          btcutil.Amount(10_000),
+		MaxFeeRate:      chainfee.SatPerKWeight(50_000),
+		DeadlineHeight:  102,
+		StartingFeeRate: fn.None[chainfee.SatPerKWeight](),
+		Immediate:       true,
+	}
+
+	maxFeeRateAllowed, err := req.MaxFeeRateAllowed()
+	require.NoError(t, err)
+	require.Greater(t, maxFeeRateAllowed, chainfee.SatPerKWeight(1_000))
+
+	// Publish the initial sweep tx at the low 253 sat/kw floor.
+	m.estimator.On("EstimateFeePerKW", uint32(2)).Return(
+		chainfee.SatPerKWeight(253), nil,
+	).Once()
+	m.estimator.On("RelayFeePerKW").Return(
+		chainfee.SatPerKWeight(253),
+	).Once()
+	m.signer.On(
+		"SignOutputRaw", mock.Anything, mock.Anything,
+	).Return(&ecdsa.Signature{}, nil).Once()
+	m.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(nil).Once()
+	m.wallet.On(
+		"PublishTransaction", mock.Anything, mock.Anything,
+	).Return(nil).Once()
+
+	results := tp.Broadcast(req)
+	var (
+		initialTxid chainhash.Hash
+		requestID   uint64
+	)
+	select {
+	case res := <-results:
+		require.NoError(t, res.Err)
+		require.Equal(t, TxPublished, res.Event)
+		initialTxid = res.Tx.TxHash()
+		requestID = res.requestID
+	case <-time.After(time.Second):
+		require.Fail(t, "timed out waiting for initial publish")
+	}
+
+	record, ok := tp.records.Load(requestID)
+	require.True(t, ok)
+	require.False(t, record.retryCandidate.Load())
+
+	return &capRetryFixture{
+		tp:                tp,
+		mocks:             m,
+		record:            record,
+		results:           results,
+		initialTxid:       initialTxid,
+		maxFeeRateAllowed: maxFeeRateAllowed,
+	}
+}
+
+// TestTxPublisherRetryRejectedAtCap verifies that when a fresh sweep advances
+// to its fee ceiling and CheckMempoolAcceptance rejects the replacement with a
+// fee refusal or transient mempool/backend error, TxPublisher marks
+// retryCandidate and retries the ceiling replacement on the next block until
+// accepted.
+func TestTxPublisherRetryRejectedAtCap(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name           string
+		checkErr       error
+		expectRetained bool
+	}{
+		{
+			name:           "insufficient_fee_refusal",
+			checkErr:       chain.ErrInsufficientFee,
+			expectRetained: false,
+		},
+		{
+			name:           "mempool_min_fee_rejected",
+			checkErr:       chain.ErrMempoolMinFeeNotMet,
+			expectRetained: false,
+		},
+		{
+			name:           "transient_rpc_eof",
+			checkErr:       io.EOF,
+			expectRetained: true,
+		},
+		{
+			name:           "transient_mempool_full",
+			checkErr:       chain.ErrMempoolFull,
+			expectRetained: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a published CommitmentRevoke sweep whose
+			// ceiling replacement is rejected on height 101 and
+			// accepted on height 102.
+			fx := setupCapRetryPublisher(t, nil)
+
+			fx.mocks.signer.On(
+				"SignOutputRaw",
+				mock.Anything, mock.Anything,
+			).Return(&ecdsa.Signature{}, nil).Twice()
+			fx.mocks.wallet.On(
+				"CheckMempoolAcceptance", mock.Anything,
+			).Return(tc.checkErr).Once()
+			fx.mocks.wallet.On(
+				"CheckMempoolAcceptance", mock.Anything,
+			).Return(nil).Once()
+			fx.mocks.wallet.On(
+				"PublishTransaction",
+				mock.Anything, mock.Anything,
+			).Return(nil).Once()
+
+			// Step to the ceiling at height 101 and verify the
+			// rejected replacement retains the initial tx while
+			// scheduling a candidate retry.
+			require.True(
+				t, fx.record.bumpRunning.CompareAndSwap(
+					false, true,
+				),
+			)
+			fx.tp.wg.Add(1)
+			fx.tp.handleFeeBumpTx(fx.record, 101)
+			require.Equal(t, fx.initialTxid, fx.record.tx.TxHash())
+			require.True(t, fx.record.retryCandidate.Load())
+			require.Equal(
+				t, tc.expectRetained,
+				fx.record.retainedReplacement.Load(),
+			)
+
+			// Advance to height 102 (curve already at ceiling) and
+			// verify retryPendingCandidate publishes the cap-rate
+			// replacement and clears retryCandidate and
+			// retainedReplacement.
+			require.True(
+				t, fx.record.bumpRunning.CompareAndSwap(
+					false, true,
+				),
+			)
+			fx.tp.wg.Add(1)
+			fx.tp.handleFeeBumpTx(fx.record, 102)
+			select {
+			case res := <-fx.results:
+				require.NoError(t, res.Err)
+				require.Equal(t, TxReplaced, res.Event)
+				require.Equal(
+					t, fx.maxFeeRateAllowed, res.FeeRate,
+				)
+				require.NotEqual(
+					t, fx.initialTxid, res.Tx.TxHash(),
+				)
+			case <-time.After(time.Second):
+				require.Fail(
+					t, "timed out waiting for cap retry",
+				)
+			}
+			require.False(t, fx.record.retryCandidate.Load())
+			require.False(t, fx.record.retainedReplacement.Load())
+
+			// Advance to height 103 and verify no further
+			// replacement attempts occur once accepted.
+			require.True(
+				t, fx.record.bumpRunning.CompareAndSwap(
+					false, true,
+				),
+			)
+			fx.tp.wg.Add(1)
+			fx.tp.handleFeeBumpTx(fx.record, 103)
+		})
+	}
+}
+
+// TestTxPublisherRetryBroadcastFeeErrorAtCap verifies that a fee refusal from
+// PublishTransaction on a ceiling replacement marks retryCandidate from false
+// and succeeds on the next block.
+func TestTxPublisherRetryBroadcastFeeErrorAtCap(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a published CommitmentRevoke sweep whose ceiling replacement
+	// passes CheckMempoolAcceptance on height 101, fails PublishTransaction
+	// with lnwallet.ErrMempoolFee, and succeeds on height 102.
+	fx := setupCapRetryPublisher(t, nil)
+
+	fx.mocks.signer.On(
+		"SignOutputRaw", mock.Anything, mock.Anything,
+	).Return(&ecdsa.Signature{}, nil).Twice()
+	fx.mocks.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(nil).Twice()
+	fx.mocks.wallet.On(
+		"PublishTransaction", mock.Anything, mock.Anything,
+	).Return(lnwallet.ErrMempoolFee).Once()
+	fx.mocks.wallet.On(
+		"PublishTransaction", mock.Anything, mock.Anything,
+	).Return(nil).Once()
+
+	// Step to ceiling at height 101 and verify the PublishTransaction fee
+	// refusal keeps the initial tx active and sets retryCandidate.
+	require.True(t, fx.record.bumpRunning.CompareAndSwap(false, true))
+	fx.tp.wg.Add(1)
+	fx.tp.handleFeeBumpTx(fx.record, 101)
+	require.Equal(t, fx.initialTxid, fx.record.tx.TxHash())
+	require.True(t, fx.record.retryCandidate.Load())
+
+	// Retry on height 102 and confirm TxReplaced arrives at
+	// maxFeeRateAllowed with retryCandidate cleared.
+	require.True(t, fx.record.bumpRunning.CompareAndSwap(false, true))
+	fx.tp.wg.Add(1)
+	fx.tp.handleFeeBumpTx(fx.record, 102)
+	select {
+	case res := <-fx.results:
+		require.NoError(t, res.Err)
+		require.Equal(t, TxReplaced, res.Event)
+		require.Equal(t, fx.maxFeeRateAllowed, res.FeeRate)
+		require.NotEqual(t, fx.initialTxid, res.Tx.TxHash())
+	case <-time.After(time.Second):
+		require.Fail(t, "timed out waiting for cap replacement retry")
+	}
+	require.False(t, fx.record.retryCandidate.Load())
+
+	// Advance to height 103 and verify no further publication occurs.
+	require.True(t, fx.record.bumpRunning.CompareAndSwap(false, true))
+	fx.tp.wg.Add(1)
+	fx.tp.handleFeeBumpTx(fx.record, 103)
+}
+
+// TestTxPublisherRetryPersistErrorAtCap verifies that a transient persistence
+// failure during broadcast of a ceiling replacement marks retryCandidate from
+// false and retries both persistence and publication on the next block.
+func TestTxPublisherRetryPersistErrorAtCap(t *testing.T) {
+	t.Parallel()
+
+	// Arrange three ordered StoreTx expectations: initial broadcast
+	// succeeds, the first ceiling replacement fails persistence, and the
+	// next-block retry persists ownership before PublishTransaction runs.
+	store := &MockSweeperStore{}
+	t.Cleanup(func() {
+		store.AssertExpectations(t)
+	})
+
+	initialStore := store.On("StoreTx", mock.Anything).Return(nil).Once()
+	failedReplaceStore := store.On(
+		"StoreTx", mock.Anything,
+	).Return(errDummy).Once().NotBefore(initialStore)
+	retryReplaceStore := store.On(
+		"StoreTx", mock.Anything,
+	).Return(nil).Once().NotBefore(failedReplaceStore)
+
+	fx := setupCapRetryPublisher(t, store)
+
+	fx.mocks.signer.On(
+		"SignOutputRaw", mock.Anything, mock.Anything,
+	).Return(&ecdsa.Signature{}, nil).Twice()
+	fx.mocks.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(nil).Twice()
+	fx.mocks.wallet.On(
+		"PublishTransaction", mock.Anything, mock.Anything,
+	).Return(nil).Once().NotBefore(retryReplaceStore)
+
+	// Step to ceiling at height 101 and verify the persistence failure
+	// keeps the initial tx active and sets retryCandidate.
+	require.True(t, fx.record.bumpRunning.CompareAndSwap(false, true))
+	fx.tp.wg.Add(1)
+	fx.tp.handleFeeBumpTx(fx.record, 101)
+	require.Equal(t, fx.initialTxid, fx.record.tx.TxHash())
+	require.True(t, fx.record.retryCandidate.Load())
+
+	// Retry on height 102 and confirm persistence precedes publication,
+	// TxReplaced arrives at maxFeeRateAllowed, and retryCandidate clears.
+	require.True(t, fx.record.bumpRunning.CompareAndSwap(false, true))
+	fx.tp.wg.Add(1)
+	fx.tp.handleFeeBumpTx(fx.record, 102)
+	select {
+	case res := <-fx.results:
+		require.NoError(t, res.Err)
+		require.Equal(t, TxReplaced, res.Event)
+		require.Equal(t, fx.maxFeeRateAllowed, res.FeeRate)
+		require.NotEqual(t, fx.initialTxid, res.Tx.TxHash())
+	case <-time.After(time.Second):
+		require.Fail(t, "timed out waiting for cap replacement retry")
+	}
+	require.False(t, fx.record.retryCandidate.Load())
+
+	// Advance to height 103 and verify no further publication occurs.
+	require.True(t, fx.record.bumpRunning.CompareAndSwap(false, true))
+	fx.tp.wg.Add(1)
+	fx.tp.handleFeeBumpTx(fx.record, 103)
+}
+
+// TestTxPublisherPermanentRejectionClearsRetryAtCap verifies that when a
+// transient mempool check failure at the fee ceiling is followed by a
+// permanent rejection on the next block, retryCandidate is cleared and later
+// blocks stop re-signing the rejected replacement while retaining oldTx.
+func TestTxPublisherPermanentRejectionClearsRetryAtCap(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a published CommitmentRevoke sweep whose ceiling replacement
+	// hits a transient io.EOF at height 101 followed by a permanent script
+	// rejection at height 102.
+	fx := setupCapRetryPublisher(t, nil)
+
+	fx.mocks.signer.On(
+		"SignOutputRaw", mock.Anything, mock.Anything,
+	).Return(&ecdsa.Signature{}, nil).Twice()
+	transientCheck := fx.mocks.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(io.EOF).Once()
+	fx.mocks.wallet.On(
+		"CheckMempoolAcceptance", mock.Anything,
+	).Return(chain.ErrScriptVerifyFlag).Once().NotBefore(transientCheck)
+
+	// Height 101 hits io.EOF (wrapped as ErrUndefined) and schedules retry.
+	require.True(t, fx.record.bumpRunning.CompareAndSwap(false, true))
+	fx.tp.wg.Add(1)
+	fx.tp.handleFeeBumpTx(fx.record, 101)
+	require.Equal(t, fx.initialTxid, fx.record.tx.TxHash())
+	require.True(t, fx.record.retryCandidate.Load())
+	require.True(t, fx.record.retainedReplacement.Load())
+
+	// Height 102 retries and hits a permanent script rejection, clearing
+	// retryCandidate while keeping oldTx monitored.
+	require.True(t, fx.record.bumpRunning.CompareAndSwap(false, true))
+	fx.tp.wg.Add(1)
+	fx.tp.handleFeeBumpTx(fx.record, 102)
+	require.Equal(t, fx.initialTxid, fx.record.tx.TxHash())
+	require.False(t, fx.record.retryCandidate.Load())
+	require.True(t, fx.record.retainedReplacement.Load())
+
+	// Height 103 must not re-sign or re-check the permanently rejected
+	// replacement.
+	require.True(t, fx.record.bumpRunning.CompareAndSwap(false, true))
+	fx.tp.wg.Add(1)
+	fx.tp.handleFeeBumpTx(fx.record, 103)
 }

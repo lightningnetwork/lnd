@@ -1395,8 +1395,18 @@ func TestSweepPendingInputsRetainsReservationOnSyncPublish(t *testing.T) {
 	aggregator.On("ClusterInputs", pis).Return([]InputSet{
 		first, second, selfFunded,
 	}).Once()
-	publisher.On("Broadcast", mock.Anything).Return(pubChan).Once()
-	publisher.On("Broadcast", mock.Anything).Return(selfPendingChan).Once()
+	publisher.On(
+		"Broadcast",
+		mock.MatchedBy(func(req *BumpRequest) bool {
+			return req.HasWalletInputs
+		}),
+	).Return(pubChan).Once()
+	publisher.On(
+		"Broadcast",
+		mock.MatchedBy(func(req *BumpRequest) bool {
+			return !req.HasWalletInputs
+		}),
+	).Return(selfPendingChan).Once()
 
 	// Run one sweep round so second observes coin still reserved by first,
 	// while selfFunded broadcasts without needing wallet inputs.

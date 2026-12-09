@@ -204,6 +204,12 @@ type BumpRequest struct {
 	// Immediate is used to specify that the tx should be broadcast
 	// immediately.
 	Immediate bool
+
+	// HasWalletInputs reports whether this request includes borrowed
+	// wallet UTXOs. Wallet-funded sweeps defer on zero fee rate delta when
+	// more than one block remains before the deadline so scarce confirmed
+	// wallet coins are not locked in an under-priced sweep tx.
+	HasWalletInputs bool
 }
 
 // MaxFeeRateAllowed returns the maximum fee rate allowed for the given
@@ -619,10 +625,35 @@ func (t *TxPublisher) initializeFeeFunction(
 	// Initialize the fee function and return it.
 	//
 	// TODO(yy): return based on differet req.Strategy?
-	return NewLinearFeeFunction(
+	feeFunc, err := NewLinearFeeFunction(
 		maxFeeRateAllowed, confTarget, t.cfg.Estimator,
 		req.StartingFeeRate,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	// Wallet-funded sweeps (such as anchor CPFPs) lock scarce confirmed
+	// wallet UTXOs once published. When a wallet-funded sweep's fee curve
+	// has zero delta with width > 1 (confTarget > 2, for example when the
+	// network estimate exceeds its budget well before the deadline), defer
+	// publication with ErrZeroFeeRateDelta rather than broadcasting an
+	// under-priced tx that could starve other urgent claims. Self-funded
+	// sweeps (such as revoked breach outputs) do not borrow wallet coins
+	// and may start immediately at their budget ceiling.
+	if req.HasWalletInputs && feeFunc.deltaFeeRate == 0 &&
+		feeFunc.width > 1 {
+
+		log.Debugf("Deferring wallet-funded sweep with zero fee rate "+
+			"delta: startingFeeRate=%v, endingFeeRate=%v, "+
+			"width=%v, delta=%v", feeFunc.startingFeeRate,
+			feeFunc.endingFeeRate, feeFunc.width,
+			feeFunc.deltaFeeRate)
+
+		return nil, ErrZeroFeeRateDelta
+	}
+
+	return feeFunc, nil
 }
 
 // isMempoolFeeError shares full-candidate fee policy with diagnostic probes.
@@ -1982,8 +2013,9 @@ func (t *TxPublisher) handleInitialTxError(r *monitorRecord, err error) {
 	case errors.Is(err, ErrTxNoOutput):
 		result.Event = TxFailed
 
-	// An infeasible starting rate or zero fee rate delta is retryable.
-	// Do not try to initialize the same fee function again here.
+	// An infeasible starting fee rate or deferred wallet-funded zero-delta
+	// curve is retryable. Do not try to initialize the same fee function
+	// again here.
 	case errors.Is(err, ErrZeroFeeRateDelta),
 		errors.Is(err, errStartingFeeRateTooHigh):
 		result.Event = TxFailed
@@ -2370,25 +2402,13 @@ func (t *TxPublisher) createAndPublishTx(
 		}
 	}
 
-	// If the result error is fee related, we will return no error and let
-	// the fee bumper retry it at next block.
-	//
-	// NOTE: we may get this error if we've bypassed the mempool check,
-	// which means we are using neutrino backend.
-	if isFeeErr {
-		log.Debugf("Failed to bump tx %v: %v", oldTx.TxHash(),
-			result.Err)
-
-		return fn.None[BumpResult]()
-	}
-
 	// A successful replacement tx is created, attach the old tx.
 	result.ReplacedTx = oldTx
 
-	// A wallet publication error is ambiguous: the transaction may already
-	// be accepted by the backend or rebroadcaster. Keep monitoring the last
-	// accepted transaction and retry this candidate rate instead of
-	// retiring its inputs.
+	// Any failed wallet publication (including fee refusals and ambiguous
+	// broadcast errors) does not displace the accepted tx. Keep monitoring
+	// the last accepted tx and mark retryCandidate so the next block
+	// retries this rate even when the fee curve is already at its ceiling.
 	if result.Event == TxFailed {
 		r.retryCandidate.Store(true)
 
@@ -2896,15 +2916,21 @@ func (t *TxPublisher) handleReplacementTxError(r *monitorRecord,
 	// - if the deadline is close, we expect the fee function to give us a
 	//   higher fee rate. If the fee rate cannot satisfy the RBF rules, it
 	//   means the budget is not enough.
-	if isFeeErr {
+	if isMempoolFeeError(err) {
 		log.Debugf("Failed to bump tx %v: %v", oldTx.TxHash(), err)
+		r.retryCandidate.Store(true)
+
 		return fn.None[BumpResult]()
 	}
 
 	// Rejection did not displace oldTx. Keep its existing monitoring and
-	// rebroadcast instead of diagnosing standalone probes against it.
+	// rebroadcast instead of diagnosing standalone probes against it, and
+	// record whether the latest rejection is transient so a subsequent
+	// permanent rejection clears any prior retryCandidate flag.
 	if errors.Is(err, errMempoolRejected) {
 		r.retainedReplacement.Store(true)
+		r.retryCandidate.Store(isTransientMempoolError(err))
+
 		return fn.None[BumpResult]()
 	}
 

@@ -2003,9 +2003,6 @@ func (b *BreachArbitrator) justiceFeeRate(confHeight, currentHeight,
 	feeFunction, err := sweep.NewLinearFeeFunction(
 		maxRate, fullTarget, b.cfg.Estimator, fn.Some(startRate),
 	)
-	if errors.Is(err, sweep.ErrZeroFeeRateDelta) {
-		return maxRate, nil
-	}
 	if err != nil {
 		return 0, err
 	}

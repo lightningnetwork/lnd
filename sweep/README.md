@@ -187,6 +187,22 @@ The ending fee rate is the value from dividing the budget by the size of the
 sweeping transaction, and capped at the `--sweeper.maxfeerate`. The ending fee
 rate can be overridden by setting the `--budget` via `bumpfee` cli.
 
+When the estimated starting fee rate is capped at the ending fee rate,
+`LinearFeeFunction` initializes with a zero delta. For self-funded sweeps
+(such as revoked breach outputs that do not borrow wallet coins),
+`TxPublisher` publishes immediately at that ceiling across any remaining
+deadline instead of failing initialization, and `Increment` then returns
+`ErrMaxPosition` immediately. For wallet-funded sweeps (such as anchor CPFPs),
+`TxPublisher` still rejects a zero-delta curve with `ErrZeroFeeRateDelta` while
+`width > 1` (`confTarget > 2`) so scarce confirmed wallet UTXOs are not locked
+in an under-priced sweep transaction. When integer rounding produces a zero
+delta while the starting fee rate is still below the ending fee rate on a
+self-funded sweep, `Increment` skips intermediate flat positions to `width - 1`
+before advancing to the ending fee rate on the next call. When more than one
+block remains (`confTarget > 1`), explicit caller-supplied starting fee rates
+above the budget-derived ending fee rate are still rejected (for
+`confTarget <= 1`, the curve immediately uses the ending fee rate).
+
 For instance, suppose `lnd` is using `bitcoind` as its fee estimator, and an
 input with a deadline of 1000 blocks and a budget of 200,000 sats is being
 swept in a transaction that has a size of 500 vbytes, the fee function will be

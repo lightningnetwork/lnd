@@ -812,6 +812,7 @@ func (d *DefaultWalletImpl) BuildChainControl(
 		CoinSelectionStrategy: walletConfig.CoinSelectionStrategy,
 		AuxLeafStore:          partialChainControl.Cfg.AuxLeafStore,
 		AuxSigner:             partialChainControl.Cfg.AuxSigner,
+		ShrincsTreeDepth:      d.cfg.ProtocolOptions.ShrincsTreeDepth,
 	}
 
 	// The broadcast is already always active for neutrino nodes, so we

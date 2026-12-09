@@ -6155,6 +6155,11 @@ func TestCommitmentTypeFundmaxSanityCheck(t *testing.T) {
 		"SIMPLE_TAPROOT_OVERLAY":  6,
 		"TAPROOT":                 7,
 		"SIMPLE_TAPROOT_FINAL":    7,
+
+		// A channel with SHRINCS funding keys behaves as an anchor
+		// channel here: its funding output has the size of a taproot
+		// output, and it has anchors, so the anchor reserve applies.
+		"SHRINCS": 8,
 	}
 
 	for commitmentType, protoValue := range lnrpc.CommitmentType_value {

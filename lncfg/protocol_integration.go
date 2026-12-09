@@ -37,6 +37,16 @@ type ProtocolOptions struct {
 	// the experimental taproot overlay chan type.
 	TaprootOverlayChans bool `long:"simple-taproot-overlay-chans" description:"if set, then lnd will create and accept requests for channels using the taproot overlay commitment type"`
 
+	// ShrincsFundingChans should be set if we want to enable support for
+	// the experimental channels whose funding output is a P2MR output
+	// that both parties spend with a SHRINCS signature each. It requires
+	// a chain backend that enforces P2MR and SHRINCS.
+	ShrincsFundingChans bool `long:"shrincs-funding-chans" description:"if set, then lnd will create and accept requests for channels whose funding output is a P2MR output spent with SHRINCS post-quantum signatures"`
+
+	// ShrincsTreeDepth is the depth of the stateful tree of the SHRINCS
+	// funding keys of new channels.
+	ShrincsTreeDepth uint8 `long:"shrincs-tree-depth" default:"16" description:"the depth of the stateful tree of the SHRINCS funding keys of new channels: a key signs 2^depth commitments of the remote party, after which the channel must be closed. At most 22"`
+
 	// Anchors is retained as a no-op for integration test compatibility.
 	Anchors bool `long:"anchors" description:"deprecated; anchor commitment support is always enabled"`
 

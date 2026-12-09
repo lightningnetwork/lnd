@@ -452,6 +452,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testMPPReleasedSiblingRestart,
 	},
 	{
+		Name:     "invoice pending settle compat",
+		TestFunc: testInvoicePendingSettleCompat,
+	},
+	{
 		Name:     "sendpayment amp invoice",
 		TestFunc: testSendPaymentAMPInvoice,
 	},

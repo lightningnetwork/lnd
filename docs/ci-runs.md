@@ -36,7 +36,7 @@ a re-run sees the labels as they are at that moment.
 ```mermaid
 flowchart TD
     Start(["main.yml run starts"]) --> Ev{"Event?"}
-    Ev -->|"workflow_call from nightly.yml"| Nightly["nightly"]
+    Ev -->|"workflow_call from nightly.yml or release.yaml"| Nightly["nightly"]
     Ev -->|merge_group| Merge["merge"]
     Ev -->|pull_request| Hold{"ci-hold label<br/>present?"}
     Ev -->|"anything else"| Err["gate fails:<br/>Unsupported event"]
@@ -57,13 +57,19 @@ read, the run stays held.
 | --- | --- | --- | --- |
 | `held` | New PRs, and PRs with `ci-hold` | Use no runners until a maintainer looks at the PR. `CI result` fails. | 2 |
 | `pr` | PR pushes, reopen, draft and ready toggles | Fast checks: static checks, lint, commits, cross-compilation, fast unit tests, release notes. | 13 (11 as draft, 6 docs-only; 1 fewer on external PRs) |
-| `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: adds the full unit matrix, Linux itests, ARM build, backwards compatibility. | 29 (31 on a member PR, 30 on an external PR) |
-| `nightly` | 03:00 UTC daily and manual dispatch, on master | Everything: adds the remaining DB itest variants, Windows and macOS itests, coverage. | 36 (37 scheduled, including `Report nightly result`) |
+| `merge` | Merge-queue entries, and PRs with `full-ci` | Adds ARM builds, default race tests, and basic Linux itests. Storage-sensitive changes and `full-ci` also run the backend matrices. | Varies by selected jobs |
+| `nightly` | 03:00 UTC daily, manual nightly dispatch, and release preparation | Full matrix, including remaining DB variants and Windows and macOS itests. Nightly also reports coverage. | Varies by trigger |
 
 Runner counts are jobs per run, including `CI gate` and `CI result` (plus
 `Report nightly result` in `nightly.yml` on scheduled runs). External PRs skip
-`Cache Cleanup`. There is no push-to-master run, so nightly is the only run of
-the jobs that the merge queue doesn't run.
+`Cache Cleanup`. Nightly and release preparation run the full maintained matrix.
+
+The merge queue uses the combined diff from the merge-group event. Changes
+to storage packages, database-backed packages including `discovery`, test
+fixtures, build files, or CI scripts select backend coverage. Renames check
+both paths. A queued PR with `full-ci` requests backend coverage for queue
+runs while it is queued. If the comparison or queue labels cannot be verified,
+CI selects the broader matrix.
 
 ## A pull request from open to merge
 
@@ -108,9 +114,10 @@ ten legs run.
 | `Cross compilation` i386, amd64 (`cross-compile`) | | ✅ not on drafts | ✅ | ✅ |
 | `Cross compilation` arm (`cross-compile-arm`) | | | ✅ | ✅ |
 | `Run unit tests` unit-cover, unit-module (`unit-test`) | | ✅ | ✅ | ✅ |
-| `Run unit tests` DB tags and race, 8 legs (`unit-test-merge`) | | | ✅ | ✅ |
+| `Run unit tests` default race (`unit-test-race`) | | | ✅ | ✅ |
+| `Run unit tests` backend and backend race, 7 legs (`unit-test-merge`) | | | Storage-sensitive / `full-ci` | ✅ |
 | `Run basic itests`, 5 backends (`basic-integration-test`) | | | ✅ | ✅ |
-| `Run itests` etcd, sqlite, postgres (`integration-test`) | | | ✅ | ✅ |
+| `Run itests` etcd, sqlite, postgres (`integration-test`) | | | Storage-sensitive / `full-ci` | ✅ |
 | `Run itests` rpcpolling, native SQL, 5 legs (`integration-test-nightly`) | | | | ✅ |
 | `Run windows itest`, `Run macOS itest` | | | | ✅ |
 | `Backwards compatibility test` | | | ✅ | ✅ |
@@ -303,7 +310,7 @@ existing seeds.
 | `CI result` names a skipped job | A job that the tier expects was skipped. | Look at that job's `if` condition, and at the tier lists in `ci-result`. |
 | Check is "Expected, waiting for status" | The PR's last run predates a workflow change. | Push a commit; a re-run reuses the old workflow. |
 | `Check commits` fails with "disk quota exceeded" | Go wrote its build directory to the `/tmp` tmpfs. | Confirm the job uses `.github/actions/setup-go`, which sets `GOTMPDIR`. |
-| The merge queue removed a PR that passed on the PR | The merge queue runs the larger `merge` tier on the merge-group commit. | Open the queue run's `CI result`; add `full-ci` to reproduce on the PR. |
+| The merge queue removed a PR that passed on the PR | The merge queue runs additional checks on the merge-group commit. | Open the queue run's `CI result`; add `full-ci` to run the broader merge tier on the PR. |
 | An issue labeled `nightly-failure` is open | The last scheduled nightly failed. | Follow the job links in the issue; the next passing nightly closes it. |
 
 ## Other workflows

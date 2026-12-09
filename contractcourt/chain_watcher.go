@@ -543,6 +543,18 @@ func (c *chainWatcher) handleUnknownLocalState(
 		&c.cfg.chanState.LocalChanCfg, &c.cfg.chanState.RemoteChanCfg,
 	)
 
+	// The to_local output of our commitment of a channel with SHRINCS
+	// funding keys commits to the hash of our per commitment secret.
+	if c.cfg.chanState.ChanType.HasShrincsFunding() {
+		commitKeyRing.Shrincs, err = lnwallet.NewShrincsCommitKeys(
+			c.cfg.chanState.ShrincsFunding, lntypes.Local,
+			input.ShrincsRevocationHash(commitSecret[:]),
+		)
+		if err != nil {
+			return false, err
+		}
+	}
+
 	auxResult, err := fn.MapOptionZ(
 		c.cfg.auxLeafStore,
 		//nolint:ll
@@ -570,10 +582,9 @@ func (c *chainWatcher) handleUnknownLocalState(
 			return l.RemoteAuxLeaf
 		},
 	)(auxResult.AuxLeaves)
-	remoteScript, _, err := lnwallet.CommitScriptToRemote(
+	remoteScript, _, err := lnwallet.KeyRingScriptToRemote(
 		c.cfg.chanState.ChanType, c.cfg.chanState.IsInitiator,
-		commitKeyRing.ToRemoteKey, leaseExpiry,
-		remoteAuxLeaf,
+		commitKeyRing, leaseExpiry, remoteAuxLeaf,
 	)
 	if err != nil {
 		return false, err
@@ -587,9 +598,9 @@ func (c *chainWatcher) handleUnknownLocalState(
 			return l.LocalAuxLeaf
 		},
 	)(auxResult.AuxLeaves)
-	localScript, err := lnwallet.CommitScriptToSelf(
+	localScript, err := lnwallet.KeyRingScriptToSelf(
 		c.cfg.chanState.ChanType, c.cfg.chanState.IsInitiator,
-		commitKeyRing.ToLocalKey, commitKeyRing.RevocationKey,
+		commitKeyRing,
 		uint32(c.cfg.chanState.LocalChanCfg.CsvDelay), leaseExpiry,
 		localAuxLeaf,
 	)
@@ -1881,7 +1892,20 @@ func deriveFundingPkScript(chanState *chanstate.OpenChannel) ([]byte, error) {
 		fundingPkScript []byte
 	)
 
-	if chanState.ChanType.IsTaproot() {
+	//nolint:gocritic
+	if chanState.ChanType.HasShrincsFunding() {
+		shrincsFunding := chanState.ShrincsFunding
+		if shrincsFunding == nil {
+			return nil, chanstate.ErrNoShrincsFunding
+		}
+
+		fundingPkScript, err = input.ShrincsFundingPkScript(
+			shrincsFunding.LocalKey, shrincsFunding.RemoteKey,
+		)
+		if err != nil {
+			return nil, err
+		}
+	} else if chanState.ChanType.IsTaproot() {
 		fundingPkScript, _, err = input.GenTaprootFundingScript(
 			localKey, remoteKey, 0, chanState.TapscriptRoot,
 		)

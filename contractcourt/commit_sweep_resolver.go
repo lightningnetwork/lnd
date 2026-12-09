@@ -452,6 +452,14 @@ func (c *commitSweepResolver) decideWitnessType() (input.WitnessType, error) {
 		// the delay key.
 		isLocalCommitTx = signKey.IsEqual(delayKey)
 
+	// For a channel with SHRINCS funding keys, the leaf of our output on
+	// the commitment of the remote party starts with our key, and the
+	// one of our delayed output on our own commitment doesn't.
+	case c.chanType.HasShrincsFunding():
+		isLocalCommitTx = !input.IsShrincsCommitRemoteLeaf(
+			signDesc.WitnessScript,
+		)
+
 	// The output is on our local commitment if the script starts with
 	// OP_IF for the revocation clause. On the remote commitment it will
 	// either be a regular P2WKH or a simple sig spend with a CSV delay.
@@ -471,6 +479,14 @@ func (c *commitSweepResolver) decideWitnessType() (input.WitnessType, error) {
 	// commitment tweak to discern which type of commitment this is.
 	var witnessType input.WitnessType
 	switch {
+	// The local delayed output for a channel with SHRINCS funding keys.
+	case isLocalCommitTx && c.chanType.HasShrincsFunding():
+		witnessType = input.ShrincsLocalCommitSpend
+
+	// The CSV 1 delayed output for a channel with SHRINCS funding keys.
+	case !isLocalCommitTx && c.chanType.HasShrincsFunding():
+		witnessType = input.ShrincsRemoteCommitSpend
+
 	// The local delayed output for a final taproot channel.
 	case isLocalCommitTx && c.chanType.IsTaprootFinal():
 		witnessType = input.TaprootLocalCommitSpendFinal

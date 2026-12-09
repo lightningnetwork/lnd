@@ -380,6 +380,22 @@ func explicitNegotiateCommitmentType(channelType lnwire.ChannelType, local,
 
 		return lnwallet.CommitmentTypeSimpleTaproot, nil
 
+	// Channels with SHRINCS funding keys: a P2MR funding output, and
+	// anchor commitments below it.
+	case channelFeatures.OnlyContains(
+		lnwire.ShrincsFundingChansRequired,
+	):
+
+		if !hasFeatures(
+			local, remote,
+			lnwire.ShrincsFundingChansOptional,
+		) {
+
+			return 0, errUnsupportedChannelType
+		}
+
+		return lnwallet.CommitmentTypeShrincs, nil
+
 	// Simple taproot channels overlay only.
 	case channelFeatures.OnlyContains(
 		lnwire.SimpleTaprootOverlayChansRequired,

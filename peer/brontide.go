@@ -1194,6 +1194,13 @@ func (p *Brontide) rbfCoopCloseAllowed(chanID lnwire.ChannelID,
 		return false
 	}
 
+	// The messages of the RBF flow can't carry the SHRINCS signatures
+	// that close a channel with SHRINCS funding keys. Such a channel is
+	// closed with the negotiate closer.
+	if chanType.HasShrincsFunding() {
+		return false
+	}
+
 	if !chanType.HasTapscriptRoot() {
 		return true
 	}
@@ -1331,6 +1338,16 @@ func (p *Brontide) loadActiveChannels(chans []*chanstate.OpenChannel) (
 					chanID, second,
 				)
 				channelReadyMsg.AliasScid = &aliasScid
+
+				// For a channel with SHRINCS funding keys,
+				// the point comes with the revocation hash
+				// of the same commitment.
+				revHash, err := dbChan.SecondRevocationHash()
+				if err != nil {
+					return nil, err
+				}
+				channelReadyMsg.ShrincsRevocationHash =
+					lnwire.SomeShrincsRevHash(revHash)
 
 				msgs = append(msgs, channelReadyMsg)
 			}
@@ -1740,6 +1757,14 @@ func (p *Brontide) addLink(chanPoint *wire.OutPoint,
 		AuxTrafficShaper:     p.cfg.AuxTrafficShaper,
 		AuxChannelNegotiator: p.cfg.AuxChannelNegotiator,
 		QuiescenceTimeout:    p.cfg.QuiescenceTimeout,
+	}
+
+	// A watchtower can't punish a breach of a channel with SHRINCS
+	// funding keys: the to_local output of a revoked commitment is spent
+	// with a signature of our SHRINCS commitment key, whose state counter
+	// only our wallet keeps. Such a channel is not backed up to a tower.
+	if lnChan.ChanType().HasShrincsFunding() {
+		linkCfg.TowerClient = nil
 	}
 
 	// Before adding our new link, purge the switch of any pending or live

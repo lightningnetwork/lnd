@@ -1042,6 +1042,17 @@ func (l *channelLink) syncChanStates(ctx context.Context) error {
 				l.ChanID(), nextRevocation,
 			)
 
+			// For a channel with SHRINCS funding keys, the
+			// point comes with the revocation hash of the same
+			// commitment.
+			revHash, err := l.channel.NextRevocationHash()
+			if err != nil {
+				return fmt.Errorf("unable to create next "+
+					"revocation hash: %v", err)
+			}
+			channelReadyMsg.ShrincsRevocationHash =
+				lnwire.SomeShrincsRevHash(revHash)
+
 			// If this is a taproot channel, then we'll send the
 			// very same nonce that we sent above, as they should
 			// take the latest verification nonce we send. We use
@@ -2173,6 +2184,7 @@ func (l *channelLink) updateCommitTx(ctx context.Context) error {
 		CommitSig:     newCommit.CommitSig,
 		HtlcSigs:      newCommit.HtlcSigs,
 		PartialSig:    newCommit.PartialSig,
+		ShrincsSig:    lnwire.SomeShrincsSig(newCommit.ShrincsSig),
 		CustomRecords: auxBlobRecords,
 	}
 	err = l.cfg.Peer.SendMessage(false, commitSig)
@@ -4499,6 +4511,7 @@ func (l *channelLink) processRemoteCommitSig(ctx context.Context,
 		CommitSig:  msg.CommitSig,
 		HtlcSigs:   msg.HtlcSigs,
 		PartialSig: msg.PartialSig,
+		ShrincsSig: lnwire.ShrincsSigBytes(msg.ShrincsSig),
 		AuxSigBlob: auxSigBlob,
 	})
 	if err != nil {

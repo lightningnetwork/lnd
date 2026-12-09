@@ -6,6 +6,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -188,4 +189,76 @@ func TestFundingPKScriptV1TaprootFeatureBit(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, expectedScript, pkScript)
+}
+
+// TestFundingPKScriptShrincs tests the FundingPKScript method for a channel
+// with SHRINCS funding keys: its funding output is the P2MR output of the
+// root the edge holds, and of none of its keys.
+func TestFundingPKScriptShrincs(t *testing.T) {
+	t.Parallel()
+
+	privKey1, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	privKey2, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	var btcKey1, btcKey2 route.Vertex
+	copy(btcKey1[:], privKey1.PubKey().SerializeCompressed())
+	copy(btcKey2[:], privKey2.PubKey().SerializeCompressed())
+
+	var merkleRoot chainhash.Hash
+	copy(merkleRoot[:], []byte("test-merkle-root-hash-32-bytes!"))
+
+	newEdge := func(features *lnwire.RawFeatureVector,
+		opts ...EdgeModifier) *ChannelEdgeInfo {
+
+		opts = append(opts, WithFeatures(features))
+		edge, err := NewV1Channel(
+			1, chainhash.Hash{}, btcKey1, btcKey2,
+			&ChannelV1Fields{
+				BitcoinKey1Bytes: btcKey1,
+				BitcoinKey2Bytes: btcKey2,
+			}, opts...,
+		)
+		require.NoError(t, err)
+
+		return edge
+	}
+
+	shrincsFeatures := lnwire.NewRawFeatureVector(
+		lnwire.ShrincsFundingChansRequired,
+	)
+
+	// The script of an edge with the root is the P2MR script of the root.
+	pkScript, err := newEdge(
+		shrincsFeatures, WithMerkleRootHash(merkleRoot),
+	).FundingPKScript()
+	require.NoError(t, err)
+	require.True(t, txscript.IsPayToMerkleRoot(pkScript))
+	require.Equal(
+		t, append(
+			[]byte{txscript.OP_2, txscript.OP_DATA_32},
+			merkleRoot[:]...,
+		), pkScript,
+	)
+
+	// A root alone, without the feature, changes nothing: the edge is a
+	// segwit v0 channel of its keys.
+	legacyScript, err := newEdge(
+		lnwire.NewRawFeatureVector(),
+	).FundingPKScript()
+	require.NoError(t, err)
+	require.Len(t, legacyScript, input.P2WSHSize)
+
+	withRoot, err := newEdge(
+		lnwire.NewRawFeatureVector(), WithMerkleRootHash(merkleRoot),
+	).FundingPKScript()
+	require.NoError(t, err)
+	require.Equal(t, legacyScript, withRoot)
+
+	// An edge that lost its root still has a script, which is not the
+	// one of the funding output: it must not make the graph fail.
+	lostRoot, err := newEdge(shrincsFeatures).FundingPKScript()
+	require.NoError(t, err)
+	require.Equal(t, legacyScript, lostRoot)
 }

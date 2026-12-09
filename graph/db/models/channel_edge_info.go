@@ -8,6 +8,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
@@ -302,6 +303,21 @@ func (c *ChannelEdgeInfo) FundingPKScript() ([]byte, error) {
 		)
 		if err != nil {
 			return nil, err
+		}
+
+		// The funding output of a channel with SHRINCS funding keys
+		// is a P2MR output, which commits to the root of its script
+		// tree and to none of the keys of the edge. An edge that was
+		// stored without its root gets the script of its keys below,
+		// as a taproot channel with a tapscript root does: a script
+		// that matches no output.
+		shrincsFunding := c.Features != nil && c.Features.HasFeature(
+			lnwire.ShrincsFundingChansOptional,
+		)
+		if shrincsFunding && c.MerkleRootHash.IsSome() {
+			root := c.MerkleRootHash.UnwrapOr(chainhash.Hash{})
+
+			return txscript.PayToMerkleRootScript(root[:])
 		}
 
 		if c.Features != nil && c.Features.HasFeature(

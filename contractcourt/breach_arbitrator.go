@@ -655,6 +655,7 @@ func updateBreachInfo(breachInfo *retributionInfo, spends []spend) (
 		// value of funds being revoked from the counter party.
 		case input.CommitmentRevoke, input.TaprootCommitmentRevoke,
 			input.TaprootCommitmentRevokeFinal,
+			input.ShrincsCommitmentRevoke,
 			input.HtlcSecondLevelRevoke,
 			input.TaprootHtlcSecondLevelRevoke,
 			input.TaprootHtlcOfferedRevoke, input.HtlcOfferedRevoke:
@@ -1197,7 +1198,8 @@ func (bo *breachedOutput) BlocksToMaturity() uint32 {
 	switch bo.witnessType {
 	case input.CommitmentToRemoteConfirmed,
 		input.TaprootRemoteCommitSpend,
-		input.TaprootRemoteCommitSpendFinal:
+		input.TaprootRemoteCommitSpendFinal,
+		input.ShrincsRemoteCommitSpend:
 
 		return 1
 	}
@@ -1304,6 +1306,12 @@ func newRetributionInfo(chanPoint *wire.OutPoint,
 			witnessType = input.CommitmentToRemoteConfirmed
 		}
 
+		// Our output on a commitment of a channel with SHRINCS
+		// funding keys is spent with our SHRINCS commitment key.
+		if breachInfo.ChanType.HasShrincsFunding() {
+			witnessType = input.ShrincsRemoteCommitSpend
+		}
+
 		localOutput := makeBreachedOutput(
 			&breachInfo.LocalOutpoint,
 			witnessType,
@@ -1331,6 +1339,12 @@ func newRetributionInfo(chanPoint *wire.OutPoint,
 
 		case isTaproot:
 			witType = input.TaprootCommitmentRevoke
+
+		// The to_local output of a revoked commitment of a channel
+		// with SHRINCS funding keys is spent with our SHRINCS
+		// commitment key and the secret of the commitment.
+		case breachInfo.ChanType.HasShrincsFunding():
+			witType = input.ShrincsCommitmentRevoke
 
 		default:
 			witType = input.CommitmentRevoke

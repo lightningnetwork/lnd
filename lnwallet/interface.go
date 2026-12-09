@@ -57,6 +57,11 @@ const (
 
 	// TaprootPubkey represents a p2tr key path spending address.
 	TaprootPubkey
+
+	// ShrincsMerkleRoot represents a P2MR address whose script tree has
+	// one leaf that can be spent, with a SHRINCS key. No elliptic curve
+	// key is behind such an address.
+	ShrincsMerkleRoot
 )
 
 var (

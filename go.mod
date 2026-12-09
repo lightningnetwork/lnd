@@ -239,3 +239,7 @@ replace github.com/btcsuite/btcd/address/v2 => ../btcd-shrincs/address
 replace github.com/btcsuite/btcd/chaincfg/v2 => ../btcd-shrincs/chaincfg
 
 replace github.com/btcsuite/btcd/shrincs => ../btcd-shrincs/shrincs
+
+// P2MR wallet addresses need the P2MR script import of the btcwallet shrincs
+// branch, which is expected in a worktree next to this one as well.
+replace github.com/btcsuite/btcwallet => ../btcwallet-shrincs

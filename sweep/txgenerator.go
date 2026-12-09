@@ -251,6 +251,11 @@ func getWeightEstimate(inputs []input.Input, outputs []*wire.TxOut,
 		case txscript.IsPayToTaproot(outputPkScript):
 			weightEstimate.addP2TROutput()
 
+		// A P2MR output has the size of a P2TR output: a witness
+		// version and a program of 32 bytes.
+		case txscript.IsPayToMerkleRoot(outputPkScript):
+			weightEstimate.addP2TROutput()
+
 		case txscript.IsPayToWitnessScriptHash(outputPkScript):
 			weightEstimate.addP2WSHOutput()
 

@@ -158,6 +158,10 @@ const (
 	AddressType_UNUSED_NESTED_PUBKEY_HASH  AddressType = 3
 	AddressType_TAPROOT_PUBKEY             AddressType = 4
 	AddressType_UNUSED_TAPROOT_PUBKEY      AddressType = 5
+	//
+	//A P2MR address (BIP 360) whose only spendable leaf holds a SHRINCS key.
+	//Every such address has a key of its own.
+	AddressType_SHRINCS_MERKLE_ROOT AddressType = 6
 )
 
 // Enum value maps for AddressType.
@@ -169,6 +173,7 @@ var (
 		3: "UNUSED_NESTED_PUBKEY_HASH",
 		4: "TAPROOT_PUBKEY",
 		5: "UNUSED_TAPROOT_PUBKEY",
+		6: "SHRINCS_MERKLE_ROOT",
 	}
 	AddressType_value = map[string]int32{
 		"WITNESS_PUBKEY_HASH":        0,
@@ -177,6 +182,7 @@ var (
 		"UNUSED_NESTED_PUBKEY_HASH":  3,
 		"TAPROOT_PUBKEY":             4,
 		"UNUSED_TAPROOT_PUBKEY":      5,
+		"SHRINCS_MERKLE_ROOT":        6,
 	}
 )
 
@@ -20656,14 +20662,15 @@ const file_lightning_proto_rawDesc = "" +
 	"\x15CoinSelectionStrategy\x12\x1e\n" +
 	"\x1aSTRATEGY_USE_GLOBAL_CONFIG\x10\x00\x12\x14\n" +
 	"\x10STRATEGY_LARGEST\x10\x01\x12\x13\n" +
-	"\x0fSTRATEGY_RANDOM\x10\x02*\xac\x01\n" +
+	"\x0fSTRATEGY_RANDOM\x10\x02*\xc5\x01\n" +
 	"\vAddressType\x12\x17\n" +
 	"\x13WITNESS_PUBKEY_HASH\x10\x00\x12\x16\n" +
 	"\x12NESTED_PUBKEY_HASH\x10\x01\x12\x1e\n" +
 	"\x1aUNUSED_WITNESS_PUBKEY_HASH\x10\x02\x12\x1d\n" +
 	"\x19UNUSED_NESTED_PUBKEY_HASH\x10\x03\x12\x12\n" +
 	"\x0eTAPROOT_PUBKEY\x10\x04\x12\x19\n" +
-	"\x15UNUSED_TAPROOT_PUBKEY\x10\x05*\xe0\x01\n" +
+	"\x15UNUSED_TAPROOT_PUBKEY\x10\x05\x12\x17\n" +
+	"\x13SHRINCS_MERKLE_ROOT\x10\x06*\xe0\x01\n" +
 	"\x0eCommitmentType\x12\x1b\n" +
 	"\x17UNKNOWN_COMMITMENT_TYPE\x10\x00\x12\n" +
 	"\n" +

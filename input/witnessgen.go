@@ -317,6 +317,10 @@ const (
 	// to_local output of a revoked commitment transaction of the remote
 	// party of a channel with SHRINCS funding keys.
 	ShrincsCommitmentRevoke StandardWitnessType = 44
+
+	// ShrincsWalletSpend is a witness that spends an output of a P2MR
+	// address of the wallet, with the SHRINCS key of the address.
+	ShrincsWalletSpend StandardWitnessType = 45
 )
 
 // String returns a human readable version of the target WitnessType.
@@ -458,6 +462,9 @@ func (wt StandardWitnessType) String() string {
 
 	case ShrincsCommitmentRevoke:
 		return "ShrincsCommitmentRevoke"
+
+	case ShrincsWalletSpend:
+		return "ShrincsWalletSpend"
 
 	default:
 		return fmt.Sprintf("Unknown WitnessType: %v", uint32(wt))
@@ -604,6 +611,8 @@ func (wt StandardWitnessType) WitnessGenerator(signer Signer,
 		case WitnessKeyHash:
 			fallthrough
 		case TaprootPubKeySpend:
+			fallthrough
+		case ShrincsWalletSpend:
 			fallthrough
 		case NestedWitnessKeyHash:
 			return signer.ComputeInputScript(tx, desc)
@@ -1049,6 +1058,9 @@ func (wt StandardWitnessType) SizeUpperBound() (lntypes.WeightUnit,
 
 	case ShrincsCommitmentRevoke:
 		return ShrincsToLocalRevokeWitnessSize, false, nil
+
+	case ShrincsWalletSpend:
+		return ShrincsWalletWitnessSize, false, nil
 	}
 
 	return 0, false, fmt.Errorf("unexpected witness type: %v", wt)

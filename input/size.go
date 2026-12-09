@@ -388,6 +388,38 @@ const (
 	ShrincsToRemoteWitnessSize = 1 + 3 + ShrincsCommitSigSize + 1 +
 		ShrincsToRemoteScriptSize + 1 + 33
 
+	// ShrincsWalletSigSize 694 bytes
+	//	- indicator: 1 byte
+	//	- randomness: 16 bytes
+	//	- leaf index: 2 bytes
+	//	- WOTS+C counter: 2 bytes
+	//	- WOTS+C chains: 32 * 16 bytes
+	//	- authentication path: 10 * 16 bytes
+	//	- sighash type: 1 byte
+	//
+	// The size of a stateful signature of the SHRINCS key of a P2MR
+	// wallet address, with its sighash byte. The key has a tree of depth
+	// ShrincsWalletTreeDepth.
+	ShrincsWalletSigSize = 1 + 16 + 2 + 2 + 32*16 +
+		ShrincsWalletTreeDepth*16 + 1
+
+	// ShrincsWalletScriptSize 51 bytes
+	//	- OP_DATA_49: 1 byte
+	//	- scheme flag and key: 49 bytes
+	//	- OP_CHECKSIG: 1 byte
+	ShrincsWalletScriptSize = 1 + 49 + 1
+
+	// ShrincsWalletWitnessSize 784 bytes
+	//	- number_of_witness_elements: 1 byte
+	//	- sig_len: 3 bytes
+	//	- sig: 694 bytes
+	//	- script_len: 1 byte
+	//	- script: 51 bytes
+	//	- control_block_len: 1 byte
+	//	- control_block: 33 bytes
+	ShrincsWalletWitnessSize = 1 + 3 + ShrincsWalletSigSize + 1 +
+		ShrincsWalletScriptSize + 1 + 33
+
 	// ShrincsCommitmentTxWitnessWeight 1920 weight
 	//
 	// The weight that the witness of the funding input adds to the

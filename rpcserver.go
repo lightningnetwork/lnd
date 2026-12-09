@@ -1740,6 +1740,14 @@ func (r *rpcServer) NewAddress(ctx context.Context,
 			return nil, err
 		}
 
+	case lnrpc.AddressType_SHRINCS_MERKLE_ROOT:
+		addr, err = r.server.cc.Wallet.NewAddress(
+			lnwallet.ShrincsMerkleRoot, false, account,
+		)
+		if err != nil {
+			return nil, err
+		}
+
 	case lnrpc.AddressType_UNUSED_WITNESS_PUBKEY_HASH:
 		addr, err = r.server.cc.Wallet.LastUnusedAddress(
 			lnwallet.WitnessPubKey, account,

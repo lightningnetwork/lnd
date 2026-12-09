@@ -1228,6 +1228,12 @@ enum AddressType {
     UNUSED_NESTED_PUBKEY_HASH = 3;
     TAPROOT_PUBKEY = 4;
     UNUSED_TAPROOT_PUBKEY = 5;
+
+    /*
+    A P2MR address (BIP 360) whose only spendable leaf holds a SHRINCS key.
+    Every such address has a key of its own.
+    */
+    SHRINCS_MERKLE_ROOT = 6;
 }
 
 message NewAddressRequest {

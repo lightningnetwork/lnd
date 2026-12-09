@@ -453,9 +453,7 @@ lint-source-native:
 
 #? lint-native: Run static code analysis without Docker (faster on macOS)
 lint-native: check-go-version lint-config-check build-native-linter
-	@$(call print, "Linting source (native).")
-	GOWORK=off ./tools/custom-gcl run -v $(LINT_WORKERS) \
-	  --new-from-rev=$$(git merge-base HEAD master)
+	$(MAKE) lint-source-native
 
 #? lint-module: Run static code analysis on all submodules (or specify module=<name> for a specific one)
 lint-module: docker-tools

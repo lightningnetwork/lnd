@@ -1966,7 +1966,9 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 	// acceptor (if any) in lieu of user input.
 	shutdown, err := getUpfrontShutdownScript(
 		f.cfg.EnableUpfrontShutdown, peer, shutdownScript,
-		f.selectShutdownScript,
+		f.shutdownScriptSelector(
+			commitType == lnwallet.CommitmentTypeShrincs,
+		),
 	)
 	if err != nil {
 		f.failFundingFlow(
@@ -2135,6 +2137,18 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		}
 	}
 
+	// A channel with SHRINCS funding keys needs the SHRINCS key of the
+	// initiator. The wallet fails the flow without it.
+	remoteContribution.ShrincsFundingKey = shrincsKeyFromWire(
+		msg.ShrincsFundingKey,
+	)
+	remoteContribution.ShrincsCommitKey = shrincsCommitKeyFromWire(
+		msg.ShrincsCommitKey,
+	)
+	remoteContribution.FirstRevocationHash = lnwire.ShrincsRevHash(
+		msg.ShrincsRevocationHash,
+	)
+
 	err = reservation.ProcessSingleContribution(remoteContribution)
 	if err != nil {
 		log.Errorf("unable to add contribution reservation: %v", err)
@@ -2180,6 +2194,17 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 			ourContribution.LocalNonce.PubNonce,
 		)
 	}
+	if key := ourContribution.ShrincsFundingKey; key != nil {
+		fundingAccept.ShrincsFundingKey = lnwire.SomeShrincsPubKey(*key)
+	}
+	if key := ourContribution.ShrincsCommitKey; key != nil {
+		fundingAccept.ShrincsCommitKey = lnwire.SomeShrincsCommitKey(
+			lnwire.ShrincsPubKey(*key),
+		)
+	}
+	fundingAccept.ShrincsRevocationHash = lnwire.SomeShrincsRevHash(
+		ourContribution.FirstRevocationHash,
+	)
 
 	if err := peer.SendMessage(true, &fundingAccept); err != nil {
 		log.Errorf("unable to send funding response to peer: %v", err)
@@ -2371,6 +2396,18 @@ func (f *Manager) funderProcessAcceptChannel(peer lnpeer.Peer,
 			PubNonce: localNonce,
 		}
 	}
+
+	// A channel with SHRINCS funding keys needs the SHRINCS key of the
+	// responder. The wallet fails the flow without it.
+	remoteContribution.ShrincsFundingKey = shrincsKeyFromWire(
+		msg.ShrincsFundingKey,
+	)
+	remoteContribution.ShrincsCommitKey = shrincsCommitKeyFromWire(
+		msg.ShrincsCommitKey,
+	)
+	remoteContribution.FirstRevocationHash = lnwire.ShrincsRevHash(
+		msg.ShrincsRevocationHash,
+	)
 
 	err = resCtx.reservation.ProcessContribution(remoteContribution)
 
@@ -2601,8 +2638,16 @@ func (f *Manager) continueFundingAccept(resCtx *reservationWithCtx,
 	}
 
 	// If this is a taproot channel, then we'll need to populate the musig2
-	// partial sig field instead of the regular commit sig field.
-	if resCtx.reservation.IsTaproot() {
+	// partial sig field instead of the regular commit sig field. For a
+	// channel with SHRINCS funding keys, the commitment signature is a
+	// SHRINCS signature, which has a field of its own.
+	//
+	//nolint:gocritic
+	if resCtx.reservation.HasShrincsFunding() {
+		fundingCreated.ShrincsSig = lnwire.SomeShrincsSig(
+			sig.Serialize(),
+		)
+	} else if resCtx.reservation.IsTaproot() {
 		partialSig, ok := sig.(*lnwallet.MusigPartialSig)
 		if !ok {
 			err := fmt.Errorf("expected musig partial sig, got %T",
@@ -2673,7 +2718,15 @@ func (f *Manager) fundeeProcessFundingCreated(peer lnpeer.Peer,
 	// signature. Otherwise, we can convert the ECDSA commit signature into
 	// our internal input.Signature type.
 	var commitSig input.Signature
-	if resCtx.reservation.IsTaproot() {
+	//nolint:gocritic
+	if resCtx.reservation.HasShrincsFunding() {
+		commitSig, err = shrincsSigFromWire(msg.ShrincsSig)
+		if err != nil {
+			f.failFundingFlow(peer, cid, err)
+
+			return
+		}
+	} else if resCtx.reservation.IsTaproot() {
 		partialSig, err := msg.PartialSig.UnwrapOrErrV(errNoPartialSig)
 		if err != nil {
 			f.failFundingFlow(peer, cid, err)
@@ -2766,9 +2819,15 @@ func (f *Manager) fundeeProcessFundingCreated(peer lnpeer.Peer,
 	fundingSigned := &lnwire.FundingSigned{}
 
 	// For taproot channels, we'll need to send over a partial signature
-	// that includes the nonce along side the signature.
+	// that includes the nonce along side the signature. For channels with
+	// SHRINCS funding keys, we send a SHRINCS signature.
 	_, sig := resCtx.reservation.OurSignatures()
-	if resCtx.reservation.IsTaproot() {
+	//nolint:gocritic
+	if resCtx.reservation.HasShrincsFunding() {
+		fundingSigned.ShrincsSig = lnwire.SomeShrincsSig(
+			sig.Serialize(),
+		)
+	} else if resCtx.reservation.IsTaproot() {
 		partialSig, ok := sig.(*lnwallet.MusigPartialSig)
 		if !ok {
 			err := fmt.Errorf("expected musig partial sig, got %T",
@@ -2950,7 +3009,16 @@ func (f *Manager) funderProcessFundingSigned(peer lnpeer.Peer,
 	// signature. Otherwise, we can convert the ECDSA commit signature into
 	// our internal input.Signature type.
 	var commitSig input.Signature
-	if resCtx.reservation.IsTaproot() {
+	//nolint:gocritic
+	if resCtx.reservation.HasShrincsFunding() {
+		commitSig, err = shrincsSigFromWire(msg.ShrincsSig)
+		if err != nil {
+			f.failFundingFlow(peer, cid, err)
+			f.cleanupPendingChannel(fundingPoint, permChanID)
+
+			return
+		}
+	} else if resCtx.reservation.IsTaproot() {
 		partialSig, err := msg.PartialSig.UnwrapOrErrV(errNoPartialSig)
 		if err != nil {
 			f.failFundingFlow(peer, cid, err)
@@ -3233,6 +3301,17 @@ func (f *Manager) waitForFundingWithTimeout(
 func MakeFundingScript(channel *chanstate.OpenChannel) ([]byte, error) {
 	localKey := channel.LocalChanCfg.MultiSigKey.PubKey
 	remoteKey := channel.RemoteChanCfg.MultiSigKey.PubKey
+
+	if channel.ChanType.HasShrincsFunding() {
+		shrincsFunding := channel.ShrincsFunding
+		if shrincsFunding == nil {
+			return nil, chanstate.ErrNoShrincsFunding
+		}
+
+		return input.ShrincsFundingPkScript(
+			shrincsFunding.LocalKey, shrincsFunding.RemoteKey,
+		)
+	}
 
 	if channel.ChanType.IsTaproot() {
 		pkScript, _, err := input.GenTaprootFundingScript(
@@ -3700,6 +3779,17 @@ func (f *Manager) sendChannelReady(completeChan *chanstate.OpenChannel,
 	}
 	channelReadyMsg := lnwire.NewChannelReady(chanID, nextRevocation)
 
+	// For a channel with SHRINCS funding keys, the remote party also
+	// needs the revocation hash of the commitment that the point is for.
+	revHash, err := completeChan.SecondRevocationHash()
+	if err != nil {
+		return fmt.Errorf("unable to create next revocation hash: %w",
+			err)
+	}
+	channelReadyMsg.ShrincsRevocationHash = lnwire.SomeShrincsRevHash(
+		revHash,
+	)
+
 	// If this is a taproot channel, then we also need to send along our
 	// set of musig2 nonces as well.
 	if completeChan.ChanType.IsTaproot() {
@@ -3963,6 +4053,26 @@ func (f *Manager) addToGraph(completeChan *chanstate.OpenChannel,
 			"announcement: %v", err)
 	}
 
+	// The gossiper checks the funding output of the channel. For a
+	// channel with SHRINCS funding keys that is a P2MR output, which the
+	// keys of the announcement don't give: it needs the root of the
+	// script tree of the output.
+	fundingScriptRoot := completeChan.TapscriptRoot
+	if completeChan.ChanType.HasShrincsFunding() {
+		shrincsFunding := completeChan.ShrincsFunding
+		if shrincsFunding == nil {
+			return chanstate.ErrNoShrincsFunding
+		}
+
+		tree, err := input.NewShrincsFundingTree(
+			shrincsFunding.LocalKey, shrincsFunding.RemoteKey,
+		)
+		if err != nil {
+			return err
+		}
+		fundingScriptRoot = fn.Some(tree.MerkleRoot)
+	}
+
 	// Create a context tied to the manager's quit channel so that both
 	// gossip awaits below respect shutdown.
 	ctx, cancel := lnutils.ContextFromQuit(f.quit)
@@ -3975,7 +4085,7 @@ func (f *Manager) addToGraph(completeChan *chanstate.OpenChannel,
 			ann.chanAnn,
 			discovery.ChannelCapacity(completeChan.Capacity),
 			discovery.ChannelPoint(completeChan.FundingOutpoint),
-			discovery.TapscriptRoot(completeChan.TapscriptRoot),
+			discovery.TapscriptRoot(fundingScriptRoot),
 		),
 	), "ChannelAnnouncement")
 	if err != nil {
@@ -4483,6 +4593,15 @@ func (f *Manager) handleChannelReadyAlias(peer lnpeer.Peer,
 	)
 	channelReadyMsg.AliasScid = &alias
 
+	secondRevHash, err := channel.SecondRevocationHash()
+	if err != nil {
+		log.Errorf("unable to fetch second revocation hash: %v", err)
+		return false
+	}
+	channelReadyMsg.ShrincsRevocationHash = lnwire.SomeShrincsRevHash(
+		secondRevHash,
+	)
+
 	if firstVerNonce != nil {
 		channelReadyMsg.NextLocalNonce = lnwire.SomeMusig2Nonce( //nolint:ll
 			firstVerNonce.PubNonce,
@@ -4641,7 +4760,26 @@ func (f *Manager) processChannelReady(peer lnpeer.Peer,
 	// need to create the next commitment state for the remote party. So
 	// we'll insert that into the channel now before passing it along to
 	// other sub-systems.
-	err = channel.InsertNextRevocation(*msg.NextPerCommitmentPoint)
+	//
+	// For a channel with SHRINCS funding keys, the point comes with the
+	// revocation hash of the same commitment. Without it we couldn't
+	// build the to_local output of that commitment.
+	if channel.ChanType.HasShrincsFunding() {
+		revHash := lnwire.ShrincsRevHash(msg.ShrincsRevocationHash)
+		if revHash == nil {
+			log.Errorf("channel_ready for ChannelPoint(%v) "+
+				"without revocation hash",
+				channel.FundingOutpoint)
+
+			return
+		}
+
+		err = channel.InsertNextShrincsRevocation(
+			*msg.NextPerCommitmentPoint, *revHash,
+		)
+	} else {
+		err = channel.InsertNextRevocation(*msg.NextPerCommitmentPoint)
+	}
 	if err != nil {
 		log.Errorf("unable to insert next commitment point: %v", err)
 		return
@@ -4859,6 +4997,13 @@ func (f *Manager) newChanAnnouncement(localPubKey,
 		chanAnn.Features.Set(
 			lnwire.SimpleTaprootChannelsRequiredStaging,
 		)
+	}
+
+	// The funding output of a channel with SHRINCS funding keys is a P2MR
+	// output. The graph needs to know to validate it as such. Such a
+	// channel is never announced to the network.
+	if chanType.HasShrincsFunding() {
+		chanAnn.Features.Set(lnwire.ShrincsFundingChansRequired)
 	}
 
 	// The chanFlags field indicates which directed edge of the channel is
@@ -5221,9 +5366,17 @@ func (f *Manager) handleInitFundingMsg(msg *InitFundingMsg) {
 	// which should be used (either a user specified address or a new
 	// address from the wallet if our node is configured to set shutdown
 	// address by default).
+	var shrincsRequested bool
+	if msg.ChannelType != nil {
+		requested := lnwire.RawFeatureVector(*msg.ChannelType)
+		shrincsRequested = requested.IsSet(
+			lnwire.ShrincsFundingChansRequired,
+		)
+	}
+	shutdownSelector := f.shutdownScriptSelector(shrincsRequested)
 	shutdown, err := getUpfrontShutdownScript(
 		f.cfg.EnableUpfrontShutdown, msg.Peer, shutdownScript,
-		f.selectShutdownScript,
+		shutdownSelector,
 	)
 	if err != nil {
 		msg.Err <- err
@@ -5548,6 +5701,17 @@ func (f *Manager) handleInitFundingMsg(msg *InitFundingMsg) {
 			ourContribution.LocalNonce.PubNonce,
 		)
 	}
+	if key := ourContribution.ShrincsFundingKey; key != nil {
+		fundingOpen.ShrincsFundingKey = lnwire.SomeShrincsPubKey(*key)
+	}
+	if key := ourContribution.ShrincsCommitKey; key != nil {
+		fundingOpen.ShrincsCommitKey = lnwire.SomeShrincsCommitKey(
+			lnwire.ShrincsPubKey(*key),
+		)
+	}
+	fundingOpen.ShrincsRevocationHash = lnwire.SomeShrincsRevHash(
+		ourContribution.FirstRevocationHash,
+	)
 
 	if err := msg.Peer.SendMessage(true, &fundingOpen); err != nil {
 		e := fmt.Errorf("unable to send funding request message: %w",
@@ -5835,6 +5999,29 @@ func (f *Manager) deleteChannelOpeningState(chanPoint *wire.OutPoint) error {
 	)
 }
 
+// shutdownScriptSelector returns the function that selects the shutdown
+// script of a new channel. The funds of a channel with SHRINCS funding keys
+// go to a P2MR address of the wallet.
+func (f *Manager) shutdownScriptSelector(
+	shrincsFunding bool) func(bool) (lnwire.DeliveryAddress, error) {
+
+	if !shrincsFunding {
+		return f.selectShutdownScript
+	}
+
+	return func(bool) (lnwire.DeliveryAddress, error) {
+		addr, err := f.cfg.Wallet.NewAddress(
+			lnwallet.ShrincsMerkleRoot, false,
+			lnwallet.DefaultAccountName,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		return txscript.PayToAddrScript(addr)
+	}
+}
+
 // selectShutdownScript selects the shutdown script we should send to the peer.
 // If we can use taproot, then we prefer that, otherwise we'll use a p2wkh
 // script.
@@ -5875,4 +6062,46 @@ func (f *Manager) waitForPeerOnline(peerPubkey *btcec.PublicKey) (lnpeer.Peer,
 		return peer, ErrFundingManagerShuttingDown
 	}
 	return peer, nil
+}
+
+// errNoShrincsSig is returned when a funding message of a channel with SHRINCS
+// funding keys has no SHRINCS signature.
+var errNoShrincsSig = errors.New("message without shrincs signature")
+
+// shrincsSigFromWire returns the SHRINCS signature of a funding_created or
+// funding_signed message, which takes the place of the commitment signature
+// for a channel with SHRINCS funding keys.
+func shrincsSigFromWire(sig lnwire.OptShrincsSigTLV) (input.Signature, error) {
+	rawSig := lnwire.ShrincsSigBytes(sig)
+	if len(rawSig) == 0 {
+		return nil, errNoShrincsSig
+	}
+
+	return input.ShrincsSignature(rawSig), nil
+}
+
+// shrincsCommitKeyFromWire returns the SHRINCS commitment key of an
+// open_channel or accept_channel message, or nil if the message has none.
+func shrincsCommitKeyFromWire(
+	key lnwire.OptShrincsCommitKeyTLV) *input.ShrincsPubKey {
+
+	wireKey := lnwire.ShrincsCommitKey(key)
+	if wireKey == nil {
+		return nil
+	}
+	shrincsKey := input.ShrincsPubKey(*wireKey)
+
+	return &shrincsKey
+}
+
+// shrincsKeyFromWire returns the SHRINCS funding key of an open_channel or
+// accept_channel message, or nil if the message has none.
+func shrincsKeyFromWire(key lnwire.OptShrincsPubKeyTLV) *input.ShrincsPubKey {
+	var shrincsKey *input.ShrincsPubKey
+	key.WhenSomeV(func(k lnwire.ShrincsPubKey) {
+		raw := input.ShrincsPubKey(k)
+		shrincsKey = &raw
+	})
+
+	return shrincsKey
 }

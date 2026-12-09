@@ -2022,7 +2022,7 @@
         "parameters": [
           {
             "name": "type",
-            "description": "The type of address to generate.",
+            "description": "The type of address to generate.\n\n - SHRINCS_MERKLE_ROOT: A P2MR address (BIP 360) whose only spendable leaf holds a SHRINCS key.\nEvery such address has a key of its own.",
             "in": "query",
             "required": false,
             "type": "string",
@@ -2032,7 +2032,8 @@
               "UNUSED_WITNESS_PUBKEY_HASH",
               "UNUSED_NESTED_PUBKEY_HASH",
               "TAPROOT_PUBKEY",
-              "UNUSED_TAPROOT_PUBKEY"
+              "UNUSED_TAPROOT_PUBKEY",
+              "SHRINCS_MERKLE_ROOT"
             ],
             "default": "WITNESS_PUBKEY_HASH"
           },
@@ -3478,10 +3479,11 @@
         "UNUSED_WITNESS_PUBKEY_HASH",
         "UNUSED_NESTED_PUBKEY_HASH",
         "TAPROOT_PUBKEY",
-        "UNUSED_TAPROOT_PUBKEY"
+        "UNUSED_TAPROOT_PUBKEY",
+        "SHRINCS_MERKLE_ROOT"
       ],
       "default": "WITNESS_PUBKEY_HASH",
-      "description": "- `p2wkh`: Pay to witness key hash (`WITNESS_PUBKEY_HASH` = 0)\n- `np2wkh`: Pay to nested witness key hash (`NESTED_PUBKEY_HASH` = 1)\n- `p2tr`: Pay to taproot pubkey (`TAPROOT_PUBKEY` = 4)",
+      "description": "- `p2wkh`: Pay to witness key hash (`WITNESS_PUBKEY_HASH` = 0)\n- `np2wkh`: Pay to nested witness key hash (`NESTED_PUBKEY_HASH` = 1)\n- `p2tr`: Pay to taproot pubkey (`TAPROOT_PUBKEY` = 4)\n\n - SHRINCS_MERKLE_ROOT: A P2MR address (BIP 360) whose only spendable leaf holds a SHRINCS key.\nEvery such address has a key of its own.",
       "title": "`AddressType` has to be one of:"
     },
     "lnrpcAliasMap": {
@@ -4830,10 +4832,11 @@
         "TAPROOT",
         "SIMPLE_TAPROOT_FINAL",
         "SIMPLE_TAPROOT",
-        "SIMPLE_TAPROOT_OVERLAY"
+        "SIMPLE_TAPROOT_OVERLAY",
+        "SHRINCS"
       ],
       "default": "UNKNOWN_COMMITMENT_TYPE",
-      "description": " - UNKNOWN_COMMITMENT_TYPE: Returned when the commitment type isn't known or unavailable.\n - LEGACY: A channel using the legacy commitment format having tweaked to_remote\nkeys.\n\nThis value is only reported for channels that already exist. It is\nrejected as an input when opening a channel, since lnd no longer opens\nor accepts channels of this type.\n - STATIC_REMOTE_KEY: A channel that uses the commitment format where the key in the output of\nthe remote party does not change each state.\n\nThis value is only reported for channels that already exist. It is rejected\nas an input because lnd no longer opens or accepts channels of this type.\n - ANCHORS: A channel that uses a commitment format that has anchor outputs on the\ncommitments, allowing fee bumping after a force close transaction has\nbeen broadcast.\n - SCRIPT_ENFORCED_LEASE: A channel that uses a commitment type that builds upon the anchors\ncommitment format, but in addition requires a CLTV clause to spend outputs\npaying to the channel initiator. This is intended for use on leased channels\nto guarantee that the channel initiator has no incentives to close a leased\nchannel before its maturity date.\n - TAPROOT: The production taproot channel type that uses musig2 for the funding\noutput and the new tapscript features, with final scripts and feature\nbits 80/81. This is the recommended taproot variant; new integrations\nshould select this enum value.\n - SIMPLE_TAPROOT_FINAL: Deprecated alias for TAPROOT, preserved so existing clients that select\nthe production taproot channel type by its historic name continue to\ncompile and serialize against the same wire value.\n - SIMPLE_TAPROOT: A legacy taproot channel type that uses musig2 for the funding output and\nthe new tapscript features, but with development scripts and the staging\nfeature bits. Retained for compatibility with peers that have not upgraded\nto TAPROOT; new integrations should prefer TAPROOT.\n - SIMPLE_TAPROOT_OVERLAY: Identical to the SIMPLE_TAPROOT channel type, but with extra functionality.\nThis channel type also commits to additional meta data in the tapscript\nleaves for the scripts in a channel."
+      "description": " - UNKNOWN_COMMITMENT_TYPE: Returned when the commitment type isn't known or unavailable.\n - LEGACY: A channel using the legacy commitment format having tweaked to_remote\nkeys.\n\nThis value is only reported for channels that already exist. It is\nrejected as an input when opening a channel, since lnd no longer opens\nor accepts channels of this type.\n - STATIC_REMOTE_KEY: A channel that uses the commitment format where the key in the output of\nthe remote party does not change each state.\n\nThis value is only reported for channels that already exist. It is rejected\nas an input because lnd no longer opens or accepts channels of this type.\n - ANCHORS: A channel that uses a commitment format that has anchor outputs on the\ncommitments, allowing fee bumping after a force close transaction has\nbeen broadcast.\n - SCRIPT_ENFORCED_LEASE: A channel that uses a commitment type that builds upon the anchors\ncommitment format, but in addition requires a CLTV clause to spend outputs\npaying to the channel initiator. This is intended for use on leased channels\nto guarantee that the channel initiator has no incentives to close a leased\nchannel before its maturity date.\n - TAPROOT: The production taproot channel type that uses musig2 for the funding\noutput and the new tapscript features, with final scripts and feature\nbits 80/81. This is the recommended taproot variant; new integrations\nshould select this enum value.\n - SIMPLE_TAPROOT_FINAL: Deprecated alias for TAPROOT, preserved so existing clients that select\nthe production taproot channel type by its historic name continue to\ncompile and serialize against the same wire value.\n - SIMPLE_TAPROOT: A legacy taproot channel type that uses musig2 for the funding output and\nthe new tapscript features, but with development scripts and the staging\nfeature bits. Retained for compatibility with peers that have not upgraded\nto TAPROOT; new integrations should prefer TAPROOT.\n - SIMPLE_TAPROOT_OVERLAY: Identical to the SIMPLE_TAPROOT channel type, but with extra functionality.\nThis channel type also commits to additional meta data in the tapscript\nleaves for the scripts in a channel.\n - SHRINCS: A channel whose funding output is a P2MR output that both parties spend\nwith a SHRINCS post-quantum signature each. No elliptic curve key guards\nthe funding output: every commitment and closing transaction carries\nSHRINCS signatures. Below the funding output the channel is an\nANCHORS channel."
     },
     "lnrpcConnectPeerRequest": {
       "type": "object",

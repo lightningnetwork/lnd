@@ -112,6 +112,9 @@ type BtcWallet struct {
 
 	blockCache *blockcache.BlockCache
 
+	// shrincsSigners holds the SHRINCS funding keys of the wallet.
+	shrincsSigners *input.ShrincsSignerCache
+
 	*input.MusigSessionManager
 }
 
@@ -182,6 +185,8 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 		netParams:     cfg.NetParams,
 		chainKeyScope: chainKeyScope,
 		blockCache:    blockCache,
+
+		shrincsSigners: input.NewShrincsSignerCache(),
 	}
 
 	finalWallet.MusigSessionManager = input.NewMusigSessionManager(
@@ -530,6 +535,20 @@ func (b *BtcWallet) NewAddress(t lnwallet.AddressType, change bool,
 		return nil, errNoImportedAddrGen
 	}
 
+	// A P2MR address has a SHRINCS key of its own, which is derived from
+	// the seed of the wallet like the keys of channels are. There are no
+	// accounts of such addresses, and change is no different from any
+	// other address.
+	if t == lnwallet.ShrincsMerkleRoot {
+		if accountName != lnwallet.DefaultAccountName {
+			return nil, fmt.Errorf("p2mr addresses are only "+
+				"available for the default account, not %v",
+				accountName)
+		}
+
+		return b.newShrincsAddress()
+	}
+
 	keyScope, account, err := b.keyScopeForAccountAddr(accountName, t)
 	if err != nil {
 		return nil, err
@@ -539,6 +558,79 @@ func (b *BtcWallet) NewAddress(t lnwallet.AddressType, change bool,
 		return b.wallet.NewChangeAddress(account, keyScope)
 	}
 	return b.wallet.NewAddress(account, keyScope)
+}
+
+// newShrincsAddress returns a new P2MR address of the wallet. The address
+// commits to a script tree whose only spendable leaf holds a SHRINCS key,
+// which is derived from the next wallet key of a key family of its own.
+//
+// The underlying wallet tracks the outputs of the address, as it does for any
+// imported script. It can't sign for them: what is needed to spend an output
+// is stored with the address, and ComputeInputScript makes the witness.
+func (b *BtcWallet) newShrincsAddress() (address.Address, error) {
+	keyRing := keychain.NewBtcWalletKeyRing(b.wallet, b.cfg.CoinType)
+	keyDesc, err := keyRing.DeriveNextKey(keychain.KeyFamilyShrincsWallet)
+	if err != nil {
+		return nil, err
+	}
+
+	pubKey, err := b.ShrincsPubKey(
+		keyDesc.KeyLocator, input.ShrincsWalletTreeDepth,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	walletAddr, err := input.NewShrincsWalletAddr(
+		keyDesc.KeyLocator, input.ShrincsWalletTreeDepth, pubKey,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// The address can't have received anything before it existed, so the
+	// wallet doesn't need to look for it in older blocks.
+	syncedTo := b.wallet.SyncedTo()
+	managedAddr, err := b.wallet.ImportMerkleRootScript(
+		waddrmgr.KeyScopeBIP0086, walletAddr.MerkleRoot,
+		walletAddr.Encode(), &syncedTo, false,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return managedAddr.Address(), nil
+}
+
+// shrincsWalletAddr returns the P2MR address of the wallet that an output
+// script pays to, with what is needed to spend an output of it.
+func (b *BtcWallet) shrincsWalletAddr(
+	pkScript []byte) (*input.ShrincsWalletAddr, error) {
+
+	_, addrs, _, err := txscript.ExtractPkScriptAddrs(pkScript, b.netParams)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) != 1 {
+		return nil, fmt.Errorf("no address for output script %x",
+			pkScript)
+	}
+
+	managedAddr, err := b.AddressInfo(addrs[0])
+	if err != nil {
+		return nil, err
+	}
+	scriptAddr, ok := managedAddr.(waddrmgr.ManagedScriptAddress)
+	if !ok {
+		return nil, fmt.Errorf("address %v is no p2mr address of "+
+			"the wallet", addrs[0])
+	}
+	stored, err := scriptAddr.Script()
+	if err != nil {
+		return nil, err
+	}
+
+	return input.DecodeShrincsWalletAddr(stored, pkScript)
 }
 
 // LastUnusedAddress returns the last *unused* address known by the wallet. An
@@ -1228,6 +1320,40 @@ func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 		return nil, err
 	}
 
+	// The P2MR addresses of the wallet are imported scripts, which the
+	// underlying wallet keeps in the account of all imported addresses.
+	// Their keys come from the seed of the wallet like those of the
+	// default account, so that is where their outputs are reported, and
+	// nowhere else.
+	isP2MR := func(output *btcjson.ListUnspentResult) bool {
+		pkScript, err := hex.DecodeString(output.ScriptPubKey)
+
+		return err == nil && txscript.IsPayToMerkleRoot(pkScript)
+	}
+	switch accountFilter {
+	case lnwallet.DefaultAccountName:
+		imported, err := b.wallet.ListUnspent(
+			minConfs, maxConfs, waddrmgr.ImportedAddrAccountName,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for _, output := range imported {
+			if isP2MR(output) {
+				unspentOutputs = append(unspentOutputs, output)
+			}
+		}
+
+	case waddrmgr.ImportedAddrAccountName:
+		others := unspentOutputs[:0]
+		for _, output := range unspentOutputs {
+			if !isP2MR(output) {
+				others = append(others, output)
+			}
+		}
+		unspentOutputs = others
+	}
+
 	// Next, we'll run through all the regular outputs, only saving those
 	// which are p2wkh outputs or a p2wsh output nested within a p2sh output.
 	witnessOutputs := make([]*lnwallet.Utxo, 0, len(unspentOutputs))
@@ -1247,11 +1373,16 @@ func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 			addressType = lnwallet.NestedWitnessPubKey
 		} else if txscript.IsPayToTaproot(pkScript) {
 			addressType = lnwallet.TaprootPubkey
+		} else if txscript.IsPayToMerkleRoot(pkScript) {
+			// The P2MR outputs that the wallet tracks are the
+			// ones of its own P2MR addresses.
+			addressType = lnwallet.ShrincsMerkleRoot
 		}
 
 		if addressType == lnwallet.WitnessPubKey ||
 			addressType == lnwallet.NestedWitnessPubKey ||
-			addressType == lnwallet.TaprootPubkey {
+			addressType == lnwallet.TaprootPubkey ||
+			addressType == lnwallet.ShrincsMerkleRoot {
 
 			txid, err := chainhash.NewHashFromStr(output.TxID)
 			if err != nil {

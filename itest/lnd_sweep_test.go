@@ -1614,6 +1614,19 @@ func testSweepCommitOutputAndAnchor(ht *lntest.HarnessTest) {
 // closures should be bumped taking a budget into account not a specific
 // fee rate.
 func testBumpForceCloseFee(ht *lntest.HarnessTest) {
+	// Bumping the close fee rate is only possible for anchor channels.
+	cfg := []string{
+		"--protocol.anchors",
+	}
+
+	runBumpForceCloseFee(ht, cfg, lntest.OpenChannelParams{})
+}
+
+// runBumpForceCloseFee runs the force close fee bump test with nodes of the
+// given config, and a channel of the type that the given params ask for.
+func runBumpForceCloseFee(ht *lntest.HarnessTest, cfg []string,
+	openChannelParams lntest.OpenChannelParams) {
+
 	// Skip this test for neutrino, as it's not aware of mempool
 	// transactions.
 	if ht.IsNeutrinoBackend() {
@@ -1628,15 +1641,9 @@ func testBumpForceCloseFee(ht *lntest.HarnessTest) {
 	// calculation.
 	pushAmt := btcutil.Amount(50_000)
 
-	openChannelParams := lntest.OpenChannelParams{
-		Amt:     fundAmt,
-		PushAmt: pushAmt,
-	}
+	openChannelParams.Amt = fundAmt
+	openChannelParams.PushAmt = pushAmt
 
-	// Bumping the close fee rate is only possible for anchor channels.
-	cfg := []string{
-		"--protocol.anchors",
-	}
 	cfgs := [][]string{cfg, cfg}
 
 	// Create a two hop network: Alice -> Bob.

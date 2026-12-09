@@ -120,6 +120,22 @@ const (
 	// preventing others from having full access to the tower just as a
 	// result of knowing the node key.
 	KeyFamilyTowerID KeyFamily = 9
+
+	// KeyFamilyShrincsFunding is the family of keys that the seeds of
+	// SHRINCS funding keys are derived from. A channel with SHRINCS
+	// funding keys uses one key of this family.
+	KeyFamilyShrincsFunding KeyFamily = 10
+
+	// KeyFamilyShrincsCommit is the family of keys that the seeds of
+	// SHRINCS commitment keys are derived from. A channel with SHRINCS
+	// funding keys uses one key of this family, for its outputs on the
+	// commitment transactions of both parties.
+	KeyFamilyShrincsCommit KeyFamily = 11
+
+	// KeyFamilyShrincsWallet is the family of keys that the seeds of the
+	// SHRINCS keys of P2MR wallet addresses are derived from. Every
+	// address uses one key of this family.
+	KeyFamilyShrincsWallet KeyFamily = 12
 )
 
 // VersionZeroKeyFamilies is a slice of all the known key families for first

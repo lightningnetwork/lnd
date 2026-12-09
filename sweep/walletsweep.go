@@ -350,6 +350,11 @@ func CraftSweepAllTx(feeRate, maxFeeRate chainfee.SatPerKWeight,
 			witnessType = input.TaprootPubKeySpend
 			signDesc.HashType = txscript.SigHashDefault
 
+		// A P2MR output of the wallet is spent with the SHRINCS key
+		// of its address.
+		case lnwallet.ShrincsMerkleRoot:
+			witnessType = input.ShrincsWalletSpend
+
 		// All other output types we count as unknown and will fail to
 		// sweep.
 		default:

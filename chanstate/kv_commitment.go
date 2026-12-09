@@ -316,6 +316,12 @@ func PutChanRevocationState(chanBucket kvdb.RwBucket,
 		return err
 	}
 
+	// A channel with SHRINCS funding keys also has a revocation hash for
+	// each of the two revocation points of the remote party.
+	if err := putShrincsRevHashes(chanBucket, channel); err != nil {
+		return err
+	}
+
 	return chanBucket.Put(revocationStateKey, b.Bytes())
 }
 
@@ -387,6 +393,12 @@ func FetchChanRevocationState(chanBucket kvdb.RBucket,
 		&channel.RevocationStore,
 	)
 	if err != nil {
+		return err
+	}
+
+	// A channel with SHRINCS funding keys also has a revocation hash for
+	// each of the two revocation points of the remote party.
+	if err := fetchShrincsRevHashes(chanBucket, channel); err != nil {
 		return err
 	}
 

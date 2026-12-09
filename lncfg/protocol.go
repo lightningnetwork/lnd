@@ -35,6 +35,24 @@ type ProtocolOptions struct {
 	// the experimental taproot overlay chan type.
 	TaprootOverlayChans bool `long:"simple-taproot-overlay-chans" description:"if set, then lnd will create and accept requests for channels using the taproot overlay commitment type"`
 
+	// ShrincsFundingChans should be set if we want to enable support for
+	// the experimental channels whose funding output is a P2MR output
+	// that both parties spend with a SHRINCS signature each. It requires
+	// a chain backend that enforces P2MR and SHRINCS.
+	ShrincsFundingChans bool `long:"shrincs-funding-chans" description:"if set, then lnd will create and accept requests for channels whose funding output is a P2MR output spent with SHRINCS post-quantum signatures"`
+
+	// ShrincsTreeDepth is the depth of the stateful tree of the SHRINCS
+	// funding keys of new channels.
+	ShrincsTreeDepth uint8 `long:"shrincs-tree-depth" default:"16" description:"the depth of the stateful tree of the SHRINCS funding keys of new channels: a key signs 2^depth commitments of the remote party, after which the channel must be closed. At most 22"`
+
+	// ShrincsCloseReserve is the number of stateful signatures of a
+	// SHRINCS funding key that are held back for closing its channel.
+	ShrincsCloseReserve uint64 `long:"shrincs-close-reserve" description:"the number of stateful signatures of a SHRINCS funding key that are held back for the end of its channel: once no more are left, the channel is closed cooperatively, and the reserve pays for removing the HTLCs that are still in flight. It is never more than half of the signatures of the key. Zero selects one signature for every HTLC that a commitment can hold, and 64 more"`
+
+	// NoShrincsAutoClose turns off the cooperative close of a channel
+	// whose SHRINCS funding key is down to its reserve.
+	NoShrincsAutoClose bool `long:"no-shrincs-auto-close" description:"if set, a channel whose SHRINCS funding key is down to its reserve of stateful signatures is not closed cooperatively. Once the key has none left, the channel can only be force closed"`
+
 	// RbfCoopClose should be set if we want to signal that we support for
 	// the new experimental RBF coop close feature.
 	RbfCoopClose bool `long:"rbf-coop-close" description:"if set, then lnd will signal that it supports the new RBF based coop close protocol"`

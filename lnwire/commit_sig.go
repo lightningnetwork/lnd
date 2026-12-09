@@ -45,6 +45,13 @@ type CommitSig struct {
 	// being signed for. In this case, the above Sig type MUST be blank.
 	PartialSig OptPartialSigWithNonceTLV
 
+	// ShrincsSig is a SHRINCS signature for the commitment transaction
+	// of the receiver, with its sighash byte.
+	//
+	// NOTE: This field is only populated for a channel with SHRINCS
+	// funding keys. In this case, the above Sig type MUST be blank.
+	ShrincsSig OptShrincsSigTLV
+
 	// CustomRecords maps TLV types to byte slices, storing arbitrary data
 	// intended for inclusion in the ExtraData field.
 	CustomRecords CustomRecords
@@ -89,9 +96,10 @@ func (c *CommitSig) Decode(r io.Reader, pver uint32) error {
 
 	// Extract TLV records from the extra data field.
 	partialSig := c.PartialSig.Zero()
+	shrincsSig := c.ShrincsSig.Zero()
 
 	customRecords, parsed, extraData, err := ParseAndExtractCustomRecords(
-		msgExtraData, &partialSig,
+		msgExtraData, &partialSig, &shrincsSig,
 	)
 	if err != nil {
 		return err
@@ -100,6 +108,9 @@ func (c *CommitSig) Decode(r io.Reader, pver uint32) error {
 	// Set the corresponding TLV types if they were included in the stream.
 	if _, ok := parsed[partialSig.TlvType()]; ok {
 		c.PartialSig = tlv.SomeRecordT(partialSig)
+	}
+	if _, ok := parsed[shrincsSig.TlvType()]; ok {
+		c.ShrincsSig = tlv.SomeRecordT(shrincsSig)
 	}
 
 	c.CustomRecords = customRecords
@@ -115,6 +126,9 @@ func (c *CommitSig) Decode(r io.Reader, pver uint32) error {
 func (c *CommitSig) Encode(w *bytes.Buffer, pver uint32) error {
 	recordProducers := make([]tlv.RecordProducer, 0, 1)
 	c.PartialSig.WhenSome(func(sig PartialSigWithNonceTLV) {
+		recordProducers = append(recordProducers, &sig)
+	})
+	c.ShrincsSig.WhenSome(func(sig ShrincsSigTLV) {
 		recordProducers = append(recordProducers, &sig)
 	})
 

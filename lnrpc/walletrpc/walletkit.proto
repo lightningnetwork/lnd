@@ -1332,6 +1332,33 @@ enum WitnessType {
     transaction.
     */
     TAPROOT_COMMITMENT_REVOKE_FINAL = 42;
+
+    /*
+    A witness that allows us to spend our to_local output on our own
+    commitment transaction of a channel with SHRINCS funding keys, after its
+    relative timelock has expired.
+    */
+    SHRINCS_LOCAL_COMMIT_SPEND = 43;
+
+    /*
+    A witness that allows us to spend our to_remote output on the commitment
+    transaction of the remote party of a channel with SHRINCS funding keys,
+    after one confirmation.
+    */
+    SHRINCS_REMOTE_COMMIT_SPEND = 44;
+
+    /*
+    A witness that allows us to sweep the to_local output of a revoked
+    commitment transaction of the remote party of a channel with SHRINCS
+    funding keys.
+    */
+    SHRINCS_COMMITMENT_REVOKE = 45;
+
+    /*
+    A witness that spends an output of a P2MR address of the wallet, with the
+    SHRINCS key of the address.
+    */
+    SHRINCS_WALLET_SPEND = 46;
 }
 
 message PendingSweep {

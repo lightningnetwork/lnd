@@ -414,6 +414,13 @@ func TestSimpleAddSettleWorkflow(t *testing.T) {
 		testAddSettleWorkflow(t, true, flags, false)
 	})
 
+	t.Run("shrincs funding keys", func(t *testing.T) {
+		flags := channeldb.AnchorOutputsBit |
+			channeldb.ZeroHtlcTxFeeBit |
+			channeldb.ShrincsFundingBit
+		testAddSettleWorkflow(t, true, flags, false)
+	})
+
 	t.Run("storeFinalHtlcResolutions=true", func(t *testing.T) {
 		testAddSettleWorkflow(t, false, 0, true)
 	})
@@ -808,6 +815,13 @@ func TestCooperativeChannelClosure(t *testing.T) {
 					channeldb.AnchorOutputsBit,
 				anchorAmt:   AnchorSize * 2,
 				customPayer: fn.Some(lntypes.Remote),
+			},
+		},
+		{
+			name: "shrincs funding keys",
+			closeCase: coopCloseTestCase{
+				chanType:  shrincsChanType,
+				anchorAmt: AnchorSize * 2,
 			},
 		},
 	}
@@ -10839,6 +10853,9 @@ func TestNewBreachRetribution(t *testing.T) {
 		chanType := channeldb.SingleFunderTweaklessBit |
 			channeldb.AnchorOutputsBit
 		testNewBreachRetribution(t, chanType)
+	})
+	t.Run("shrincs funding keys", func(t *testing.T) {
+		testNewBreachRetribution(t, shrincsChanType)
 	})
 }
 

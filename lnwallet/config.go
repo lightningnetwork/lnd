@@ -17,6 +17,18 @@ import (
 // NOTE: The passed channeldb, and ChainNotifier should already be fully
 // initialized/started before being passed as a function argument.
 type Config struct {
+	// ShrincsTreeDepth is the depth of the stateful tree of the SHRINCS
+	// funding keys of new channels. Zero selects
+	// DefaultShrincsTreeDepth.
+	ShrincsTreeDepth uint8
+
+	// ShrincsWalletAddrs makes the wallet pay its own funds to P2MR
+	// addresses wherever lnd picks the address: the sweeps of channel
+	// outputs and the change of funding transactions. It is set on nodes
+	// that open channels with SHRINCS funding keys, whose funds then stay
+	// in outputs that no elliptic curve key spends.
+	ShrincsWalletAddrs bool
+
 	// Database is a wrapper around a namespace within boltdb reserved for
 	// ln-based wallet metadata. See the 'channeldb' package for further
 	// information.

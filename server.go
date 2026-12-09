@@ -844,6 +844,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		CustomFeatures:               cfg.ProtocolOptions.CustomFeatures(),
 		NoTaprootChans:               !cfg.ProtocolOptions.TaprootChans,
 		NoTaprootOverlay:             !cfg.ProtocolOptions.TaprootOverlayChans,
+		NoShrincsFunding:             !cfg.ProtocolOptions.ShrincsFundingChans,
 		NoRouteBlinding:              cfg.ProtocolOptions.NoRouteBlinding(),
 		NoOnionMessages:              cfg.ProtocolOptions.NoOnionMessages(),
 		NoExperimentalAccountability: cfg.ProtocolOptions.NoExpAccountability(),
@@ -5083,7 +5084,11 @@ func (s *server) peerConnected(conn net.Conn, connReq *connmgr.ConnReq,
 		MaxOutgoingCltvExpiry:   s.cfg.MaxOutgoingCltvExpiry,
 		MaxChannelFeeAllocation: s.cfg.MaxChannelFeeAllocation,
 		CoopCloseTargetConfs:    s.cfg.CoopCloseTargetConfs,
-		ChannelCloseConfs:       s.cfg.Dev.ChannelCloseConfs(),
+		ShrincsCloseReserve: s.cfg.ProtocolOptions.
+			ShrincsCloseReserve,
+		NoShrincsAutoClose: s.cfg.ProtocolOptions.
+			NoShrincsAutoClose,
+		ChannelCloseConfs: s.cfg.Dev.ChannelCloseConfs(),
 		MaxAnchorsCommitFeeRate: chainfee.SatPerKVByte(
 			s.cfg.MaxCommitFeeRateAnchors * 1000).FeePerKWeight(),
 		ChannelCommitInterval:  s.cfg.ChannelCommitInterval,
@@ -6163,12 +6168,15 @@ func (s *server) SendToPeer(pubKey [33]byte,
 // Specifically, the script generated is a version 0, pay-to-witness-pubkey-hash
 // (p2wkh) output.
 func newSweepPkScriptGen(
-	wallet lnwallet.WalletController,
+	wallet *lnwallet.LightningWallet,
 	netParams *chaincfg.Params) func() fn.Result[lnwallet.AddrWithKey] {
 
 	return func() fn.Result[lnwallet.AddrWithKey] {
+		// A node that opens channels with SHRINCS funding keys sweeps
+		// to P2MR addresses, so the funds of such a channel are never
+		// behind an elliptic curve key.
 		sweepAddr, err := wallet.NewAddress(
-			lnwallet.TaprootPubkey, false,
+			wallet.OwnAddrType(), false,
 			lnwallet.DefaultAccountName,
 		)
 		if err != nil {

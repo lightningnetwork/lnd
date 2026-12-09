@@ -38,6 +38,13 @@ type ClosingSigned struct {
 	// being signed for. In this case, the above Sig type MUST be blank.
 	PartialSig OptPartialSigTLV
 
+	// ShrincsSig is a SHRINCS signature for the proposed channel close
+	// transaction, with its sighash byte.
+	//
+	// NOTE: This field is only populated for a channel with SHRINCS
+	// funding keys. In this case, the above Sig type MUST be blank.
+	ShrincsSig OptShrincsSigTLV
+
 	// ExtraData is the set of data that was appended to this message to
 	// fill out the full maximum transport message size. These fields can
 	// be used to specify optional data such as custom TLV fields.
@@ -81,7 +88,8 @@ func (c *ClosingSigned) Decode(r io.Reader, pver uint32) error {
 	}
 
 	partialSig := c.PartialSig.Zero()
-	typeMap, err := tlvRecords.ExtractRecords(&partialSig)
+	shrincsSig := c.ShrincsSig.Zero()
+	typeMap, err := tlvRecords.ExtractRecords(&partialSig, &shrincsSig)
 	if err != nil {
 		return err
 	}
@@ -89,6 +97,9 @@ func (c *ClosingSigned) Decode(r io.Reader, pver uint32) error {
 	// Set the corresponding TLV types if they were included in the stream.
 	if val, ok := typeMap[c.PartialSig.TlvType()]; ok && val == nil {
 		c.PartialSig = tlv.SomeRecordT(partialSig)
+	}
+	if val, ok := typeMap[shrincsSig.TlvType()]; ok && val == nil {
+		c.ShrincsSig = tlv.SomeRecordT(shrincsSig)
 	}
 
 	if len(tlvRecords) != 0 {
@@ -103,8 +114,11 @@ func (c *ClosingSigned) Decode(r io.Reader, pver uint32) error {
 //
 // This is part of the lnwire.Message interface.
 func (c *ClosingSigned) Encode(w *bytes.Buffer, pver uint32) error {
-	recordProducers := make([]tlv.RecordProducer, 0, 1)
+	recordProducers := make([]tlv.RecordProducer, 0, 2)
 	c.PartialSig.WhenSome(func(sig PartialSigTLV) {
+		recordProducers = append(recordProducers, &sig)
+	})
+	c.ShrincsSig.WhenSome(func(sig ShrincsSigTLV) {
 		recordProducers = append(recordProducers, &sig)
 	})
 	err := EncodeMessageExtraData(&c.ExtraData, recordProducers...)

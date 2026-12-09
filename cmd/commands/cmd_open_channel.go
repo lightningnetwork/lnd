@@ -74,6 +74,11 @@ Signed base64 encoded PSBT or hex encoded raw wire TX (or path to file): `
 	// "taproot" that resolves to the same production taproot channel type.
 	// Retained so existing scripts continue to work.
 	channelTypeSimpleTaprootFinalAlias = "taproot-final"
+
+	// channelTypeShrincs selects the experimental channel type whose
+	// funding output is a P2MR output that both parties spend with a
+	// SHRINCS signature each.
+	channelTypeShrincs = "shrincs"
 )
 
 // TODO(roasbeef): change default number of confirmations.
@@ -465,6 +470,8 @@ func openChannel(ctx *cli.Context) error {
 		req.CommitmentType = lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
 	case channelTypeSimpleTaprootStaging:
 		req.CommitmentType = lnrpc.CommitmentType_SIMPLE_TAPROOT
+	case channelTypeShrincs:
+		req.CommitmentType = lnrpc.CommitmentType_SHRINCS
 	default:
 		return fmt.Errorf("unsupported channel type %v", channelType)
 	}

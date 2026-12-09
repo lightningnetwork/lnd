@@ -1228,6 +1228,12 @@ enum AddressType {
     UNUSED_NESTED_PUBKEY_HASH = 3;
     TAPROOT_PUBKEY = 4;
     UNUSED_TAPROOT_PUBKEY = 5;
+
+    /*
+    A P2MR address (BIP 360) whose only spendable leaf holds a SHRINCS key.
+    Every such address has a key of its own.
+    */
+    SHRINCS_MERKLE_ROOT = 6;
 }
 
 message NewAddressRequest {
@@ -1417,6 +1423,15 @@ enum CommitmentType {
     leaves for the scripts in a channel.
     */
     SIMPLE_TAPROOT_OVERLAY = 6;
+
+    /*
+    A channel whose funding output is a P2MR output that both parties spend
+    with a SHRINCS post-quantum signature each. No elliptic curve key guards
+    the funding output: every commitment and closing transaction carries
+    SHRINCS signatures. Below the funding output the channel is an
+    ANCHORS channel.
+    */
+    SHRINCS = 8;
 }
 
 message ChannelConstraints {

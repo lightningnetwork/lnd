@@ -67,6 +67,18 @@ type ShimIntent struct {
 	// TODO(roasbeef): fold above into new chan type? sum type like thing,
 	// includes the tapscript root, etc
 	tapscriptRoot fn.Option[chainhash.Hash]
+
+	// shrincsKeys are the SHRINCS funding keys of both parties, for a
+	// channel whose funding output is spent with SHRINCS signatures.
+	shrincsKeys fn.Option[[2]input.ShrincsPubKey]
+}
+
+// BindShrincsKeys binds the SHRINCS funding keys of both parties to the
+// funding intent, which makes the funding output a P2MR output that both
+// parties spend with a SHRINCS signature each. The keys of the remote party
+// are only known once it has sent its contribution.
+func (s *ShimIntent) BindShrincsKeys(localKey, remoteKey input.ShrincsPubKey) {
+	s.shrincsKeys = fn.Some([2]input.ShrincsPubKey{localKey, remoteKey})
 }
 
 // FundingOutput returns the witness script, and the output that creates the
@@ -80,6 +92,16 @@ func (s *ShimIntent) FundingOutput() ([]byte, *wire.TxOut, error) {
 	}
 
 	totalAmt := s.localFundingAmt + s.remoteFundingAmt
+
+	// With SHRINCS funding keys, the funding output commits to those and
+	// to nothing else.
+	if s.shrincsKeys.IsSome() {
+		keys := s.shrincsKeys.UnwrapOr([2]input.ShrincsPubKey{})
+
+		return input.GenShrincsFundingScript(
+			keys[0], keys[1], int64(totalAmt),
+		)
+	}
 
 	// If musig2 is active, then we'll return a single aggregated key
 	// rather than using the "existing" funding script.

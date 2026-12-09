@@ -112,6 +112,22 @@ type AcceptChannel struct {
 	// negotiated.
 	LocalNonce OptMusig2NonceTLV
 
+	// ShrincsFundingKey is the SHRINCS public key of the sender for the
+	// funding output of the channel. It is only set for channels with
+	// SHRINCS funding keys.
+	ShrincsFundingKey OptShrincsPubKeyTLV
+
+	// ShrincsCommitKey is the SHRINCS public key of the sender for its
+	// outputs on the commitment transactions of both parties. It is only
+	// set for channels with SHRINCS funding keys.
+	ShrincsCommitKey OptShrincsCommitKeyTLV
+
+	// ShrincsRevocationHash is the revocation hash of the first
+	// commitment transaction of the sender: the hash of the per
+	// commitment secret behind its first per commitment point. It is
+	// only set for channels with SHRINCS funding keys.
+	ShrincsRevocationHash OptShrincsRevHashTLV
+
 	// ExtraData is the set of data that was appended to this message to
 	// fill out the full maximum transport message size. These fields can
 	// be used to specify optional data such as custom TLV fields.
@@ -147,6 +163,15 @@ func (a *AcceptChannel) Encode(w *bytes.Buffer, pver uint32) error {
 	}
 	a.LocalNonce.WhenSome(func(localNonce Musig2NonceTLV) {
 		recordProducers = append(recordProducers, &localNonce)
+	})
+	a.ShrincsFundingKey.WhenSome(func(key ShrincsPubKeyTLV) {
+		recordProducers = append(recordProducers, &key)
+	})
+	a.ShrincsCommitKey.WhenSome(func(key ShrincsCommitKeyTLV) {
+		recordProducers = append(recordProducers, &key)
+	})
+	a.ShrincsRevocationHash.WhenSome(func(hash ShrincsRevHashTLV) {
+		recordProducers = append(recordProducers, &hash)
 	})
 	err := EncodeMessageExtraData(&a.ExtraData, recordProducers...)
 	if err != nil {
@@ -253,10 +278,13 @@ func (a *AcceptChannel) Decode(r io.Reader, pver uint32) error {
 		chanType    ChannelType
 		leaseExpiry LeaseExpiry
 		localNonce  = a.LocalNonce.Zero()
+		shrincsKey  = a.ShrincsFundingKey.Zero()
+		commitKey   = a.ShrincsCommitKey.Zero()
+		revHash     = a.ShrincsRevocationHash.Zero()
 	)
 	typeMap, err := tlvRecords.ExtractRecords(
 		&a.UpfrontShutdownScript, &chanType, &leaseExpiry,
-		&localNonce,
+		&localNonce, &shrincsKey, &commitKey, &revHash,
 	)
 	if err != nil {
 		return err
@@ -271,6 +299,15 @@ func (a *AcceptChannel) Decode(r io.Reader, pver uint32) error {
 	}
 	if val, ok := typeMap[a.LocalNonce.TlvType()]; ok && val == nil {
 		a.LocalNonce = tlv.SomeRecordT(localNonce)
+	}
+	if val, ok := typeMap[shrincsKey.TlvType()]; ok && val == nil {
+		a.ShrincsFundingKey = tlv.SomeRecordT(shrincsKey)
+	}
+	if val, ok := typeMap[commitKey.TlvType()]; ok && val == nil {
+		a.ShrincsCommitKey = tlv.SomeRecordT(commitKey)
+	}
+	if val, ok := typeMap[revHash.TlvType()]; ok && val == nil {
+		a.ShrincsRevocationHash = tlv.SomeRecordT(revHash)
 	}
 
 	a.ExtraData = tlvRecords

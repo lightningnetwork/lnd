@@ -2993,6 +2993,13 @@ func (d *AuthenticatedGossiper) handleChanAnnouncement(ctx context.Context,
 
 		edge.FundingScript = fn.Some(script)
 
+		// The funding output of a channel with SHRINCS funding keys
+		// can only be derived from the root of its script tree, so
+		// the edge keeps it.
+		if ann.Features.IsSet(lnwire.ShrincsFundingChansRequired) {
+			edge.MerkleRootHash = tapscriptRoot
+		}
+
 		// TODO(roasbeef): this is a hack, needs to be removed after
 		//  commitment fees are dynamic.
 		edge.Capacity = capacity
@@ -4157,6 +4164,22 @@ func makeFundingScript(bitcoinKey1, bitcoinKey2 []byte,
 	}
 
 	chanFeatureBits := lnwire.NewFeatureVector(features, lnwire.Features)
+
+	// The funding output of a channel with SHRINCS funding keys is a P2MR
+	// output, which commits to the root of its script tree and to none of
+	// the keys of the announcement. Only our own channels come with
+	// their root, so the announcement of anyone else is refused.
+	if chanFeatureBits.HasFeature(lnwire.ShrincsFundingChansOptional) {
+		root, err := tapscriptRoot.UnwrapOrErr(errors.New("channel " +
+			"with shrincs funding keys without the root of its " +
+			"funding output"))
+		if err != nil {
+			return nil, err
+		}
+
+		return txscript.PayToMerkleRootScript(root[:])
+	}
+
 	if chanFeatureBits.HasFeature(
 		lnwire.SimpleTaprootChannelsOptionalStaging,
 	) {

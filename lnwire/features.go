@@ -321,6 +321,18 @@ const (
 	// support for the special custom taproot overlay channel.
 	SimpleTaprootOverlayChansRequired = 2026
 
+	// ShrincsFundingChansRequired is a required bit that indicates
+	// support for channels whose funding output is a P2MR output that
+	// both parties spend with a SHRINCS signature each. This is an
+	// experimental bit.
+	ShrincsFundingChansRequired = 2060
+
+	// ShrincsFundingChansOptional is an optional bit that indicates
+	// support for channels whose funding output is a P2MR output that
+	// both parties spend with a SHRINCS signature each. This is an
+	// experimental bit.
+	ShrincsFundingChansOptional = 2061
+
 	// OnionMessagesRequired is a required feature bit that indicates that
 	// the node can forward onion messages.
 	OnionMessagesRequired = 38
@@ -399,6 +411,8 @@ var Features = map[FeatureBit]string{
 	SimpleTaprootChannelsOptionalStaging: "simple-taproot-chans-x",
 	SimpleTaprootOverlayChansOptional:    "taproot-overlay-chans",
 	SimpleTaprootOverlayChansRequired:    "taproot-overlay-chans",
+	ShrincsFundingChansOptional:          "shrincs-funding-chans",
+	ShrincsFundingChansRequired:          "shrincs-funding-chans",
 	ExperimentalAccountabilityRequired:   "accountable-x",
 	ExperimentalAccountabilityOptional:   "accountable-x",
 	Bolt11BlindedPathsOptional:           "bolt-11-blinded-paths",

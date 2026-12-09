@@ -43,6 +43,12 @@ type ChannelReady struct {
 	// signing of the ChannelAnnouncement2 message.
 	AnnouncementBitcoinNonce tlv.OptionalRecordT[tlv.TlvType2, Musig2Nonce]
 
+	// ShrincsRevocationHash is the revocation hash of the commitment
+	// transaction that NextPerCommitmentPoint is for: the hash of the per
+	// commitment secret behind that point. It is only set for channels
+	// with SHRINCS funding keys.
+	ShrincsRevocationHash OptShrincsRevHashTLV
+
 	// ExtraData is the set of data that was appended to this message to
 	// fill out the full maximum transport message size. These fields can
 	// be used to specify optional data such as custom TLV fields.
@@ -94,9 +100,10 @@ func (c *ChannelReady) Decode(r io.Reader, _ uint32) error {
 		localNonce = c.NextLocalNonce.Zero()
 		nodeNonce  = tlv.ZeroRecordT[tlv.TlvType0, Musig2Nonce]()
 		btcNonce   = tlv.ZeroRecordT[tlv.TlvType2, Musig2Nonce]()
+		revHash    = c.ShrincsRevocationHash.Zero()
 	)
 	typeMap, err := tlvRecords.ExtractRecords(
-		&btcNonce, &aliasScid, &nodeNonce, &localNonce,
+		&btcNonce, &aliasScid, &nodeNonce, &localNonce, &revHash,
 	)
 	if err != nil {
 		return err
@@ -117,6 +124,9 @@ func (c *ChannelReady) Decode(r io.Reader, _ uint32) error {
 	val, ok = typeMap[c.AnnouncementNodeNonce.TlvType()]
 	if ok && val == nil {
 		c.AnnouncementNodeNonce = tlv.SomeRecordT(nodeNonce)
+	}
+	if val, ok := typeMap[revHash.TlvType()]; ok && val == nil {
+		c.ShrincsRevocationHash = tlv.SomeRecordT(revHash)
 	}
 
 	if len(tlvRecords) != 0 {
@@ -158,6 +168,9 @@ func (c *ChannelReady) Encode(w *bytes.Buffer, _ uint32) error {
 			recordProducers = append(recordProducers, &nonce)
 		},
 	)
+	c.ShrincsRevocationHash.WhenSome(func(hash ShrincsRevHashTLV) {
+		recordProducers = append(recordProducers, &hash)
+	})
 
 	err := EncodeMessageExtraData(&c.ExtraData, recordProducers...)
 	if err != nil {

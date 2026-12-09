@@ -1740,6 +1740,14 @@ func (r *rpcServer) NewAddress(ctx context.Context,
 			return nil, err
 		}
 
+	case lnrpc.AddressType_SHRINCS_MERKLE_ROOT:
+		addr, err = r.server.cc.Wallet.NewAddress(
+			lnwallet.ShrincsMerkleRoot, false, account,
+		)
+		if err != nil {
+			return nil, err
+		}
+
 	case lnrpc.AddressType_UNUSED_WITNESS_PUBKEY_HASH:
 		addr, err = r.server.cc.Wallet.LastUnusedAddress(
 			lnwallet.WitnessPubKey, account,
@@ -2443,6 +2451,21 @@ func (r *rpcServer) parseOpenChannelReq(in *lnrpc.OpenChannelRequest,
 			fv.Set(lnwire.ScidAliasRequired)
 		}
 
+		*channelType = lnwire.ChannelType(*fv)
+
+	case lnrpc.CommitmentType_SHRINCS:
+		// A channel with SHRINCS funding keys can't be announced yet:
+		// the gossip protocol has no way to prove the ownership of a
+		// P2MR funding output.
+		if !in.Private {
+			return nil, fmt.Errorf("channels with shrincs " +
+				"funding keys must be private")
+		}
+
+		channelType = new(lnwire.ChannelType)
+		fv := lnwire.NewRawFeatureVector(
+			lnwire.ShrincsFundingChansRequired,
+		)
 		*channelType = lnwire.ChannelType(*fv)
 
 	case lnrpc.CommitmentType_SIMPLE_TAPROOT_OVERLAY:
@@ -4149,9 +4172,14 @@ func (r *rpcServer) fetchPendingOpenChannels() (pendingOpenChannels, error) {
 		// TODO(roasbeef): query for funding tx from wallet, display
 		// that also?
 		var witnessWeight int64
-		if pendingChan.ChanType.IsTaproot() {
+		switch {
+		case pendingChan.ChanType.HasShrincsFunding():
+			witnessWeight = input.ShrincsCommitmentTxWitnessWeight
+
+		case pendingChan.ChanType.IsTaproot():
 			witnessWeight = input.TaprootKeyPathWitnessSize
-		} else {
+
+		default:
 			witnessWeight = input.WitnessCommitmentTxWeight
 		}
 
@@ -4998,6 +5026,9 @@ func rpcCommitmentType(chanType channeldb.ChannelType) lnrpc.CommitmentType {
 	// first check whether it has anchors, since in that case it would also
 	// be tweakless.
 	switch {
+	case chanType.HasShrincsFunding():
+		return lnrpc.CommitmentType_SHRINCS
+
 	case chanType.HasTapscriptRoot():
 		return lnrpc.CommitmentType_SIMPLE_TAPROOT_OVERLAY
 
@@ -5092,9 +5123,14 @@ func createRPCOpenChannel(ctx context.Context, r *rpcServer,
 	// the transaction if it were to be immediately unilaterally
 	// broadcast.
 	var witnessWeight int64
-	if dbChannel.ChanType.IsTaproot() {
+	switch {
+	case dbChannel.ChanType.HasShrincsFunding():
+		witnessWeight = input.ShrincsCommitmentTxWitnessWeight
+
+	case dbChannel.ChanType.IsTaproot():
 		witnessWeight = input.TaprootKeyPathWitnessSize
-	} else {
+
+	default:
 		witnessWeight = input.WitnessCommitmentTxWeight
 	}
 

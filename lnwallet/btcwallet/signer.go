@@ -1,6 +1,7 @@
 package btcwallet
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -43,6 +45,8 @@ func (b *BtcWallet) FetchOutpointInfo(prevOut *wire.OutPoint) (*lnwallet.Utxo,
 		addressType = lnwallet.NestedWitnessPubKey
 	case txscript.IsPayToTaproot(txOut.PkScript):
 		addressType = lnwallet.TaprootPubkey
+	case txscript.IsPayToMerkleRoot(txOut.PkScript):
+		addressType = lnwallet.ShrincsMerkleRoot
 	}
 
 	return &lnwallet.Utxo{
@@ -382,6 +386,28 @@ func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 func (b *BtcWallet) ComputeInputScript(tx *wire.MsgTx,
 	signDesc *input.SignDescriptor) (*input.Script, error) {
 
+	// The underlying wallet has no key for an output of one of our P2MR
+	// addresses. It is spent with the SHRINCS key of the address, whose
+	// locator the wallet stores with the address.
+	if txscript.IsPayToMerkleRoot(signDesc.Output.PkScript) {
+		walletAddr, err := b.shrincsWalletAddr(signDesc.Output.PkScript)
+		if err != nil {
+			return nil, err
+		}
+
+		witness, err := input.ShrincsWalletSpendWitness(
+			b, walletAddr, tx, signDesc.Output,
+			signDesc.InputIndex, signDesc.PrevOutputFetcher,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		return &input.Script{
+			Witness: witness,
+		}, nil
+	}
+
 	// If a tweak (single or double) is specified, then we'll need to use
 	// this tweak to derive the final private key to be used for signing
 	// this output.
@@ -484,3 +510,113 @@ func (b *BtcWallet) SignCompactWithAddr(addr address.Address,
 // A compile time check to ensure that BtcWallet implements the MessageSigner
 // interface.
 var _ lnwallet.MessageSigner = (*BtcWallet)(nil)
+
+// shrincsSigner returns the SHRINCS key that is derived from the wallet key
+// at the given locator.
+func (b *BtcWallet) shrincsSigner(keyLoc keychain.KeyLocator,
+	treeDepth uint8) (*input.ShrincsKey, error) {
+
+	return b.shrincsSigners.Signer(
+		keyLoc, treeDepth, func() (*btcec.PrivateKey, error) {
+			return b.deriveKeyByLocator(keyLoc)
+		},
+	)
+}
+
+// ShrincsPubKey returns the public key of the SHRINCS key derived from the
+// wallet key at the locator.
+//
+// NOTE: This is part of the input.ShrincsSigner interface.
+func (b *BtcWallet) ShrincsPubKey(keyLoc keychain.KeyLocator,
+	treeDepth uint8) (input.ShrincsPubKey, error) {
+
+	signer, err := b.shrincsSigner(keyLoc, treeDepth)
+	if err != nil {
+		return input.ShrincsPubKey{}, err
+	}
+
+	return signer.PubKey(), nil
+}
+
+// SignShrincs signs a digest with the SHRINCS key derived from the wallet key
+// at the locator. A counter beyond the capacity of the stateful tree of the
+// key gives a stateless signature.
+//
+// NOTE: This is part of the input.ShrincsSigner interface.
+func (b *BtcWallet) SignShrincs(keyLoc keychain.KeyLocator, treeDepth uint8,
+	counter uint64, digest []byte) ([]byte, error) {
+
+	signer, err := b.shrincsSigner(keyLoc, treeDepth)
+	if err != nil {
+		return nil, err
+	}
+
+	return input.SignShrincsDigest(signer, counter, digest)
+}
+
+// shrincsCounterBucket is the top level bucket of the wallet database that
+// holds the next unused state counter of every SHRINCS key that the wallet
+// keeps the counter of itself.
+var shrincsCounterBucket = []byte("lnd-shrincs-counters")
+
+// reserveShrincsCounter takes the next unused state counter of a SHRINCS key
+// of the wallet, and stores the counter after it. Once this returns, no
+// other signature gets the returned counter, also after a restart.
+func (b *BtcWallet) reserveShrincsCounter(keyLoc keychain.KeyLocator,
+	treeDepth uint8) (uint64, error) {
+
+	var key [9]byte
+	binary.BigEndian.PutUint32(key[0:4], uint32(keyLoc.Family))
+	binary.BigEndian.PutUint32(key[4:8], keyLoc.Index)
+	key[8] = treeDepth
+
+	var counter uint64
+	err := walletdb.Update(b.db, func(tx walletdb.ReadWriteTx) error {
+		bucket, err := tx.CreateTopLevelBucket(shrincsCounterBucket)
+		if err != nil {
+			return err
+		}
+
+		counter = 0
+		if stored := bucket.Get(key[:]); len(stored) == 8 {
+			counter = binary.BigEndian.Uint64(stored)
+		}
+
+		var next [8]byte
+		binary.BigEndian.PutUint64(next[:], counter+1)
+
+		return bucket.Put(key[:], next[:])
+	})
+	if err != nil {
+		return 0, fmt.Errorf("unable to reserve shrincs counter: %w",
+			err)
+	}
+
+	return counter, nil
+}
+
+// SignShrincsNext signs a digest with the SHRINCS key derived from the wallet
+// key at the locator, with the next unused state counter of that key. The
+// wallet stores the counter after it before it signs, so no counter signs
+// twice, also across restarts.
+//
+// NOTE: This is part of the input.ShrincsSigner interface.
+func (b *BtcWallet) SignShrincsNext(keyLoc keychain.KeyLocator,
+	treeDepth uint8, digest []byte) ([]byte, error) {
+
+	signer, err := b.shrincsSigner(keyLoc, treeDepth)
+	if err != nil {
+		return nil, err
+	}
+
+	counter, err := b.reserveShrincsCounter(keyLoc, treeDepth)
+	if err != nil {
+		return nil, err
+	}
+
+	return input.SignShrincsDigest(signer, counter, digest)
+}
+
+// A compile time check to ensure that BtcWallet implements the ShrincsSigner
+// interface.
+var _ input.ShrincsSigner = (*BtcWallet)(nil)

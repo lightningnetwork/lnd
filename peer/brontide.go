@@ -449,6 +449,15 @@ type Config struct {
 	// closure initiated by the remote peer.
 	CoopCloseTargetConfs uint32
 
+	// ShrincsCloseReserve is the configured number of stateful signatures
+	// of a SHRINCS funding key that are held back for closing its
+	// channel. Zero selects the default of the channel.
+	ShrincsCloseReserve uint64
+
+	// NoShrincsAutoClose turns off the cooperative close of a channel
+	// whose SHRINCS funding key is down to its reserve.
+	NoShrincsAutoClose bool
+
 	// ChannelCloseConfs is an optional override for the number of
 	// confirmations required for channel closes. When set, this overrides
 	// the normal capacity-based scaling. This is only available in
@@ -1194,6 +1203,13 @@ func (p *Brontide) rbfCoopCloseAllowed(chanID lnwire.ChannelID,
 		return false
 	}
 
+	// The messages of the RBF flow can't carry the SHRINCS signatures
+	// that close a channel with SHRINCS funding keys. Such a channel is
+	// closed with the negotiate closer.
+	if chanType.HasShrincsFunding() {
+		return false
+	}
+
 	if !chanType.HasTapscriptRoot() {
 		return true
 	}
@@ -1331,6 +1347,16 @@ func (p *Brontide) loadActiveChannels(chans []*chanstate.OpenChannel) (
 					chanID, second,
 				)
 				channelReadyMsg.AliasScid = &aliasScid
+
+				// For a channel with SHRINCS funding keys,
+				// the point comes with the revocation hash
+				// of the same commitment.
+				revHash, err := dbChan.SecondRevocationHash()
+				if err != nil {
+					return nil, err
+				}
+				channelReadyMsg.ShrincsRevocationHash =
+					lnwire.SomeShrincsRevHash(revHash)
 
 				msgs = append(msgs, channelReadyMsg)
 			}
@@ -1740,6 +1766,22 @@ func (p *Brontide) addLink(chanPoint *wire.OutPoint,
 		AuxTrafficShaper:     p.cfg.AuxTrafficShaper,
 		AuxChannelNegotiator: p.cfg.AuxChannelNegotiator,
 		QuiescenceTimeout:    p.cfg.QuiescenceTimeout,
+	}
+
+	// A watchtower can't punish a breach of a channel with SHRINCS
+	// funding keys: the to_local output of a revoked commitment is spent
+	// with a signature of our SHRINCS commitment key, whose state counter
+	// only our wallet keeps. Such a channel is not backed up to a tower.
+	if lnChan.ChanType().HasShrincsFunding() {
+		linkCfg.TowerClient = nil
+	}
+
+	// A SHRINCS funding key makes a fixed number of stateful signatures,
+	// one for every commitment that we sign for the remote party. Before
+	// it runs out, the channel is closed cooperatively.
+	if lnChan.ChanType().HasShrincsFunding() && !p.cfg.NoShrincsAutoClose {
+		linkCfg.OnShrincsKeyLow = p.closeForShrincsKey
+		linkCfg.ShrincsCloseReserve = p.cfg.ShrincsCloseReserve
 	}
 
 	// Before adding our new link, purge the switch of any pending or live
@@ -3753,13 +3795,24 @@ func (p *Brontide) ChannelSnapshots() []*channeldb.ChannelSnapshot {
 }
 
 // genDeliveryScript returns a new script to be used to send our funds to in
-// the case of a cooperative channel close negotiation.
-func (p *Brontide) genDeliveryScript() ([]byte, error) {
+// the case of a cooperative channel close negotiation of a channel of the
+// given type.
+func (p *Brontide) genDeliveryScript(
+	chanType channeldb.ChannelType) ([]byte, error) {
+
 	// We'll send a normal p2wkh address unless we've negotiated the
 	// shutdown-any-segwit feature.
 	addrType := lnwallet.WitnessPubKey
 	if p.taprootShutdownAllowed() {
 		addrType = lnwallet.TaprootPubkey
+	}
+
+	// The funds of a channel with SHRINCS funding keys never sat behind an
+	// elliptic curve key, and a cooperative close doesn't change that: it
+	// pays to a P2MR address of the wallet. A peer that opens such
+	// channels knows these outputs.
+	if chanType.HasShrincsFunding() {
+		addrType = lnwallet.ShrincsMerkleRoot
 	}
 
 	deliveryAddr, err := p.cfg.Wallet.NewAddress(
@@ -3985,7 +4038,7 @@ func (p *Brontide) fetchActiveChanCloser(chanID lnwire.ChannelID) (
 	deliveryScript := channel.LocalUpfrontShutdownScript()
 	if len(deliveryScript) == 0 {
 		var err error
-		deliveryScript, err = p.genDeliveryScript()
+		deliveryScript, err = p.genDeliveryScript(channel.ChanType())
 		if err != nil {
 			p.log.Errorf("unable to gen delivery script: %v",
 				err)
@@ -4247,7 +4300,7 @@ func (p *Brontide) restartCoopClose(lnChan *lnwallet.LightningChannel) (
 		deliveryScript = c.LocalShutdownScript
 		if len(deliveryScript) == 0 {
 			var err error
-			deliveryScript, err = p.genDeliveryScript()
+			deliveryScript, err = p.genDeliveryScript(c.ChanType)
 			if err != nil {
 				p.log.Errorf("unable to gen delivery script: "+
 					"%v", err)
@@ -4385,7 +4438,9 @@ func (p *Brontide) initNegotiateChanCloser(req *htlcswitch.ChanClose,
 	// set) and error if they are both set and do not match.
 	deliveryScript, err := chooseDeliveryScript(
 		channel.LocalUpfrontShutdownScript(), req.DeliveryScript,
-		p.genDeliveryScript,
+		func() ([]byte, error) {
+			return p.genDeliveryScript(channel.ChanType())
+		},
 	)
 	if err != nil {
 		return fmt.Errorf("cannot close channel %v: %w",
@@ -4912,7 +4967,7 @@ func (p *Brontide) initRbfChanCloser(
 			channel.LocalUpfrontShutdownScript(),
 		),
 		NewDeliveryScript: func() (lnwire.DeliveryAddress, error) {
-			return p.genDeliveryScript()
+			return p.genDeliveryScript(channel.ChanType())
 		},
 		FeeEstimator:            &chancloser.SimpleCoopFeeEstimator{},
 		AuxCloser:               p.cfg.AuxChanCloser,
@@ -6239,6 +6294,108 @@ func (p *Brontide) negotiateCloseErrHandler(cid lnwire.ChannelID,
 
 		p.Disconnect(err)
 	}
+}
+
+// closeForShrincsKey starts the cooperative close of a channel whose local
+// SHRINCS funding key is down to its reserve of stateful signatures. The
+// close is requested like one that a user asks for: the link stops taking
+// new HTLCs, the ones in flight are resolved with the signatures of the
+// reserve, and the closing transaction is negotiated once they are gone.
+//
+// The link calls this from its main goroutine, so nothing here blocks.
+func (p *Brontide) closeForShrincsKey(chanPoint wire.OutPoint, left,
+	reserve uint64) {
+
+	// A close that is under way already does what this would ask for:
+	// one that the peer or a user started, or one of our own that was
+	// taken up again after a restart or a reconnect. Asking again would
+	// start the shutdown over with another delivery address.
+	chanID := lnwire.NewChanIDFromOutPoint(chanPoint)
+	if _, ok := p.activeChanCloses.Load(chanID); ok {
+		p.log.Infof("ChannelPoint(%v) is being closed already, its "+
+			"SHRINCS funding key has %d stateful signatures left",
+			chanPoint, left)
+
+		return
+	}
+
+	p.cg.WgAdd(1)
+	go func() {
+		defer p.cg.WgDone()
+
+		feeRate, err := p.cfg.FeeEstimator.EstimateFeePerKW(
+			p.cfg.CoopCloseTargetConfs,
+		)
+		if err != nil {
+			p.log.Errorf("Unable to estimate the fee to close "+
+				"ChannelPoint(%v), whose SHRINCS funding key "+
+				"has %d stateful signatures left: %v",
+				chanPoint, left, err)
+
+			return
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		req := &htlcswitch.ChanClose{
+			CloseType:      contractcourt.CloseRegular,
+			ChanPoint:      &chanPoint,
+			Updates:        make(chan interface{}, 3),
+			TargetFeePerKw: feeRate,
+			Err:            actor.NewPromise[error](),
+			Ctx:            ctx,
+		}
+		errChan := req.ErrChan(ctx)
+
+		p.log.Infof("Closing ChannelPoint(%v) cooperatively: its "+
+			"SHRINCS funding key has %d stateful signatures "+
+			"left, of which %d are held back for the close",
+			chanPoint, left, reserve)
+
+		p.HandleLocalCloseChanReqs(req)
+
+		// Follow the close until its transaction is confirmed, the
+		// request fails or the peer goes away. The close goes on
+		// without a reader, this only tells how it went.
+		for {
+			select {
+			case update, ok := <-req.Updates:
+				if !ok {
+					return
+				}
+
+				switch u := update.(type) {
+				case *PendingUpdate:
+					p.log.Infof("Closing transaction "+
+						"%x of ChannelPoint(%v) was "+
+						"published", u.Txid, chanPoint)
+
+				case *ChannelCloseUpdate:
+					p.log.Infof("ChannelPoint(%v) is "+
+						"closed", chanPoint)
+
+					return
+				}
+
+			// A close that was started survives the request: it
+			// is taken up again when the peer is back.
+			case err := <-errChan:
+				if err != nil {
+					p.log.Warnf("Close request for "+
+						"ChannelPoint(%v), whose "+
+						"SHRINCS funding key is "+
+						"down to its reserve, "+
+						"ended: %v", chanPoint, err)
+				}
+
+				return
+
+			case <-p.cg.Done():
+				return
+			}
+		}
+	}()
 }
 
 // HandleLocalCloseChanReqs accepts a *htlcswitch.ChanClose and passes it onto

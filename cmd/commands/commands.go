@@ -319,7 +319,8 @@ var newAddressCommand = cli.Command{
 	Generate a wallet new address. Address-types has to be one of:
 	    - p2wkh:  Pay to witness key hash
 	    - np2wkh: Pay to nested witness key hash
-	    - p2tr:   Pay to taproot pubkey`,
+	    - p2tr:   Pay to taproot pubkey
+	    - p2mr:   Pay to merkle root, spent with a SHRINCS key`,
 	Action: actionDecorator(newAddress),
 }
 
@@ -354,9 +355,15 @@ func newAddress(ctx *cli.Context) error {
 		if unused {
 			addrType = lnrpc.AddressType_UNUSED_TAPROOT_PUBKEY
 		}
+	case "p2mr":
+		if unused {
+			return fmt.Errorf("a p2mr address has a key of its " +
+				"own, so there is no unused one to return")
+		}
+		addrType = lnrpc.AddressType_SHRINCS_MERKLE_ROOT
 	default:
 		return fmt.Errorf("invalid address type %v, support address type "+
-			"are: p2wkh, np2wkh, and p2tr", stringAddrType)
+			"are: p2wkh, np2wkh, p2tr and p2mr", stringAddrType)
 	}
 
 	client, cleanUp := getClient(ctx)

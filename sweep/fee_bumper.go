@@ -614,6 +614,22 @@ func (t *TxPublisher) createRBFCompliantTx(
 
 	f := r.feeFunction
 
+	// Every candidate is signed, and a stateful signature uses up a
+	// one-time key of its key, of which there is a fixed number. A search
+	// that raises the fee by the smallest step every round can take
+	// hundreds of rounds to pass the fee of a transaction it replaces. For
+	// inputs with stateful signatures the fee is raised by twice as many
+	// steps every round instead, which finds a fee within a few rounds
+	// and overshoots by less than the last stride.
+	statefulSigs := false
+	for _, inp := range r.req.Inputs {
+		if input.HasStatefulSignature(inp.WitnessType()) {
+			statefulSigs = true
+			break
+		}
+	}
+	stride := 1
+
 	for {
 		// Create a new tx with the given fee rate and check its
 		// mempool acceptance.
@@ -648,11 +664,11 @@ func (t *TxPublisher) createRBFCompliantTx(
 					sweepCtx.fee, f.FeeRate(), err)
 			}
 
-			increased := false
+			increases := 0
 
 			// Keep calling the fee function until the fee rate is
 			// increased or maxed out.
-			for !increased {
+			for increases < stride {
 				log.Debugf("Increasing fee for next round, "+
 					"current fee=%v, feerate=%v",
 					sweepCtx.fee, f.FeeRate())
@@ -661,11 +677,24 @@ func (t *TxPublisher) createRBFCompliantTx(
 				// used up the budget, we will return an error
 				// indicating this tx cannot be made. The
 				// sweeper should handle this error and try to
-				// cluster these inputs differently.
-				increased, err = f.Increment()
+				// cluster these inputs differently. A stride
+				// that ran into the end of the budget after
+				// it raised the fee still gets its round.
+				increased, err := f.Increment()
 				if err != nil {
+					if increases > 0 {
+						break
+					}
+
 					return nil, err
 				}
+				if increased {
+					increases++
+				}
+			}
+
+			if statefulSigs {
+				stride *= 2
 			}
 
 		default:

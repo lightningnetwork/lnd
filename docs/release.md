@@ -25,7 +25,9 @@ skipped. Later pushes of signed tags do not rerun the build or replace assets.
 For each release candidate, final release, or patch release:
 
 1. Merge the version bump and wait for the automatic release workflow to
-   succeed. The draft records its exact build commit and links to that run.
+   succeed. The workflow requires the full CI matrix to pass on the release
+   commit before building and staging the draft. The draft records that exact
+   commit and links to the run.
    Confirm that the linked run succeeded and all expected assets are present;
    a draft left by a failed upload is not ready for signing or publication.
 2. Update your release-branch checkout to that exact commit. Compare
@@ -51,7 +53,7 @@ For each release candidate, final release, or patch release:
 
 ### Retrying Preparation
 
-Notes or build failures leave the real tag unpublished. Correct the problem
+CI, notes, or build failures leave the real tag unpublished. Correct the problem
 on the release branch and use the workflow's **Run workflow** action to prepare
 the current branch head again. Manual dispatch also requires the workflow to
 exist on the repository's default branch. It reads the version from the

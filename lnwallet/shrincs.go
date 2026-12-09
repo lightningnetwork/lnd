@@ -325,6 +325,55 @@ func verifyShrincsFunding(shrincsFunding *chanstate.ShrincsFunding,
 	)
 }
 
+// ShrincsCloseMargin is the part of the default reserve of stateful signatures
+// of a SHRINCS funding key that is not there for HTLCs: it covers fee updates
+// and the signatures of the closing negotiation.
+const ShrincsCloseMargin = 64
+
+// ShrincsCloseReserve returns the number of stateful signatures of a SHRINCS
+// funding key that are held back for the end of a channel. Once no more than
+// the reserve are left, the channel should stop taking new HTLCs and close
+// cooperatively, while the reserve pays for what is still needed until then:
+// the commitments that remove the HTLCs that are in flight, fee updates and
+// the closing transaction.
+//
+// A configured reserve is used as it is. The default is one signature for
+// every HTLC that a commitment can hold, as removing an HTLC takes at most
+// one signature of each party, and the margin. Neither is ever more than half
+// of the signatures of the key, so that a small key still gets to sign.
+func ShrincsCloseReserve(capacity uint64, maxHtlcs uint64,
+	configured uint64) uint64 {
+
+	reserve := configured
+	if reserve == 0 {
+		reserve = maxHtlcs + ShrincsCloseMargin
+	}
+
+	return min(reserve, capacity/2)
+}
+
+// ShrincsKeyReserve returns the number of stateful signatures that the local
+// SHRINCS funding key of the channel has left, and the reserve that is held
+// back for closing the channel. A configured reserve of zero selects the
+// default. It returns false for a channel without SHRINCS funding keys.
+func (lc *LightningChannel) ShrincsKeyReserve(
+	configured uint64) (uint64, uint64, bool) {
+
+	left, ok := lc.channelState.ShrincsSignaturesLeft()
+	if !ok {
+		return 0, 0, false
+	}
+
+	maxHtlcs := uint64(lc.channelState.LocalChanCfg.MaxAcceptedHtlcs) +
+		uint64(lc.channelState.RemoteChanCfg.MaxAcceptedHtlcs)
+	reserve := ShrincsCloseReserve(
+		lc.channelState.ShrincsFunding.Capacity(), maxHtlcs,
+		configured,
+	)
+
+	return left, reserve, true
+}
+
 // ErrShrincsKeyExhausted is returned when the SHRINCS funding key of a
 // channel has no stateful signatures left for a commitment of the remote
 // party.

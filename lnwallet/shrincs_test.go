@@ -1134,3 +1134,162 @@ func TestShrincsRevocationHashValidation(t *testing.T) {
 		require.ErrorContains(t, err, "invalid shrincs signature")
 	})
 }
+
+// TestShrincsCloseReserve checks the number of stateful signatures of a
+// SHRINCS funding key that are held back for closing its channel.
+func TestShrincsCloseReserve(t *testing.T) {
+	t.Parallel()
+
+	// A commitment holds 483 HTLCs in each direction at most.
+	const maxHtlcs = 2 * 483
+
+	tests := []struct {
+		name       string
+		capacity   uint64
+		maxHtlcs   uint64
+		configured uint64
+		reserve    uint64
+	}{{
+		name:     "default of the default tree",
+		capacity: 1 << 16,
+		maxHtlcs: maxHtlcs,
+		reserve:  maxHtlcs + ShrincsCloseMargin,
+	}, {
+		name:     "default of the deepest tree",
+		capacity: 1 << 22,
+		maxHtlcs: maxHtlcs,
+		reserve:  maxHtlcs + ShrincsCloseMargin,
+	}, {
+		name:     "default follows the htlc limits",
+		capacity: 1 << 16,
+		maxHtlcs: 20,
+		reserve:  20 + ShrincsCloseMargin,
+	}, {
+		name:     "default capped at half of a small tree",
+		capacity: 1 << 10,
+		maxHtlcs: maxHtlcs,
+		reserve:  1 << 9,
+	}, {
+		name:     "default capped at half of a tiny tree",
+		capacity: 1 << 3,
+		maxHtlcs: maxHtlcs,
+		reserve:  4,
+	}, {
+		name:       "configured",
+		capacity:   1 << 16,
+		maxHtlcs:   maxHtlcs,
+		configured: 5000,
+		reserve:    5000,
+	}, {
+		name:       "configured below the default",
+		capacity:   1 << 16,
+		maxHtlcs:   maxHtlcs,
+		configured: 1,
+		reserve:    1,
+	}, {
+		name:       "configured capped at half of the tree",
+		capacity:   1 << 16,
+		maxHtlcs:   maxHtlcs,
+		configured: 1 << 20,
+		reserve:    1 << 15,
+	}, {
+		name:     "key without stateful signatures",
+		capacity: 1,
+		maxHtlcs: maxHtlcs,
+		reserve:  0,
+	}}
+	for _, test := range tests {
+		require.Equal(
+			t, test.reserve, ShrincsCloseReserve(
+				test.capacity, test.maxHtlcs, test.configured,
+			), test.name,
+		)
+	}
+}
+
+// TestShrincsKeyReserve checks that a channel knows how many stateful
+// signatures its SHRINCS funding key has left, and with it when the key is
+// down to its reserve: every commitment that is signed for the remote party
+// takes one, up to the point where none are left.
+func TestShrincsKeyReserve(t *testing.T) {
+	// This test changes the tree depth of test channels, so it can't run
+	// in parallel with the other tests.
+	oldDepth := testShrincsTreeDepth
+	testShrincsTreeDepth = 3
+	defer func() {
+		testShrincsTreeDepth = oldDepth
+	}()
+
+	alice, bob, err := CreateTestChannels(t, shrincsChanType)
+	require.NoError(t, err)
+
+	// A key of depth 3 signs eight times, and the setup of the channel
+	// used the first signature of each key. The default reserve is half
+	// of such a small key.
+	const capacity, defaultReserve = 8, 4
+
+	keyReserve := func(channel *LightningChannel,
+		configured uint64) (uint64, uint64) {
+
+		t.Helper()
+
+		left, reserve, ok := channel.ShrincsKeyReserve(configured)
+		require.True(t, ok)
+
+		return left, reserve
+	}
+
+	for used := uint64(1); used < capacity; used++ {
+		for _, channel := range []*LightningChannel{alice, bob} {
+			left, reserve := keyReserve(channel, 0)
+			require.Equal(t, capacity-used, left)
+			require.EqualValues(t, defaultReserve, reserve)
+
+			// A configured reserve replaces the default, and
+			// doesn't change what is left.
+			left, reserve = keyReserve(channel, 2)
+			require.Equal(t, capacity-used, left)
+			require.EqualValues(t, 2, reserve)
+
+			// What is left is what the database has.
+			dbLeft, ok := channel.channelState.
+				ShrincsSignaturesLeft()
+			require.True(t, ok)
+			require.Equal(t, left, dbLeft)
+		}
+
+		// The key is down to its reserve after four signatures: that
+		// is where a link would ask for a cooperative close, with
+		// four signatures to spare.
+		left, reserve := keyReserve(alice, 0)
+		require.Equal(
+			t, used >= capacity-defaultReserve, left <= reserve,
+		)
+
+		// Each party signs one commitment for the other.
+		addTestHTLC(t, alice, bob, int(used-1))
+		require.NoError(t, ForceStateTransition(alice, bob))
+	}
+
+	// Nothing is left, and it stays that way: a refused signature still
+	// takes a counter, but can't take what isn't there.
+	left, _ := keyReserve(alice, 0)
+	require.Zero(t, left)
+
+	addTestHTLC(t, alice, bob, capacity-1)
+	_, err = alice.SignNextCommitment(ctxb)
+	require.ErrorIs(t, err, ErrShrincsKeyExhausted)
+	left, _ = keyReserve(alice, 0)
+	require.Zero(t, left)
+
+	// A channel of another type has no such key.
+	plainAlice, _, err := CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit|
+			channeldb.AnchorOutputsBit,
+	)
+	require.NoError(t, err)
+	_, _, ok := plainAlice.ShrincsKeyReserve(0)
+	require.False(t, ok)
+	_, ok = plainAlice.channelState.ShrincsSignaturesLeft()
+	require.False(t, ok)
+}

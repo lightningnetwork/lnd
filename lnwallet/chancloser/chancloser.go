@@ -50,6 +50,12 @@ var (
 	ErrProposalExceedsMaxFee = fmt.Errorf("latest fee proposal exceeds " +
 		"max fee")
 
+	// ErrTooManyShrincsCloseOffers is returned when the fee negotiation
+	// of a channel with SHRINCS funding keys doesn't come to an end
+	// within the offers that we are willing to sign.
+	ErrTooManyShrincsCloseOffers = fmt.Errorf("too many closing offers " +
+		"for a channel with shrincs funding keys")
+
 	// ErrInvalidShutdownScript is returned when we receive an address from
 	// a peer that isn't either a p2wsh or p2tr address.
 	ErrInvalidShutdownScript = fmt.Errorf("invalid shutdown script")
@@ -106,6 +112,13 @@ const (
 )
 
 const (
+	// MaxShrincsCloseOffers is the number of different fees that we offer
+	// in the fee negotiation of a channel with SHRINCS funding keys. Each
+	// offer takes a signature of our funding key, and the reserve of
+	// stateful signatures that the key holds back for the end of the
+	// channel has a margin for the close: this is half of it.
+	MaxShrincsCloseOffers = lnwallet.ShrincsCloseMargin / 2
+
 	// defaultMaxFeeMultiplier is a multiplier we'll apply to the ideal fee
 	// of the initiator, to decide when the negotiated fee is too high. By
 	// default, we want to bail out if we attempt to negotiate a fee that's
@@ -1233,6 +1246,25 @@ func (c *ChanCloser) proposeCloseSigned(fee btcutil.Amount) (
 		closeOpts []lnwallet.ChanCloseOpt
 		err       error
 	)
+
+	// Every offer of a channel with SHRINCS funding keys is signed with
+	// another one-time key of our funding key, and the remote party
+	// decides how many offers there are. An offer for a fee that we
+	// offered before is sent again as it is, and the number of offers is
+	// bounded by what the reserve of the key sets aside for them.
+	if c.cfg.Channel.ChanType().HasShrincsFunding() {
+		if priorOffer, ok := c.priorFeeOffers[fee]; ok {
+			c.lastFeeProposal = fee
+
+			return priorOffer, nil
+		}
+
+		if len(c.priorFeeOffers) >= MaxShrincsCloseOffers {
+			return nil, fmt.Errorf("%w: %d",
+				ErrTooManyShrincsCloseOffers,
+				len(c.priorFeeOffers))
+		}
+	}
 
 	// If this is a taproot channel, then we'll include the musig session
 	// generated for the next co-op close negotiation round.

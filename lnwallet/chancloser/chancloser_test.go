@@ -974,3 +974,86 @@ func TestCalcCoopCloseFeeCoversVSize(t *testing.T) {
 	)
 	require.Greater(t, fee, feeRate.FeeForWeight(weightEstimator.Weight()))
 }
+
+// shrincsSigningChannel is a mock channel with SHRINCS funding keys that
+// counts the closing offers it signs.
+type shrincsSigningChannel struct {
+	mockChannel
+
+	signed int
+}
+
+// CreateCloseProposal signs a closing offer, which uses up a one-time key.
+func (m *shrincsSigningChannel) CreateCloseProposal(_ btcutil.Amount, _,
+	_ []byte, _ ...lnwallet.ChanCloseOpt) (input.Signature, *wire.MsgTx,
+	btcutil.Amount, error) {
+
+	m.signed++
+
+	return input.ShrincsSignature{byte(m.signed)}, nil, 0, nil
+}
+
+// TestShrincsCloseOffers tests that the fee negotiation of a channel with
+// SHRINCS funding keys can't be made to use up the funding key: an offer for
+// a fee that was offered before is not signed again, and the number of
+// different fees that are offered is bounded.
+func TestShrincsCloseOffers(t *testing.T) {
+	t.Parallel()
+
+	channel := &shrincsSigningChannel{}
+	channel.chanType = channeldb.SingleFunderTweaklessBit |
+		channeldb.AnchorOutputsBit | channeldb.ZeroHtlcTxFeeBit |
+		channeldb.ShrincsFundingBit
+
+	chanCloser := NewChanCloser(
+		ChanCloseCfg{
+			Channel:      channel,
+			FeeEstimator: &SimpleCoopFeeEstimator{},
+		}, DeliveryAddrWithKey{}, chainfee.SatPerKWeight(1000), 0, nil,
+		lntypes.Local,
+	)
+
+	offer := func(fee btcutil.Amount) *lnwire.ClosingSigned {
+		t.Helper()
+
+		closeSigned, err := chanCloser.proposeCloseSigned(fee)
+		require.NoError(t, err)
+		require.Equal(t, fee, closeSigned.FeeSatoshis)
+		require.Equal(t, fee, chanCloser.lastFeeProposal)
+
+		return closeSigned
+	}
+
+	// Two offers for two fees take two signatures.
+	first := offer(1000)
+	require.Equal(t, 1, channel.signed)
+	second := offer(2000)
+	require.Equal(t, 2, channel.signed)
+	require.NotEqual(
+		t, lnwire.ShrincsSigBytes(first.ShrincsSig),
+		lnwire.ShrincsSigBytes(second.ShrincsSig),
+	)
+
+	// Going back to the first fee, as a peer can make us do by moving
+	// its own offers back and forth, takes none: it is the same message.
+	require.Same(t, first, offer(1000))
+	require.Same(t, second, offer(2000))
+	require.Same(t, first, offer(1000))
+	require.Equal(t, 2, channel.signed)
+
+	// The number of fees that we sign for has a limit.
+	for fee := btcutil.Amount(3000); channel.signed <
+		MaxShrincsCloseOffers; fee += 1000 {
+		offer(fee)
+	}
+	require.Equal(t, MaxShrincsCloseOffers, channel.signed)
+	require.Equal(t, lnwallet.ShrincsCloseMargin/2, channel.signed)
+
+	_, err := chanCloser.proposeCloseSigned(1_000_000)
+	require.ErrorIs(t, err, ErrTooManyShrincsCloseOffers)
+	require.Equal(t, MaxShrincsCloseOffers, channel.signed)
+
+	// The offers that were made still stand.
+	require.Same(t, first, offer(1000))
+	require.Equal(t, MaxShrincsCloseOffers, channel.signed)
+}

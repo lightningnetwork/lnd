@@ -759,6 +759,126 @@ func TestCreateRBFCompliantTx(t *testing.T) {
 	}
 }
 
+// TestCreateRBFCompliantTxStatefulSigs checks how `createRBFCompliantTx`
+// raises the fee of a sweep whose inputs are spent with stateful signatures.
+// Every candidate uses up a one-time key of such an input, so the fee is
+// raised by twice as many steps every round, where a sweep of other inputs
+// takes a single step.
+func TestCreateRBFCompliantTxStatefulSigs(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name string
+
+		// witnessType is the witness type of the input of the sweep.
+		witnessType input.StandardWitnessType
+
+		// rejections is how often the mempool refuses a candidate for
+		// its fee before it accepts one.
+		rejections int
+
+		// increments are the results of the calls of the fee function
+		// that the search is expected to make, in order. An error
+		// stands for the end of the budget.
+		increments []error
+
+		expectedErr error
+	}{{
+		name:        "stateful signatures double the stride",
+		witnessType: input.ShrincsWalletSpend,
+		rejections:  3,
+		increments:  make([]error, 1+2+4),
+	}, {
+		name:        "the stride keeps doubling",
+		witnessType: input.ShrincsWalletSpend,
+		rejections:  4,
+		increments:  make([]error, 1+2+4+8),
+	}, {
+		name:        "other inputs take one step a round",
+		witnessType: input.WitnessKeyHash,
+		rejections:  3,
+		increments:  make([]error, 3),
+	}, {
+		// The budget ends in the middle of the second stride. The
+		// fee was raised once in that round, so the candidate with
+		// that fee still gets its chance.
+		name:        "budget ends within a stride",
+		witnessType: input.ShrincsWalletSpend,
+		rejections:  2,
+		increments:  []error{nil, nil, errDummy},
+	}, {
+		// The budget ends before the fee could be raised at all:
+		// there is nothing new to try.
+		name:        "budget ends before a stride",
+		witnessType: input.ShrincsWalletSpend,
+		rejections:  2,
+		increments:  []error{nil, errDummy},
+		expectedErr: errDummy,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tp, m := createTestPublisher(t)
+
+			// The input pays for its own witness, which is a
+			// large one with a SHRINCS signature.
+			inp := createTestInput(100_000, tc.witnessType)
+			req := &BumpRequest{
+				DeliveryAddress: changePkScript,
+				Inputs:          []input.Input{&inp},
+				Budget:          btcutil.Amount(50_000),
+			}
+
+			m.feeFunc.On("FeeRate").Return(
+				chainfee.SatPerKWeight(1000),
+			)
+			m.signer.On("ComputeInputScript", mock.Anything,
+				mock.Anything).Return(&input.Script{}, nil)
+
+			for range tc.rejections {
+				m.wallet.On("CheckMempoolAcceptance",
+					mock.Anything).Return(
+					chain.ErrInsufficientFee).Once()
+			}
+			if tc.expectedErr == nil {
+				m.wallet.On("CheckMempoolAcceptance",
+					mock.Anything).Return(nil).Once()
+			}
+
+			for _, incrementErr := range tc.increments {
+				m.feeFunc.On("Increment").Return(
+					incrementErr == nil, incrementErr,
+				).Once()
+			}
+
+			rec, err := tp.createRBFCompliantTx(&monitorRecord{
+				requestID:   1,
+				req:         req,
+				feeFunction: m.feeFunc,
+			})
+			require.ErrorIs(t, err, tc.expectedErr)
+			if tc.expectedErr == nil {
+				require.NotEmpty(t, rec.tx)
+			}
+
+			// The fee function was called as often as expected,
+			// and no candidate more than needed was signed.
+			m.feeFunc.AssertNumberOfCalls(
+				t, "Increment", len(tc.increments),
+			)
+			wantChecks := tc.rejections
+			if tc.expectedErr == nil {
+				wantChecks++
+			}
+			m.wallet.AssertNumberOfCalls(
+				t, "CheckMempoolAcceptance", wantChecks,
+			)
+		})
+	}
+}
+
 // createBadInputTestRequest creates a bump request with the given number of
 // inputs and enough budget for subset probes.
 func createBadInputTestRequest(numInputs int) *BumpRequest {

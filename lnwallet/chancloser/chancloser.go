@@ -278,7 +278,12 @@ func calcCoopCloseFee(chanType channeldb.ChannelType,
 
 	var weightEstimator input.TxWeightEstimator
 
-	if chanType.IsTaproot() {
+	//nolint:gocritic
+	if chanType.HasShrincsFunding() {
+		weightEstimator.AddWitnessInput(
+			input.ShrincsFundingWitnessSize,
+		)
+	} else if chanType.IsTaproot() {
 		weightEstimator.AddWitnessInput(
 			input.TaprootSignatureWitnessSize,
 		)
@@ -446,10 +451,18 @@ func (c *ChanCloser) initFeeBaseline() error {
 	}
 	extraTxOuts := auxShapeTxOuts(c.auxShape)
 
+	// The fee is estimated for the witness of a segwit v0 channel,
+	// whatever the type of the channel. The one exception is a channel
+	// with SHRINCS funding keys: the witness of its closing transaction
+	// is several times larger, and a fee that doesn't pay for it is below
+	// what the transaction needs to be relayed.
+	feeChanType := c.cfg.Channel.ChanType() & channeldb.ShrincsFundingBit
+
 	// Given the target fee-per-kw, we'll compute what our ideal _total_
 	// fee will be starting at for this fee negotiation.
 	c.idealFeeSat = c.cfg.FeeEstimator.EstimateFee(
-		0, localTxOut, remoteTxOut, extraTxOuts, c.idealFeeRate,
+		feeChanType, localTxOut, remoteTxOut, extraTxOuts,
+		c.idealFeeRate,
 	)
 
 	// When we're the initiator, we'll want to also factor in the highest
@@ -458,7 +471,8 @@ func (c *ChanCloser) initFeeBaseline() error {
 	c.maxFee = c.idealFeeSat * defaultMaxFeeMultiplier
 	if c.cfg.MaxFee > 0 {
 		c.maxFee = c.cfg.FeeEstimator.EstimateFee(
-			0, localTxOut, remoteTxOut, extraTxOuts, c.cfg.MaxFee,
+			feeChanType, localTxOut, remoteTxOut, extraTxOuts,
+			c.cfg.MaxFee,
 		)
 	}
 
@@ -916,6 +930,15 @@ func (c *ChanCloser) ReceiveClosingSigned( //nolint:funlen
 					"for taproot chan")
 		}
 
+		// A channel with SHRINCS funding keys MUST have a SHRINCS
+		// signature set instead.
+		hasShrincs := c.cfg.Channel.ChanType().HasShrincsFunding()
+		if hasShrincs && msg.ShrincsSig.IsNone() {
+			return noClosing,
+				fmt.Errorf("shrincs sig not set " +
+					"for shrincs chan")
+		}
+
 		isInitiator := c.cfg.Channel.IsInitiator()
 
 		// We'll compare the proposed total fee, to what we've proposed
@@ -1014,7 +1037,15 @@ func (c *ChanCloser) ReceiveClosingSigned( //nolint:funlen
 			err                 error
 		)
 		matchingSig := c.priorFeeOffers[remoteProposedFee]
-		if c.cfg.Channel.ChanType().IsTaproot() {
+		//nolint:gocritic
+		if hasShrincs {
+			localSig = input.ShrincsSignature(
+				lnwire.ShrincsSigBytes(matchingSig.ShrincsSig),
+			)
+			remoteSig = input.ShrincsSignature(
+				lnwire.ShrincsSigBytes(msg.ShrincsSig),
+			)
+		} else if c.cfg.Channel.ChanType().IsTaproot() {
 			localWireSig, err := matchingSig.PartialSig.UnwrapOrErrV( //nolint:ll
 				fmt.Errorf("none local sig"),
 			)
@@ -1249,8 +1280,12 @@ func (c *ChanCloser) proposeCloseSigned(fee btcutil.Amount) (
 	var (
 		parsedSig  lnwire.Sig
 		partialSig *lnwire.PartialSigWithNonce
+		shrincsSig []byte
 	)
-	if c.cfg.Channel.ChanType().IsTaproot() {
+	//nolint:gocritic
+	if c.cfg.Channel.ChanType().HasShrincsFunding() {
+		shrincsSig = rawSig.Serialize()
+	} else if c.cfg.Channel.ChanType().IsTaproot() {
 		musig, ok := rawSig.(*lnwallet.MusigPartialSig)
 		if !ok {
 			return nil, fmt.Errorf("expected MusigPartialSig, "+
@@ -1283,6 +1318,10 @@ func (c *ChanCloser) proposeCloseSigned(fee btcutil.Amount) (
 			partialSig.PartialSig,
 		)
 	}
+
+	// For channels with SHRINCS funding keys, the main sig is blank as
+	// well, and we'll send over a SHRINCS signature.
+	closeSignedMsg.ShrincsSig = lnwire.SomeShrincsSig(shrincsSig)
 
 	// We'll also save this close signed, in the case that the remote party
 	// accepts our offer. This way, we don't have to re-sign.

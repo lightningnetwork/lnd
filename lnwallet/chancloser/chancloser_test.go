@@ -443,6 +443,78 @@ func TestMaxFeeClamp(t *testing.T) {
 	}
 }
 
+// TestInitFeeBaselineShrincs tests that the fee baseline of a channel with
+// SHRINCS funding keys pays for the witness of its closing transaction, which
+// holds two SHRINCS signatures, and that the baseline of every other channel
+// type is the one of a segwit v0 channel, as before.
+func TestInitFeeBaselineShrincs(t *testing.T) {
+	t.Parallel()
+
+	const feeRate = chainfee.SatPerKWeight(253)
+
+	baseline := func(chanType channeldb.ChannelType) (btcutil.Amount,
+		btcutil.Amount) {
+
+		channel := mockChannel{chanType: chanType}
+		chanCloser := NewChanCloser(
+			ChanCloseCfg{
+				Channel:      &channel,
+				FeeEstimator: &SimpleCoopFeeEstimator{},
+			}, DeliveryAddrWithKey{}, feeRate, 0, nil,
+			lntypes.Remote,
+		)
+		require.NoError(t, chanCloser.initFeeBaseline())
+
+		return chanCloser.idealFeeSat, chanCloser.maxFee
+	}
+
+	const anchors = channeldb.SingleFunderTweaklessBit |
+		channeldb.AnchorOutputsBit | channeldb.ZeroHtlcTxFeeBit
+
+	v0Fee, v0MaxFee := baseline(anchors)
+	for _, chanType := range []channeldb.ChannelType{
+		0, channeldb.SingleFunderTweaklessBit,
+		anchors | channeldb.SimpleTaprootFeatureBit,
+	} {
+		fee, maxFee := baseline(chanType)
+		require.Equal(t, v0Fee, fee)
+		require.Equal(t, v0MaxFee, maxFee)
+	}
+
+	// The closing transaction of the mock channel has two outputs with
+	// empty scripts, so the two estimates differ by the witness of the
+	// funding input alone.
+	var v0Estimator, shrincsEstimator input.TxWeightEstimator
+	v0Estimator.AddWitnessInput(input.MultiSigWitnessSize)
+	shrincsEstimator.AddWitnessInput(input.ShrincsFundingWitnessSize)
+	for _, estimator := range []*input.TxWeightEstimator{
+		&v0Estimator, &shrincsEstimator,
+	} {
+		estimator.AddTxOutput(&wire.TxOut{})
+		estimator.AddTxOutput(&wire.TxOut{})
+	}
+
+	shrincsFee, shrincsMaxFee := baseline(
+		anchors | channeldb.ShrincsFundingBit,
+	)
+	require.Equal(
+		t, feeRate.FeeForVByte(lntypes.VByte(v0Estimator.VSize())),
+		v0Fee,
+	)
+	require.Equal(
+		t, feeRate.FeeForVByte(
+			lntypes.VByte(shrincsEstimator.VSize()),
+		), shrincsFee,
+	)
+	require.Equal(t, shrincsFee*defaultMaxFeeMultiplier, shrincsMaxFee)
+
+	// The fee pays the relay fee of the transaction with its SHRINCS
+	// witness, which the fee of a segwit v0 close would not.
+	relayFee := btcutil.Amount(shrincsEstimator.VSize())
+	require.GreaterOrEqual(t, shrincsFee, relayFee)
+	require.Less(t, v0Fee, relayFee)
+}
+
 // TestInitFeeBaselineWithAuxCloseOutputs tests that aux close outputs are
 // accounted for in the initial fee baseline calculation.
 func TestInitFeeBaselineWithAuxCloseOutputs(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lnwire"
 )
 
@@ -191,8 +192,12 @@ func Validate(ctx *Context) (*wire.OutPoint, error) {
 	)
 	commitTx := ctx.CommitCtx.FullySignedCommitTx
 	hashCache := txscript.NewTxSigHashes(commitTx, prevFetcher)
+	//
+	// The funding output of a channel with SHRINCS funding keys is a P2MR
+	// output with a CHECKSIGMUX leaf, whose rules are not part of the
+	// standard flags. They change nothing for other funding outputs.
 	vm, err := txscript.NewEngine(
-		ctx.MultiSigPkScript, commitTx, 0, txscript.StandardVerifyFlags,
+		ctx.MultiSigPkScript, commitTx, 0, input.ShrincsVerifyFlags,
 		nil, hashCache, fundingValue, prevFetcher,
 	)
 	if err != nil {

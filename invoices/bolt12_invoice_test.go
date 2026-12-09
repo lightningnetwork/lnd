@@ -1,10 +1,10 @@
-//go:build test_db_postgres || test_db_sqlite || test_native_sql
-
 package invoices_test
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -25,19 +25,14 @@ import (
 type bolt12TestDB struct {
 	store   invpkg.InvoiceDB
 	queries *sqlc.Queries
+	base    *sqldb.BaseDB
 }
 
-// bolt12DBMaker creates an invoice store with the given options on one SQL
-// backend.
-type bolt12DBMaker func(t *testing.T,
-	opts ...invpkg.SQLStoreOption) *bolt12TestDB
+// bolt12DBMaker creates an invoice store on one SQL backend.
+type bolt12DBMaker func(t *testing.T) *bolt12TestDB
 
-// newBolt12TestDB creates an invoice store on the given database. The build
-// constraint of this file matches the development migrations, so the BOLT 12
-// side table exists whatever the options are.
-func newBolt12TestDB(db *sqldb.BaseDB,
-	opts ...invpkg.SQLStoreOption) *bolt12TestDB {
-
+// newBolt12TestDB creates an invoice store on the given database.
+func newBolt12TestDB(db *sqldb.BaseDB) *bolt12TestDB {
 	executor := sqldb.NewTransactionExecutor(
 		db,
 		func(tx *sql.Tx) invpkg.SQLInvoiceQueries {
@@ -48,8 +43,9 @@ func newBolt12TestDB(db *sqldb.BaseDB,
 	testClock := clock.NewTestClock(time.Unix(1, 0))
 
 	return &bolt12TestDB{
-		store:   invpkg.NewSQLStore(executor, testClock, opts...),
+		store:   invpkg.NewSQLStore(executor, testClock),
 		queries: db.Queries,
+		base:    db,
 	}
 }
 
@@ -76,16 +72,14 @@ func TestBolt12SQLStore(t *testing.T) {
 		test func(t *testing.T, newDB bolt12DBMaker)
 	}{
 		{"RoundTrip", testBolt12InvoiceRoundTrip},
-		{"Bolt11Invoice", testBolt11InvoiceWithBolt12Store},
-		{"StoreDisabled", testBolt12InvoiceStoreDisabled},
+		{"Bolt11Invoice", testBolt11InvoiceInStore},
 		{"DeleteCascades", testBolt12InvoiceDeleteCascades},
 		{"RejectsAMP", testBolt12InvoiceRejectsAMP},
 		{"EnvelopeChecks", testBolt12InvoiceEnvelopeChecks},
 		{"ListPaths", testBolt12InvoiceListPaths},
-		{
-			"DeleteCanceledCascades",
-			testBolt12InvoiceDeleteCanceledCascades,
-		},
+		{"AddWithHtlcs", testBolt12InvoiceAddWithHtlcs},
+		{"AddHtlcRollback", testBolt12InvoiceAddHtlcRollback},
+		{"DeleteCanceledKeepsBolt12", testDeleteCanceledKeepsBolt12},
 	}
 
 	for _, backend := range backends {
@@ -101,10 +95,8 @@ func TestBolt12SQLStore(t *testing.T) {
 }
 
 // sqliteBolt12DB creates an invoice store on a new SQLite database.
-func sqliteBolt12DB(t *testing.T,
-	opts ...invpkg.SQLStoreOption) *bolt12TestDB {
-
-	return newBolt12TestDB(sqldb.NewTestSqliteDB(t).BaseDB, opts...)
+func sqliteBolt12DB(t *testing.T) *bolt12TestDB {
+	return newBolt12TestDB(sqldb.NewTestSqliteDB(t).BaseDB)
 }
 
 // postgresBolt12DBMaker starts one Postgres instance for all tests of the
@@ -118,12 +110,10 @@ func postgresBolt12DBMaker(t *testing.T) bolt12DBMaker {
 		fixture.TearDown(t)
 	})
 
-	return func(t *testing.T,
-		opts ...invpkg.SQLStoreOption) *bolt12TestDB {
-
+	return func(t *testing.T) *bolt12TestDB {
 		db := sqldb.NewTestPostgresDB(t, fixture)
 
-		return newBolt12TestDB(db.BaseDB, opts...)
+		return newBolt12TestDB(db.BaseDB)
 	}
 }
 
@@ -256,7 +246,7 @@ func testBolt12InvoiceRoundTrip(t *testing.T, newDB bolt12DBMaker) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			db := newDB(t, invpkg.WithBolt12())
+			db := newDB(t)
 			ctx := t.Context()
 
 			offerID := fn.None[int64]()
@@ -285,12 +275,12 @@ func testBolt12InvoiceRoundTrip(t *testing.T, newDB bolt12DBMaker) {
 	}
 }
 
-// testBolt11InvoiceWithBolt12Store verifies that a BOLT 11 invoice has no side
+// testBolt11InvoiceInStore verifies that a BOLT 11 invoice has no side
 // table row and reads back without BOLT 12 data.
-func testBolt11InvoiceWithBolt12Store(t *testing.T, newDB bolt12DBMaker) {
+func testBolt11InvoiceInStore(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 
-	db := newDB(t, invpkg.WithBolt12())
+	db := newDB(t)
 	ctx := t.Context()
 
 	invoice, err := randInvoice(lnwire.MilliSatoshi(5000))
@@ -317,33 +307,13 @@ func testBolt11InvoiceWithBolt12Store(t *testing.T, newDB bolt12DBMaker) {
 	require.ErrorIs(t, err, sql.ErrNoRows)
 }
 
-// testBolt12InvoiceStoreDisabled verifies that a store without BOLT 12 refuses
-// a BOLT 12 invoice and stores nothing.
-func testBolt12InvoiceStoreDisabled(t *testing.T, newDB bolt12DBMaker) {
-	t.Parallel()
-
-	ctx := t.Context()
-
-	db := newDB(t)
-	offerID, offerHash := insertTestOffer(t, db)
-	invoice, payHash := newBolt12Invoice(
-		t, fn.Some(offerID), testEnvelope(fn.Some(offerHash)),
-	)
-
-	_, err := db.store.AddInvoice(ctx, invoice, payHash)
-	require.ErrorIs(t, err, invpkg.ErrBolt12Disabled)
-
-	_, err = db.store.LookupInvoice(ctx, invpkg.InvoiceRefByHash(payHash))
-	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
-}
-
 // testBolt12InvoiceDeleteCascades verifies that deleting a BOLT 12 invoice also
-// deletes its side table row. The registry does this for an open BOLT 12
-// invoice whose HTLCs all failed.
+// deletes its side table row. The registry does this when it deletes a
+// canceled invoice on the fly.
 func testBolt12InvoiceDeleteCascades(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 
-	db := newDB(t, invpkg.WithBolt12())
+	db := newDB(t)
 	ctx := t.Context()
 
 	offerID, offerHash := insertTestOffer(t, db)
@@ -375,7 +345,7 @@ func testBolt12InvoiceDeleteCascades(t *testing.T, newDB bolt12DBMaker) {
 func testBolt12InvoiceRejectsAMP(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 
-	db := newDB(t, invpkg.WithBolt12())
+	db := newDB(t)
 	ctx := t.Context()
 
 	invoice, payHash := newBolt12Invoice(
@@ -414,7 +384,7 @@ func testBolt12InvoiceEnvelopeChecks(t *testing.T, newDB bolt12DBMaker) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			db := newDB(t, invpkg.WithBolt12())
+			db := newDB(t)
 			invoice, payHash := newBolt12Invoice(
 				t, fn.None[int64](),
 				testEnvelope(fn.None[[32]byte]()),
@@ -434,7 +404,7 @@ func testBolt12InvoiceEnvelopeChecks(t *testing.T, newDB bolt12DBMaker) {
 func testBolt12InvoiceListPaths(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 
-	db := newDB(t, invpkg.WithBolt12())
+	db := newDB(t)
 	ctx := t.Context()
 
 	// The calls with an index return the invoices after it, so a BOLT 11
@@ -510,22 +480,24 @@ func testBolt12InvoiceListPaths(t *testing.T, newDB bolt12DBMaker) {
 	requireFields(settledSince[0])
 }
 
-// testBolt12InvoiceDeleteCanceledCascades verifies that deleting the canceled
-// invoices also deletes their side table rows.
-func testBolt12InvoiceDeleteCanceledCascades(t *testing.T,
-	newDB bolt12DBMaker) {
-
+// testDeleteCanceledKeepsBolt12 verifies that the canceled-invoice GC deletes
+// a canceled BOLT 11 invoice and keeps a canceled BOLT 12 invoice. Without its
+// row, a later HTLC could rebuild the invoice.
+func testDeleteCanceledKeepsBolt12(t *testing.T, newDB bolt12DBMaker) {
 	t.Parallel()
 
-	db := newDB(t, invpkg.WithBolt12())
+	db := newDB(t)
 	ctx := t.Context()
 
 	offerID, offerHash := insertTestOffer(t, db)
-	invoice, payHash := newBolt12Invoice(
+	bolt12, bolt12Hash := newBolt12Invoice(
 		t, fn.Some(offerID), testEnvelope(fn.Some(offerHash)),
 	)
+	bolt12Index, err := db.store.AddInvoice(ctx, bolt12, bolt12Hash)
+	require.NoError(t, err)
 
-	addIndex, err := db.store.AddInvoice(ctx, invoice, payHash)
+	bolt11 := newInvoice(t, false, false)
+	_, err = db.store.AddInvoice(ctx, bolt11, testInvoicePaymentHash)
 	require.NoError(t, err)
 
 	cancel := func(*invpkg.Invoice) (*invpkg.InvoiceUpdateDesc, error) {
@@ -536,16 +508,163 @@ func testBolt12InvoiceDeleteCanceledCascades(t *testing.T,
 			},
 		}, nil
 	}
-	_, err = db.store.UpdateInvoice(
-		ctx, invpkg.InvoiceRefByHash(payHash), nil, cancel,
-	)
-	require.NoError(t, err)
-
-	_, err = db.queries.FetchBolt12Invoice(ctx, int64(addIndex))
-	require.NoError(t, err)
+	hashes := []lntypes.Hash{bolt12Hash, testInvoicePaymentHash}
+	for _, hash := range hashes {
+		_, err = db.store.UpdateInvoice(
+			ctx, invpkg.InvoiceRefByHash(hash), nil, cancel,
+		)
+		require.NoError(t, err)
+	}
 
 	require.NoError(t, db.store.DeleteCanceledInvoices(ctx))
 
-	_, err = db.queries.FetchBolt12Invoice(ctx, int64(addIndex))
-	require.ErrorIs(t, err, sql.ErrNoRows)
+	_, err = db.store.LookupInvoice(
+		ctx, invpkg.InvoiceRefByHash(testInvoicePaymentHash),
+	)
+	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
+
+	stored, err := db.store.LookupInvoice(
+		ctx, invpkg.InvoiceRefByHash(bolt12Hash),
+	)
+	require.NoError(t, err)
+	require.Equal(t, invpkg.ContractCanceled, stored.State)
+
+	_, err = db.queries.FetchBolt12Invoice(ctx, int64(bolt12Index))
+	require.NoError(t, err)
+}
+
+// pendingSettleBolt12Invoice returns a BOLT 12 invoice whose HTLC set of two
+// parts completed in memory, in the state that the registry writes.
+func pendingSettleBolt12Invoice(t *testing.T) (*invpkg.Invoice, lntypes.Hash) {
+	t.Helper()
+
+	invoice, payHash := newBolt12Invoice(
+		t, fn.None[int64](), testEnvelope(fn.None[[32]byte]()),
+	)
+
+	acceptTime := time.Unix(10, 0)
+	resolveTime := time.Unix(20, 0)
+	invoice.State = invpkg.ContractPendingSettle
+	invoice.AmtPaid = invoice.Terms.Value
+	invoice.Htlcs = make(map[models.CircuitKey]*invpkg.InvoiceHTLC)
+	for i := uint64(1); i <= 2; i++ {
+		key := models.CircuitKey{
+			ChanID: lnwire.NewShortChanIDFromInt(i),
+			HtlcID: i,
+		}
+		invoice.Htlcs[key] = &invpkg.InvoiceHTLC{
+			Amt:           invoice.Terms.Value / 2,
+			MppTotalAmt:   invoice.Terms.Value,
+			AcceptHeight:  100,
+			AcceptTime:    acceptTime,
+			ResolveTime:   resolveTime,
+			Expiry:        200,
+			State:         invpkg.HtlcStatePendingSettle,
+			CustomRecords: make(map[uint64][]byte),
+		}
+	}
+
+	return invoice, payHash
+}
+
+// testBolt12InvoiceAddWithHtlcs verifies that the store writes the HTLCs, the
+// amount paid and the state of a BOLT 12 invoice with its row, and that the
+// startup scan of pending settles finds the invoice.
+func testBolt12InvoiceAddWithHtlcs(t *testing.T, newDB bolt12DBMaker) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db := newDB(t)
+	invoice, payHash := pendingSettleBolt12Invoice(t)
+
+	addIndex, err := db.store.AddInvoice(ctx, invoice, payHash)
+	require.NoError(t, err)
+	require.Equal(t, addIndex, invoice.AddIndex)
+
+	ref := invpkg.InvoiceRefByHash(payHash)
+	got, err := db.store.LookupInvoice(ctx, ref)
+	require.NoError(t, err)
+	require.Equal(t, invpkg.ContractPendingSettle, got.State)
+	require.Equal(t, invoice.AmtPaid, got.AmtPaid)
+	require.Zero(t, got.SettleIndex)
+	require.Len(t, got.Htlcs, len(invoice.Htlcs))
+	for key, htlc := range invoice.Htlcs {
+		gotHtlc, ok := got.Htlcs[key]
+		require.True(t, ok)
+		require.Equal(t, htlc.Amt, gotHtlc.Amt)
+		require.Equal(t, htlc.MppTotalAmt, gotHtlc.MppTotalAmt)
+		require.Equal(t, htlc.State, gotHtlc.State)
+		require.Equal(t, htlc.AcceptHeight, gotHtlc.AcceptHeight)
+		require.Equal(t, htlc.Expiry, gotHtlc.Expiry)
+		require.True(t, htlc.AcceptTime.Equal(gotHtlc.AcceptTime))
+		require.True(t, htlc.ResolveTime.Equal(gotHtlc.ResolveTime))
+	}
+
+	pending, err := db.store.FetchPendingSettleInvoices(ctx)
+	require.NoError(t, err)
+	require.Contains(t, pending, payHash)
+}
+
+// failingHtlcQueries fails the second HTLC insert that it gets.
+type failingHtlcQueries struct {
+	invpkg.SQLInvoiceQueries
+
+	inserts *int
+}
+
+// InsertInvoiceHTLC fails the second call and passes all others on.
+func (q *failingHtlcQueries) InsertInvoiceHTLC(ctx context.Context,
+	arg sqlc.InsertInvoiceHTLCParams) (int64, error) {
+
+	*q.inserts++
+	if *q.inserts == 2 {
+		return 0, errInsertHtlc
+	}
+
+	return q.SQLInvoiceQueries.InsertInvoiceHTLC(ctx, arg)
+}
+
+// errInsertHtlc is the error of the failing HTLC insert.
+var errInsertHtlc = errors.New("insert htlc failed")
+
+// testBolt12InvoiceAddHtlcRollback verifies that the row and the HTLCs of a
+// BOLT 12 invoice are one transaction: a failed HTLC insert leaves no row, and
+// a later add of the same invoice succeeds.
+func testBolt12InvoiceAddHtlcRollback(t *testing.T, newDB bolt12DBMaker) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db := newDB(t)
+
+	var inserts int
+	executor := sqldb.NewTransactionExecutor(
+		db.base,
+		func(tx *sql.Tx) invpkg.SQLInvoiceQueries {
+			return &failingHtlcQueries{
+				SQLInvoiceQueries: db.base.WithTx(tx),
+				inserts:           &inserts,
+			}
+		},
+	)
+	store := invpkg.NewSQLStore(
+		executor, clock.NewTestClock(time.Unix(1, 0)),
+	)
+
+	invoice, payHash := pendingSettleBolt12Invoice(t)
+
+	_, err := store.AddInvoice(ctx, invoice, payHash)
+	require.ErrorIs(t, err, errInsertHtlc)
+	require.Zero(t, invoice.AddIndex)
+
+	ref := invpkg.InvoiceRefByHash(payHash)
+	_, err = store.LookupInvoice(ctx, ref)
+	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
+
+	addIndex, err := store.AddInvoice(ctx, invoice, payHash)
+	require.NoError(t, err)
+	require.NotZero(t, addIndex)
+
+	got, err := store.LookupInvoice(ctx, ref)
+	require.NoError(t, err)
+	require.Len(t, got.Htlcs, len(invoice.Htlcs))
 }

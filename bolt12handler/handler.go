@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"sync/atomic"
+	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
@@ -46,6 +47,10 @@ type Handler struct {
 
 	// requestLimiter limits the rate of the answered invoice requests.
 	requestLimiter *rate.Limiter
+
+	// dropWarning limits the warnings about dropped invoice requests, so
+	// that a flood of requests does not flood the log.
+	dropWarning rate.Sometimes
 
 	// introResolver resolves a sciddir introduction node of a reply path.
 	// Start sets it before the dispatch starts.
@@ -110,6 +115,7 @@ func NewHandler(offerStore offers.Store, replier OnionReplier,
 		finalCLTVDelta:     finalCLTVDelta,
 		maxInflight:        maxInflightRequests,
 		requestLimiter:     rate.NewLimiter(requestRate, requestBurst),
+		dropWarning:        rate.Sometimes{Interval: time.Minute},
 		gm:                 fn.NewGoroutineManager(),
 	}, nil
 }
@@ -233,10 +239,9 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 		"amount=%v", offer.ID, result.PaymentHash,
 		lnwire.MilliSatoshi(getInvoiceAmount(result.Invoice)))
 
-	// The handler writes no invoice row. The first HTLC makes the invoice
-	// registry rebuild the invoice from its invoice envelope, store the
-	// row and send its Open event. The expiry watcher cancels an unpaid
-	// row.
+	// The handler writes no invoice row. The invoice registry rebuilds the
+	// invoice from the invoice envelope of each HTLC, and writes it with
+	// its Open event when the HTLC set completes.
 	//
 	// TODO: send the lni1 invoice to the clients that opt in to a new
 	// issued state on SubscribeInvoices.

@@ -1359,17 +1359,16 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 			},
 		)
 
+		// A node that turns BOLT 12 offers off still shows its BOLT
+		// 12 invoices.
 		sqlInvoiceDB := invoices.NewSQLStore(
 			invoiceExecutor, clock.NewDefaultClock(),
-			sqlInvoiceStoreOptions(d.cfg.ProtocolOptions)...,
 		)
 
 		dbs.InvoiceDB = sqlInvoiceDB
 
-		// The offer table comes from a development migration, so only
-		// a node with BOLT 12 offers enabled touches it. The startup
-		// check makes sure that the migration exists then. Without an
-		// offer store the server answers no invoice requests.
+		// Without an offer store the server answers no invoice
+		// requests.
 		if d.cfg.ProtocolOptions.Bolt12OffersEnabled() {
 			offerExecutor := sqldb.NewTransactionExecutor(
 				baseDB,
@@ -1523,18 +1522,6 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 	d.logger.Infof("Database(s) now open (time_to_open=%v)!", openTime)
 
 	return dbs, cleanUp, nil
-}
-
-// sqlInvoiceStoreOptions enables the BOLT 12 side table only when BOLT 12
-// offers are enabled, because the table comes from a development migration.
-func sqlInvoiceStoreOptions(
-	protocol *lncfg.ProtocolOptions) []invoices.SQLStoreOption {
-
-	if !protocol.Bolt12OffersEnabled() {
-		return nil
-	}
-
-	return []invoices.SQLStoreOption{invoices.WithBolt12()}
 }
 
 // waitForWalletPassword blocks until a password is provided by the user to

@@ -31,6 +31,13 @@ WHERE state = 2
     WHERE invoice_id = invoices.id
       AND state IN (2, 4) -- HtlcStateSettled, HtlcStateFailed
   ))
+  -- Keep every canceled BOLT 12 invoice, so that no later HTLC can rebuild
+  -- it.
+  AND NOT EXISTS (
+    SELECT 1
+    FROM bolt12_invoices
+    WHERE invoice_id = invoices.id
+  )
 `
 
 func (q *Queries) DeleteCanceledInvoices(ctx context.Context) (sql.Result, error) {

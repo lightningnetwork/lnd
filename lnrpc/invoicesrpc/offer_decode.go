@@ -1,4 +1,4 @@
-package devrpc
+package invoicesrpc
 
 import (
 	"bytes"
@@ -37,7 +37,7 @@ func MarshalOfferResponse(offer *bolt12.Offer,
 	offer.OfferAmount.WhenSome(
 		func(r tlv.RecordT[tlv.TlvType8, bolt12.TUint64]) {
 			amount := uint64(r.Val)
-			resp.AmountMsat = &amount
+			resp.Amount = &amount
 		},
 	)
 

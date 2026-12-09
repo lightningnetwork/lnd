@@ -612,7 +612,7 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testOnionMessageForwarding,
 	},
 	{
-		Name:     "create offer",
+		Name:     "bolt12 create offer",
 		TestFunc: testCreateOffer,
 	},
 	{
@@ -634,6 +634,14 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "bolt12 offer management",
 		TestFunc: testBolt12OfferManagement,
+	},
+	{
+		Name:     "bolt12 multi-part settle",
+		TestFunc: testBolt12MultiPartSettle,
+	},
+	{
+		Name:     "bolt12 cancel held set",
+		TestFunc: testBolt12CancelHeldSet,
 	},
 	{
 		Name:     "sign verify message with addr",

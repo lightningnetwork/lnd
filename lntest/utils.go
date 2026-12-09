@@ -12,6 +12,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lntest/node"
 	"github.com/lightningnetwork/lnd/lntest/wait"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -141,13 +142,27 @@ func CommitTypeHasTaproot(commitType lnrpc.CommitmentType) bool {
 	}
 }
 
+// CommitTypeHasShrincs returns whether commitType is the commitment type of
+// channels with SHRINCS funding keys.
+func CommitTypeHasShrincs(commitType lnrpc.CommitmentType) bool {
+	return commitType == lnrpc.CommitmentType_SHRINCS
+}
+
+// CommitTypeIsPrivateOnly returns whether channels of commitType can only be
+// opened as private channels, as the gossip protocol can't announce them.
+func CommitTypeIsPrivateOnly(commitType lnrpc.CommitmentType) bool {
+	return CommitTypeHasTaproot(commitType) ||
+		CommitTypeHasShrincs(commitType)
+}
+
 // CommitTypeHasAnchors returns whether commitType uses anchor outputs.
 func CommitTypeHasAnchors(commitType lnrpc.CommitmentType) bool {
 	switch commitType {
 	case lnrpc.CommitmentType_ANCHORS,
 		lnrpc.CommitmentType_SIMPLE_TAPROOT,
 		lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL,
-		lnrpc.CommitmentType_SCRIPT_ENFORCED_LEASE:
+		lnrpc.CommitmentType_SCRIPT_ENFORCED_LEASE,
+		lnrpc.CommitmentType_SHRINCS:
 		return true
 	default:
 		return false
@@ -170,6 +185,8 @@ func NodeArgsForCommitType(commitType lnrpc.CommitmentType) []string {
 		lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL:
 
 		return []string{"--protocol.simple-taproot-chans"}
+	case lnrpc.CommitmentType_SHRINCS:
+		return node.CfgShrincs
 	}
 
 	return nil
@@ -203,6 +220,15 @@ func CalcStaticFee(c lnrpc.CommitmentType, numHTLCs int) btcutil.Amount {
 		).FeePerKWeight()
 
 		commitWeight = input.TaprootCommitWeight
+		anchors = anchorSize
+
+	// The commitment of a channel with SHRINCS funding keys is an anchor
+	// commitment whose funding input carries two SHRINCS signatures.
+	case CommitTypeHasShrincs(c):
+		feePerKw = chainfee.SatPerKVByte(
+			defaultSatPerVByte * scale,
+		).FeePerKWeight()
+		commitWeight = input.ShrincsCommitWeight
 		anchors = anchorSize
 
 	// The anchor commitment type is slightly heavier, and we must also add
@@ -258,6 +284,14 @@ func CalcStaticFeeBuffer(c lnrpc.CommitmentType, numHTLCs int) btcutil.Amount {
 		).FeePerKWeight()
 
 		commitWeight = input.TaprootCommitWeight
+
+	// The commitment of a channel with SHRINCS funding keys is an anchor
+	// commitment whose funding input carries two SHRINCS signatures.
+	case CommitTypeHasShrincs(c):
+		feePerKw = chainfee.SatPerKVByte(
+			defaultSatPerVByte * scale,
+		).FeePerKWeight()
+		commitWeight = input.ShrincsCommitWeight
 
 	// The anchor commitment type is slightly heavier, and we must also add
 	// the value of the two anchors to the resulting fee the initiator

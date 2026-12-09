@@ -62,6 +62,15 @@ var (
 		"--protocol.simple-taproot-chans",
 	}
 
+	// CfgShrincs specifies the config used to create a node that opens
+	// and accepts channels with SHRINCS funding keys. A key with a tree
+	// of depth 10 signs 1024 commitments, which is plenty for a test and
+	// quick to generate.
+	CfgShrincs = []string{
+		"--protocol.shrincs-funding-chans",
+		"--protocol.shrincs-tree-depth=10",
+	}
+
 	// CfgRbfClose specifies the config used to create a node that
 	// supports the new RBF close protocol.
 	CfgRbfClose = []string{

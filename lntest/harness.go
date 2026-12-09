@@ -1587,6 +1587,17 @@ func (h *HarnessTest) FundCoinsP2TR(amt btcutil.Amount,
 	return h.fundCoins(amt, target, lnrpc.AddressType_TAPROOT_PUBKEY, true)
 }
 
+// FundCoinsP2MR attempts to send amt satoshis from the internal mining node to
+// the targeted lightning node using a P2MR address, whose output the node
+// spends with a SHRINCS key.
+func (h *HarnessTest) FundCoinsP2MR(amt btcutil.Amount,
+	target *node.HarnessNode) *wire.MsgTx {
+
+	return h.fundCoins(
+		amt, target, lnrpc.AddressType_SHRINCS_MERKLE_ROOT, true,
+	)
+}
+
 // FundNumCoins attempts to send the given number of UTXOs from the internal
 // mining node to the targeted lightning node using a P2WKH address. Each UTXO
 // has an amount of 1 BTC. 1 blocks are mined to confirm the tx.
@@ -1784,6 +1795,9 @@ func (h *HarnessTest) OpenChannelPsbt(srcNode, destNode *node.HarnessNode,
 		lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL:
 
 		require.IsType(h, &address.AddressTaproot{}, fundingAddr)
+
+	case lnrpc.CommitmentType_SHRINCS:
+		require.IsType(h, &address.AddressP2MR{}, fundingAddr)
 
 	default:
 		require.IsType(

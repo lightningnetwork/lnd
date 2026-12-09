@@ -984,6 +984,9 @@ func init() {
 	allTestCases = appendPrefixed(
 		"peer conn", allTestCases, peerConnTestCases,
 	)
+	allTestCases = appendPrefixed(
+		"shrincs", allTestCases, shrincsTestCases,
+	)
 
 	// Prepare the test cases for windows to exclude some of the flaky
 	// ones.

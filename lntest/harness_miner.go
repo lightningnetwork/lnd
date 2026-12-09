@@ -88,6 +88,20 @@ func (h *HarnessTest) MineEmptyBlocks(num int) []*wire.MsgBlock {
 	return blocks
 }
 
+// MineBlockWithMempool mines a block with whatever the mempool holds at that
+// time, and asserts that all active nodes have synced to it. It's meant for
+// flows that only care about the end state, where the number of transactions
+// in every block is of no interest.
+func (h *HarnessTest) MineBlockWithMempool() *wire.MsgBlock {
+	// Update the harness's current height.
+	defer h.updateCurrentHeight()
+
+	block := h.miner.MineBlocks(1)[0]
+	h.AssertActiveNodesSyncedTo(block.BlockHash())
+
+	return block
+}
+
 // MineBlocksAndAssertNumTxes mines blocks and asserts the number of
 // transactions are found in the first block. It also asserts all active nodes
 // have synced to the chain.

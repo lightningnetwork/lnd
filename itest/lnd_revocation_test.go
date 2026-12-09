@@ -52,8 +52,7 @@ func breachRetributionTestCase(ht *lntest.HarnessTest,
 	// In order to test Carol's response to an uncooperative channel
 	// closure by Bob, we'll first open up a channel between them with a
 	// 0.5 BTC value.
-	privateChan := commitType == lnrpc.CommitmentType_SIMPLE_TAPROOT ||
-		commitType == lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
+	privateChan := lntest.CommitTypeIsPrivateOnly(commitType)
 	chanPoint := ht.OpenChannel(
 		carol, bob, lntest.OpenChannelParams{
 			CommitmentType: commitType,
@@ -160,6 +159,14 @@ func breachRetributionTestCase(ht *lntest.HarnessTest,
 			"justice tx not spending commitment utxo")
 	}
 
+	// For a channel with SHRINCS funding keys the two outputs of Bob's
+	// commitment are P2MR outputs, which Carol takes with her SHRINCS
+	// commitment key: her own output, and Bob's revoked one through its
+	// revocation leaf.
+	if lntest.CommitTypeHasShrincs(commitType) {
+		assertShrincsJusticeTx(ht, justiceTx, *breachTXID, 2)
+	}
+
 	// We restart Carol here to ensure that she persists her retribution
 	// state and successfully continues exacting retribution after
 	// restarting. At this point, Carol has broadcast the justice
@@ -250,8 +257,7 @@ func revokedCloseRetributionZeroValueRemoteOutputCase(ht *lntest.HarnessTest,
 	// In order to test Dave's response to an uncooperative channel
 	// closure by Carol, we'll first open up a channel between them with a
 	// 0.5 BTC value.
-	privateChan := commitType == lnrpc.CommitmentType_SIMPLE_TAPROOT ||
-		commitType == lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
+	privateChan := lntest.CommitTypeIsPrivateOnly(commitType)
 	chanPoint := ht.OpenChannel(
 		dave, carol, lntest.OpenChannelParams{
 			CommitmentType: commitType,
@@ -441,8 +447,7 @@ func revokedCloseRetributionRemoteHodlCase(ht *lntest.HarnessTest,
 	// In order to test Dave's response to an uncooperative channel closure
 	// by Carol, we'll first open up a channel between them with a
 	// funding.MaxBtcFundingAmount (2^24) satoshis value.
-	privateChan := commitType == lnrpc.CommitmentType_SIMPLE_TAPROOT ||
-		commitType == lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
+	privateChan := lntest.CommitTypeIsPrivateOnly(commitType)
 	chanPoint := ht.OpenChannel(
 		dave, carol, lntest.OpenChannelParams{
 			Amt:            chanAmt,

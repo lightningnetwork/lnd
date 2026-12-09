@@ -469,7 +469,9 @@ func runLocalClaimOutgoingHTLC(ht *lntest.HarnessTest,
 		params.CommitmentType ==
 			lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
 
-	if isTaproot {
+	// The same goes for channels with SHRINCS funding keys, which are
+	// private channels as well.
+	if isTaproot || lntest.CommitTypeHasShrincs(params.CommitmentType) {
 		routeHints = makeRouteHints(bob, carol, params.ZeroConf)
 	}
 
@@ -859,7 +861,9 @@ func runMultiHopReceiverPreimageClaim(ht *lntest.HarnessTest,
 		params.CommitmentType ==
 			lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
 
-	if isTaproot {
+	// The same goes for channels with SHRINCS funding keys, which are
+	// private channels as well.
+	if isTaproot || lntest.CommitTypeHasShrincs(params.CommitmentType) {
 		routeHints = makeRouteHints(bob, carol, params.ZeroConf)
 	}
 
@@ -1264,7 +1268,9 @@ func runLocalForceCloseBeforeHtlcTimeout(ht *lntest.HarnessTest,
 		params.CommitmentType ==
 			lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
 
-	if isTaproot {
+	// The same goes for channels with SHRINCS funding keys, which are
+	// private channels as well.
+	if isTaproot || lntest.CommitTypeHasShrincs(params.CommitmentType) {
 		routeHints = makeRouteHints(bob, carol, params.ZeroConf)
 	}
 
@@ -1656,7 +1662,9 @@ func runRemoteForceCloseBeforeHtlcTimeout(ht *lntest.HarnessTest,
 		params.CommitmentType ==
 			lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
 
-	if isTaproot {
+	// The same goes for channels with SHRINCS funding keys, which are
+	// private channels as well.
+	if isTaproot || lntest.CommitTypeHasShrincs(params.CommitmentType) {
 		routeHints = makeRouteHints(bob, carol, params.ZeroConf)
 	}
 
@@ -1963,7 +1971,9 @@ func runLocalClaimIncomingHTLC(ht *lntest.HarnessTest,
 		params.CommitmentType ==
 			lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
 
-	if isTaproot {
+	// The same goes for channels with SHRINCS funding keys, which are
+	// private channels as well.
+	if isTaproot || lntest.CommitTypeHasShrincs(params.CommitmentType) {
 		routeHints = makeRouteHints(bob, carol, params.ZeroConf)
 	}
 
@@ -2642,7 +2652,9 @@ func runLocalPreimageClaim(ht *lntest.HarnessTest,
 		params.CommitmentType ==
 			lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
 
-	if isTaproot {
+	// The same goes for channels with SHRINCS funding keys, which are
+	// private channels as well.
+	if isTaproot || lntest.CommitTypeHasShrincs(params.CommitmentType) {
 		routeHints = makeRouteHints(bob, carol, params.ZeroConf)
 	}
 
@@ -3308,7 +3320,9 @@ func runHtlcAggregation(ht *lntest.HarnessTest,
 		params.CommitmentType ==
 			lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL
 
-	if isTaproot {
+	// The same goes for channels with SHRINCS funding keys, which are
+	// private channels as well.
+	if isTaproot || lntest.CommitTypeHasShrincs(params.CommitmentType) {
 		carolRouteHints = makeRouteHints(bob, carol, params.ZeroConf)
 		aliceRouteHints = makeRouteHints(bob, alice, params.ZeroConf)
 	}

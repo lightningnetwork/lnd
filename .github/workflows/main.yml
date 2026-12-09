@@ -8,9 +8,9 @@ name: CI
 #            amd64 cross compilation and the unit-cover and unit-module unit
 #            tests). Adding the full-ci label to a PR runs the merge tier
 #            instead.
-#   merge:   Merge queue. The real gate: the pr tier plus the full unit test
-#            matrix, the basic itests, the key database itests, the arm cross
-#            compilation.
+#   merge:   Merge queue. Adds a default race run, the basic itests, and ARM
+#            cross compilation. Storage-sensitive changes and full-ci also
+#            run the backend unit, race, and integration matrices.
 #   nightly: Scheduled and manual runs on master, see nightly.yml. Everything
 #            of the merge tier plus the remaining itests, the Windows and
 #            macOS itests, the coverage report and the non-blocking backwards
@@ -96,6 +96,7 @@ jobs:
     outputs:
       # One of held, pr, merge or nightly, see the top of this file.
       tier: ${{ steps.tier.outputs.tier }}
+      merge-backends: ${{ steps.merge-backends.outputs.merge-backends }}
       # True when the PR only touches files under docs/ or markdown files.
       # Merge group and nightly runs never set this.
       docs-only: ${{ steps.docs-only.outputs.docs-only }}
@@ -184,6 +185,23 @@ jobs:
           echo "Selected tier: ${tier} (write-caches=${write_caches})"
           echo "tier=${tier}" >> "$GITHUB_OUTPUT"
           echo "write-caches=${write_caches}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out merge group
+        if: github.event_name == 'merge_group'
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Check whether merge group needs backend coverage
+        id: merge-backends
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
+        run: bash scripts/ci-merge-backends.sh "$BASE_SHA" "$HEAD_SHA" "$HEAD_REF" "$BASE_REF"
 
       # Anything that isn't under docs/ or a markdown file counts as code and
       # runs full CI. Renamed files are checked under both their old and new
@@ -597,12 +615,22 @@ jobs:
   ########################
   # run the remaining unit tests (merge and nightly tiers)
   ########################
+  unit-test-race:
+    needs: ci-gate
+    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    name: Run unit tests
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        unit_type: [unit-race]
+    steps: *unit-test-steps
+
   unit-test-merge:
     # Uses the same name and steps as the unit-test job so the check names
     # don't change. Documentation-only changes skip it when the full-ci label
     # selects the merge tier on a pull request.
     needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'nightly' || (needs.ci-gate.outputs.tier == 'merge' && needs.ci-gate.outputs.merge-backends != 'false')) }}
     name: Run unit tests
     runs-on: ubuntu-latest
     strategy:
@@ -615,7 +643,6 @@ jobs:
           - unit tags="kvdb_sqlite"
           - unit tags="test_db_sqlite"
           - unit tags="test_db_postgres"
-          - unit-race
           - unit-race tags="test_db_sqlite"
           - unit-race tags="test_db_postgres"
     steps: *unit-test-steps
@@ -724,7 +751,7 @@ jobs:
     # The remaining database variants only run in the nightly tier, see
     # integration-test-nightly.
     needs: ci-gate
-    if: ${{ !cancelled() && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    if: ${{ !cancelled() && (needs.ci-gate.outputs.tier == 'nightly' || (needs.ci-gate.outputs.tier == 'merge' && needs.ci-gate.outputs.merge-backends != 'false')) }}
     runs-on: ubuntu-latest
     strategy:
       # Allow other tests in the matrix to continue if one fails.
@@ -1141,6 +1168,7 @@ jobs:
       - cross-compile
       - cross-compile-arm
       - unit-test
+      - unit-test-race
       - unit-test-merge
       - basic-integration-test
       - integration-test
@@ -1168,6 +1196,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           TIER: ${{ needs.ci-gate.outputs.tier }}
+          MERGE_BACKENDS: ${{ needs.ci-gate.outputs.merge-backends }}
           EVENT_NAME: ${{ github.event_name }}
           DOCS_ONLY: ${{ needs.ci-gate.outputs.docs-only }}
           DRAFT: ${{ github.event.pull_request.draft }}
@@ -1183,14 +1212,17 @@ jobs:
           pr_jobs="ci-gate static-checks lint cross-compile unit-test dep-pin
             release-notes-consistency"
           merge_jobs="ci-gate static-checks lint cross-compile cross-compile-arm
-            unit-test unit-test-merge basic-integration-test integration-test
+            unit-test unit-test-race basic-integration-test
             dep-pin release-notes-consistency"
+          if [[ "$MERGE_BACKENDS" != "false" ]]; then
+            merge_jobs="${merge_jobs} unit-test-merge integration-test"
+          fi
           nightly_jobs="ci-gate static-checks lint cross-compile
-            cross-compile-arm unit-test unit-test-merge basic-integration-test
+            cross-compile-arm unit-test unit-test-race unit-test-merge basic-integration-test
             integration-test integration-test-nightly windows-integration-test
             macos-integration-test dep-pin"
           docs_only_jobs="static-checks lint cross-compile unit-test
-            unit-test-merge basic-integration-test dep-pin"
+            unit-test-race unit-test-merge basic-integration-test dep-pin"
 
           case "$TIER" in
             pr) must_succeed=$pr_jobs ;;

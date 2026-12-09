@@ -174,6 +174,78 @@ func TestCreateRPCInvoiceFinalHtlcOutcomes(t *testing.T) {
 	}
 }
 
+// TestCreateRPCInvoiceWithStatus checks the wire states sent to clients that
+// only understand the legacy invoice and HTLC enums.
+func TestCreateRPCInvoiceWithStatus(t *testing.T) {
+	t.Parallel()
+
+	// Arrange one child per case to exercise the two compatibility mappings
+	// without involving an invoice store or parsing a payment request.
+	const amount = lnwire.MilliSatoshi(1000)
+	preimage := lntypes.Preimage{1}
+	testCases := []struct {
+		name         string
+		state        invoices.ContractState
+		htlcState    invoices.HtlcState
+		rpcState     lnrpc.Invoice_InvoiceState
+		rpcHtlcState lnrpc.InvoiceHTLCState
+	}{
+		{
+			name:         "pending settlement",
+			state:        invoices.ContractPendingSettle,
+			htlcState:    invoices.HtlcStatePendingSettle,
+			rpcState:     lnrpc.Invoice_ACCEPTED,
+			rpcHtlcState: lnrpc.InvoiceHTLCState_ACCEPTED,
+		},
+		{
+			name:         "released collection failed",
+			state:        invoices.ContractCanceled,
+			htlcState:    invoices.HtlcStateFailed,
+			rpcState:     lnrpc.Invoice_CANCELED,
+			rpcHtlcState: lnrpc.InvoiceHTLCState_CANCELED,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a stored invoice snapshot with the outcome
+			// that would otherwise expose a new RPC enum.
+			key := models.CircuitKey{HtlcID: 1}
+			htlcs := map[models.CircuitKey]*invoices.InvoiceHTLC{
+				key: {
+					State: tc.htlcState,
+					Amt:   amount,
+				},
+			}
+			invoice := &invoices.Invoice{
+				State: tc.state,
+				Terms: invoices.ContractTerm{
+					Value:           amount,
+					PaymentPreimage: &preimage,
+				},
+				Htlcs: htlcs,
+			}
+
+			// Act through the converter with the daemon's default
+			// compatibility setting.
+			rpcInvoice, err := CreateRPCInvoiceWithStatus(
+				invoice, nil, false,
+			)
+
+			// Assert that old clients get known enums for both
+			// the invoice and the affected HTLC.
+			require.NoError(t, err)
+			require.Equal(t, tc.rpcState, rpcInvoice.State)
+			require.Len(t, rpcInvoice.Htlcs, 1)
+			require.Equal(
+				t, tc.rpcHtlcState, rpcInvoice.Htlcs[0].State,
+			)
+		})
+	}
+}
+
 // TestAddInvoiceRejectsCltvAboveMaxIncoming asserts that invoice creation
 // rejects final CLTV deltas above the supported maximum.
 func TestAddInvoiceRejectsCltvAboveMaxIncoming(t *testing.T) {

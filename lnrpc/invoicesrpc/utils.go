@@ -274,6 +274,38 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 	return rpcInvoice, nil
 }
 
+// CreateRPCInvoiceWithStatus converts an invoice for RPC clients. When
+// usePendingSettle is false, it reports pending settlement as accepted and
+// failed HTLCs as canceled for clients that only know the legacy enums.
+func CreateRPCInvoiceWithStatus(invoice *invoices.Invoice,
+	activeNetParams *chaincfg.Params,
+	usePendingSettle bool) (*lnrpc.Invoice, error) {
+
+	rpcInvoice, err := CreateRPCInvoice(invoice, activeNetParams)
+	if err != nil {
+		return nil, err
+	}
+	if usePendingSettle {
+		return rpcInvoice, nil
+	}
+
+	// Adjust the response enums after conversion so accounting, finality
+	// and release history still depend on the stored states.
+	if rpcInvoice.State == lnrpc.Invoice_PENDING_SETTLE {
+		rpcInvoice.State = lnrpc.Invoice_ACCEPTED
+	}
+	for _, htlc := range rpcInvoice.Htlcs {
+		switch htlc.State {
+		case lnrpc.InvoiceHTLCState_PENDING_SETTLE:
+			htlc.State = lnrpc.InvoiceHTLCState_ACCEPTED
+		case lnrpc.InvoiceHTLCState_FAILED:
+			htlc.State = lnrpc.InvoiceHTLCState_CANCELED
+		}
+	}
+
+	return rpcInvoice, nil
+}
+
 // marshalBolt12Detail maps the offer hash, payer id and quantity of a BOLT 12
 // invoice to its RPC detail.
 func marshalBolt12Detail(invoice *invoices.Invoice) *lnrpc.OfferInvoiceDetail {

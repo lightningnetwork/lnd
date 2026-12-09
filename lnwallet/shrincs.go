@@ -46,6 +46,17 @@ func (l *LightningWallet) shrincsTreeDepth() uint8 {
 	return DefaultShrincsTreeDepth
 }
 
+// OwnAddrType returns the type of the addresses that the wallet pays its own
+// funds to, wherever lnd picks the address: the sweeps of channel outputs and
+// the change of funding transactions.
+func (l *LightningWallet) OwnAddrType() AddressType {
+	if l.Cfg.ShrincsWalletAddrs {
+		return ShrincsMerkleRoot
+	}
+
+	return TaprootPubkey
+}
+
 // initShrincsFunding derives the SHRINCS keys of a new channel from fresh
 // wallet keys, and adds them to our contribution, together with the
 // revocation hash of our first commitment.

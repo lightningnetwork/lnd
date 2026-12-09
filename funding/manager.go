@@ -1966,7 +1966,9 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 	// acceptor (if any) in lieu of user input.
 	shutdown, err := getUpfrontShutdownScript(
 		f.cfg.EnableUpfrontShutdown, peer, shutdownScript,
-		f.selectShutdownScript,
+		f.shutdownScriptSelector(
+			commitType == lnwallet.CommitmentTypeShrincs,
+		),
 	)
 	if err != nil {
 		f.failFundingFlow(
@@ -5364,9 +5366,17 @@ func (f *Manager) handleInitFundingMsg(msg *InitFundingMsg) {
 	// which should be used (either a user specified address or a new
 	// address from the wallet if our node is configured to set shutdown
 	// address by default).
+	var shrincsRequested bool
+	if msg.ChannelType != nil {
+		requested := lnwire.RawFeatureVector(*msg.ChannelType)
+		shrincsRequested = requested.IsSet(
+			lnwire.ShrincsFundingChansRequired,
+		)
+	}
+	shutdownSelector := f.shutdownScriptSelector(shrincsRequested)
 	shutdown, err := getUpfrontShutdownScript(
 		f.cfg.EnableUpfrontShutdown, msg.Peer, shutdownScript,
-		f.selectShutdownScript,
+		shutdownSelector,
 	)
 	if err != nil {
 		msg.Err <- err
@@ -5987,6 +5997,29 @@ func (f *Manager) deleteChannelOpeningState(chanPoint *wire.OutPoint) error {
 	return f.cfg.ChannelDB.DeleteChannelOpeningState(
 		*chanPoint,
 	)
+}
+
+// shutdownScriptSelector returns the function that selects the shutdown
+// script of a new channel. The funds of a channel with SHRINCS funding keys
+// go to a P2MR address of the wallet.
+func (f *Manager) shutdownScriptSelector(
+	shrincsFunding bool) func(bool) (lnwire.DeliveryAddress, error) {
+
+	if !shrincsFunding {
+		return f.selectShutdownScript
+	}
+
+	return func(bool) (lnwire.DeliveryAddress, error) {
+		addr, err := f.cfg.Wallet.NewAddress(
+			lnwallet.ShrincsMerkleRoot, false,
+			lnwallet.DefaultAccountName,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		return txscript.PayToAddrScript(addr)
+	}
 }
 
 // selectShutdownScript selects the shutdown script we should send to the peer.

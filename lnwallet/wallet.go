@@ -1037,7 +1037,8 @@ func (l *LightningWallet) handleFundingReserveRequest(req *InitFundingReserveMsg
 			FeeRate:      req.FundingFeePerKw,
 			ChangeAddr: func() (address.Address, error) {
 				return l.NewAddress(
-					TaprootPubkey, true, DefaultAccountName,
+					l.OwnAddrType(), true,
+					DefaultAccountName,
 				)
 			},
 			Musig2: req.CommitType.IsTaproot(),

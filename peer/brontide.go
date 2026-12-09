@@ -3778,13 +3778,24 @@ func (p *Brontide) ChannelSnapshots() []*channeldb.ChannelSnapshot {
 }
 
 // genDeliveryScript returns a new script to be used to send our funds to in
-// the case of a cooperative channel close negotiation.
-func (p *Brontide) genDeliveryScript() ([]byte, error) {
+// the case of a cooperative channel close negotiation of a channel of the
+// given type.
+func (p *Brontide) genDeliveryScript(
+	chanType channeldb.ChannelType) ([]byte, error) {
+
 	// We'll send a normal p2wkh address unless we've negotiated the
 	// shutdown-any-segwit feature.
 	addrType := lnwallet.WitnessPubKey
 	if p.taprootShutdownAllowed() {
 		addrType = lnwallet.TaprootPubkey
+	}
+
+	// The funds of a channel with SHRINCS funding keys never sat behind an
+	// elliptic curve key, and a cooperative close doesn't change that: it
+	// pays to a P2MR address of the wallet. A peer that opens such
+	// channels knows these outputs.
+	if chanType.HasShrincsFunding() {
+		addrType = lnwallet.ShrincsMerkleRoot
 	}
 
 	deliveryAddr, err := p.cfg.Wallet.NewAddress(
@@ -4010,7 +4021,7 @@ func (p *Brontide) fetchActiveChanCloser(chanID lnwire.ChannelID) (
 	deliveryScript := channel.LocalUpfrontShutdownScript()
 	if len(deliveryScript) == 0 {
 		var err error
-		deliveryScript, err = p.genDeliveryScript()
+		deliveryScript, err = p.genDeliveryScript(channel.ChanType())
 		if err != nil {
 			p.log.Errorf("unable to gen delivery script: %v",
 				err)
@@ -4272,7 +4283,7 @@ func (p *Brontide) restartCoopClose(lnChan *lnwallet.LightningChannel) (
 		deliveryScript = c.LocalShutdownScript
 		if len(deliveryScript) == 0 {
 			var err error
-			deliveryScript, err = p.genDeliveryScript()
+			deliveryScript, err = p.genDeliveryScript(c.ChanType)
 			if err != nil {
 				p.log.Errorf("unable to gen delivery script: "+
 					"%v", err)
@@ -4410,7 +4421,9 @@ func (p *Brontide) initNegotiateChanCloser(req *htlcswitch.ChanClose,
 	// set) and error if they are both set and do not match.
 	deliveryScript, err := chooseDeliveryScript(
 		channel.LocalUpfrontShutdownScript(), req.DeliveryScript,
-		p.genDeliveryScript,
+		func() ([]byte, error) {
+			return p.genDeliveryScript(channel.ChanType())
+		},
 	)
 	if err != nil {
 		return fmt.Errorf("cannot close channel %v: %w",
@@ -4937,7 +4950,7 @@ func (p *Brontide) initRbfChanCloser(
 			channel.LocalUpfrontShutdownScript(),
 		),
 		NewDeliveryScript: func() (lnwire.DeliveryAddress, error) {
-			return p.genDeliveryScript()
+			return p.genDeliveryScript(channel.ChanType())
 		},
 		FeeEstimator:            &chancloser.SimpleCoopFeeEstimator{},
 		AuxCloser:               p.cfg.AuxChanCloser,

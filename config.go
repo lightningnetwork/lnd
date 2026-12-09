@@ -1221,6 +1221,15 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 		return nil, mkErr("%s", err)
 	}
 
+	// The fee of the commitments of channels with SHRINCS funding keys
+	// pays for signatures of trees up to a maximum depth.
+	if cfg.ProtocolOptions.ShrincsTreeDepth >
+		input.ShrincsFundingMaxTreeDepth {
+
+		return nil, mkErr("protocol.shrincs-tree-depth must be at "+
+			"most %d", input.ShrincsFundingMaxTreeDepth)
+	}
+
 	if cfg.ProtocolOptions.Bolt12OffersEnabled() {
 		if err := validateBolt12Offers(&cfg); err != nil {
 			return nil, mkErr("%s", err)

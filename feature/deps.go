@@ -87,6 +87,10 @@ var deps = depDesc{
 		lnwire.ExplicitChannelTypeOptional:  {},
 		lnwire.RbfCoopCloseOptional:         {},
 	},
+	lnwire.ShrincsFundingChansOptional: {
+		lnwire.AnchorsZeroFeeHtlcTxOptional: {},
+		lnwire.ExplicitChannelTypeOptional:  {},
+	},
 	lnwire.SimpleTaprootOverlayChansOptional: {
 		lnwire.SimpleTaprootChannelsOptionalStaging: {},
 		lnwire.TLVOnionPayloadOptional:              {},

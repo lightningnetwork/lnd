@@ -1833,6 +1833,17 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		f.failFundingFlow(peer, cid, err)
 
 		return
+
+	// A channel with SHRINCS funding keys can't be announced yet: the
+	// gossip protocol has no way to prove the ownership of a P2MR
+	// funding output.
+	case commitType == lnwallet.CommitmentTypeShrincs && public:
+		err = fmt.Errorf("shrincs channel type for public channel")
+		log.Errorf("Cancelling funding flow for public channel %v "+
+			"with shrincs funding keys: %v", cid, err)
+		f.failFundingFlow(peer, cid, err)
+
+		return
 	}
 
 	// At this point, if we have an AuxFundingController active, we'll

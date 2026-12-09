@@ -69,6 +69,10 @@ type Config struct {
 	// NoTaprootOverlay unsets the taproot overlay channel feature bits.
 	NoTaprootOverlay bool
 
+	// NoShrincsFunding unsets the feature bits of channels with SHRINCS
+	// funding keys.
+	NoShrincsFunding bool
+
 	// NoExperimentalAccountability unsets any bits that signal support for
 	// forwarding experimental accountability.
 	NoExperimentalAccountability bool
@@ -218,6 +222,10 @@ func newManager(cfg Config, desc setDesc) (*Manager, error) {
 		if cfg.NoTaprootOverlay {
 			raw.Unset(lnwire.SimpleTaprootOverlayChansOptional)
 			raw.Unset(lnwire.SimpleTaprootOverlayChansRequired)
+		}
+		if cfg.NoShrincsFunding {
+			raw.Unset(lnwire.ShrincsFundingChansOptional)
+			raw.Unset(lnwire.ShrincsFundingChansRequired)
 		}
 		if cfg.NoExperimentalAccountability {
 			raw.Unset(lnwire.ExperimentalAccountabilityOptional)

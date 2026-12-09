@@ -352,6 +352,22 @@ func TestFundingManagerShrincsChannelRejects(t *testing.T) {
 		assertErrorSent(t, f.bob.msgChan)
 	})
 
+	// A channel with SHRINCS funding keys must be private, also when it
+	// is the peer that asks for a public one.
+	t.Run("public open_channel", func(t *testing.T) {
+		t.Parallel()
+
+		f := newShrincsFundingFlow(t)
+		openChannel := f.openChannel()
+		openChannel.ChannelFlags |= lnwire.FFAnnounceChannel
+
+		f.bob.fundingMgr.ProcessFundingMsg(openChannel, f.alice)
+		assertErrorSent(t, f.bob.msgChan)
+		assertNumPendingReservations(
+			t, f.bob, f.alice.privKey.PubKey(), 0,
+		)
+	})
+
 	t.Run("accept_channel without key", func(t *testing.T) {
 		t.Parallel()
 

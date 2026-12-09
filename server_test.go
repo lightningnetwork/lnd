@@ -15,6 +15,8 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/aliasmgr"
+	"github.com/lightningnetwork/lnd/chainio"
+	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/channeldb"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
@@ -633,6 +635,160 @@ func TestPrunePersistentPeerConnection(t *testing.T) {
 	s.persistentPeers[pubKey] = true
 	s.prunePersistentPeerConnection(key)
 	require.Contains(t, s.persistentPeers, pubKey)
+}
+
+// walletBlockSyncMock mocks WaitForBlock on lnwallet.WalletController for
+// testing walletBlockSyncConsumer.
+type walletBlockSyncMock struct {
+	lnwallet.WalletController
+
+	testifymock.Mock
+}
+
+// WaitForBlock delegates to the configured mock expectation.
+func (w *walletBlockSyncMock) WaitForBlock(ctx context.Context, height int32,
+	hash chainhash.Hash) error {
+
+	args := w.Called(ctx, height, hash)
+
+	return args.Error(0)
+}
+
+// TestWalletBlockSyncConsumerSuccess verifies that walletBlockSyncConsumer
+// forwards the beat height and hash to WalletController.WaitForBlock, reports
+// its name, and returns nil.
+func TestWalletBlockSyncConsumerSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a WalletController mock expecting block 905 and its hash on
+	// ProcessBlock.
+	targetHash := chainhash.Hash{0xab}
+	walletMock := &walletBlockSyncMock{}
+	t.Cleanup(func() {
+		walletMock.AssertExpectations(t)
+	})
+
+	walletMock.On(
+		"WaitForBlock", testifymock.Anything, int32(905), targetHash,
+	).Return(nil).Once()
+
+	quit := make(chan struct{})
+	consumer := &walletBlockSyncConsumer{
+		wallet:  walletMock,
+		timeout: time.Second,
+		quit:    quit,
+	}
+	beat := chainio.NewBeat(chainntnfs.BlockEpoch{
+		Height: 905,
+		Hash:   &targetHash,
+	})
+
+	// Process the blockbeat through the WalletBlockSync consumer.
+	name := consumer.Name()
+	err := consumer.ProcessBlock(beat)
+
+	// Assert the consumer reports its name and returns nil after waiting.
+	require.Equal(t, "WalletBlockSync", name)
+	require.NoError(t, err)
+}
+
+// TestWalletBlockSyncConsumerTimeoutProceeds verifies that WaitForBlock
+// deadline expiration or server shutdown cancellation never returns an error
+// from ProcessBlock so downstream blockbeat consumers always continue.
+func TestWalletBlockSyncConsumerTimeoutProceeds(t *testing.T) {
+	t.Parallel()
+
+	t.Run("waiter deadline proceeds without aborting dispatcher",
+		func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a WaitForBlock mock that blocks until
+			// ProcessBlock's timeout cancels ctx.
+			targetHash := chainhash.Hash{0xcd}
+			var observedErr error
+			walletMock := &walletBlockSyncMock{}
+			t.Cleanup(func() {
+				walletMock.AssertExpectations(t)
+			})
+
+			walletMock.On(
+				"WaitForBlock", testifymock.Anything,
+				int32(844), targetHash,
+			).Run(func(args testifymock.Arguments) {
+				ctx, ok := args.Get(0).(context.Context)
+				require.True(t, ok)
+
+				<-ctx.Done()
+				observedErr = ctx.Err()
+			}).Return(context.DeadlineExceeded).Once()
+
+			quit := make(chan struct{})
+			consumer := &walletBlockSyncConsumer{
+				wallet:  walletMock,
+				timeout: 15 * time.Millisecond,
+				quit:    quit,
+			}
+			beat := chainio.NewBeat(chainntnfs.BlockEpoch{
+				Height: 844,
+				Hash:   &targetHash,
+			})
+
+			// Process the blockbeat until timeout expires.
+			err := consumer.ProcessBlock(beat)
+
+			// Assert ProcessBlock returns nil after the real
+			// context deadline fired.
+			require.NoError(t, err)
+			require.ErrorIs(
+				t, observedErr, context.DeadlineExceeded,
+			)
+		})
+
+	t.Run("shutdown quit closes waiter context and returns nil",
+		func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a closed quit channel simulating daemon
+			// shutdown and block WaitForBlock until ctx closes.
+			targetHash := chainhash.Hash{0xef}
+			var observedErr error
+			walletMock := &walletBlockSyncMock{}
+			t.Cleanup(func() {
+				walletMock.AssertExpectations(t)
+			})
+
+			walletMock.On(
+				"WaitForBlock", testifymock.Anything,
+				int32(905), targetHash,
+			).Run(func(args testifymock.Arguments) {
+				ctx, ok := args.Get(0).(context.Context)
+				require.True(t, ok)
+
+				<-ctx.Done()
+				observedErr = ctx.Err()
+			}).Return(context.Canceled).Once()
+
+			quit := make(chan struct{})
+			close(quit)
+
+			consumer := &walletBlockSyncConsumer{
+				wallet:  walletMock,
+				timeout: time.Second,
+				quit:    quit,
+			}
+			beat := chainio.NewBeat(chainntnfs.BlockEpoch{
+				Height: 905,
+				Hash:   &targetHash,
+			})
+
+			// Process the blockbeat after shutdown was signaled.
+			err := consumer.ProcessBlock(beat)
+
+			// Assert ProcessBlock returns nil and propagated the
+			// canceled quit context to WaitForBlock.
+			require.NoError(t, err)
+			require.ErrorIs(t, observedErr, context.Canceled)
+		})
 }
 
 // startupResetWalletMock mocks btcwallet.ManagedWallet operations for testing

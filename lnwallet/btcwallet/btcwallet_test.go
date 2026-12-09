@@ -554,3 +554,199 @@ func TestBtcWalletBirthdayError(t *testing.T) {
 	// Assert: Verify the zero time is returned when wallet info fails.
 	require.True(t, got.IsZero())
 }
+
+// TestWaitForBlockSuccess verifies that BtcWallet.WaitForBlock returns nil
+// immediately when the wallet tip already meets or exceeds the target block,
+// and waits across poll ticks until Info reports the target height and hash.
+func TestWaitForBlockSuccess(t *testing.T) {
+	t.Parallel()
+
+	hashA := chainhash.Hash{0xaa}
+	hashB := chainhash.Hash{0xbb}
+
+	testCases := []struct {
+		name         string
+		stamps       []waddrmgr.BlockStamp
+		targetHeight int32
+		targetHash   chainhash.Hash
+	}{
+		{
+			name: "immediate hit at target height and hash",
+			stamps: []waddrmgr.BlockStamp{
+				{
+					Height: 905,
+					Hash:   hashA,
+				},
+			},
+			targetHeight: 905,
+			targetHash:   hashA,
+		},
+		{
+			name: "already past target height",
+			stamps: []waddrmgr.BlockStamp{
+				{
+					Height: 910,
+					Hash:   hashB,
+				},
+			},
+			targetHeight: 905,
+			targetHash:   hashA,
+		},
+		{
+			name: "catches up across poll ticks",
+			stamps: []waddrmgr.BlockStamp{
+				{
+					Height: 904,
+					Hash:   hashA,
+				},
+				{
+					Height: 905,
+					Hash:   hashB,
+				},
+			},
+			targetHeight: 905,
+			targetHash:   hashB,
+		},
+		{
+			name: "waits for matching hash on same-height reorg",
+			stamps: []waddrmgr.BlockStamp{
+				{
+					Height: 905,
+					Hash:   hashA,
+				},
+				{
+					Height: 905,
+					Hash:   hashB,
+				},
+			},
+			targetHeight: 905,
+			targetHash:   hashB,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange Info expectations returning each configured
+			// synced block stamp in sequence.
+			walletMock := &walletInfoMock{}
+			t.Cleanup(func() {
+				walletMock.AssertExpectations(t)
+			})
+
+			for _, stamp := range testCase.stamps {
+				info := &wallet.Info{SyncedTo: stamp}
+				walletMock.On(
+					"Info", mock.Anything,
+				).Return(info, nil).Once()
+			}
+
+			b := &BtcWallet{wallet: walletMock}
+
+			ctx, cancel := context.WithTimeout(
+				t.Context(), 2*time.Second,
+			)
+			defer cancel()
+
+			// Wait for the target block through BtcWallet.
+			err := b.WaitForBlock(
+				ctx, testCase.targetHeight,
+				testCase.targetHash,
+			)
+
+			// Assert WaitForBlock succeeds once Info reaches the
+			// target block.
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestWaitForBlockError verifies that BtcWallet.WaitForBlock returns context
+// cancellation, deadline expiration, and store lookup errors without hanging.
+func TestWaitForBlockError(t *testing.T) {
+	t.Parallel()
+
+	targetHash := chainhash.Hash{0xaa}
+
+	t.Run("pre-canceled context", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange an already-canceled context and a mock with no Info
+		// expectation so any store lookup fails AssertExpectations.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		walletMock := &walletInfoMock{}
+		t.Cleanup(func() {
+			walletMock.AssertExpectations(t)
+		})
+
+		b := &BtcWallet{wallet: walletMock}
+
+		// Invoke WaitForBlock with the canceled context.
+		err := b.WaitForBlock(ctx, 905, targetHash)
+
+		// Assert cancellation is returned immediately.
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("deadline exceeded on stale hash at target height",
+		func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a timeout long enough for multiple polls
+			// while the wallet remains on an old block hash at the
+			// target height.
+			ctx, cancel := context.WithTimeout(
+				t.Context(), 250*time.Millisecond,
+			)
+			defer cancel()
+
+			walletMock := &walletInfoMock{}
+			t.Cleanup(func() {
+				walletMock.AssertExpectations(t)
+			})
+
+			staleInfo := &wallet.Info{
+				SyncedTo: waddrmgr.BlockStamp{
+					Height: 905,
+					Hash:   chainhash.Hash{0xbb},
+				},
+			}
+			walletMock.On(
+				"Info", mock.Anything,
+			).Return(staleInfo, nil)
+
+			b := &BtcWallet{wallet: walletMock}
+
+			// Wait until the context deadline expires.
+			err := b.WaitForBlock(ctx, 905, targetHash)
+
+			// Assert deadline expiration is surfaced cleanly.
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+
+	t.Run("store lookup error", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange a failing local Info query.
+		lookupErr := errors.New("store unavailable")
+		walletMock := &walletInfoMock{}
+		t.Cleanup(func() {
+			walletMock.AssertExpectations(t)
+		})
+
+		walletMock.On(
+			"Info", mock.Anything,
+		).Return(nil, lookupErr).Once()
+
+		b := &BtcWallet{wallet: walletMock}
+
+		// Invoke WaitForBlock with a live context.
+		err := b.WaitForBlock(t.Context(), 905, targetHash)
+
+		// Assert the underlying store error is propagated.
+		require.ErrorIs(t, err, lookupErr)
+	})
+}

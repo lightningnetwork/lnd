@@ -3,6 +3,7 @@ package chainio
 import (
 	"fmt"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btclog/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 )
@@ -44,6 +45,17 @@ func NewBeat(epoch chainntnfs.BlockEpoch) *Beat {
 // NOTE: Part of the Blockbeat interface.
 func (b *Beat) Height() int32 {
 	return b.epoch.Height
+}
+
+// Hash returns the hash of the block epoch.
+//
+// NOTE: Part of the Blockbeat interface.
+func (b *Beat) Hash() chainhash.Hash {
+	if b.epoch.Hash == nil {
+		return chainhash.Hash{}
+	}
+
+	return *b.epoch.Hash
 }
 
 // logger returns the logger for the blockbeat.

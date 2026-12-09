@@ -616,6 +616,11 @@ type WalletController interface {
 	// It returns an error if the wallet stops or ctx is canceled.
 	WaitForSync(ctx context.Context) error
 
+	// WaitForBlock blocks until the wallet's synced tip reaches
+	// (height, hash) or advances past height, or until ctx is canceled.
+	WaitForBlock(ctx context.Context, height int32,
+		hash chainhash.Hash) error
+
 	// GetRecoveryInfo returns a boolean indicating whether the wallet is
 	// started in recovery mode. It also returns a float64 indicating the
 	// recovery progress made so far.

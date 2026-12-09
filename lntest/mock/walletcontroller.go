@@ -293,6 +293,13 @@ func (w *WalletController) WaitForSync(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// WaitForBlock implements lnwallet.WalletController by checking ctx.Err().
+func (w *WalletController) WaitForBlock(ctx context.Context, _ int32,
+	_ chainhash.Hash) error {
+
+	return ctx.Err()
+}
+
 // GetRecoveryInfo currently returns dummy values.
 func (w *WalletController) GetRecoveryInfo() (bool, float64, error) {
 	return true, float64(1), nil

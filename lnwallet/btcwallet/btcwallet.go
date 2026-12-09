@@ -53,6 +53,15 @@ const (
 
 	// walletSyncTipMaxAge is lnd's freshness limit for a synced chain tip.
 	walletSyncTipMaxAge = 2 * time.Hour
+
+	// walletBlockSyncInitialPollInterval is the starting wait interval
+	// between local Store tip checks when WaitForBlock waits for a lagging
+	// wallet commit.
+	walletBlockSyncInitialPollInterval = 100 * time.Millisecond
+
+	// walletBlockSyncMaxPollInterval caps exponential backoff during
+	// WaitForBlock polling.
+	walletBlockSyncMaxPollInterval = time.Second
 )
 
 var (
@@ -2281,6 +2290,76 @@ func (b *BtcWallet) WaitForSync(ctx context.Context) error {
 	defer cancel()
 
 	return waitForNeutrinoSync(ctx, source, b.wallet.WaitForSync, txs)
+}
+
+// hasCommittedBlock reports whether the managed wallet's local tip has
+// committed target block (height, hash). Strictly higher heights pass
+// immediately so back-to-back blocks do not stall waiting on historical
+// chain lookups.
+func (b *BtcWallet) hasCommittedBlock(ctx context.Context, height int32,
+	hash chainhash.Hash) (bool, error) {
+
+	info, err := b.wallet.Info(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	tip := info.SyncedTo
+	if tip.Height > height {
+		return true, nil
+	}
+
+	return tip.Height == height && tip.Hash == hash, nil
+}
+
+// WaitForBlock blocks until the managed wallet's synced tip reaches
+// (height, hash) or advances past height, or until ctx is canceled.
+//
+// TODO(yy): remove this temporary polling workaround once the unified wallet
+// chain-notifier reader lands (btcwallet-sql-roadmap task 496).
+//
+// This is a part of the WalletController interface.
+func (b *BtcWallet) WaitForBlock(ctx context.Context, height int32,
+	hash chainhash.Hash) error {
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Check immediately before allocating a timer when the wallet has
+	// already committed the block.
+	committed, err := b.hasCommittedBlock(ctx, height, hash)
+	if err != nil {
+		return err
+	}
+	if committed {
+		return nil
+	}
+
+	pollInterval := walletBlockSyncInitialPollInterval
+	timer := time.NewTimer(pollInterval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+
+		case <-timer.C:
+			committed, err := b.hasCommittedBlock(ctx, height, hash)
+			if err != nil {
+				return err
+			}
+			if committed {
+				return nil
+			}
+
+			pollInterval = min(
+				pollInterval*2, walletBlockSyncMaxPollInterval,
+			)
+			timer.Reset(pollInterval)
+		}
+	}
 }
 
 // waitForNeutrinoSync waits for a fresh filter-ready tip and live wallet

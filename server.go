@@ -123,6 +123,11 @@ const (
 	// multiAddrConnectionStagger is the number of seconds to wait between
 	// attempting to a peer with each of its advertised addresses.
 	multiAddrConnectionStagger = 10 * time.Second
+
+	// walletBlockSyncTimeout bounds how long blockbeat waits for the
+	// managed wallet to commit an arriving block before allowing downstream
+	// consumers such as the sweeper to run.
+	walletBlockSyncTimeout = 10 * time.Second
 )
 
 var (
@@ -2233,6 +2238,47 @@ func (s *server) UpdateRoutingConfig(cfg *routing.MissionControlConfig) {
 	routerCfg.MaxMcHistory = cfg.MaxMcHistory
 }
 
+// walletBlockSyncConsumer orders blockbeat delivery so the UTXO sweeper runs
+// after the managed wallet has committed the arriving block's confirmed txns.
+//
+// TODO(yy): remove this temporary consumer once the unified wallet
+// chain-notifier reader lands (btcwallet-sql-roadmap task 496).
+type walletBlockSyncConsumer struct {
+	// wallet blocks until the wallet's local tip reaches the beat height.
+	wallet lnwallet.WalletController
+
+	// timeout bounds how long blockbeat waits for wallet catch-up before
+	// letting downstream consumers proceed.
+	timeout time.Duration
+
+	// quit aborts any in-flight wait immediately when the server stops.
+	quit <-chan struct{}
+}
+
+// Name returns a human-readable identifier for this blockbeat consumer.
+func (w *walletBlockSyncConsumer) Name() string {
+	return "WalletBlockSync"
+}
+
+// ProcessBlock waits for the wallet to commit beat's block before allowing
+// subsequent consumers in the queue to proceed. Timeouts or lookup failures
+// are logged instead of returned so downstream sweep and publication continue.
+func (w *walletBlockSyncConsumer) ProcessBlock(beat chainio.Blockbeat) error {
+	quitCtx, cancelQuit := lnutils.ContextFromQuit(w.quit)
+	defer cancelQuit()
+
+	ctx, cancel := context.WithTimeout(quitCtx, w.timeout)
+	defer cancel()
+
+	err := w.wallet.WaitForBlock(ctx, beat.Height(), beat.Hash())
+	if err != nil && quitCtx.Err() == nil {
+		srvrLog.Warnf("Wallet did not commit block %d (%v) within "+
+			"%v: %v", beat.Height(), beat.Hash(), w.timeout, err)
+	}
+
+	return nil
+}
+
 // registerBlockConsumers registers the subsystems that consume block events.
 // By calling `RegisterQueue`, a list of subsystems are registered in the
 // blockbeat for block notifications. When a new block arrives, the subsystems
@@ -2243,9 +2289,15 @@ func (s *server) UpdateRoutingConfig(cfg *routing.MissionControlConfig) {
 // a new `RegisterQueue` call.
 func (s *server) registerBlockConsumers() {
 	// In this queue, when a new block arrives, it will be received and
-	// processed in this order: chainArb -> sweeper -> txPublisher.
+	// processed in this order: chainArb -> walletBlockSync -> sweeper ->
+	// txPublisher.
 	consumers := []chainio.Consumer{
 		s.chainArb,
+		&walletBlockSyncConsumer{
+			wallet:  s.cc.Wallet,
+			timeout: walletBlockSyncTimeout,
+			quit:    s.quit,
+		},
 		s.sweeper,
 		s.txPublisher,
 	}

@@ -754,6 +754,11 @@ type mockChannelLink struct {
 
 	checkHtlcForwardResult *LinkError
 
+	// maxAcceptedHTLCs and maxInFlight are the limits the link reports
+	// for incoming HTLCs.
+	maxAcceptedHTLCs uint16
+	maxInFlight      lnwire.MilliSatoshi
+
 	// advertisedFee is the fee returned by AdvertisedFee, letting tests
 	// control the outgoing link's advertised forwarding fee.
 	advertisedFee lnwire.MilliSatoshi
@@ -934,6 +939,10 @@ func (f *mockChannelLink) Start() error {
 
 func (f *mockChannelLink) ChanID() lnwire.ChannelID {
 	return f.chanID
+}
+
+func (f *mockChannelLink) IncomingHtlcLimits() (uint16, lnwire.MilliSatoshi) {
+	return f.maxAcceptedHTLCs, f.maxInFlight
 }
 
 func (f *mockChannelLink) ShortChanID() lnwire.ShortChannelID {
@@ -1259,6 +1268,10 @@ func (m *mockCircuitMap) LookupOpenCircuit(outKey CircuitKey) *PaymentCircuit {
 }
 
 func (m *mockCircuitMap) LookupByPaymentHash(hash [32]byte) []*PaymentCircuit {
+	return nil
+}
+
+func (m *mockCircuitMap) ActiveCircuits() []*PaymentCircuit {
 	return nil
 }
 

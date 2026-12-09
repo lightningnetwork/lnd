@@ -28,6 +28,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/reputation"
 	"github.com/lightningnetwork/lnd/ticker"
 )
 
@@ -265,10 +266,9 @@ type Config struct {
 	// events through.
 	HtlcNotifier htlcNotifier
 
-	// ReputationManager is an optional, read-only local reputation
-	// subsystem. When non-nil, the switch feeds it forward/settle/fail
-	// events for forwarded HTLCs so it can track reputation. It is a black
-	// box that never affects forwarding (log-only); when nil the hooks are
+	// ReputationManager is the optional local reputation subsystem. When
+	// non-nil, the switch asks it whether each forward goes ahead and
+	// tells it how forwarded HTLCs resolve. When nil the hooks are
 	// skipped.
 	ReputationManager ReputationManager
 
@@ -2905,6 +2905,12 @@ func (s *Switch) CircuitLookup() CircuitLookup {
 	return s.circuits
 }
 
+// ActiveCircuits returns a snapshot of the open circuits tracked by the switch:
+// the HTLCs it has forwarded on an outgoing link that are awaiting resolution.
+func (s *Switch) ActiveCircuits() []*PaymentCircuit {
+	return s.circuits.ActiveCircuits()
+}
+
 // commitCircuits persistently adds a circuit to the switch's circuit map.
 func (s *Switch) commitCircuits(circuits ...*PaymentCircuit) (
 	*CircuitFwdActions, error) {
@@ -3466,9 +3472,8 @@ func (s *Switch) handlePacketAdd(packet *htlcPacket,
 	// channel.
 	packet.outgoingChanID = destination.ShortChanID()
 
-	// Feed the (read-only) reputation manager this forward. This only
-	// observes the event to update internal reputation state; it never
-	// affects the forwarding decision (log-only).
+	// Ask the reputation manager whether this forward goes ahead and
+	// whether the HTLC is offered as accountable.
 	if s.cfg.ReputationManager != nil {
 		// Use the fee the node ADVERTISED for this forward, not the
 		// (possibly larger) fee offered by the incoming HTLC. Scoring
@@ -3490,34 +3495,75 @@ func (s *Switch) handlePacketAdd(packet *htlcPacket,
 		}
 		advertisedFee := lnwire.MilliSatoshi(totalFee)
 
-		// Report the accountable bit as the upstream peer sent it.
-		// Whether this node forwards the experimental signal is the
-		// outgoing link's concern only; scoring on the received value
-		// keeps the data independent of that flag.
+		// The accountable bit is reported as the upstream peer sent
+		// it. Whether this node forwards the experimental signal is
+		// the outgoing link's concern only; scoring on the received
+		// value keeps the data independent of that flag.
 		//
 		// Channels are identified by channel_id rather than short
 		// channel id, so that a zero-conf channel confirming (or a
 		// future splice) does not split the channel's history.
-		s.cfg.ReputationManager.OnForward(
-			CircuitKey{
+		maxHTLCs, maxInFlight := incomingLink.IncomingHtlcLimits()
+		req := reputation.ForwardRequest{
+			Incoming: CircuitKey{
 				ChanID: packet.incomingChanID,
 				HtlcID: packet.incomingHTLCID,
 			},
-			incomingLink.ChanID(), destination.ChanID(),
-			packet.incomingAmount, packet.amount, advertisedFee,
-			packet.incomingTimeout, s.BestHeight(),
-			htlcAccountable(htlc),
-		)
+			IncomingChan: incomingLink.ChanID(),
+			OutgoingChan: destination.ChanID(),
+			IncomingAmt:  packet.incomingAmount,
+			OutgoingAmt:  packet.amount,
+			Fee:          advertisedFee,
+			IncomingCltv: packet.incomingTimeout,
+			Height:       s.BestHeight(),
+			Accountable:  htlcAccountable(htlc),
+			IncomingLimits: reputation.ChannelLimits{
+				MaxAcceptedHTLCs: maxHTLCs,
+				MaxInFlight:      maxInFlight,
+			},
+		}
+		req.UpgradeAccountability = packet.upgradeAccountability
+
+		decision := s.cfg.ReputationManager.OnForward(req)
+
+		if !decision.Forward {
+			return s.failAddPacket(packet, NewDetailedLinkError(
+				lnwire.NewTemporaryChannelFailure(nil),
+				OutgoingFailureResourceConservation,
+			))
+		}
+
+		if decision.Accountable {
+			setAccountable(htlc)
+		}
 	}
 
 	return destination.handleSwitchPacket(packet)
 }
 
 // htlcAccountable extracts the experimental accountable signal from an
-// incoming update_add_htlc's custom records (TLV 106823).
+// incoming update_add_htlc's custom records.
 func htlcAccountable(htlc *lnwire.UpdateAddHTLC) bool {
+	return AccountableFromRecords(htlc.CustomRecords)
+}
+
+// setAccountable sets the experimental accountable signal on an outgoing
+// update_add_htlc. The incoming link only writes the record when the node
+// forwards the experimental signal, so a missing record is left alone.
+func setAccountable(htlc *lnwire.UpdateAddHTLC) {
 	key := uint64(lnwire.ExperimentalAccountableType)
-	rec, ok := htlc.CustomRecords[key]
+	if _, ok := htlc.CustomRecords[key]; !ok {
+		return
+	}
+
+	htlc.CustomRecords[key] = []byte{lnwire.ExperimentalAccountable}
+}
+
+// AccountableFromRecords reports whether the given custom records carry the
+// experimental accountable signal (TLV 106823).
+func AccountableFromRecords(records lnwire.CustomRecords) bool {
+	key := uint64(lnwire.ExperimentalAccountableType)
+	rec, ok := records[key]
 
 	return ok && len(rec) > 0 && rec[0] == lnwire.ExperimentalAccountable
 }

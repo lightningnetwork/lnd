@@ -1,6 +1,8 @@
 package record
 
 import (
+	"io"
+
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/lightningnetwork/lnd/tlv"
 )
@@ -35,6 +37,11 @@ const (
 	// TotalAmtMsatBlindedType is the type used in the onion for the total
 	// amount field that is included in the final hop for blinded payments.
 	TotalAmtMsatBlindedType tlv.Type = 18
+
+	// UpgradeAccountabilityOnionType is the type used in the onion for the
+	// upgrade_accountability marker, which allows the forwarding node to
+	// set accountable on the HTLC it offers.
+	UpgradeAccountabilityOnionType tlv.Type = 19
 
 	// Onion Message Packet types.
 
@@ -139,6 +146,31 @@ func NewMetadataRecord(metadata *[]byte) tlv.Record {
 		},
 		tlv.EVarBytes, tlv.DVarBytes,
 	)
+}
+
+// NewUpgradeAccountabilityRecord creates a tlv.Record for the
+// upgrade_accountability marker. The record carries no data: its presence is
+// the signal.
+func NewUpgradeAccountabilityRecord() tlv.Record {
+	return tlv.MakeStaticRecord(
+		UpgradeAccountabilityOnionType, nil, 0, encodeMarker,
+		decodeMarker,
+	)
+}
+
+// encodeMarker writes nothing, since a marker record has no data.
+func encodeMarker(_ io.Writer, _ interface{}, _ *[8]byte) error {
+	return nil
+}
+
+// decodeMarker accepts a marker record with no data and rejects any other
+// length.
+func decodeMarker(_ io.Reader, _ interface{}, _ *[8]byte, l uint64) error {
+	if l != 0 {
+		return tlv.ErrRecordTooLarge
+	}
+
+	return nil
 }
 
 // NewTotalAmtMsatBlinded creates a tlv.Record that encodes the

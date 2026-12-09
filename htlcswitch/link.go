@@ -2245,6 +2245,16 @@ func (l *channelLink) ChanID() lnwire.ChannelID {
 	return lnwire.NewChanIDFromOutPoint(l.channel.ChannelPoint())
 }
 
+// IncomingHtlcLimits returns the number of HTLCs and the value the remote
+// peer may have in flight towards us on this channel.
+//
+// NOTE: Part of the ChannelLink interface.
+func (l *channelLink) IncomingHtlcLimits() (uint16, lnwire.MilliSatoshi) {
+	cfg := l.channel.State().LocalChanCfg
+
+	return cfg.MaxAcceptedHtlcs, cfg.MaxPendingAmount
+}
+
 // Bandwidth returns the total amount that can flow through the channel link at
 // this given instance. The value returned is expressed in millisatoshi and can
 // be used by callers when making forwarding decisions to determine if a link
@@ -3395,20 +3405,21 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 
 				//nolint:ll
 				updatePacket := &htlcPacket{
-					incomingChanID:       l.ShortChanID(),
-					incomingHTLCID:       add.ID,
-					outgoingChanID:       fwdInfo.NextHopChannel().UnwrapOr(hop.Exit),
-					outgoingHop:          fwdInfo.NextHop,
-					sourceRef:            &sourceRef,
-					incomingAmount:       add.Amount,
-					amount:               outgoingAdd.Amount,
-					htlc:                 outgoingAdd,
-					obfuscator:           obfuscator,
-					incomingTimeout:      add.Expiry,
-					outgoingTimeout:      fwdInfo.OutgoingCLTV,
-					inOnionCustomRecords: pld.CustomRecords(),
-					inboundFee:           inboundFee,
-					inWireCustomRecords:  add.CustomRecords.Copy(),
+					incomingChanID:        l.ShortChanID(),
+					incomingHTLCID:        add.ID,
+					outgoingChanID:        fwdInfo.NextHopChannel().UnwrapOr(hop.Exit),
+					outgoingHop:           fwdInfo.NextHop,
+					sourceRef:             &sourceRef,
+					incomingAmount:        add.Amount,
+					amount:                outgoingAdd.Amount,
+					htlc:                  outgoingAdd,
+					obfuscator:            obfuscator,
+					incomingTimeout:       add.Expiry,
+					outgoingTimeout:       fwdInfo.OutgoingCLTV,
+					inOnionCustomRecords:  pld.CustomRecords(),
+					inboundFee:            inboundFee,
+					inWireCustomRecords:   add.CustomRecords.Copy(),
+					upgradeAccountability: pld.UpgradeAccountability(),
 				}
 				switchPackets = append(
 					switchPackets, updatePacket,
@@ -3473,20 +3484,21 @@ func (l *channelLink) processRemoteAdds(fwdPkg *channeldb.FwdPkg) {
 
 				//nolint:ll
 				updatePacket := &htlcPacket{
-					incomingChanID:       l.ShortChanID(),
-					incomingHTLCID:       add.ID,
-					outgoingChanID:       fwdInfo.NextHopChannel().UnwrapOr(hop.Exit),
-					outgoingHop:          fwdInfo.NextHop,
-					sourceRef:            &sourceRef,
-					incomingAmount:       add.Amount,
-					amount:               addMsg.Amount,
-					htlc:                 addMsg,
-					obfuscator:           obfuscator,
-					incomingTimeout:      add.Expiry,
-					outgoingTimeout:      fwdInfo.OutgoingCLTV,
-					inOnionCustomRecords: pld.CustomRecords(),
-					inboundFee:           inboundFee,
-					inWireCustomRecords:  add.CustomRecords.Copy(),
+					incomingChanID:        l.ShortChanID(),
+					incomingHTLCID:        add.ID,
+					outgoingChanID:        fwdInfo.NextHopChannel().UnwrapOr(hop.Exit),
+					outgoingHop:           fwdInfo.NextHop,
+					sourceRef:             &sourceRef,
+					incomingAmount:        add.Amount,
+					amount:                addMsg.Amount,
+					htlc:                  addMsg,
+					obfuscator:            obfuscator,
+					incomingTimeout:       add.Expiry,
+					outgoingTimeout:       fwdInfo.OutgoingCLTV,
+					inOnionCustomRecords:  pld.CustomRecords(),
+					inboundFee:            inboundFee,
+					inWireCustomRecords:   add.CustomRecords.Copy(),
+					upgradeAccountability: pld.UpgradeAccountability(),
 				}
 
 				fwdPkg.FwdFilter.Set(idx)

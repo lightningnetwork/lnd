@@ -12,9 +12,11 @@ conservation). A forwarding node uses it to build an unforgeable history of how
 each channel has behaved as an outgoing peer, so that it can later distinguish
 peers that are likely being used to jam its channels from those that are not.
 
-The package is **observational only**: it watches the HTLCs the node forwards,
-maintains a per-channel reputation score, and logs the decision it would make
-for each HTLC. It never affects forwarding, alters the wire, or writes to disk.
+The package watches the HTLCs the node forwards, maintains a per-channel
+reputation score and resource buckets, and decides for each HTLC whether it is
+forwarded and whether it is offered as accountable. By default the decisions are
+only logged and forwarding is unaffected; with `routing.reputation.enforce` set
+the switch acts on them.
 
 Channels are identified by their `channel_id` rather than their short channel
 id, so a zero-conf channel confirming (or, in future, a splice) does not split
@@ -53,29 +55,82 @@ once per forwarded HTLC.
 The rolling windows are implemented as decaying averages to avoid storing
 per-HTLC history; see `decaying_average.go`.
 
+## Resource buckets
+
+Each incoming channel's `max_accepted_htlcs` and `max_htlc_value_in_flight_msat`
+are split into three buckets, sized by `routing.reputation.general-bucket-percent`
+and `routing.reputation.congestion-bucket-percent` with the protected bucket
+taking the rest (40%, 20% and 40% by default):
+
+  * **General**: open to all traffic, but each pair of incoming and outgoing
+    channels is assigned only a few of its slots, `max(5, 5%)`, chosen with a
+    ChaCha20 stream keyed by a salt derived from the node's keys. An HTLC takes
+    as many slots as its amount covers of the bucket's liquidity per slot.
+  * **Protected**: reserved for outgoing channels with sufficient reputation.
+  * **Congestion**: one shot for outgoing channels without reputation once the
+    whole general bucket is full. It is only given to HTLCs the sender allows to
+    be upgraded to accountable, one at a time per outgoing channel, and is
+    withdrawn for a revenue window after a slow resolution.
+
+An HTLC that arrives as accountable is forwarded only on reputation, from the
+protected bucket. Any other HTLC uses the pair's general slots first, then the
+protected bucket on reputation, then the congestion bucket. An HTLC that fits
+nowhere is failed with `temporary_channel_failure`. An HTLC that used protected
+or congestion resources is offered as accountable when the onion carries
+`upgrade_accountability`.
+
+Channels too small for the general bucket to give each pair its minimum
+allocation put everything in the general bucket. Resources are released when
+the HTLC resolves or its channel closes, and in-flight HTLCs take their place
+in the buckets again after a restart. The congestion bucket's one shot and the
+window after a misuse are not persisted.
+
 ## Integration with the switch
 
-The subsystem observes forwarding through three read-only hooks the switch
-calls at the circuit layer: `OnForward` when it commits to forwarding an HTLC,
+The subsystem is driven by three hooks the switch calls at the circuit layer:
+`OnForward` when it is about to forward an HTLC, which returns the decision,
 and `OnSettle`/`OnFail` when the HTLC resolves. The hooks run synchronously and
 do only a handful of map lookups and floating-point operations, so they sit on
 the forwarding path without a background worker.
 
 When the subsystem is disabled the switch skips the hooks behind a nil check.
 When it is enabled the manager is wrapped in a panic boundary before being
-handed to the switch, so a bug in this (log-only) package can never take down
-HTLC forwarding.
+handed to the switch, so a bug in this package can never take down HTLC
+forwarding: a hook that panics forwards the HTLC unchanged.
 
 Every resolution removes its own pending HTLC, so a pending entry that outlives
 the worst case time it could be held for means a resolution was never reported
 to us. Such entries are logged as a warning and deliberately left in place
 rather than swept away, so the underlying bug stays visible.
 
+## Persistence
+
+Channel state is persisted through the `Store` interface so that peers keep
+the reputation they built when the node restarts. The SQL implementation is
+used when the node runs with `db.use-native-sql`; otherwise a no-op store is
+used, reputation lives in memory only and re-accrues from live traffic after
+a restart.
+
+Only the two averages are stored, one row per `channel_id`, each as its
+running value and the time it was last updated, plus the revenue start time
+for the warm-up factor. Decay is applied lazily on read, so restoring those
+verbatim is all that is needed for the downtime to be accounted for: the first
+read after a restart decays the value over the whole gap. Timestamps that lie
+in the future on load (the clock went backwards) are clamped to the load time.
+
+Channels whose state changed are written every minute and on shutdown, so an
+unclean shutdown loses at most the last minute of changes. When a channel
+closes its state is removed from memory and from the store.
+
+Pending HTLCs are not persisted. On startup they are rebuilt from the switch's
+in-flight circuits, so in-flight risk survives a restart too.
+
 ## Operational notes
 
 The subsystem is enabled by default and can be disabled with the
-`routing.no-reputation` configuration flag. It holds no persisted state, so
-reputation resets on restart and re-accrues from live forwarding traffic.
+`routing.no-reputation` configuration flag. Its decisions only take effect with
+`routing.reputation.enforce`. The `routing.reputation.resolution-period` setting
+is the time an HTLC may take to resolve without counting as slow.
 
 ## Installation and Updating
 

@@ -30,6 +30,15 @@ const (
 	// window.
 	defaultRevenueWindowCount = 6
 
+	// defaultGeneralBucketPercent is the share of a channel's slots and
+	// liquidity given to the general bucket.
+	defaultGeneralBucketPercent = 40
+
+	// defaultCongestionBucketPercent is the share of a channel's slots and
+	// liquidity given to the congestion bucket. The protected bucket takes
+	// the rest.
+	defaultCongestionBucketPercent = 20
+
 	// blockInterval is the assumed time per block, used to convert cltv
 	// deltas to durations.
 	blockInterval = 10 * time.Minute
@@ -55,15 +64,37 @@ type Config struct {
 	// measured. It is distinct from ReputationMultiplier, which sizes only
 	// the outgoing-reputation window.
 	RevenueWindowCount uint8
+
+	// Enforce makes the decisions take effect: HTLCs that are refused are
+	// failed back and HTLCs that use protected or congestion resources
+	// are offered as accountable. When false the decisions are only
+	// logged and forwarding is unaffected.
+	Enforce bool
+
+	// GeneralBucketPercent is the share of each incoming channel's slots
+	// and liquidity given to the general bucket.
+	GeneralBucketPercent uint8
+
+	// CongestionBucketPercent is the share given to the congestion
+	// bucket. The protected bucket takes what is left.
+	CongestionBucketPercent uint8
+
+	// Salt keys the assignment of general bucket slots to channel pairs.
+	// It should be random and stable across restarts, so that peers can
+	// neither predict their slots nor get new ones by reconnecting. A
+	// zero salt is replaced by a random one.
+	Salt [32]byte
 }
 
 // DefaultConfig returns the recommended default configuration.
 func DefaultConfig() Config {
 	return Config{
-		ResolutionPeriod:     defaultResolutionPeriod,
-		RevenueWindow:        defaultRevenueWindow,
-		ReputationMultiplier: defaultReputationMultiplier,
-		RevenueWindowCount:   defaultRevenueWindowCount,
+		ResolutionPeriod:        defaultResolutionPeriod,
+		RevenueWindow:           defaultRevenueWindow,
+		ReputationMultiplier:    defaultReputationMultiplier,
+		RevenueWindowCount:      defaultRevenueWindowCount,
+		GeneralBucketPercent:    defaultGeneralBucketPercent,
+		CongestionBucketPercent: defaultCongestionBucketPercent,
 	}
 }
 
@@ -85,6 +116,12 @@ func (c Config) Validate() error {
 
 	if c.RevenueWindowCount == 0 {
 		return fmt.Errorf("revenue window count must be positive")
+	}
+
+	buckets := int(c.GeneralBucketPercent) + int(c.CongestionBucketPercent)
+	if buckets > 100 {
+		return fmt.Errorf("general and congestion buckets take %d%%, "+
+			"more than the whole channel", buckets)
 	}
 
 	return nil

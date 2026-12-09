@@ -45,6 +45,15 @@ type pendingHTLC struct {
 	// forward time so that summing a channel's in-flight risk does not
 	// recompute it per pending HTLC.
 	risk uint64
+
+	// incomingAmt is the amount of the incoming HTLC, which is what it
+	// takes from the incoming channel's resources.
+	incomingAmt lnwire.MilliSatoshi
+
+	// bucket is the resource bucket of the incoming channel the HTLC
+	// occupies, and slots the general bucket slots it took if any.
+	bucket bucket
+	slots  []uint16
 }
 
 // opportunityCost implements the BOLT #1280 opportunity_cost:

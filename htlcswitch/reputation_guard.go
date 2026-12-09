@@ -1,13 +1,13 @@
 package htlcswitch
 
 import (
-	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/reputation"
 )
 
 // guardedReputationManager wraps a ReputationManager so that a panic in any of
-// its hooks can never propagate into the switch's forwarding goroutine. The
-// reputation subsystem is log-only and MUST NOT be able to degrade forwarding;
-// if a hook panics we log it and carry on forwarding.
+// its hooks can never propagate into the switch's forwarding goroutine. If a
+// hook panics we log it and forward the HTLC as we would without the
+// subsystem.
 //
 // The hooks run synchronously on the switch's forwarding goroutine, so this
 // boundary keeps a subsystem bug, such as a nil deref or an arithmetic panic,
@@ -27,19 +27,23 @@ func NewGuardedReputationManager(inner ReputationManager) ReputationManager {
 	return &guardedReputationManager{inner: inner}
 }
 
-// OnForward forwards the observation to the wrapped manager behind a panic
-// boundary.
-func (g *guardedReputationManager) OnForward(incoming CircuitKey,
-	incomingChan, outgoingChan lnwire.ChannelID, incomingAmt, outgoingAmt,
-	advertisedFee lnwire.MilliSatoshi, incomingCltv, height uint32,
-	accountable bool) {
+// OnForward asks the wrapped manager behind a panic boundary. If the manager
+// panics the HTLC is forwarded with the accountable signal it arrived with.
+func (g *guardedReputationManager) OnForward(
+	req reputation.ForwardRequest) reputation.ForwardDecision {
 
-	defer g.recoverHook("OnForward")
+	decision := reputation.ForwardDecision{
+		Forward:     true,
+		Accountable: req.Accountable,
+	}
 
-	g.inner.OnForward(
-		incoming, incomingChan, outgoingChan, incomingAmt, outgoingAmt,
-		advertisedFee, incomingCltv, height, accountable,
-	)
+	func() {
+		defer g.recoverHook("OnForward")
+
+		decision = g.inner.OnForward(req)
+	}()
+
+	return decision
 }
 
 // OnSettle forwards the observation to the wrapped manager behind a panic
@@ -59,7 +63,7 @@ func (g *guardedReputationManager) OnFail(incoming CircuitKey) {
 }
 
 // recoverHook recovers from a panic in a reputation hook and logs it, so that a
-// bug in the log-only subsystem cannot affect forwarding.
+// bug in the subsystem cannot affect forwarding.
 func (g *guardedReputationManager) recoverHook(method string) {
 	if r := recover(); r != nil {
 		log.Errorf("Reputation %s hook panicked (forwarding is "+

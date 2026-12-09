@@ -56,6 +56,7 @@ import (
 	paymentsdb "github.com/lightningnetwork/lnd/payments/db"
 	paymentsmig1 "github.com/lightningnetwork/lnd/payments/db/migration1"
 	paymentsmig1sqlc "github.com/lightningnetwork/lnd/payments/db/migration1/sqlc"
+	"github.com/lightningnetwork/lnd/reputation"
 	"github.com/lightningnetwork/lnd/rpcperms"
 	"github.com/lightningnetwork/lnd/signal"
 	"github.com/lightningnetwork/lnd/sqldb"
@@ -1033,6 +1034,11 @@ type DatabaseInstances struct {
 
 	// OfferDB is the database that stores BOLT 12 offers.
 	OfferDB offers.Store
+
+	// ReputationStore is the database that stores the local reputation
+	// state of channels. It is only set when the native SQL store is in
+	// use; otherwise reputation is kept in memory only.
+	ReputationStore reputation.Store
 }
 
 // DefaultDatabaseBuilder is a type that builds the default database backends
@@ -1382,6 +1388,16 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 				offerExecutor, clock.NewDefaultClock(),
 			)
 		}
+
+		// Create the reputation store.
+		reputationExecutor := sqldb.NewTransactionExecutor(
+			baseDB, func(tx *sql.Tx) reputation.SQLQueries {
+				return baseDB.WithTx(tx)
+			},
+		)
+		dbs.ReputationStore = reputation.NewSQLStore(
+			reputationExecutor,
+		)
 
 		// Create the graph store.
 		graphExecutor := sqldb.NewTransactionExecutor(

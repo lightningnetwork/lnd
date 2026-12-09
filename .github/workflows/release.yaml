@@ -10,8 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  # Upload the prepared assets to a draft without publishing the release.
-  contents: write
+  contents: read
 
 defaults:
   run:
@@ -23,17 +22,40 @@ env:
   GO_VERSION: 1.27.5
 
 jobs:
+  ci:
+    name: Full release CI
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/main.yml
+    with:
+      tier: release
+
   ########################
   # Create release
   ########################
   main:
     name: Release build
+    needs: ci
+    permissions:
+      # Upload assets to a draft without publishing the release.
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: git checkout
+      - name: Check out the tested commit
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
+
+      - name: Record release commit and CI quarantines
+        run: |
+          {
+            printf 'Full CI passed on `%s`.\n\n' "$(git rev-parse HEAD)"
+            printf 'Active CI quarantines:\n\n'
+            sed -E '/^[[:space:]]*(#|$)/d; s/^/- /' .github/ci-quarantine.txt
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: cleanup space
         uses: ./.github/actions/cleanup-space
@@ -92,7 +114,7 @@ jobs:
           body: |
             Prepared from commit `${{ github.sha }}` by
             [this workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
-            Wait for that run to succeed, then sign and push this exact commit's
+            Wait for the full CI and release build to succeed, then sign and push this exact commit's
             tag before publishing this draft.
 
             # Database Migrations

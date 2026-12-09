@@ -118,8 +118,74 @@ func NewHandler(offerStore offers.Store, replier OnionReplier,
 // reply path, because the invoice then has no way back to the payer.
 var errNoReplyPath = errors.New("invoice request has no reply path")
 
+// textInternalError is the invoice_error text for a failure that is not the
+// payer's fault, so its detail stays on this node.
+const textInternalError = "internal error"
+
+// silentErrors are the failures that get no invoice_error. BOLT 12 says to
+// ignore a request on the wrong path. An unknown offer gets no reply either,
+// else the silence for a wrong path links a blinded offer to this node.
+var silentErrors = []error{
+	offers.ErrOfferNotFound,
+	ErrWrongArrivalPath,
+	ErrArrivedOnBlindedPath,
+}
+
+// offerStateErrors are the rejections that depend on the offer. The payer gets
+// the text of the sentinel, so a later wrap with node detail does not reach the
+// payer.
+var offerStateErrors = []error{
+	ErrOfferDisabled,
+	bolt12.ErrOfferExpired,
+	errCurrencyConversion,
+}
+
+// generateRejectErrors are the rejections of GenerateInvoice that the payer
+// causes or may learn about.
+var generateRejectErrors = []error{
+	errNoBlindedOfferPath,
+	errAmountOverflow,
+}
+
+// rejectSentinel turns err into a rejection with the text of the first
+// sentinel that it matches, and returns any other err unchanged.
+func rejectSentinel(err error, sentinels []error) error {
+	for _, sentinel := range sentinels {
+		if errors.Is(err, sentinel) {
+			return reject(sentinel.Error(), err)
+		}
+	}
+
+	return err
+}
+
+// rejectError marks an error that rejects an invoice request with a text that
+// the payer may see in the invoice_error.
+type rejectError struct {
+	text string
+	err  error
+}
+
+// Error returns the text of the cause, so the log keeps the detail.
+func (e *rejectError) Error() string {
+	return e.err.Error()
+}
+
+// Unwrap returns the cause.
+func (e *rejectError) Unwrap() error {
+	return e.err
+}
+
+// reject marks err as a rejection that sends text in the invoice_error.
+func reject(text string, err error) error {
+	return &rejectError{text: text, err: err}
+}
+
 // HandleInvoiceRequest is the top-level entry point called when an onion
-// message with TLV type 64 (invoice request) arrives.
+// message with TLV type 64 (invoice request) arrives. It answers a request
+// that decodes but fails a later step with an invoice_error. A request that
+// does not decode, that has no reply path, that is for an unknown offer, or
+// that arrived on a wrong path gets no answer.
 //
 // pathKey is the route-blinding ephemeral key the request arrived under, or
 // nil when it reached us unblinded. The invoice for an offer that published
@@ -141,63 +207,23 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 		return fmt.Errorf("decode invoice request: %w", err)
 	}
 
-	if err := bolt12.ValidateInvoiceRequestRead(
-		ir, h.activeChain, bolt12.Bolt12Features,
-	); err != nil {
-		return fmt.Errorf("validate invoice request: %w", err)
-	}
+	result, invoiceBytes, offer, err := h.issueInvoice(
+		ctx, ir, pathKey, pathID,
+	)
+	switch {
+	case isSilent(err):
+		log.Debugf("Ignoring invoice request: %v", err)
 
-	offer, err := h.lookupOffer(ctx, ir)
-	if err != nil {
-		return fmt.Errorf("lookup offer: %w", err)
-	}
-
-	now := uint64(h.clock.Now().Unix())
-	if err := validateInvoiceRequestForOffer(
-		ir, offer, now,
-	); err != nil {
-		return fmt.Errorf("validate against offer: %w", err)
-	}
-
-	// Only an offer with offer_paths needs the key behind the blinded node
-	// id of the arrival path. It costs an ECDH with the node key, which
-	// can be a remote signer call, so the handler derives it once.
-	arrivalKey := fn.None[KeyRef]()
-	if ir.OfferPaths.IsSome() && pathKey != nil {
-		key, err := blindedKeyRef(h.signer, pathKey)
-		if err != nil {
-			return fmt.Errorf("derive blinded node key: %w", err)
-		}
-
-		arrivalKey = fn.Some(key)
-	}
-
-	// An offer with offer_paths answers only requests that arrived on one
-	// of those paths, and an offer without them only requests that did not
-	// arrive on a path of this node.
-	err = CheckArrivalPath(ir, h.signer, h.pathIDKey, arrivalKey, pathID)
-	if err != nil {
 		return err
-	}
 
-	result, err := GenerateInvoice(ctx, &InvoiceConfig{
-		Signer:         h.signer,
-		PathIDKey:      h.pathIDKey,
-		PathBuilder:    h.paymentPathBuilder,
-		Clock:          h.clock,
-		FinalCLTVDelta: h.finalCLTVDelta,
-	}, ir, offer.Hash, arrivalKey)
-	if err != nil {
-		return fmt.Errorf("generate invoice: %w", err)
+	case err != nil:
+		h.sendInvoiceError(ctx, err, replyPath)
+
+		return err
 	}
 
 	// Send the invoice before the log line, so that it does not announce
 	// an invoice that never left this node.
-	invoiceBytes, err := result.Invoice.EncodeSigned()
-	if err != nil {
-		return fmt.Errorf("encode reply: %w", err)
-	}
-
 	err = h.replier.SendInvoiceReply(ctx, invoiceBytes, replyPath)
 	if err != nil {
 		return fmt.Errorf("send reply: %w", err)
@@ -216,6 +242,111 @@ func (h *Handler) HandleInvoiceRequest(ctx context.Context, invreqBytes []byte,
 	// issued state on SubscribeInvoices.
 
 	return nil
+}
+
+// issueInvoice validates the decoded invoice request and generates its invoice.
+// A rejection that the payer may learn about is a rejectError.
+func (h *Handler) issueInvoice(ctx context.Context, ir *bolt12.InvoiceRequest,
+	pathKey *btcec.PublicKey, pathID []byte) (*InvoiceResult, []byte,
+	*offers.Offer, error) {
+
+	// An offer with offer_paths answers only requests that arrived on one
+	// of those paths, and an offer without them only requests that did not
+	// arrive on a path of this node. The check needs no state and runs
+	// first, so a prober cannot use the store lookup or the state of a
+	// blinded offer to link the offer to this node. Like an unknown offer,
+	// a request on a wrong path gets no reply.
+	arrivalKey, err := CheckArrivalPath(
+		ir, h.signer, h.pathIDKey, pathKey, pathID,
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	offer, err := h.lookupOffer(ctx, ir)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("lookup offer: %w", err)
+	}
+
+	// The reader rules run after the checks that drop a request silently,
+	// so a malformed request for an unknown offer or on a wrong path gets
+	// no reply either.
+	err = bolt12.ValidateInvoiceRequestRead(
+		ir, h.activeChain, bolt12.Bolt12Features,
+	)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("validate invoice request: %w",
+			reject(err.Error(), err))
+	}
+
+	now := uint64(h.clock.Now().Unix())
+	err = validateInvoiceRequestForOffer(ir, offer, now)
+	err = rejectSentinel(err, offerStateErrors)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("validate against offer: %w",
+			err)
+	}
+
+	result, err := GenerateInvoice(ctx, &InvoiceConfig{
+		Signer:         h.signer,
+		PathIDKey:      h.pathIDKey,
+		PathBuilder:    h.paymentPathBuilder,
+		Clock:          h.clock,
+		FinalCLTVDelta: h.finalCLTVDelta,
+	}, ir, offer.Hash, arrivalKey)
+	err = rejectSentinel(err, generateRejectErrors)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("generate invoice: %w", err)
+	}
+
+	invoiceBytes, err := result.Invoice.EncodeSigned()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("encode reply: %w", err)
+	}
+
+	return result, invoiceBytes, offer, nil
+}
+
+// isSilent reports whether err is a failure that gets no invoice_error.
+func isSilent(err error) bool {
+	for _, sentinel := range silentErrors {
+		if errors.Is(err, sentinel) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// sendInvoiceError answers the rejected invoice request with an invoice_error
+// over the reply path. The error carries the text of a rejectError, and the
+// fixed internal text for any other error. A send failure is only logged,
+// because the request has failed already.
+func (h *Handler) sendInvoiceError(ctx context.Context, err error,
+	replyPath *sphinx.BlindedPath) {
+
+	text := textInternalError
+	var rejectErr *rejectError
+	if errors.As(err, &rejectErr) {
+		text = rejectErr.text
+	}
+
+	ie := &bolt12.InvoiceError{
+		Error: tlv.SomeRecordT(
+			tlv.NewPrimitiveRecord[tlv.TlvType5](tlv.Blob(text)),
+		),
+	}
+	errBytes, err := ie.Encode()
+	if err != nil {
+		log.Debugf("Failed to encode invoice_error: %v", err)
+
+		return
+	}
+
+	err = h.replier.SendInvoiceError(ctx, errBytes, replyPath)
+	if err != nil {
+		log.Debugf("Failed to send invoice_error: %v", err)
+	}
 }
 
 // lookupOffer finds the stored offer that matches the invoice request's offer

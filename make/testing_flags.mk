@@ -64,6 +64,11 @@ ifneq ($(icase),)
 TEST_FLAGS += -test.run="TestLightningNetworkDaemon/tranche.*/.*-of-.*/.*/$(icase)"
 endif
 
+# Optional CI quarantine filter for the compiled integration test binary.
+ifneq ($(ITEST_SKIP),)
+ITEST_FLAGS += -test.skip="$$ITEST_SKIP"
+endif
+
 # Run itests with specified db backend.
 ifneq ($(dbbackend),)
 ITEST_FLAGS += -dbbackend=$(dbbackend)

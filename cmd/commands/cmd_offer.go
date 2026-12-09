@@ -1,5 +1,5 @@
-//go:build dev
-// +build dev
+//go:build invoicesrpc
+// +build invoicesrpc
 
 package commands
 
@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/lightningnetwork/lnd/lnrpc"
-	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/urfave/cli"
 	"google.golang.org/protobuf/proto"
 )
@@ -118,7 +118,7 @@ var DecodeOfferCommand = cli.Command{
 
 func decodeOffer(ctx *cli.Context) error {
 	ctxc := getContext()
-	client, cleanUp := getDevClient(ctx)
+	client, cleanUp := getInvoicesClient(ctx)
 	defer cleanUp()
 
 	offer, err := flagOrArg(ctx, "offer_string")
@@ -127,7 +127,7 @@ func decodeOffer(ctx *cli.Context) error {
 	}
 
 	resp, err := client.DecodeOffer(
-		ctxc, &devrpc.DecodeOfferRequest{
+		ctxc, &invoicesrpc.DecodeOfferRequest{
 			Offer: offer,
 		},
 	)
@@ -182,10 +182,10 @@ var ListOffersCommand = cli.Command{
 
 func listOffers(ctx *cli.Context) error {
 	ctxc := getContext()
-	client, cleanUp := getDevClient(ctx)
+	client, cleanUp := getInvoicesClient(ctx)
 	defer cleanUp()
 
-	resp, err := client.ListOffers(ctxc, &devrpc.ListOffersRequest{
+	resp, err := client.ListOffers(ctxc, &invoicesrpc.ListOffersRequest{
 		IndexOffset:  ctx.Uint64("index_offset"),
 		NumMaxOffers: uint32(ctx.Uint("max_offers")),
 	})
@@ -245,10 +245,10 @@ func enableOffer(ctx *cli.Context) error {
 }
 
 // setOfferDisabled disables the offer when disabled is true and enables it
-// otherwise, through the dev RPC.
+// otherwise, through the invoices RPC.
 func setOfferDisabled(ctx *cli.Context, disabled bool) error {
 	ctxc := getContext()
-	client, cleanUp := getDevClient(ctx)
+	client, cleanUp := getInvoicesClient(ctx)
 	defer cleanUp()
 
 	offerHashStr, err := flagOrArg(ctx, "offer_hash")
@@ -264,13 +264,13 @@ func setOfferDisabled(ctx *cli.Context, disabled bool) error {
 	var resp proto.Message
 	if disabled {
 		resp, err = client.DisableOffer(
-			ctxc, &devrpc.DisableOfferRequest{
+			ctxc, &invoicesrpc.DisableOfferRequest{
 				OfferHash: offerHash,
 			},
 		)
 	} else {
 		resp, err = client.EnableOffer(
-			ctxc, &devrpc.EnableOfferRequest{
+			ctxc, &invoicesrpc.EnableOfferRequest{
 				OfferHash: offerHash,
 			},
 		)
@@ -286,7 +286,7 @@ func setOfferDisabled(ctx *cli.Context, disabled bool) error {
 
 func createOffer(ctx *cli.Context) error {
 	ctxc := getContext()
-	client, cleanUp := getDevClient(ctx)
+	client, cleanUp := getInvoicesClient(ctx)
 	defer cleanUp()
 
 	absoluteExpiry, err := offerExpiry(ctx, time.Now())
@@ -299,7 +299,7 @@ func createOffer(ctx *cli.Context) error {
 		return err
 	}
 
-	req := &devrpc.CreateOfferRequest{
+	req := &invoicesrpc.CreateOfferRequest{
 		Description:       ctx.String("description"),
 		AmountMsat:        ctx.Uint64("amt_msat"),
 		AbsoluteExpiry:    absoluteExpiry,

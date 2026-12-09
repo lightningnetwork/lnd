@@ -1,4 +1,4 @@
-package devrpc
+package invoicesrpc
 
 import (
 	"encoding/hex"
@@ -78,8 +78,8 @@ func TestMarshalOfferResponse(t *testing.T) {
 
 	require.Equal(t, expectedHash[:], resp.OfferHash)
 	require.Equal(t, "coffee", resp.Description)
-	require.NotNil(t, resp.AmountMsat)
-	require.EqualValues(t, 1500, *resp.AmountMsat)
+	require.NotNil(t, resp.Amount)
+	require.EqualValues(t, 1500, *resp.Amount)
 	require.Equal(t, "alice", resp.Issuer)
 	require.NotNil(t, resp.AbsoluteExpiry)
 	require.EqualValues(t, 1<<32, *resp.AbsoluteExpiry)
@@ -108,7 +108,7 @@ func TestMarshalOfferResponseAbsentFields(t *testing.T) {
 
 	resp, err := MarshalOfferResponse(offer, nil)
 	require.NoError(t, err)
-	require.Nil(t, resp.AmountMsat)
+	require.Nil(t, resp.Amount)
 	require.Nil(t, resp.AbsoluteExpiry)
 	require.Nil(t, resp.QuantityMax)
 	require.Empty(t, resp.OfferPaths)

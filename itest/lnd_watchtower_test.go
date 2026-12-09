@@ -125,7 +125,7 @@ func testTowerClientTowerAndSessionManagement(ht *lntest.HarnessTest) {
 
 	// Make some back-ups and assert that they are added to a session with
 	// the tower.
-	generateBackups(ht, dave, alice, 4)
+	generateBackups(ht, dave, alice, chanPoint, 4)
 
 	// Assert that one of the sessions now has 4 backups.
 	assertNumBackups(ht, dave.RPC, wallisPk, 4, false)
@@ -142,7 +142,7 @@ func testTowerClientTowerAndSessionManagement(ht *lntest.HarnessTest) {
 	require.False(ht, info.SessionInfo[0].ActiveSessionCandidate)
 
 	// Back up a few more states.
-	generateBackups(ht, dave, alice, 4)
+	generateBackups(ht, dave, alice, chanPoint, 4)
 
 	// These should _not_ be on the tower. Therefore, the number of
 	// back-ups on the tower should be the same as before.
@@ -166,7 +166,7 @@ func testTowerClientTowerAndSessionManagement(ht *lntest.HarnessTest) {
 	})
 
 	// Generate some more back-ups.
-	generateBackups(ht, dave, alice, 4)
+	generateBackups(ht, dave, alice, chanPoint, 4)
 
 	// Assert that they get added to the first tower (Wallis) and that the
 	// number of sessions with Wallis has not changed - in other words, the
@@ -208,7 +208,7 @@ func testTowerClientTowerAndSessionManagement(ht *lntest.HarnessTest) {
 	assertNumSessions(wallisPk, 5, false)
 
 	// Any new back-ups should now be backed up on a different session.
-	generateBackups(ht, dave, alice, 2)
+	generateBackups(ht, dave, alice, chanPoint, 2)
 	assertNumBackups(ht, dave.RPC, wallisPk, 10, false)
 	findSession(wallisPk, 2)
 
@@ -306,7 +306,7 @@ func testTowerClientSessionDeletion(ht *lntest.HarnessTest) {
 	// Since there are 2 updates made for every payment and the maximum
 	// number of updates per session has been set to 10, make 5 payments
 	// between the pair so that the session is exhausted.
-	generateBackups(ht, dave, alice, maxUpdates)
+	generateBackups(ht, dave, alice, chanPoint, maxUpdates)
 
 	// Assert that one of the sessions now has 10 backups.
 	assertNumBackups(ht, dave.RPC, wallisPk, 10, false)
@@ -644,7 +644,8 @@ func setUpNewTower(ht *lntest.HarnessTest, name, externalIP string) ([]byte,
 // generateBackups is a helper function that can be used to create a number of
 // watchtower back-ups.
 func generateBackups(ht *lntest.HarnessTest, srcNode,
-	dstNode *node.HarnessNode, numBackups int64) {
+	dstNode *node.HarnessNode, chanPoint *lnrpc.ChannelPoint,
+	numBackups int64) {
 
 	const paymentAmt = 10_000
 
@@ -667,9 +668,24 @@ func generateBackups(ht *lntest.HarnessTest, srcNode,
 		ht.SendPaymentAssertSettled(node, req)
 	}
 
+	// Track dstNode's commitment height before sending payments so we can
+	// verify that each payment completes both commitment transitions
+	// (add HTLC and settle HTLC) before the next payment starts. Otherwise,
+	// because SendPaymentAssertSettled returns as soon as srcNode receives
+	// UpdateFulfillHTLC, the next payment's UpdateAddHTLC can coalesce
+	// with the previous payment's settle into a single commitment update
+	// on dstNode, producing fewer than 2 revoked states (and backups) per
+	// payment.
+	expectedHeight := int(ht.QueryChannelByChanPoint(
+		dstNode, chanPoint,
+	).NumUpdates)
+
 	// Pay each invoice.
 	for i := 0; i < numPayments; i++ {
 		send(srcNode, alicePayReqs[i])
+
+		expectedHeight += 2
+		ht.AssertChannelCommitHeight(dstNode, chanPoint, expectedHeight)
 	}
 }
 

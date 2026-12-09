@@ -75,10 +75,9 @@ func TestCheckArrivalPath(t *testing.T) {
 	replyPathID := key.New(PathIDReply, [32]byte{2})
 
 	check := func(pathKey *btcec.PublicKey, pathID []byte) error {
-		return CheckArrivalPath(
-			ir, signer, key, arrivalKeyRef(t, signer, pathKey),
-			pathID,
-		)
+		_, err := CheckArrivalPath(ir, signer, key, pathKey, pathID)
+
+		return err
 	}
 
 	// An offer without offer_paths answers a direct request, and one on a
@@ -120,4 +119,44 @@ func TestCheckArrivalPath(t *testing.T) {
 
 	// No arrival path key at all.
 	require.ErrorIs(t, check(nil, offerPathID[:]), ErrWrongArrivalPath)
+}
+
+// TestCheckArrivalPathECDH verifies that a request on a path with a wrong path
+// id fails without an ECDH, the same as a request for an unknown offer. Only a
+// request with the right path id pays the ECDH, and it gets the arrival key.
+func TestCheckArrivalPathECDH(t *testing.T) {
+	t.Parallel()
+
+	nodeKey := testKey(t)
+	signer := &ecdhCountingSigner{privKeySigner: newPrivKeySigner(nodeKey)}
+	offer := testOffer(t, nodeKey, 1000)
+
+	key, err := DerivePathIDKey(signer.privKeySigner)
+	require.NoError(t, err)
+
+	payerKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	arrival := newPathKey(t)
+	arrivalID, err := blindedNodeID(signer.privKeySigner, arrival)
+	require.NoError(t, err)
+
+	ir := testInvoiceRequest(t, offer, payerKey, 0)
+	offerHash, err := bolt12.OfferHashWithoutPaths(ir)
+	require.NoError(t, err)
+	setOfferPaths(ir, []*btcec.PublicKey{arrivalID})
+
+	otherPathID := key.New(PathIDOffer, [32]byte{1})
+	_, err = CheckArrivalPath(ir, signer, key, arrival, otherPathID[:])
+	require.ErrorIs(t, err, ErrWrongArrivalPath)
+	require.Zero(t, signer.ecdhCalls)
+
+	pathID := key.New(PathIDOffer, offerHash)
+	arrivalKey, err := CheckArrivalPath(ir, signer, key, arrival, pathID[:])
+	require.NoError(t, err)
+	require.Equal(t, 1, signer.ecdhCalls)
+
+	got, err := signer.PubKey(arrivalKey.UnwrapOrFail(t))
+	require.NoError(t, err)
+	require.True(t, arrivalID.IsEqual(got))
 }

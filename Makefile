@@ -36,7 +36,7 @@ ACTIVE_GO_VERSION_MINOR := $(shell echo $(ACTIVE_GO_VERSION) | cut -d. -f2)
 # GO_VERSION is the Go version used for the release build, docker files, and
 # GitHub Actions. This is the reference version for the project. All other Go
 # versions are checked against this version.
-GO_VERSION = 1.27.4
+GO_VERSION = 1.27.5
 
 GOBUILD := $(GOCC) build -v
 GOINSTALL := $(GOCC) install -v
@@ -453,9 +453,7 @@ lint-source-native:
 
 #? lint-native: Run static code analysis without Docker (faster on macOS)
 lint-native: check-go-version lint-config-check build-native-linter
-	@$(call print, "Linting source (native).")
-	GOWORK=off ./tools/custom-gcl run -v $(LINT_WORKERS) \
-	  --new-from-rev=$$(git merge-base HEAD master)
+	$(MAKE) lint-source-native
 
 #? lint-module: Run static code analysis on all submodules (or specify module=<name> for a specific one)
 lint-module: docker-tools

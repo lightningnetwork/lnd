@@ -46,7 +46,6 @@ import (
 	"github.com/lightningnetwork/lnd/onionmessage"
 	"github.com/lightningnetwork/lnd/routing"
 	"github.com/lightningnetwork/lnd/signal"
-	"github.com/lightningnetwork/lnd/sqldb"
 	"github.com/lightningnetwork/lnd/tor"
 )
 
@@ -2629,18 +2628,9 @@ func logWarningsForDeprecation(cfg Config) {
 	}
 }
 
-// bolt12Migrations names the development migrations that BOLT 12 offers need.
-// A release build does not apply them, so BOLT 12 tables exist only in a build
-// with the development migrations.
-var bolt12Migrations = []string{
-	"000017_offers",
-	"000018_bolt12_invoices",
-}
-
 // validateBolt12Offers makes sure that the node can run BOLT 12 offers. The
-// offer store lives in native SQL, and its migration must be part of this
-// build. Checking at startup keeps a node from failing later, on the first
-// offer or the first payment.
+// offer store lives in native SQL. Checking at startup keeps a node from
+// failing later, on the first offer or the first payment.
 func validateBolt12Offers(cfg *Config) error {
 	if cfg.ProtocolOptions.NoOnionMessages() {
 		return errors.New("protocol.bolt12-offers needs onion messages")
@@ -2664,28 +2654,5 @@ func validateBolt12Offers(cfg *Config) error {
 			"bitcoin.timelockdelta of at most %d", maxDelta)
 	}
 
-	if name, ok := missingMigration(bolt12Migrations); ok {
-		return fmt.Errorf("protocol.bolt12-offers needs the BOLT 12 "+
-			"development migrations, but %s is not part of this "+
-			"build, which needs the test_native_sql tag", name)
-	}
-
 	return nil
-}
-
-// missingMigration returns the first of the named migrations that this build
-// does not apply, and false if the build applies all of them.
-func missingMigration(names []string) (string, bool) {
-	known := make(map[string]struct{})
-	for _, migration := range sqldb.GetMigrations() {
-		known[migration.Name] = struct{}{}
-	}
-
-	for _, name := range names {
-		if _, ok := known[name]; !ok {
-			return name, true
-		}
-	}
-
-	return "", false
 }

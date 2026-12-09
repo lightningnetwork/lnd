@@ -828,6 +828,706 @@ func (x *HtlcModifyResponse) GetCancelSet() bool {
 	return false
 }
 
+type CreateOfferRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// A UTF-8 description of the purpose of the payment. Required when
+	// amount_msat is set.
+	Description string `protobuf:"bytes,1,opt,name=description,proto3" json:"description,omitempty"`
+	// The amount expected per item in millisatoshis. Zero or unset means
+	// the payer chooses the amount.
+	AmountMsat uint64 `protobuf:"varint,2,opt,name=amount_msat,json=amountMsat,proto3" json:"amount_msat,omitempty"`
+	// Seconds since epoch after which the offer expires. Zero or unset
+	// means no expiry.
+	AbsoluteExpiry uint64 `protobuf:"varint,3,opt,name=absolute_expiry,json=absoluteExpiry,proto3" json:"absolute_expiry,omitempty"`
+	// Maximum number of items that can be requested in a single invoice.
+	// Zero means unlimited. If not set, quantity selection is not
+	// supported.
+	QuantityMax *uint64 `protobuf:"varint,4,opt,name=quantity_max,json=quantityMax,proto3,oneof" json:"quantity_max,omitempty"`
+	// When true, the offer names the node's identity in offer_issuer_id and
+	// has no offer_paths. By default, the offer reaches the node over blinded
+	// message paths in offer_paths, so a payer does not learn the node's
+	// identity from it.
+	PublicNodeId bool `protobuf:"varint,5,opt,name=public_node_id,json=publicNodeId,proto3" json:"public_node_id,omitempty"`
+	// Overrides the routing.blinding defaults for the blinded message paths
+	// of the offer. A path is padded with dummy hops up to num_hops. A path has
+	// at least one real hop, also when the default is 0, because a path that
+	// starts at the node names it. The incoming_channel_list is not supported.
+	// Must be unset when public_node_id is set.
+	BlindedPathConfig *lnrpc.BlindedPathConfig `protobuf:"bytes,6,opt,name=blinded_path_config,json=blindedPathConfig,proto3" json:"blinded_path_config,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *CreateOfferRequest) Reset() {
+	*x = CreateOfferRequest{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateOfferRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateOfferRequest) ProtoMessage() {}
+
+func (x *CreateOfferRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateOfferRequest.ProtoReflect.Descriptor instead.
+func (*CreateOfferRequest) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *CreateOfferRequest) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *CreateOfferRequest) GetAmountMsat() uint64 {
+	if x != nil {
+		return x.AmountMsat
+	}
+	return 0
+}
+
+func (x *CreateOfferRequest) GetAbsoluteExpiry() uint64 {
+	if x != nil {
+		return x.AbsoluteExpiry
+	}
+	return 0
+}
+
+func (x *CreateOfferRequest) GetQuantityMax() uint64 {
+	if x != nil && x.QuantityMax != nil {
+		return *x.QuantityMax
+	}
+	return 0
+}
+
+func (x *CreateOfferRequest) GetPublicNodeId() bool {
+	if x != nil {
+		return x.PublicNodeId
+	}
+	return false
+}
+
+func (x *CreateOfferRequest) GetBlindedPathConfig() *lnrpc.BlindedPathConfig {
+	if x != nil {
+		return x.BlindedPathConfig
+	}
+	return nil
+}
+
+type CreateOfferResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The bech32-encoded offer string (lno1...).
+	Offer string `protobuf:"bytes,1,opt,name=offer,proto3" json:"offer,omitempty"`
+	// The 32-byte offer hash: the SHA256 of the offer's TLV records.
+	OfferHash     []byte `protobuf:"bytes,2,opt,name=offer_hash,json=offerHash,proto3" json:"offer_hash,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateOfferResponse) Reset() {
+	*x = CreateOfferResponse{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateOfferResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateOfferResponse) ProtoMessage() {}
+
+func (x *CreateOfferResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateOfferResponse.ProtoReflect.Descriptor instead.
+func (*CreateOfferResponse) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *CreateOfferResponse) GetOffer() string {
+	if x != nil {
+		return x.Offer
+	}
+	return ""
+}
+
+func (x *CreateOfferResponse) GetOfferHash() []byte {
+	if x != nil {
+		return x.OfferHash
+	}
+	return nil
+}
+
+type DecodeOfferRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The bech32-encoded offer string (lno1...).
+	Offer         string `protobuf:"bytes,1,opt,name=offer,proto3" json:"offer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DecodeOfferRequest) Reset() {
+	*x = DecodeOfferRequest{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DecodeOfferRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DecodeOfferRequest) ProtoMessage() {}
+
+func (x *DecodeOfferRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DecodeOfferRequest.ProtoReflect.Descriptor instead.
+func (*DecodeOfferRequest) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *DecodeOfferRequest) GetOffer() string {
+	if x != nil {
+		return x.Offer
+	}
+	return ""
+}
+
+type DecodeOfferResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The 32-byte offer hash: the SHA256 of the offer's TLV records.
+	OfferHash []byte `protobuf:"bytes,1,opt,name=offer_hash,json=offerHash,proto3" json:"offer_hash,omitempty"`
+	// The UTF-8 description of the purpose of the payment.
+	Description string `protobuf:"bytes,2,opt,name=description,proto3" json:"description,omitempty"`
+	// The amount per item. It is in millisatoshis when currency is empty,
+	// otherwise in the currency unit adjusted by its ISO 4217 exponent.
+	// Unset when the payer chooses.
+	Amount *uint64 `protobuf:"varint,3,opt,name=amount,proto3,oneof" json:"amount,omitempty"`
+	// The offer issuer's free-form name or identifier.
+	Issuer string `protobuf:"bytes,4,opt,name=issuer,proto3" json:"issuer,omitempty"`
+	// Seconds since epoch after which the offer expires. Unset when the
+	// offer has no expiry.
+	AbsoluteExpiry *uint64 `protobuf:"varint,5,opt,name=absolute_expiry,json=absoluteExpiry,proto3,oneof" json:"absolute_expiry,omitempty"`
+	// Maximum number of items per invoice. Zero means unlimited. Unset
+	// when the offer does not support quantity selection.
+	QuantityMax *uint64 `protobuf:"varint,6,opt,name=quantity_max,json=quantityMax,proto3,oneof" json:"quantity_max,omitempty"`
+	// The 33-byte compressed pubkey of the offer issuer, if the offer
+	// names one. An offer may carry this together with offer_paths.
+	OfferIssuerId []byte `protobuf:"bytes,7,opt,name=offer_issuer_id,json=offerIssuerId,proto3" json:"offer_issuer_id,omitempty"`
+	// Blinded paths for reaching the offer issuer, if the offer has them.
+	// They are used even when offer_issuer_id is also set.
+	OfferPaths []*lnrpc.BlindedPath `protobuf:"bytes,8,rep,name=offer_paths,json=offerPaths,proto3" json:"offer_paths,omitempty"`
+	// The raw feature bits advertised by the offer.
+	Features []byte `protobuf:"bytes,9,opt,name=features,proto3" json:"features,omitempty"`
+	// The chains this offer is valid for, as hex-encoded 32-byte
+	// chain hashes. Empty implies bitcoin only.
+	Chains []string `protobuf:"bytes,10,rep,name=chains,proto3" json:"chains,omitempty"`
+	// The currency for offer_amount (e.g. "USD"). Empty means the
+	// amount is denominated in the chain's native unit (msat for
+	// bitcoin).
+	Currency      string `protobuf:"bytes,11,opt,name=currency,proto3" json:"currency,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DecodeOfferResponse) Reset() {
+	*x = DecodeOfferResponse{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DecodeOfferResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DecodeOfferResponse) ProtoMessage() {}
+
+func (x *DecodeOfferResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DecodeOfferResponse.ProtoReflect.Descriptor instead.
+func (*DecodeOfferResponse) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *DecodeOfferResponse) GetOfferHash() []byte {
+	if x != nil {
+		return x.OfferHash
+	}
+	return nil
+}
+
+func (x *DecodeOfferResponse) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *DecodeOfferResponse) GetAmount() uint64 {
+	if x != nil && x.Amount != nil {
+		return *x.Amount
+	}
+	return 0
+}
+
+func (x *DecodeOfferResponse) GetIssuer() string {
+	if x != nil {
+		return x.Issuer
+	}
+	return ""
+}
+
+func (x *DecodeOfferResponse) GetAbsoluteExpiry() uint64 {
+	if x != nil && x.AbsoluteExpiry != nil {
+		return *x.AbsoluteExpiry
+	}
+	return 0
+}
+
+func (x *DecodeOfferResponse) GetQuantityMax() uint64 {
+	if x != nil && x.QuantityMax != nil {
+		return *x.QuantityMax
+	}
+	return 0
+}
+
+func (x *DecodeOfferResponse) GetOfferIssuerId() []byte {
+	if x != nil {
+		return x.OfferIssuerId
+	}
+	return nil
+}
+
+func (x *DecodeOfferResponse) GetOfferPaths() []*lnrpc.BlindedPath {
+	if x != nil {
+		return x.OfferPaths
+	}
+	return nil
+}
+
+func (x *DecodeOfferResponse) GetFeatures() []byte {
+	if x != nil {
+		return x.Features
+	}
+	return nil
+}
+
+func (x *DecodeOfferResponse) GetChains() []string {
+	if x != nil {
+		return x.Chains
+	}
+	return nil
+}
+
+func (x *DecodeOfferResponse) GetCurrency() string {
+	if x != nil {
+		return x.Currency
+	}
+	return ""
+}
+
+type ListOffersRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The index of the offer after which the list starts. Zero starts at the
+	// first offer.
+	IndexOffset uint64 `protobuf:"varint,1,opt,name=index_offset,json=indexOffset,proto3" json:"index_offset,omitempty"`
+	// The maximum number of offers to return. Zero means 100.
+	NumMaxOffers  uint32 `protobuf:"varint,2,opt,name=num_max_offers,json=numMaxOffers,proto3" json:"num_max_offers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListOffersRequest) Reset() {
+	*x = ListOffersRequest{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListOffersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListOffersRequest) ProtoMessage() {}
+
+func (x *ListOffersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListOffersRequest.ProtoReflect.Descriptor instead.
+func (*ListOffersRequest) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *ListOffersRequest) GetIndexOffset() uint64 {
+	if x != nil {
+		return x.IndexOffset
+	}
+	return 0
+}
+
+func (x *ListOffersRequest) GetNumMaxOffers() uint32 {
+	if x != nil {
+		return x.NumMaxOffers
+	}
+	return 0
+}
+
+type Offer struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The index of the offer. The offers of a node have increasing indices
+	// in creation order.
+	Index uint64 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
+	// The bech32-encoded offer string (lno1...).
+	Offer string `protobuf:"bytes,2,opt,name=offer,proto3" json:"offer,omitempty"`
+	// The 32-byte offer hash: the SHA256 of the offer's TLV records.
+	OfferHash []byte `protobuf:"bytes,3,opt,name=offer_hash,json=offerHash,proto3" json:"offer_hash,omitempty"`
+	// Whether the offer is disabled. A disabled offer takes no new invoice
+	// requests and no new payments.
+	Disabled bool `protobuf:"varint,4,opt,name=disabled,proto3" json:"disabled,omitempty"`
+	// The time the offer was created, in seconds since epoch.
+	CreationDate  int64 `protobuf:"varint,5,opt,name=creation_date,json=creationDate,proto3" json:"creation_date,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Offer) Reset() {
+	*x = Offer{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Offer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Offer) ProtoMessage() {}
+
+func (x *Offer) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Offer.ProtoReflect.Descriptor instead.
+func (*Offer) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *Offer) GetIndex() uint64 {
+	if x != nil {
+		return x.Index
+	}
+	return 0
+}
+
+func (x *Offer) GetOffer() string {
+	if x != nil {
+		return x.Offer
+	}
+	return ""
+}
+
+func (x *Offer) GetOfferHash() []byte {
+	if x != nil {
+		return x.OfferHash
+	}
+	return nil
+}
+
+func (x *Offer) GetDisabled() bool {
+	if x != nil {
+		return x.Disabled
+	}
+	return false
+}
+
+func (x *Offer) GetCreationDate() int64 {
+	if x != nil {
+		return x.CreationDate
+	}
+	return 0
+}
+
+type ListOffersResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The offers in creation order.
+	Offers []*Offer `protobuf:"bytes,1,rep,name=offers,proto3" json:"offers,omitempty"`
+	// The index of the last offer in the list. Pass it as index_offset to
+	// get the next page. Zero if the list is empty.
+	LastIndexOffset uint64 `protobuf:"varint,2,opt,name=last_index_offset,json=lastIndexOffset,proto3" json:"last_index_offset,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ListOffersResponse) Reset() {
+	*x = ListOffersResponse{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListOffersResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListOffersResponse) ProtoMessage() {}
+
+func (x *ListOffersResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListOffersResponse.ProtoReflect.Descriptor instead.
+func (*ListOffersResponse) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *ListOffersResponse) GetOffers() []*Offer {
+	if x != nil {
+		return x.Offers
+	}
+	return nil
+}
+
+func (x *ListOffersResponse) GetLastIndexOffset() uint64 {
+	if x != nil {
+		return x.LastIndexOffset
+	}
+	return 0
+}
+
+type DisableOfferRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The 32-byte offer hash of the offer to disable.
+	OfferHash     []byte `protobuf:"bytes,1,opt,name=offer_hash,json=offerHash,proto3" json:"offer_hash,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DisableOfferRequest) Reset() {
+	*x = DisableOfferRequest{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DisableOfferRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DisableOfferRequest) ProtoMessage() {}
+
+func (x *DisableOfferRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DisableOfferRequest.ProtoReflect.Descriptor instead.
+func (*DisableOfferRequest) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *DisableOfferRequest) GetOfferHash() []byte {
+	if x != nil {
+		return x.OfferHash
+	}
+	return nil
+}
+
+type DisableOfferResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DisableOfferResponse) Reset() {
+	*x = DisableOfferResponse{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DisableOfferResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DisableOfferResponse) ProtoMessage() {}
+
+func (x *DisableOfferResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DisableOfferResponse.ProtoReflect.Descriptor instead.
+func (*DisableOfferResponse) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{19}
+}
+
+type EnableOfferRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The 32-byte offer hash of the offer to enable.
+	OfferHash     []byte `protobuf:"bytes,1,opt,name=offer_hash,json=offerHash,proto3" json:"offer_hash,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EnableOfferRequest) Reset() {
+	*x = EnableOfferRequest{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EnableOfferRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EnableOfferRequest) ProtoMessage() {}
+
+func (x *EnableOfferRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EnableOfferRequest.ProtoReflect.Descriptor instead.
+func (*EnableOfferRequest) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *EnableOfferRequest) GetOfferHash() []byte {
+	if x != nil {
+		return x.OfferHash
+	}
+	return nil
+}
+
+type EnableOfferResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EnableOfferResponse) Reset() {
+	*x = EnableOfferResponse{}
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EnableOfferResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EnableOfferResponse) ProtoMessage() {}
+
+func (x *EnableOfferResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_invoicesrpc_invoices_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EnableOfferResponse.ProtoReflect.Descriptor instead.
+func (*EnableOfferResponse) Descriptor() ([]byte, []int) {
+	return file_invoicesrpc_invoices_proto_rawDescGZIP(), []int{21}
+}
+
 var File_invoicesrpc_invoices_proto protoreflect.FileDescriptor
 
 const file_invoicesrpc_invoices_proto_rawDesc = "" +
@@ -886,18 +1586,78 @@ const file_invoicesrpc_invoices_proto_rawDesc = "" +
 	"\bamt_paid\x18\x02 \x01(\x04H\x00R\aamtPaid\x88\x01\x01\x12\x1d\n" +
 	"\n" +
 	"cancel_set\x18\x03 \x01(\bR\tcancelSetB\v\n" +
-	"\t_amt_paid*D\n" +
+	"\t_amt_paid\"\xa9\x02\n" +
+	"\x12CreateOfferRequest\x12 \n" +
+	"\vdescription\x18\x01 \x01(\tR\vdescription\x12\x1f\n" +
+	"\vamount_msat\x18\x02 \x01(\x04R\n" +
+	"amountMsat\x12'\n" +
+	"\x0fabsolute_expiry\x18\x03 \x01(\x04R\x0eabsoluteExpiry\x12&\n" +
+	"\fquantity_max\x18\x04 \x01(\x04H\x00R\vquantityMax\x88\x01\x01\x12$\n" +
+	"\x0epublic_node_id\x18\x05 \x01(\bR\fpublicNodeId\x12H\n" +
+	"\x13blinded_path_config\x18\x06 \x01(\v2\x18.lnrpc.BlindedPathConfigR\x11blindedPathConfigB\x0f\n" +
+	"\r_quantity_max\"J\n" +
+	"\x13CreateOfferResponse\x12\x14\n" +
+	"\x05offer\x18\x01 \x01(\tR\x05offer\x12\x1d\n" +
+	"\n" +
+	"offer_hash\x18\x02 \x01(\fR\tofferHash\"*\n" +
+	"\x12DecodeOfferRequest\x12\x14\n" +
+	"\x05offer\x18\x01 \x01(\tR\x05offer\"\xbe\x03\n" +
+	"\x13DecodeOfferResponse\x12\x1d\n" +
+	"\n" +
+	"offer_hash\x18\x01 \x01(\fR\tofferHash\x12 \n" +
+	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x1b\n" +
+	"\x06amount\x18\x03 \x01(\x04H\x00R\x06amount\x88\x01\x01\x12\x16\n" +
+	"\x06issuer\x18\x04 \x01(\tR\x06issuer\x12,\n" +
+	"\x0fabsolute_expiry\x18\x05 \x01(\x04H\x01R\x0eabsoluteExpiry\x88\x01\x01\x12&\n" +
+	"\fquantity_max\x18\x06 \x01(\x04H\x02R\vquantityMax\x88\x01\x01\x12&\n" +
+	"\x0foffer_issuer_id\x18\a \x01(\fR\rofferIssuerId\x123\n" +
+	"\voffer_paths\x18\b \x03(\v2\x12.lnrpc.BlindedPathR\n" +
+	"offerPaths\x12\x1a\n" +
+	"\bfeatures\x18\t \x01(\fR\bfeatures\x12\x16\n" +
+	"\x06chains\x18\n" +
+	" \x03(\tR\x06chains\x12\x1a\n" +
+	"\bcurrency\x18\v \x01(\tR\bcurrencyB\t\n" +
+	"\a_amountB\x12\n" +
+	"\x10_absolute_expiryB\x0f\n" +
+	"\r_quantity_max\"\\\n" +
+	"\x11ListOffersRequest\x12!\n" +
+	"\findex_offset\x18\x01 \x01(\x04R\vindexOffset\x12$\n" +
+	"\x0enum_max_offers\x18\x02 \x01(\rR\fnumMaxOffers\"\x93\x01\n" +
+	"\x05Offer\x12\x14\n" +
+	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x14\n" +
+	"\x05offer\x18\x02 \x01(\tR\x05offer\x12\x1d\n" +
+	"\n" +
+	"offer_hash\x18\x03 \x01(\fR\tofferHash\x12\x1a\n" +
+	"\bdisabled\x18\x04 \x01(\bR\bdisabled\x12#\n" +
+	"\rcreation_date\x18\x05 \x01(\x03R\fcreationDate\"l\n" +
+	"\x12ListOffersResponse\x12*\n" +
+	"\x06offers\x18\x01 \x03(\v2\x12.invoicesrpc.OfferR\x06offers\x12*\n" +
+	"\x11last_index_offset\x18\x02 \x01(\x04R\x0flastIndexOffset\"4\n" +
+	"\x13DisableOfferRequest\x12\x1d\n" +
+	"\n" +
+	"offer_hash\x18\x01 \x01(\fR\tofferHash\"\x16\n" +
+	"\x14DisableOfferResponse\"3\n" +
+	"\x12EnableOfferRequest\x12\x1d\n" +
+	"\n" +
+	"offer_hash\x18\x01 \x01(\fR\tofferHash\"\x15\n" +
+	"\x13EnableOfferResponse*D\n" +
 	"\x0eLookupModifier\x12\v\n" +
 	"\aDEFAULT\x10\x00\x12\x11\n" +
 	"\rHTLC_SET_ONLY\x10\x01\x12\x12\n" +
-	"\x0eHTLC_SET_BLANK\x10\x022\xf0\x03\n" +
+	"\x0eHTLC_SET_BLANK\x10\x022\x8a\a\n" +
 	"\bInvoices\x12V\n" +
 	"\x16SubscribeSingleInvoice\x12*.invoicesrpc.SubscribeSingleInvoiceRequest\x1a\x0e.lnrpc.Invoice0\x01\x12N\n" +
 	"\rCancelInvoice\x12\x1d.invoicesrpc.CancelInvoiceMsg\x1a\x1e.invoicesrpc.CancelInvoiceResp\x12U\n" +
 	"\x0eAddHoldInvoice\x12\".invoicesrpc.AddHoldInvoiceRequest\x1a\x1f.invoicesrpc.AddHoldInvoiceResp\x12N\n" +
 	"\rSettleInvoice\x12\x1d.invoicesrpc.SettleInvoiceMsg\x1a\x1e.invoicesrpc.SettleInvoiceResp\x12@\n" +
 	"\x0fLookupInvoiceV2\x12\x1d.invoicesrpc.LookupInvoiceMsg\x1a\x0e.lnrpc.Invoice\x12S\n" +
-	"\fHtlcModifier\x12\x1f.invoicesrpc.HtlcModifyResponse\x1a\x1e.invoicesrpc.HtlcModifyRequest(\x010\x01B3Z1github.com/lightningnetwork/lnd/lnrpc/invoicesrpcb\x06proto3"
+	"\fHtlcModifier\x12\x1f.invoicesrpc.HtlcModifyResponse\x1a\x1e.invoicesrpc.HtlcModifyRequest(\x010\x01\x12P\n" +
+	"\vCreateOffer\x12\x1f.invoicesrpc.CreateOfferRequest\x1a .invoicesrpc.CreateOfferResponse\x12P\n" +
+	"\vDecodeOffer\x12\x1f.invoicesrpc.DecodeOfferRequest\x1a .invoicesrpc.DecodeOfferResponse\x12M\n" +
+	"\n" +
+	"ListOffers\x12\x1e.invoicesrpc.ListOffersRequest\x1a\x1f.invoicesrpc.ListOffersResponse\x12S\n" +
+	"\fDisableOffer\x12 .invoicesrpc.DisableOfferRequest\x1a!.invoicesrpc.DisableOfferResponse\x12P\n" +
+	"\vEnableOffer\x12\x1f.invoicesrpc.EnableOfferRequest\x1a .invoicesrpc.EnableOfferResponseB3Z1github.com/lightningnetwork/lnd/lnrpc/invoicesrpcb\x06proto3"
 
 var (
 	file_invoicesrpc_invoices_proto_rawDescOnce sync.Once
@@ -912,7 +1672,7 @@ func file_invoicesrpc_invoices_proto_rawDescGZIP() []byte {
 }
 
 var file_invoicesrpc_invoices_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_invoicesrpc_invoices_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_invoicesrpc_invoices_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_invoicesrpc_invoices_proto_goTypes = []any{
 	(LookupModifier)(0),                   // 0: invoicesrpc.LookupModifier
 	(*CancelInvoiceMsg)(nil),              // 1: invoicesrpc.CancelInvoiceMsg
@@ -926,34 +1686,60 @@ var file_invoicesrpc_invoices_proto_goTypes = []any{
 	(*CircuitKey)(nil),                    // 9: invoicesrpc.CircuitKey
 	(*HtlcModifyRequest)(nil),             // 10: invoicesrpc.HtlcModifyRequest
 	(*HtlcModifyResponse)(nil),            // 11: invoicesrpc.HtlcModifyResponse
-	nil,                                   // 12: invoicesrpc.HtlcModifyRequest.ExitHtlcWireCustomRecordsEntry
-	(*lnrpc.RouteHint)(nil),               // 13: lnrpc.RouteHint
-	(*lnrpc.Invoice)(nil),                 // 14: lnrpc.Invoice
+	(*CreateOfferRequest)(nil),            // 12: invoicesrpc.CreateOfferRequest
+	(*CreateOfferResponse)(nil),           // 13: invoicesrpc.CreateOfferResponse
+	(*DecodeOfferRequest)(nil),            // 14: invoicesrpc.DecodeOfferRequest
+	(*DecodeOfferResponse)(nil),           // 15: invoicesrpc.DecodeOfferResponse
+	(*ListOffersRequest)(nil),             // 16: invoicesrpc.ListOffersRequest
+	(*Offer)(nil),                         // 17: invoicesrpc.Offer
+	(*ListOffersResponse)(nil),            // 18: invoicesrpc.ListOffersResponse
+	(*DisableOfferRequest)(nil),           // 19: invoicesrpc.DisableOfferRequest
+	(*DisableOfferResponse)(nil),          // 20: invoicesrpc.DisableOfferResponse
+	(*EnableOfferRequest)(nil),            // 21: invoicesrpc.EnableOfferRequest
+	(*EnableOfferResponse)(nil),           // 22: invoicesrpc.EnableOfferResponse
+	nil,                                   // 23: invoicesrpc.HtlcModifyRequest.ExitHtlcWireCustomRecordsEntry
+	(*lnrpc.RouteHint)(nil),               // 24: lnrpc.RouteHint
+	(*lnrpc.Invoice)(nil),                 // 25: lnrpc.Invoice
+	(*lnrpc.BlindedPathConfig)(nil),       // 26: lnrpc.BlindedPathConfig
+	(*lnrpc.BlindedPath)(nil),             // 27: lnrpc.BlindedPath
 }
 var file_invoicesrpc_invoices_proto_depIdxs = []int32{
-	13, // 0: invoicesrpc.AddHoldInvoiceRequest.route_hints:type_name -> lnrpc.RouteHint
+	24, // 0: invoicesrpc.AddHoldInvoiceRequest.route_hints:type_name -> lnrpc.RouteHint
 	0,  // 1: invoicesrpc.LookupInvoiceMsg.lookup_modifier:type_name -> invoicesrpc.LookupModifier
-	14, // 2: invoicesrpc.HtlcModifyRequest.invoice:type_name -> lnrpc.Invoice
+	25, // 2: invoicesrpc.HtlcModifyRequest.invoice:type_name -> lnrpc.Invoice
 	9,  // 3: invoicesrpc.HtlcModifyRequest.exit_htlc_circuit_key:type_name -> invoicesrpc.CircuitKey
-	12, // 4: invoicesrpc.HtlcModifyRequest.exit_htlc_wire_custom_records:type_name -> invoicesrpc.HtlcModifyRequest.ExitHtlcWireCustomRecordsEntry
+	23, // 4: invoicesrpc.HtlcModifyRequest.exit_htlc_wire_custom_records:type_name -> invoicesrpc.HtlcModifyRequest.ExitHtlcWireCustomRecordsEntry
 	9,  // 5: invoicesrpc.HtlcModifyResponse.circuit_key:type_name -> invoicesrpc.CircuitKey
-	7,  // 6: invoicesrpc.Invoices.SubscribeSingleInvoice:input_type -> invoicesrpc.SubscribeSingleInvoiceRequest
-	1,  // 7: invoicesrpc.Invoices.CancelInvoice:input_type -> invoicesrpc.CancelInvoiceMsg
-	3,  // 8: invoicesrpc.Invoices.AddHoldInvoice:input_type -> invoicesrpc.AddHoldInvoiceRequest
-	5,  // 9: invoicesrpc.Invoices.SettleInvoice:input_type -> invoicesrpc.SettleInvoiceMsg
-	8,  // 10: invoicesrpc.Invoices.LookupInvoiceV2:input_type -> invoicesrpc.LookupInvoiceMsg
-	11, // 11: invoicesrpc.Invoices.HtlcModifier:input_type -> invoicesrpc.HtlcModifyResponse
-	14, // 12: invoicesrpc.Invoices.SubscribeSingleInvoice:output_type -> lnrpc.Invoice
-	2,  // 13: invoicesrpc.Invoices.CancelInvoice:output_type -> invoicesrpc.CancelInvoiceResp
-	4,  // 14: invoicesrpc.Invoices.AddHoldInvoice:output_type -> invoicesrpc.AddHoldInvoiceResp
-	6,  // 15: invoicesrpc.Invoices.SettleInvoice:output_type -> invoicesrpc.SettleInvoiceResp
-	14, // 16: invoicesrpc.Invoices.LookupInvoiceV2:output_type -> lnrpc.Invoice
-	10, // 17: invoicesrpc.Invoices.HtlcModifier:output_type -> invoicesrpc.HtlcModifyRequest
-	12, // [12:18] is the sub-list for method output_type
-	6,  // [6:12] is the sub-list for method input_type
-	6,  // [6:6] is the sub-list for extension type_name
-	6,  // [6:6] is the sub-list for extension extendee
-	0,  // [0:6] is the sub-list for field type_name
+	26, // 6: invoicesrpc.CreateOfferRequest.blinded_path_config:type_name -> lnrpc.BlindedPathConfig
+	27, // 7: invoicesrpc.DecodeOfferResponse.offer_paths:type_name -> lnrpc.BlindedPath
+	17, // 8: invoicesrpc.ListOffersResponse.offers:type_name -> invoicesrpc.Offer
+	7,  // 9: invoicesrpc.Invoices.SubscribeSingleInvoice:input_type -> invoicesrpc.SubscribeSingleInvoiceRequest
+	1,  // 10: invoicesrpc.Invoices.CancelInvoice:input_type -> invoicesrpc.CancelInvoiceMsg
+	3,  // 11: invoicesrpc.Invoices.AddHoldInvoice:input_type -> invoicesrpc.AddHoldInvoiceRequest
+	5,  // 12: invoicesrpc.Invoices.SettleInvoice:input_type -> invoicesrpc.SettleInvoiceMsg
+	8,  // 13: invoicesrpc.Invoices.LookupInvoiceV2:input_type -> invoicesrpc.LookupInvoiceMsg
+	11, // 14: invoicesrpc.Invoices.HtlcModifier:input_type -> invoicesrpc.HtlcModifyResponse
+	12, // 15: invoicesrpc.Invoices.CreateOffer:input_type -> invoicesrpc.CreateOfferRequest
+	14, // 16: invoicesrpc.Invoices.DecodeOffer:input_type -> invoicesrpc.DecodeOfferRequest
+	16, // 17: invoicesrpc.Invoices.ListOffers:input_type -> invoicesrpc.ListOffersRequest
+	19, // 18: invoicesrpc.Invoices.DisableOffer:input_type -> invoicesrpc.DisableOfferRequest
+	21, // 19: invoicesrpc.Invoices.EnableOffer:input_type -> invoicesrpc.EnableOfferRequest
+	25, // 20: invoicesrpc.Invoices.SubscribeSingleInvoice:output_type -> lnrpc.Invoice
+	2,  // 21: invoicesrpc.Invoices.CancelInvoice:output_type -> invoicesrpc.CancelInvoiceResp
+	4,  // 22: invoicesrpc.Invoices.AddHoldInvoice:output_type -> invoicesrpc.AddHoldInvoiceResp
+	6,  // 23: invoicesrpc.Invoices.SettleInvoice:output_type -> invoicesrpc.SettleInvoiceResp
+	25, // 24: invoicesrpc.Invoices.LookupInvoiceV2:output_type -> lnrpc.Invoice
+	10, // 25: invoicesrpc.Invoices.HtlcModifier:output_type -> invoicesrpc.HtlcModifyRequest
+	13, // 26: invoicesrpc.Invoices.CreateOffer:output_type -> invoicesrpc.CreateOfferResponse
+	15, // 27: invoicesrpc.Invoices.DecodeOffer:output_type -> invoicesrpc.DecodeOfferResponse
+	18, // 28: invoicesrpc.Invoices.ListOffers:output_type -> invoicesrpc.ListOffersResponse
+	20, // 29: invoicesrpc.Invoices.DisableOffer:output_type -> invoicesrpc.DisableOfferResponse
+	22, // 30: invoicesrpc.Invoices.EnableOffer:output_type -> invoicesrpc.EnableOfferResponse
+	20, // [20:31] is the sub-list for method output_type
+	9,  // [9:20] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_invoicesrpc_invoices_proto_init() }
@@ -967,13 +1753,15 @@ func file_invoicesrpc_invoices_proto_init() {
 		(*LookupInvoiceMsg_SetId)(nil),
 	}
 	file_invoicesrpc_invoices_proto_msgTypes[10].OneofWrappers = []any{}
+	file_invoicesrpc_invoices_proto_msgTypes[11].OneofWrappers = []any{}
+	file_invoicesrpc_invoices_proto_msgTypes[14].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_invoicesrpc_invoices_proto_rawDesc), len(file_invoicesrpc_invoices_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   12,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

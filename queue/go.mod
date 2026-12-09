@@ -1,6 +1,6 @@
 module github.com/lightningnetwork/lnd/queue
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/lightningnetwork/lnd/fn/v2 v2.0.8

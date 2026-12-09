@@ -62,7 +62,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnencrypt"
 	"github.com/lightningnetwork/lnd/lnpeer"
 	"github.com/lightningnetwork/lnd/lnrpc"
-	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -1005,7 +1005,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		}
 
 		// The registry rebuilds a BOLT 12 invoice from the invoice
-		// envelope of its first HTLC.
+		// envelope of each HTLC.
 		registryConfig.Bolt12Reconstructor =
 			bolt12handler.NewReconstructor(
 				s.bolt12PathIDKey, s.offerStore,
@@ -4805,7 +4805,7 @@ func (s *server) CreateOffer(ctx context.Context,
 		s.identityECDH.PubKey(),
 	)
 	if !publicNodeID {
-		restrictions, err := devrpc.OfferPathRestrictions(
+		restrictions, err := invoicesrpc.OfferPathRestrictions(
 			s.cfg.Routing.BlindedPaths, pathCfg,
 		)
 		if err != nil {

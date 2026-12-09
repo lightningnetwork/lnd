@@ -94,11 +94,6 @@ var (
 		"invoice with payment hash already exists",
 	)
 
-	// ErrBolt12Disabled is returned when a BOLT 12 invoice is added to a
-	// store that does not have BOLT 12 enabled.
-	ErrBolt12Disabled = errors.New("BOLT 12 is not enabled in the " +
-		"invoice store")
-
 	// ErrBolt12NoEnvelope is returned when a BOLT 12 invoice without an
 	// invoice envelope is added.
 	ErrBolt12NoEnvelope = errors.New("BOLT 12 invoice has no envelope")

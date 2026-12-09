@@ -3005,12 +3005,10 @@ func TestFundingManagerFundingNotTimeoutInitiator(t *testing.T) {
 
 	// Alice will at this point be waiting for the funding transaction to be
 	// confirmed, so the channel should be considered pending.
-	pendingChannels, err := alice.fundingMgr.cfg.Wallet.Cfg.Database.FetchPendingChannels()
+	db := alice.fundingMgr.cfg.Wallet.Cfg.Database
+	pendingChannels, err := db.FetchPendingChannels()
 	require.NoError(t, err, "unable to fetch pending channels")
-	if len(pendingChannels) != 1 {
-		t.Fatalf("Expected Alice to have 1 pending channel, had  %v",
-			len(pendingChannels))
-	}
+	require.Len(t, pendingChannels, 1)
 
 	recreateAliceFundingManager(t, alice)
 
@@ -3018,7 +3016,7 @@ func TestFundingManagerFundingNotTimeoutInitiator(t *testing.T) {
 	select {
 	case <-alice.publTxChan:
 	case <-time.After(time.Second * 5):
-		t.Fatalf("alice did not publish funding tx")
+		require.FailNow(t, "alice did not publish funding tx")
 	}
 
 	// Increase the height to 1 minus the DefaultMaxWaitNumBlocksFundingConf

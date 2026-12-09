@@ -187,7 +187,14 @@ WHERE state = 2
     FROM invoice_htlcs
     WHERE invoice_id = invoices.id
       AND state IN (2, 4) -- HtlcStateSettled, HtlcStateFailed
-  ));
+  ))
+  -- Keep every canceled BOLT 12 invoice, so that no later HTLC can rebuild
+  -- it.
+  AND NOT EXISTS (
+    SELECT 1
+    FROM bolt12_invoices
+    WHERE invoice_id = invoices.id
+  );
 
 -- name: InsertInvoiceHTLC :one
 INSERT INTO invoice_htlcs (

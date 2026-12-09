@@ -47,6 +47,31 @@ type InvoicesClient interface {
 	//server will send HTLCs of invoices to the client and the client can modify
 	//some aspects of the HTLC in order to pass the invoice acceptance tests.
 	HtlcModifier(ctx context.Context, opts ...grpc.CallOption) (Invoices_HtlcModifierClient, error)
+	// lncli: `createoffer`
+	//CreateOffer creates a new BOLT 12 offer. The offer is persisted in the
+	//offer store and the encoded offer string (lno1...) is returned. The node
+	//must run with --protocol.bolt12-offers.
+	CreateOffer(ctx context.Context, in *CreateOfferRequest, opts ...grpc.CallOption) (*CreateOfferResponse, error)
+	// lncli: `decodeoffer`
+	//DecodeOffer takes a bech32-encoded BOLT 12 offer string (lno1...) and
+	//returns the decoded fields. This is a stateless utility analogous to
+	//DecodePayReq for BOLT 11. It needs no offer store.
+	DecodeOffer(ctx context.Context, in *DecodeOfferRequest, opts ...grpc.CallOption) (*DecodeOfferResponse, error)
+	// lncli: `listoffers`
+	//ListOffers returns the offers of this node in creation order. The node
+	//must run with --protocol.bolt12-offers.
+	ListOffers(ctx context.Context, in *ListOffersRequest, opts ...grpc.CallOption) (*ListOffersResponse, error)
+	// lncli: `disableoffer`
+	//DisableOffer disables an offer of this node. A disabled offer takes no
+	//new invoice requests and no new payments. It also takes no payments for
+	//the invoices it already issued. Disabling a disabled offer succeeds. The
+	//node must run with --protocol.bolt12-offers.
+	DisableOffer(ctx context.Context, in *DisableOfferRequest, opts ...grpc.CallOption) (*DisableOfferResponse, error)
+	// lncli: `enableoffer`
+	//EnableOffer enables an offer of this node again. An enabled offer takes
+	//new invoice requests and new payments. Enabling an enabled offer
+	//succeeds. The node must run with --protocol.bolt12-offers.
+	EnableOffer(ctx context.Context, in *EnableOfferRequest, opts ...grpc.CallOption) (*EnableOfferResponse, error)
 }
 
 type invoicesClient struct {
@@ -156,6 +181,51 @@ func (x *invoicesHtlcModifierClient) Recv() (*HtlcModifyRequest, error) {
 	return m, nil
 }
 
+func (c *invoicesClient) CreateOffer(ctx context.Context, in *CreateOfferRequest, opts ...grpc.CallOption) (*CreateOfferResponse, error) {
+	out := new(CreateOfferResponse)
+	err := c.cc.Invoke(ctx, "/invoicesrpc.Invoices/CreateOffer", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *invoicesClient) DecodeOffer(ctx context.Context, in *DecodeOfferRequest, opts ...grpc.CallOption) (*DecodeOfferResponse, error) {
+	out := new(DecodeOfferResponse)
+	err := c.cc.Invoke(ctx, "/invoicesrpc.Invoices/DecodeOffer", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *invoicesClient) ListOffers(ctx context.Context, in *ListOffersRequest, opts ...grpc.CallOption) (*ListOffersResponse, error) {
+	out := new(ListOffersResponse)
+	err := c.cc.Invoke(ctx, "/invoicesrpc.Invoices/ListOffers", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *invoicesClient) DisableOffer(ctx context.Context, in *DisableOfferRequest, opts ...grpc.CallOption) (*DisableOfferResponse, error) {
+	out := new(DisableOfferResponse)
+	err := c.cc.Invoke(ctx, "/invoicesrpc.Invoices/DisableOffer", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *invoicesClient) EnableOffer(ctx context.Context, in *EnableOfferRequest, opts ...grpc.CallOption) (*EnableOfferResponse, error) {
+	out := new(EnableOfferResponse)
+	err := c.cc.Invoke(ctx, "/invoicesrpc.Invoices/EnableOffer", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // InvoicesServer is the server API for Invoices service.
 // All implementations must embed UnimplementedInvoicesServer
 // for forward compatibility
@@ -188,6 +258,31 @@ type InvoicesServer interface {
 	//server will send HTLCs of invoices to the client and the client can modify
 	//some aspects of the HTLC in order to pass the invoice acceptance tests.
 	HtlcModifier(Invoices_HtlcModifierServer) error
+	// lncli: `createoffer`
+	//CreateOffer creates a new BOLT 12 offer. The offer is persisted in the
+	//offer store and the encoded offer string (lno1...) is returned. The node
+	//must run with --protocol.bolt12-offers.
+	CreateOffer(context.Context, *CreateOfferRequest) (*CreateOfferResponse, error)
+	// lncli: `decodeoffer`
+	//DecodeOffer takes a bech32-encoded BOLT 12 offer string (lno1...) and
+	//returns the decoded fields. This is a stateless utility analogous to
+	//DecodePayReq for BOLT 11. It needs no offer store.
+	DecodeOffer(context.Context, *DecodeOfferRequest) (*DecodeOfferResponse, error)
+	// lncli: `listoffers`
+	//ListOffers returns the offers of this node in creation order. The node
+	//must run with --protocol.bolt12-offers.
+	ListOffers(context.Context, *ListOffersRequest) (*ListOffersResponse, error)
+	// lncli: `disableoffer`
+	//DisableOffer disables an offer of this node. A disabled offer takes no
+	//new invoice requests and no new payments. It also takes no payments for
+	//the invoices it already issued. Disabling a disabled offer succeeds. The
+	//node must run with --protocol.bolt12-offers.
+	DisableOffer(context.Context, *DisableOfferRequest) (*DisableOfferResponse, error)
+	// lncli: `enableoffer`
+	//EnableOffer enables an offer of this node again. An enabled offer takes
+	//new invoice requests and new payments. Enabling an enabled offer
+	//succeeds. The node must run with --protocol.bolt12-offers.
+	EnableOffer(context.Context, *EnableOfferRequest) (*EnableOfferResponse, error)
 	mustEmbedUnimplementedInvoicesServer()
 }
 
@@ -212,6 +307,21 @@ func (UnimplementedInvoicesServer) LookupInvoiceV2(context.Context, *LookupInvoi
 }
 func (UnimplementedInvoicesServer) HtlcModifier(Invoices_HtlcModifierServer) error {
 	return status.Errorf(codes.Unimplemented, "method HtlcModifier not implemented")
+}
+func (UnimplementedInvoicesServer) CreateOffer(context.Context, *CreateOfferRequest) (*CreateOfferResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CreateOffer not implemented")
+}
+func (UnimplementedInvoicesServer) DecodeOffer(context.Context, *DecodeOfferRequest) (*DecodeOfferResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DecodeOffer not implemented")
+}
+func (UnimplementedInvoicesServer) ListOffers(context.Context, *ListOffersRequest) (*ListOffersResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListOffers not implemented")
+}
+func (UnimplementedInvoicesServer) DisableOffer(context.Context, *DisableOfferRequest) (*DisableOfferResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DisableOffer not implemented")
+}
+func (UnimplementedInvoicesServer) EnableOffer(context.Context, *EnableOfferRequest) (*EnableOfferResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method EnableOffer not implemented")
 }
 func (UnimplementedInvoicesServer) mustEmbedUnimplementedInvoicesServer() {}
 
@@ -345,6 +455,96 @@ func (x *invoicesHtlcModifierServer) Recv() (*HtlcModifyResponse, error) {
 	return m, nil
 }
 
+func _Invoices_CreateOffer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateOfferRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InvoicesServer).CreateOffer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/invoicesrpc.Invoices/CreateOffer",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InvoicesServer).CreateOffer(ctx, req.(*CreateOfferRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Invoices_DecodeOffer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DecodeOfferRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InvoicesServer).DecodeOffer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/invoicesrpc.Invoices/DecodeOffer",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InvoicesServer).DecodeOffer(ctx, req.(*DecodeOfferRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Invoices_ListOffers_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListOffersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InvoicesServer).ListOffers(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/invoicesrpc.Invoices/ListOffers",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InvoicesServer).ListOffers(ctx, req.(*ListOffersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Invoices_DisableOffer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DisableOfferRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InvoicesServer).DisableOffer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/invoicesrpc.Invoices/DisableOffer",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InvoicesServer).DisableOffer(ctx, req.(*DisableOfferRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Invoices_EnableOffer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EnableOfferRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InvoicesServer).EnableOffer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/invoicesrpc.Invoices/EnableOffer",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InvoicesServer).EnableOffer(ctx, req.(*EnableOfferRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Invoices_ServiceDesc is the grpc.ServiceDesc for Invoices service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -367,6 +567,26 @@ var Invoices_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "LookupInvoiceV2",
 			Handler:    _Invoices_LookupInvoiceV2_Handler,
+		},
+		{
+			MethodName: "CreateOffer",
+			Handler:    _Invoices_CreateOffer_Handler,
+		},
+		{
+			MethodName: "DecodeOffer",
+			Handler:    _Invoices_DecodeOffer_Handler,
+		},
+		{
+			MethodName: "ListOffers",
+			Handler:    _Invoices_ListOffers_Handler,
+		},
+		{
+			MethodName: "DisableOffer",
+			Handler:    _Invoices_DisableOffer_Handler,
+		},
+		{
+			MethodName: "EnableOffer",
+			Handler:    _Invoices_EnableOffer_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

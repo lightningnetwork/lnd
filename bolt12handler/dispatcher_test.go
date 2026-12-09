@@ -147,6 +147,14 @@ func (r *chanReplier) SendInvoiceReply(ctx context.Context,
 	}
 }
 
+// SendInvoiceError panics, because the dispatch tests send only valid
+// requests, so an invoice_error is a bug in the test.
+func (r *chanReplier) SendInvoiceError(_ context.Context, _ []byte,
+	_ *sphinx.BlindedPath) error {
+
+	panic("unexpected invoice_error")
+}
+
 // subscriberFunc adapts a function to OnionMessageSubscriber.
 type subscriberFunc func() (*subscribe.Client, error)
 

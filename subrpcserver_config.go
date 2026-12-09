@@ -136,8 +136,8 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 	rpcLogger btclog.Logger, aliasMgr *aliasmgr.Manager,
 	auxDataParser fn.Option[AuxDataParser],
 	invoiceHtlcModifier *invoices.HtlcModificationInterceptor,
-	offerCreator fn.Option[devrpc.OfferCreator],
-	bolt12Backend fn.Option[devrpc.Bolt12Backend]) error {
+	offerCreator fn.Option[invoicesrpc.OfferCreator],
+	bolt12Backend fn.Option[invoicesrpc.Bolt12Backend]) error {
 
 	// First, we'll use reflect to obtain a version of the config struct
 	// that allows us to programmatically inspect its fields.
@@ -304,6 +304,19 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 				reflect.ValueOf(parseAuxData),
 			)
 
+			offerCreator.WhenSome(func(c invoicesrpc.OfferCreator) {
+				subCfgValue.FieldByName("OfferCreator").Set(
+					reflect.ValueOf(c),
+				)
+			})
+
+			setBolt12Backend := func(b invoicesrpc.Bolt12Backend) {
+				subCfgValue.FieldByName("Bolt12Backend").Set(
+					reflect.ValueOf(b),
+				)
+			}
+			bolt12Backend.WhenSome(setBolt12Backend)
+
 		case *neutrinorpc.Config:
 			subCfgValue := extractReflectValue(subCfg)
 
@@ -392,18 +405,6 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 			subCfgValue.FieldByName("Switch").Set(
 				reflect.ValueOf(htlcSwitch),
 			)
-
-			offerCreator.WhenSome(func(c devrpc.OfferCreator) {
-				subCfgValue.FieldByName("OfferCreator").Set(
-					reflect.ValueOf(c),
-				)
-			})
-
-			bolt12Backend.WhenSome(func(b devrpc.Bolt12Backend) {
-				subCfgValue.FieldByName("Bolt12Backend").Set(
-					reflect.ValueOf(b),
-				)
-			})
 
 		case *peersrpc.Config:
 			subCfgValue := extractReflectValue(subCfg)

@@ -551,9 +551,6 @@ func (i *Invoice) IsKeysend() bool {
 	//
 	// A settled BOLT 12 invoice also has no payment request, because the
 	// signed lni1... string is not kept after it is sent to the payer.
-	// A store without BOLT 12 enabled does not read the side table, so
-	// IsBolt12 is false and such an invoice reads back as keysend. The
-	// stored is_keysend column stays false.
 	return len(i.PaymentRequest) == 0 && !i.IsAMP() && !i.IsBolt12
 }
 
@@ -930,7 +927,9 @@ func ValidateInvoice(i *Invoice, paymentHash lntypes.Hash) error {
 		return errors.New("this invoice must have a preimage")
 	}
 
-	if len(i.Htlcs) > 0 {
+	// Only a BOLT 12 invoice gets its row when its HTLC set completes, so
+	// only such an invoice can have HTLCs when it is added.
+	if len(i.Htlcs) > 0 && !i.IsBolt12 {
 		return ErrInvoiceHasHtlcs
 	}
 

@@ -6,3 +6,4 @@ bitcoind-sqlite multihop-local_preimage_claim_simple_taproot_final_zero_conf ite
 backwards-compatibility-test backwards-compat-test job 11665
 bitcoind watchtower-client_session_deletion itest 11577
 bitcoind-postgres-nativesql watchtower-client_session_deletion itest 11577
+bitcoind-postgres zero_conf-channel_policy_update_public_zero_conf itest 11726

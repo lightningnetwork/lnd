@@ -1985,15 +1985,58 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 	require.NoError(ht, restartCarol())
 
 	// Carol should have 1 incoming HTLC and 1 anchor output to sweep.
-	ht.AssertNumPendingSweeps(carol, 2)
+	carolSweeps := ht.AssertNumPendingSweeps(carol, 2)
 
-	// Assert Bob's sweeping tx has been replaced by Carol's.
+	// Find Carol's HTLC input, which she sweeps via the direct preimage
+	// spend.
+	var carolHtlc *walletrpc.PendingSweep
+	for _, s := range carolSweeps {
+		if s.WitnessType ==
+			walletrpc.WitnessType_HTLC_ACCEPTED_REMOTE_SUCCESS {
+
+			carolHtlc = s
+		}
+	}
+	require.NotNil(ht, carolHtlc, "carol's HTLC input not found")
+
+	// Carol registers the HTLC input once she sees Bob's commitment
+	// confirmed. If that happens after her sweeper has handled the current
+	// block, the input waits for the next block, which this test doesn't
+	// mine. In that case we ask her sweeper to sweep it now. Leaving the
+	// other fields unset keeps the input's budget and deadline.
+	if carolHtlc.BroadcastAttempts == 0 {
+		carol.RPC.BumpFee(&walletrpc.BumpFeeRequest{
+			Outpoint:  carolHtlc.Outpoint,
+			Immediate: true,
+		})
+	}
+
+	// Assert Bob's sweeping tx has been replaced by Carol's. Carol may
+	// also have anchor sweeps in the mempool, so we find her HTLC sweep by
+	// the outpoint it spends.
 	ht.AssertTxNotInMempool(outgoingSweep1.TxHash())
-	carolSweepTx := ht.GetNumTxsFromMempool(1)[0]
+	htlcTxid, err := chainhash.NewHash(carolHtlc.Outpoint.TxidBytes)
+	require.NoError(ht, err)
+	carolHtlcOp := wire.OutPoint{
+		Hash:  *htlcTxid,
+		Index: carolHtlc.Outpoint.OutputIndex,
+	}
+	carolSweepTx := ht.AssertOutpointInMempool(carolHtlcOp)
 
 	// Assume the miner is now happy with Carol's fee, and it gets included
 	// in the next block.
 	ht.MineBlockWithTx(carolSweepTx)
+
+	// Bob's remaining HTLC is the input of his last sweep that spends from
+	// the same commitment as Carol's HTLC and that Carol didn't sweep.
+	var bobHtlcOp *wire.OutPoint
+	for _, txIn := range outgoingSweep1.TxIn {
+		op := txIn.PreviousOutPoint
+		if op.Hash == carolHtlcOp.Hash && op != carolHtlcOp {
+			bobHtlcOp = &op
+		}
+	}
+	require.NotNil(ht, bobHtlcOp, "bob's remaining HTLC not found")
 
 	// Upon receiving the above block, Bob should immediately create a
 	// sweeping tx and broadcast it using the remaining outgoing HTLC.
@@ -2005,7 +2048,7 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 
 	// Assert Bob immediately sweeps his remaining HTLC with the previous
 	// fee rate.
-	outgoingSweep2 := ht.GetNumTxsFromMempool(1)[0]
+	outgoingSweep2 := ht.AssertOutpointInMempool(*bobHtlcOp)
 
 	// Calculate the fee rate.
 	feeRate := ht.CalculateTxFeeRate(outgoingSweep2)
@@ -2018,6 +2061,8 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 		uint64(feeRate), 0.02, "want %d, got %d in tx=%v",
 		currentFeeRate, feeRate, outgoingSweep2.TxHash())
 
-	// Finally, clean the mempool.
-	ht.MineBlocksAndAssertNumTxes(1, 1)
+	// Finally, clean the mempool, asserting that Bob's sweep confirms. The
+	// mempool may also hold Carol's anchor sweep, so we mine whatever is
+	// in it.
+	ht.MineBlockAndAssertOutpointSpent(len(ht.GetRawMempool()), *bobHtlcOp)
 }

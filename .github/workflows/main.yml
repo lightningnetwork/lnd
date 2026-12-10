@@ -1,35 +1,12 @@
 name: CI
 
-# The jobs of this workflow are split into three tiers, selected by the CI
-# gate job below:
-#
-#   pr:      Pull requests. Only the fast checks run (lint, static checks,
-#            commit checks, release notes, pinned dependencies, the i386 and
-#            amd64 cross compilation and the unit-cover and unit-module unit
-#            tests). Adding the full-ci label to a PR runs the merge tier
-#            instead.
-#   merge:   Merge queue. The real gate: the pr tier plus the full unit test
-#            matrix, the basic itests, the key database itests, the arm cross
-#            compilation.
-#   nightly: Scheduled and manual runs on master, see nightly.yml. Everything
-#            of the merge tier plus the remaining itests, the Windows and
-#            macOS itests, the coverage report and the non-blocking backwards
-#            compatibility test.
-#   held:    Pull requests carrying the ci-hold label. New PRs get the label
-#            from ci-hold.yml when they are opened, so that their CI doesn't
-#            occupy any runners until a maintainer removes it. All jobs skip
-#            and the CI result job fails, so a held PR can't enter the merge
-#            queue. Removing the label re-runs the PR's latest run, see
-#            ci-hold.yml. Merge group and nightly runs are never held.
-#
-# The CI result job aggregates the results of all gating jobs into a single
-# check, and it is the only required status check. Jobs, including matrix
-# jobs, are therefore skipped at the job level whenever they aren't part of the
-# selected tier, so that they don't occupy a runner. A matrix that is only
-# partially part of a tier is split into two jobs with the same name, so that
-# the check names stay the same. In exchange, every gating job must be listed
-# in the needs of the CI result job and in its lists of the tiers it is part
-# of: a job missing from the needs is not checked at all.
+# PRs and merge groups share fast checks plus one btcd integration leg.
+# ci-select-tests.py adds complete suites for affected database backends.
+# full-ci (or uncertain selection) adds all Linux matrices and ARM builds.
+# Nightly and release calls additionally run Windows/macOS and advisory
+# backwards compatibility. Only nightly publishes coverage and caches.
+# Held PRs run no tests and cannot pass the required CI result check.
+# CI result must list every gating job in needs and reject selected skips.
 on:
   pull_request:
     branches:
@@ -42,11 +19,11 @@ on:
   merge_group:
     branches:
       - "master"
-  # Used by nightly.yml to run the nightly tier.
+  # Used by the nightly and release workflows to run the full test matrix.
   workflow_call:
     inputs:
       tier:
-        description: "The tier to run, only nightly is supported"
+        description: "The full CI preset to run (nightly or release)"
         type: string
         required: true
 
@@ -61,9 +38,9 @@ permissions:
 
 concurrency:
   # Cancel any previous workflows from the same PR or merge group. Nightly
-  # runs wait for the previous one instead of cancelling it.
-  group: ${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ inputs.tier != 'nightly' }}
+  # and release runs wait for the previous one instead of cancelling it.
+  group: ${{ inputs.tier == 'release' && format('release-ci-{0}', github.ref) || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ inputs.tier == '' }}
 
 defaults:
   run:
@@ -96,9 +73,15 @@ jobs:
     outputs:
       # One of held, pr, merge or nightly, see the top of this file.
       tier: ${{ steps.tier.outputs.tier }}
+      expanded: ${{ steps.selection.outputs.expanded }}
+      backend-units: ${{ steps.selection.outputs.backend-units }}
+      backend-itests: ${{ steps.selection.outputs.backend-itests }}
+      unit-matrix: ${{ steps.selection.outputs.unit-matrix }}
+      basic-matrix: ${{ steps.selection.outputs.basic-matrix }}
+      integration-matrix: ${{ steps.selection.outputs.integration-matrix }}
       # True when the PR only touches files under docs/ or markdown files.
-      # Merge group and nightly runs never set this.
-      docs-only: ${{ steps.docs-only.outputs.docs-only }}
+      # Always false for merge group, nightly and release runs.
+      docs-only: ${{ steps.selection.outputs.docs-only }}
       # True only for nightly runs on the default branch so feature-branch
       # manual dispatches restore caches without saving branch-scoped entries.
       write-caches: ${{ steps.tier.outputs.write-caches }}
@@ -106,8 +89,8 @@ jobs:
       # The labels are read from the API rather than the event payload, so
       # that re-running the workflow after adding the full-ci label or
       # removing the ci-hold label picks it up. If the labels can't be read
-      # the PR runs the pr tier; the merge queue runs the merge tier
-      # regardless.
+      # tier defaults to pr; the selector below independently reads labels
+      # and expands coverage if it cannot verify them.
       #
       # The run for a newly opened PR starts at the same time as ci-hold.yml,
       # which adds the ci-hold label, so the label may not be visible yet.
@@ -130,7 +113,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HOLD_LABEL: ci-hold
         run: |
-          if [[ "$INPUT_TIER" == "nightly" ]]; then
+          if [[ "$INPUT_TIER" == "nightly" || "$INPUT_TIER" == "release" ]]; then
             tier=nightly
           elif [[ "$EVENT_NAME" == "merge_group" ]]; then
             tier=merge
@@ -176,7 +159,7 @@ jobs:
           # manually dispatched nightly runs on feature branches stay
           # restore-only so branch-scoped caches do not churn shared storage.
           write_caches=false
-          if [[ "$tier" == "nightly" && \
+          if [[ "$INPUT_TIER" == "nightly" && \
             "$GITHUB_REF" == "refs/heads/${DEFAULT_BRANCH:-master}" ]]; then
             write_caches=true
           fi
@@ -185,55 +168,19 @@ jobs:
           echo "tier=${tier}" >> "$GITHUB_OUTPUT"
           echo "write-caches=${write_caches}" >> "$GITHUB_OUTPUT"
 
-      # Anything that isn't under docs/ or a markdown file counts as code and
-      # runs full CI. Renamed files are checked under both their old and new
-      # name so that moving a source file into docs/ doesn't count as a
-      # documentation change. An empty or failed file listing is treated as
-      # "not docs only". Jobs consuming this output skip at the job level.
-      - name: Detect documentation-only changes
-        id: docs-only
-        if: github.event_name == 'pull_request' && steps.tier.outputs.tier != 'held'
+      - name: Check out test selection
+        if: steps.tier.outputs.tier != 'held'
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Select test matrices
+        id: selection
+        if: steps.tier.outputs.tier != 'held'
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          # One entry per changed file: new name, tab, old name (empty
-          # unless renamed). On any API failure the listing is empty.
-          entries=$(gh api --paginate \
-            "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" \
-            --jq '.[] | [.filename, (.previous_filename // "")] | @tsv' \
-            2>/dev/null) || entries=""
-
-          # The files endpoint returns at most 3000 entries. Cross-check the
-          # number of listed files against the PR's own count so that a
-          # truncated listing can never hide a code change.
-          expected=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
-            --jq '.changed_files' 2>/dev/null) || expected="unknown"
-          listed=$(grep -c . <<< "$entries" || true)
-
-          # Both names of a renamed file are checked.
-          files=$(tr '\t' '\n' <<< "$entries" | grep . || true)
-
-          docs_only=true
-          if [[ -z "$files" || "$listed" != "$expected" ]]; then
-            echo "Listed ${listed} files, PR reports ${expected}: not docs-only"
-            docs_only=false
-          fi
-          while IFS= read -r f; do
-            case "$f" in
-              docs/*|*.md) ;;
-              *) docs_only=false; break ;;
-            esac
-          done <<< "$files"
-
-          echo "Changed files (renames listed under both names):"
-          echo "$files"
-          if [[ "$docs_only" == "true" ]]; then
-            msg="CI checks auto-passed: documentation-only change"
-            echo "::notice::${msg}"
-            echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
-          fi
-          echo "docs-only=${docs_only}" >> "$GITHUB_OUTPUT"
+          TIER: ${{ steps.tier.outputs.tier }}
+        run: python3 scripts/ci-select-tests.py
 
   static-checks:
     name: Static Checks
@@ -256,6 +203,11 @@ jobs:
           go-version: '${{ env.GO_VERSION }}'
           key-prefix: static-checks
           save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && 'yes' || 'no' }}
+
+      - name: Test CI selection and release workflow
+        run: |
+          python3 scripts/ci-select-tests_test.py
+          bash scripts/release-workflow_test.sh
 
       ########################
       # sample configuration check
@@ -344,7 +296,7 @@ jobs:
       # Use the first parent of the checked-out PR/merge-group merge so
       # unrelated changes since the legacy lint baseline are not reported.
       # Nightly retains the configured baseline.
-      LINT_BASE: ${{ inputs.tier != 'nightly' && 'HEAD^1' || '' }}
+      LINT_BASE: ${{ inputs.tier == '' && 'HEAD^1' || '' }}
     steps:
       - name: git checkout
         uses: actions/checkout@v5
@@ -472,13 +424,13 @@ jobs:
         run: make cross-release-install sys="${{ matrix.sys }}" CROSS_OUT_DIR="$RUNNER_TEMP/cross-compile"
 
   ########################
-  # cross compilation of the arm targets (merge and nightly tiers)
+  # Cross compilation of ARM targets for expanded selections
   ########################
   cross-compile-arm:
     # Uses the same name and steps as the cross-compile job so the check
     # names don't change.
     needs: ci-gate
-    if: ${{ !cancelled() && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.expanded == 'true' }}
     name: Cross compilation
     runs-on: ubuntu-latest
     strategy:
@@ -582,11 +534,11 @@ jobs:
       # set of coverage collecting jobs.
       - name: Clean coverage
         run: grep -Ev '(\.pb\.go|\.pb\.json\.go|\.pb\.gw\.go)' coverage.txt > coverage-norpc.txt
-        if: matrix.unit_type == 'unit-cover' && needs.ci-gate.outputs.tier == 'nightly'
+        if: matrix.unit_type == 'unit-cover' && needs.ci-gate.outputs.tier == 'nightly' && inputs.tier != 'release'
 
       - name: Send coverage
         uses: coverallsapp/github-action@v2
-        if: matrix.unit_type == 'unit-cover' && needs.ci-gate.outputs.tier == 'nightly'
+        if: matrix.unit_type == 'unit-cover' && needs.ci-gate.outputs.tier == 'nightly' && inputs.tier != 'release'
         continue-on-error: true
         with:
           file: coverage-norpc.txt
@@ -595,56 +547,30 @@ jobs:
           parallel: true
 
   ########################
-  # run the remaining unit tests (merge and nightly tiers)
+  # Run selected backend unit and race tests
   ########################
   unit-test-merge:
-    # Uses the same name and steps as the unit-test job so the check names
-    # don't change. Documentation-only changes skip it when the full-ci label
-    # selects the merge tier on a pull request.
+    # Reuse the unit-test implementation for selected backend and race legs.
     needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    if: ${{ !cancelled() && needs.ci-gate.outputs.backend-units == 'true' }}
     name: Run unit tests
     runs-on: ubuntu-latest
     strategy:
-      # Allow other tests in the matrix to continue if one fails.
       fail-fast: false
-      matrix:
-        unit_type:
-          - unit tags="kvdb_etcd"
-          - unit tags="kvdb_postgres"
-          - unit tags="kvdb_sqlite"
-          - unit tags="test_db_sqlite"
-          - unit tags="test_db_postgres"
-          - unit-race
-          - unit-race tags="test_db_sqlite"
-          - unit-race tags="test_db_postgres"
+      matrix: ${{ fromJSON(needs.ci-gate.outputs.unit-matrix) }}
     steps: *unit-test-steps
 
   ########################
-  # run integration tests with TRANCHES (merge and nightly tiers)
+  # Run baseline/expanded integration tests with TRANCHES
   ########################
   basic-integration-test:
-    # Documentation-only changes skip it when the full-ci label selects the
-    # merge tier on a pull request.
     needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' && needs.ci-gate.result == 'success' }}
     name: Run basic itests
     runs-on: ubuntu-latest
     strategy:
-      # Allow other tests in the matrix to continue if one fails.
       fail-fast: false
-      matrix:
-        include:
-          - name: btcd
-            args: backend=btcd cover=1
-          - name: bitcoind
-            args: backend=bitcoind cover=1
-          - name: bitcoind-miner
-            args: backend=bitcoind minerbackend=bitcoind cover=1
-          - name: bitcoind-notxindex
-            args: backend="bitcoind notxindex"
-          - name: neutrino
-            args: backend=neutrino cover=1
+      matrix: ${{ fromJSON(needs.ci-gate.outputs.basic-matrix) }}
     steps:
       - name: Git checkout
         uses: actions/checkout@v5
@@ -688,13 +614,13 @@ jobs:
           make itest-parallel tranches=${{ env.TRANCHES }} ${{ matrix.args }} shuffleseed=${{ github.run_id }}${{ strategy.job-index }}
 
       # Coverage is only reported by the nightly tier. The cover=1 arguments
-      # are kept in the merge tier as they are part of the check names.
+      # are kept in every tier as they are part of the check names.
       - name: Clean coverage
         run: grep -Ev '(\.pb\.go|\.pb\.json\.go|\.pb\.gw\.go)' coverage.txt > coverage-norpc.txt
-        if: ${{ contains(matrix.args, 'cover=1') && steps.check-label.outputs.skip != 'true' && needs.ci-gate.outputs.tier == 'nightly' }}
+        if: ${{ contains(matrix.args, 'cover=1') && steps.check-label.outputs.skip != 'true' && needs.ci-gate.outputs.tier == 'nightly' && inputs.tier != 'release' }}
 
       - name: Send coverage
-        if: ${{ contains(matrix.args, 'cover=1') && steps.check-label.outputs.skip != 'true' && needs.ci-gate.outputs.tier == 'nightly' }}
+        if: ${{ contains(matrix.args, 'cover=1') && steps.check-label.outputs.skip != 'true' && needs.ci-gate.outputs.tier == 'nightly' && inputs.tier != 'release' }}
         continue-on-error: true
         uses: coverallsapp/github-action@v2
         with:
@@ -717,29 +643,17 @@ jobs:
           retention-days: 5
 
   ########################
-  # run integration tests with SMALL_TRANCHES (merge and nightly tiers)
+  # Run selected database integration tests with SMALL_TRANCHES
   ########################
   integration-test:
     name: Run itests
-    # The remaining database variants only run in the nightly tier, see
-    # integration-test-nightly.
     needs: ci-gate
-    if: ${{ !cancelled() && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    if: ${{ !cancelled() && needs.ci-gate.outputs.backend-itests == 'true' }}
     runs-on: ubuntu-latest
     strategy:
-      # Allow other tests in the matrix to continue if one fails.
       fail-fast: false
-      matrix:
-        include:
-          - name: bitcoind-etcd
-            args: backend=bitcoind dbbackend=etcd
-          - name: bitcoind-sqlite
-            args: backend=bitcoind dbbackend=sqlite
-          - name: bitcoind-postgres
-            args: backend=bitcoind dbbackend=postgres
-          - name: bitcoind-sqlite-nativesql-release
-            args: backend=bitcoind dbbackend=sqlite nativesql=true DEV_TAGS=kvdb_sqlite icase=bolt12
-    steps: &integration-test-steps
+      matrix: ${{ fromJSON(needs.ci-gate.outputs.integration-matrix) }}
+    steps:
       - name: Git checkout
         uses: actions/checkout@v5
         with:
@@ -792,33 +706,6 @@ jobs:
           name: logs-itest-${{ matrix.name }}
           path: logs-itest-${{ matrix.name }}.zip
           retention-days: 5
-
-  ########################
-  # run the remaining integration tests with SMALL_TRANCHES (nightly tier)
-  ########################
-  integration-test-nightly:
-    # Uses the same name and steps as the integration-test job so the check
-    # names don't change.
-    name: Run itests
-    needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
-    runs-on: ubuntu-latest
-    strategy:
-      # Allow other tests in the matrix to continue if one fails.
-      fail-fast: false
-      matrix:
-        include:
-          - name: bitcoind-rpcpolling
-            args: backend="bitcoind rpcpolling"
-          - name: bitcoind-sqlite-nativesql
-            args: backend=bitcoind dbbackend=sqlite nativesql=true
-          - name: bitcoind-sqlite=nativesql-experiment
-            args: backend=bitcoind dbbackend=sqlite nativesql=true tags=test_native_sql
-          - name: bitcoind-postgres-nativesql
-            args: backend=bitcoind dbbackend=postgres nativesql=true
-          - name: bitcoind-postgres-nativesql-experiment
-            args: backend=bitcoind dbbackend=postgres nativesql=true tags=test_native_sql
-    steps: *integration-test-steps
 
   ########################
   # run windows integration test
@@ -1019,10 +906,9 @@ jobs:
     # This job is quarantined in .github/ci-quarantine.txt. Once the next
     # stable LND image is published, update LND_LATEST_VERSION in
     # scripts/bw-compatibility-test/.env
-    # and verify the upgrade with `make backwards-compat-test`. Then restore
-    # the merge tier condition, remove the quarantine entry and
-    # continue-on-error, and add this job back
-    # to CI result's needs and to both merge_jobs and nightly_jobs.
+    # and verify the upgrade with `make backwards-compat-test`, then remove
+    # the quarantine entry. Making this job required for nightly/release
+    # needs a separate change to continue-on-error and CI result.
     if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
     continue-on-error: true
     runs-on: ubuntu-latest
@@ -1108,7 +994,7 @@ jobs:
   # only reported by the nightly tier.
   finish:
     name: Send coverage report
-    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
+    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' && inputs.tier != 'release' }}
     needs: [ci-gate, unit-test, basic-integration-test]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1144,7 +1030,6 @@ jobs:
       - unit-test-merge
       - basic-integration-test
       - integration-test
-      - integration-test-nightly
       - windows-integration-test
       - macos-integration-test
       - dep-pin
@@ -1168,6 +1053,9 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           TIER: ${{ needs.ci-gate.outputs.tier }}
+          EXPANDED: ${{ needs.ci-gate.outputs.expanded }}
+          BACKEND_UNITS: ${{ needs.ci-gate.outputs.backend-units }}
+          BACKEND_ITESTS: ${{ needs.ci-gate.outputs.backend-itests }}
           EVENT_NAME: ${{ github.event_name }}
           DOCS_ONLY: ${{ needs.ci-gate.outputs.docs-only }}
           DRAFT: ${{ github.event.pull_request.draft }}
@@ -1180,24 +1068,26 @@ jobs:
             exit 1
           fi
 
-          pr_jobs="ci-gate static-checks lint cross-compile unit-test dep-pin
-            release-notes-consistency"
-          merge_jobs="ci-gate static-checks lint cross-compile cross-compile-arm
-            unit-test unit-test-merge basic-integration-test integration-test
-            dep-pin release-notes-consistency"
-          nightly_jobs="ci-gate static-checks lint cross-compile
-            cross-compile-arm unit-test unit-test-merge basic-integration-test
-            integration-test integration-test-nightly windows-integration-test
-            macos-integration-test dep-pin"
-          docs_only_jobs="static-checks lint cross-compile unit-test
-            unit-test-merge basic-integration-test dep-pin"
-
+          must_succeed="ci-gate static-checks lint cross-compile unit-test
+            basic-integration-test dep-pin"
+          if [[ "$EXPANDED" == "true" ]]; then
+            must_succeed="${must_succeed} cross-compile-arm"
+          fi
+          if [[ "$BACKEND_UNITS" == "true" ]]; then
+            must_succeed="${must_succeed} unit-test-merge"
+          fi
+          if [[ "$BACKEND_ITESTS" == "true" ]]; then
+            must_succeed="${must_succeed} integration-test"
+          fi
           case "$TIER" in
-            pr) must_succeed=$pr_jobs ;;
-            merge) must_succeed=$merge_jobs ;;
-            nightly) must_succeed=$nightly_jobs ;;
+            pr|merge)
+              must_succeed="${must_succeed} release-notes-consistency" ;;
+            nightly)
+              must_succeed="${must_succeed} windows-integration-test macos-integration-test" ;;
             *) echo "::error::Unknown tier '${TIER}'"; exit 1 ;;
           esac
+          docs_only_jobs="static-checks lint cross-compile cross-compile-arm
+            unit-test unit-test-merge basic-integration-test integration-test dep-pin"
 
           # Check commits and release-notes fragment checks run for every pull
           # request, also when the full-ci label selects the merge tier, but

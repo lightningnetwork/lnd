@@ -1929,6 +1929,11 @@
             "type": "object",
             "$ref": "#/definitions/walletrpcAccount"
           }
+        },
+        "master_key_birthday_timestamp": {
+          "type": "string",
+          "format": "uint64",
+          "description": "The birthday of the wallet's master key, expressed in seconds since the unix\nepoch. This is the earliest time keys derived from the wallet's own master\nkey could have been used, so it is where a chain rescan for those keys has\nto start. Independently imported accounts added via ImportAccount can have\nolder on-chain history and are not bounded by this timestamp. A value of 0\nmeans the birthday is unknown. The accounts above are extended public keys,\nwhich carry no notion of when they were created, so this value is exported\nalongside them for watch-only wallet imports and corresponds to the\nWatchOnly.master_key_birthday_timestamp field of the InitWallet request."
         }
       }
     },

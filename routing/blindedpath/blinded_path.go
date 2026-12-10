@@ -35,6 +35,37 @@ const (
 var errInvalidBlindedPath = errors.New("the chosen path results in an " +
 	"unusable blinded path")
 
+// UsableInbound returns the inbound that each peer can forward to us, summed
+// over all our channels with that peer. The inbound of a channel is the remote
+// balance minus the reserve of the remote party, and it is never negative. Each
+// channel rounds its inbound down to a step of one eighth of its capacity
+// before the sum. Any node can send invoice requests with chosen amounts to an
+// offer without an amount, and the refusals and the path count show the
+// inbound of the chosen peers. The rounding limits this to the step. The value
+// is a little high when the remote party pays the commitment fee for each added
+// HTLC, and it also counts channels with peers that are offline.
+func UsableInbound(
+	chans []*chanstate.OpenChannel) map[route.Vertex]lnwire.MilliSatoshi {
+
+	inbound := make(map[route.Vertex]lnwire.MilliSatoshi, len(chans))
+	for _, c := range chans {
+		peer := route.NewVertex(c.IdentityPub)
+		balance := c.LocalCommitment.RemoteBalance
+		reserve := lnwire.NewMSatFromSatoshis(
+			c.RemoteChanCfg.ChanReserve,
+		)
+		step := lnwire.NewMSatFromSatoshis(c.Capacity) / 8
+
+		var usable lnwire.MilliSatoshi
+		if balance > reserve && step > 0 {
+			usable = (balance - reserve) / step * step
+		}
+		inbound[peer] += usable
+	}
+
+	return inbound
+}
+
 // BuildBlindedPathCfg defines the various resources and configuration values
 // required to build a blinded payment path to this node.
 type BuildBlindedPathCfg struct {

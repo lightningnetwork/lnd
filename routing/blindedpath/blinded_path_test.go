@@ -1428,3 +1428,94 @@ func TestBuildBlindedPathEnvelopeOnionBudget(t *testing.T) {
 		})
 	}
 }
+
+// TestUsableInbound checks that UsableInbound rounds the inbound of each
+// channel down to a step of one eighth of its capacity. It also checks that
+// the channels are summed per peer.
+func TestUsableInbound(t *testing.T) {
+	t.Parallel()
+
+	_, pkA := btcec.PrivKeyFromBytes([]byte{1})
+	_, pkB := btcec.PrivKeyFromBytes([]byte{2})
+	peerA, peerB := route.NewVertex(pkA), route.NewVertex(pkB)
+
+	// Each channel has a capacity of 800 sat, so the step is 100_000 msat,
+	// and a reserve of 100 sat, which is 100_000 msat.
+	newChan := func(peer *btcec.PublicKey,
+		balance lnwire.MilliSatoshi) *chanstate.OpenChannel {
+
+		c := &chanstate.OpenChannel{IdentityPub: peer, Capacity: 800}
+		c.LocalCommitment.RemoteBalance = balance
+		c.RemoteChanCfg.ChanReserve = 100
+
+		return c
+	}
+
+	// A zero capacity gives a step of zero.
+	zeroCap := newChan(pkA, 400_000)
+	zeroCap.Capacity = 0
+
+	tests := []struct {
+		name  string
+		chans []*chanstate.OpenChannel
+		want  map[route.Vertex]lnwire.MilliSatoshi
+	}{
+		{
+			name: "exactly on a step",
+			chans: []*chanstate.OpenChannel{
+				newChan(pkA, 400_000),
+			},
+			want: map[route.Vertex]lnwire.MilliSatoshi{
+				peerA: 300_000,
+			},
+		},
+		{
+			name: "just under a step",
+			chans: []*chanstate.OpenChannel{
+				newChan(pkA, 399_999),
+			},
+			want: map[route.Vertex]lnwire.MilliSatoshi{
+				peerA: 200_000,
+			},
+		},
+		{
+			// Each channel has 150_000 msat, which rounds to
+			// 100_000. The sum before the rounding would give
+			// 300_000.
+			name: "two channels with one peer rounded separately",
+			chans: []*chanstate.OpenChannel{
+				newChan(pkA, 250_000),
+				newChan(pkA, 250_000),
+			},
+			want: map[route.Vertex]lnwire.MilliSatoshi{
+				peerA: 200_000,
+			},
+		},
+		{
+			name: "balance below the reserve",
+			chans: []*chanstate.OpenChannel{
+				newChan(pkA, 400_000),
+				newChan(pkB, 50_000),
+			},
+			want: map[route.Vertex]lnwire.MilliSatoshi{
+				peerA: 300_000,
+				peerB: 0,
+			},
+		},
+		{
+			name:  "zero capacity",
+			chans: []*chanstate.OpenChannel{zeroCap},
+			want: map[route.Vertex]lnwire.MilliSatoshi{
+				peerA: 0,
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			require.Equal(t, test.want, UsableInbound(test.chans))
+		})
+	}
+}

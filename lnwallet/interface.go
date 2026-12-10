@@ -614,6 +614,12 @@ type WalletController interface {
 	// recovery progress made so far.
 	GetRecoveryInfo() (bool, float64, error)
 
+	// Birthday returns the birthday of the wallet's master key, meaning the
+	// earliest time at which keys derived from that master key could have
+	// been used. Independently imported accounts can have older history and
+	// are not bounded by this timestamp.
+	Birthday() time.Time
+
 	// Start initializes the wallet, making any necessary connections,
 	// starting up required goroutines etc.
 	Start() error

@@ -222,7 +222,8 @@ signer>  $  lncli wallet accounts list > accounts-signer.json
 
 That `accounts-signer.json` file has to be copied to the machine on which
 "watch-only" will be running. It contains the extended public keys for all of
-`lnd`'s accounts (see [required accounts](#required-accounts)).
+`lnd`'s accounts (see [required accounts](#required-accounts)) and the wallet's
+master key birthday timestamp.
 
 A custom macaroon can be baked for the watch-only node, so it only gets the
 minimum required permissions on the signer instance:
@@ -264,11 +265,17 @@ watch-only>  $  lncli createwatchonly accounts-signer.json
 Input wallet password: 
 Confirm password: 
 
-Input an optional wallet birthday unix timestamp of first block to start scanning from (default 0): 
+Input an optional wallet birthday unix timestamp of first block to start scanning from (default 1719792000, which is 2024-07-01T00:00:00Z): 
 
 
 Input an optional address look-ahead used to scan for used keys (default 2500):
 ```
+
+When `accounts-signer.json` includes `master_key_birthday_timestamp`, `lncli
+createwatchonly` offers it as the default birthday prompt (press Enter to accept
+it, or enter an earlier UNIX timestamp or `0` if the signer also holds older
+accounts imported via `ImportAccount`). For older exports without that field,
+the prompt defaults to `0`.
 
 Alternatively a script can be used for initializing the watch-only wallet
 through the RPC interface as is described in the
@@ -361,7 +368,8 @@ signer>  $  lncli wallet accounts list > accounts-signer.json
 
 That `accounts-signer.json` file has to be copied to the machine on which
 "watch-only" will be running. It contains the extended public keys for all of
-`lnd`'s accounts (see [required accounts](#required-accounts) ).
+`lnd`'s accounts (see [required accounts](#required-accounts) ) and the wallet's
+master key birthday timestamp.
 
 #### Step 2: Bake the watch-only node's custom macaroon with a specified root key
 
@@ -458,17 +466,21 @@ watch-only>  $  lncli createwatchonly --mac_root_key $ROOT_KEY \
 Input wallet password:
 Confirm password:
 
-Input an optional wallet birthday unix timestamp of first block to start scanning from (default 0): 
+Input an optional wallet birthday unix timestamp of first block to start scanning from (default 1719792000, which is 2024-07-01T00:00:00Z): 
 
 
 Input an optional address look-ahead used to scan for used keys (default 2500):
 ```
 
 **Note:** This command should be executed in an environment where the
-`$ROOT_KEY` environment variable, created in Step 2, is defined. When selecting
-a wallet birthday UNIX timestamp, choose one that is as close as possible to the
-wallet’s actual creation time to expedite the initial setup of the watch-only
-wallet.
+`$ROOT_KEY` environment variable, created in Step 2, is defined. When
+`accounts-signer.json` includes `master_key_birthday_timestamp`, `lncli
+createwatchonly` offers it as the default birthday prompt (press Enter to accept
+it, or enter another UNIX timestamp to override it, for example if the signer
+also holds older accounts imported via `ImportAccount`). For older exports
+without that field, the prompt defaults to `0`; choose a timestamp as close as
+possible to the wallet's actual creation time to expedite the initial setup of
+the watch-only wallet.
 
 Finally, if the watch-only node and signer node are set up in different
 environments, you will also need to copy the watch-only node's TLS certificate

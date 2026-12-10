@@ -3,6 +3,7 @@ package blindedpath
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -710,8 +711,10 @@ func TestBuildBlindedPath(t *testing.T) {
 	}
 
 	paths, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FetchOurOpenChannels: fetchInbound(1000, pkB),
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ map[route.Vertex]lnwire.MilliSatoshi,
+		) ([]*route.Route, error) {
 
 			return []*route.Route{realRoute}, nil
 		},
@@ -878,8 +881,10 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 	}
 
 	paths, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FetchOurOpenChannels: fetchInbound(1000, pkB),
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ map[route.Vertex]lnwire.MilliSatoshi,
+		) ([]*route.Route, error) {
 
 			return []*route.Route{realRoute}, nil
 		},
@@ -1048,8 +1053,10 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 	// still get 1 valid path.
 	var errCount int
 	paths, err = BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FetchOurOpenChannels: fetchInbound(1000, pkB),
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ map[route.Vertex]lnwire.MilliSatoshi,
+		) ([]*route.Route, error) {
 
 			return []*route.Route{realRoute, realRoute, realRoute},
 				nil
@@ -1128,8 +1135,10 @@ func TestSingleHopBlindedPath(t *testing.T) {
 	}
 
 	paths, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FetchOurOpenChannels: fetchInbound(1000, pkC),
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ map[route.Vertex]lnwire.MilliSatoshi,
+		) ([]*route.Route, error) {
 
 			return []*route.Route{realRoute}, nil
 		},
@@ -1214,8 +1223,10 @@ func TestBuildBlindedPathSkipsFeeOverflow(t *testing.T) {
 	}
 
 	paths, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FetchOurOpenChannels: fetchInbound(1000, pkB),
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ map[route.Vertex]lnwire.MilliSatoshi,
+		) ([]*route.Route, error) {
 
 			return routes, nil
 		},
@@ -1305,18 +1316,13 @@ func envelopePathCfg(numHops uint8, envelope []byte) *BuildBlindedPathCfg {
 	self := route.NewVertex(pubKey)
 
 	return &BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ map[route.Vertex]lnwire.MilliSatoshi,
+		) ([]*route.Route, error) {
 
 			return []*route.Route{{SourcePubKey: self}}, nil
 		},
-		FetchOurOpenChannels: func() ([]*chanstate.OpenChannel,
-			error) {
-
-			return []*chanstate.OpenChannel{{
-				Capacity: 1_000_000,
-			}}, nil
-		},
+		FetchOurOpenChannels: fetchInbound(1000, pubKey),
 		BestHeight: func() (uint32, error) {
 			return 1000, nil
 		},
@@ -1518,4 +1524,220 @@ func TestUsableInbound(t *testing.T) {
 			require.Equal(t, test.want, UsableInbound(test.chans))
 		})
 	}
+}
+
+// fetchInbound returns a FetchOurOpenChannels callback with one channel per
+// peer, each with the given inbound. The capacity of each channel is eight
+// times the inbound, so the inbound is exactly one step and does not round.
+func fetchInbound(inbound lnwire.MilliSatoshi,
+	peers ...*btcec.PublicKey) func() ([]*chanstate.OpenChannel, error) {
+
+	return func() ([]*chanstate.OpenChannel, error) {
+		chans := make([]*chanstate.OpenChannel, 0, len(peers))
+		for _, peer := range peers {
+			c := &chanstate.OpenChannel{
+				IdentityPub: peer,
+				Capacity:    (inbound * 8).ToSatoshis(),
+			}
+			c.LocalCommitment.RemoteBalance = inbound
+			chans = append(chans, c)
+		}
+
+		return chans, nil
+	}
+}
+
+// TestBuildBlindedPathInboundCheck checks that BuildBlindedPaymentPaths refuses
+// paths whose last peers cannot forward the amount to us.
+func TestBuildBlindedPathInboundCheck(t *testing.T) {
+	t.Parallel()
+
+	var (
+		_, pkA = btcec.PrivKeyFromBytes([]byte{1})
+		_, pkB = btcec.PrivKeyFromBytes([]byte{2})
+		_, pkC = btcec.PrivKeyFromBytes([]byte{3})
+		_, pkD = btcec.PrivKeyFromBytes([]byte{4})
+
+		alice = route.NewVertex(pkA)
+		bob   = route.NewVertex(pkB)
+		carol = route.NewVertex(pkC)
+		dave  = route.NewVertex(pkD)
+
+		chanBA = uint64(1)
+		chanCA = uint64(2)
+		chanDB = uint64(3)
+
+		// chanBroken has no policy, so its path fails to build.
+		chanBroken = uint64(4)
+	)
+
+	// Alice is our node. Each route ends at Alice.
+	viaBob := &route.Route{
+		SourcePubKey: bob,
+		Hops: []*route.Hop{
+			{PubKeyBytes: alice, ChannelID: chanBA},
+		},
+	}
+	viaCarol := &route.Route{
+		SourcePubKey: carol,
+		Hops: []*route.Hop{
+			{PubKeyBytes: alice, ChannelID: chanCA},
+		},
+	}
+	viaDaveBob := &route.Route{
+		SourcePubKey: dave,
+		Hops: []*route.Hop{
+			{PubKeyBytes: bob, ChannelID: chanDB},
+			{PubKeyBytes: alice, ChannelID: chanBA},
+		},
+	}
+	fromUs := &route.Route{SourcePubKey: alice}
+	brokenViaCarol := &route.Route{
+		SourcePubKey: carol,
+		Hops: []*route.Hop{
+			{PubKeyBytes: alice, ChannelID: chanBroken},
+		},
+	}
+
+	// chanBA, chanCA and chanDB have a policy. chanBroken has none, so
+	// its path cannot be built.
+	policies := map[uint64]*models.ChannelEdgePolicy{
+		chanBA: {ChannelID: chanBA, ToNode: alice, MaxHTLC: 1_000_000},
+		chanCA: {ChannelID: chanCA, ToNode: alice, MaxHTLC: 1_000_000},
+		chanDB: {ChannelID: chanDB, ToNode: bob, MaxHTLC: 1_000_000},
+	}
+
+	tests := []struct {
+		name   string
+		amt    lnwire.MilliSatoshi
+		routes []*route.Route
+		err    error
+	}{
+		{
+			name:   "two peers cover the amount",
+			amt:    1_500,
+			routes: []*route.Route{viaBob, viaCarol},
+		},
+		{
+			name:   "two peers below the amount",
+			amt:    2_500,
+			routes: []*route.Route{viaBob, viaCarol},
+			err:    ErrNotEnoughInbound,
+		},
+		{
+			name:   "one peer counts once",
+			amt:    1_500,
+			routes: []*route.Route{viaBob, viaDaveBob},
+			err:    ErrNotEnoughInbound,
+		},
+		{
+			name:   "path that fails to build does not count",
+			amt:    1_500,
+			routes: []*route.Route{viaBob, brokenViaCarol},
+			err:    ErrNotEnoughInbound,
+		},
+		{
+			// A path from our node can use the inbound of Bob and
+			// Carol together.
+			name:   "path from our node counts all inbound",
+			amt:    1_500,
+			routes: []*route.Route{fromUs},
+		},
+		{
+			name:   "path from our node below all inbound",
+			amt:    2_500,
+			routes: []*route.Route{fromUs},
+			err:    ErrNotEnoughInbound,
+		},
+		{
+			name:   "amount zero skips the check",
+			amt:    0,
+			routes: []*route.Route{viaBob},
+		},
+	}
+
+	// Bob and Carol each give 1000 msat of usable inbound to us, 2000 msat
+	// in total.
+	fetchChans := fetchInbound(1_000, pkB, pkC)
+	chans, err := fetchChans()
+	require.NoError(t, err)
+	wantInbound := UsableInbound(chans)
+
+	fetchEdge := func(id uint64) (*models.ChannelEdgeInfo,
+		*models.ChannelEdgePolicy, *models.ChannelEdgePolicy, error) {
+
+		policy, ok := policies[id]
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("no edge %d", id)
+		}
+
+		return nil, policy, nil, nil
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			var gotInbound map[route.Vertex]lnwire.MilliSatoshi
+			findRoutes := func(_ lnwire.MilliSatoshi,
+				inbound map[route.Vertex]lnwire.MilliSatoshi) (
+				[]*route.Route, error) {
+
+				gotInbound = inbound
+
+				return test.routes, nil
+			}
+
+			paths, err := BuildBlindedPaymentPaths(
+				&BuildBlindedPathCfg{
+					FetchOurOpenChannels:  fetchChans,
+					FindRoutes:            findRoutes,
+					FetchChannelEdgesByID: fetchEdge,
+					BestHeight: func() (uint32, error) {
+						return 1000, nil
+					},
+					AddPolicyBuffer: noPolicyBuffer,
+					PathID:          []byte{1, 2, 3},
+					ValueMsat:       test.amt,
+
+					MinFinalCLTVExpiryDelta: 12,
+					BlocksUntilExpiry:       200,
+				},
+			)
+			require.Equal(t, wantInbound, gotInbound)
+			if test.err != nil {
+				require.ErrorIs(t, err, test.err)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Len(t, paths, len(test.routes))
+		})
+	}
+}
+
+// TestBuildBlindedPathFetchChannelsError checks that BuildBlindedPaymentPaths
+// fails when it cannot fetch our channels to compute the inbound.
+func TestBuildBlindedPathFetchChannelsError(t *testing.T) {
+	t.Parallel()
+
+	errFetch := errors.New("fetch failed")
+	_, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
+		FetchOurOpenChannels: func() ([]*chanstate.OpenChannel, error) {
+			return nil, errFetch
+		},
+		FindRoutes: func(lnwire.MilliSatoshi,
+			map[route.Vertex]lnwire.MilliSatoshi) ([]*route.Route,
+			error) {
+
+			return nil, errors.New("no routes")
+		},
+		ValueMsat: 1_000,
+	})
+	require.ErrorIs(t, err, errFetch)
+}
+
+// noPolicyBuffer is an AddPolicyBuffer callback that keeps the policy.
+func noPolicyBuffer(p *BlindedHopPolicy) (*BlindedHopPolicy, error) {
+	return p, nil
 }

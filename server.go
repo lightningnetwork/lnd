@@ -6602,8 +6602,9 @@ func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 
 	paths, err := blindedpath.BuildBlindedPaymentPaths(
 		&blindedpath.BuildBlindedPathCfg{
-			FindRoutes: func(value lnwire.MilliSatoshi) (
-				[]*route.Route, error) {
+			FindRoutes: func(value lnwire.MilliSatoshi,
+				inbound map[route.Vertex]lnwire.MilliSatoshi,
+			) ([]*route.Route, error) {
 
 				// Any peer can start this search with an
 				// invoice request. The search takes no
@@ -6613,7 +6614,7 @@ func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 				// in-flight limit of the handler bound the
 				// cost.
 				return s.chanRouter.FindBlindedPaths(
-					selfNode, value, nil,
+					selfNode, value, inbound,
 					s.defaultMC.GetProbability,
 					restrictions,
 				)

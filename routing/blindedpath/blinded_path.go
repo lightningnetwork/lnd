@@ -35,6 +35,10 @@ const (
 var errInvalidBlindedPath = errors.New("the chosen path results in an " +
 	"unusable blinded path")
 
+// ErrNotEnoughInbound indicates that the peers of the built blinded paths
+// cannot forward the invoice amount to us.
+var ErrNotEnoughInbound = errors.New("not enough inbound for blinded paths")
+
 // UsableInbound returns the inbound that each peer can forward to us, summed
 // over all our channels with that peer. The inbound of a channel is the remote
 // balance minus the reserve of the remote party, and it is never negative. Each
@@ -74,8 +78,10 @@ type BuildBlindedPathCfg struct {
 	// nodes advertising the route blinding feature bit. They may be of
 	// various lengths and may even contain only a single hop. Any route
 	// shorter than MinNumHops will be padded with dummy hops during route
-	// construction.
-	FindRoutes func(value lnwire.MilliSatoshi) ([]*route.Route, error)
+	// construction. The inbound map holds the usable inbound per peer.
+	FindRoutes func(value lnwire.MilliSatoshi,
+		inbound map[route.Vertex]lnwire.MilliSatoshi,
+	) ([]*route.Route, error)
 
 	// FetchChannelEdgesByID attempts to look up the two directed edges for
 	// the channel identified by the channel ID.
@@ -152,13 +158,22 @@ type BuildBlindedPathCfg struct {
 }
 
 // BuildBlindedPaymentPaths uses the passed config to construct a set of blinded
-// payment paths that can be added to the invoice.
+// payment paths that can be added to the invoice. It returns
+// ErrNotEnoughInbound if the peers of the paths cannot forward a non-zero
+// ValueMsat to us. Inbound is not reserved, so concurrent invoices can count
+// the same inbound.
 func BuildBlindedPaymentPaths(cfg *BuildBlindedPathCfg) (
 	[]*zpay32.BlindedPaymentPath, error) {
 
+	chans, err := cfg.FetchOurOpenChannels()
+	if err != nil {
+		return nil, err
+	}
+	inbound := UsableInbound(chans)
+
 	// Find some appropriate routes for the value to be routed. This will
 	// return a set of routes made up of real nodes.
-	routes, err := cfg.FindRoutes(cfg.ValueMsat)
+	routes, err := cfg.FindRoutes(cfg.ValueMsat, inbound)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +186,10 @@ func BuildBlindedPaymentPaths(cfg *BuildBlindedPathCfg) (
 	// Not every route returned will necessarily result in a usable blinded
 	// path and so the number of paths returned might be less than the
 	// number of real routes returned by FindRoutes above.
-	paths := make([]*zpay32.BlindedPaymentPath, 0, len(routes))
+	var (
+		paths       = make([]*zpay32.BlindedPaymentPath, 0, len(routes))
+		builtRoutes = make([]*route.Route, 0, len(routes))
+	)
 
 	// For each route returned, we will construct the associated blinded
 	// payment path.
@@ -200,13 +218,59 @@ func BuildBlindedPaymentPaths(cfg *BuildBlindedPathCfg) (
 		log.Debugf("Route selected for blinded path: %s", candidatePath)
 
 		paths = append(paths, path)
+		builtRoutes = append(builtRoutes, route)
 	}
 
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("could not build any blinded paths")
 	}
 
+	total := routesInbound(builtRoutes, inbound)
+
+	// The error goes back to an RPC caller that may not read channel
+	// balances, so only the log states the inbound.
+	if cfg.ValueMsat > 0 && total < cfg.ValueMsat {
+		log.Debugf("Refusing blinded paths for amount %v above "+
+			"inbound %v", cfg.ValueMsat, total)
+
+		return nil, fmt.Errorf("%w: amount %v", ErrNotEnoughInbound,
+			cfg.ValueMsat)
+	}
+
 	return paths, nil
+}
+
+// routesInbound returns the inbound that the last peers of the routes can
+// forward to us. It counts each peer once. A route that starts at our node can
+// use the inbound of all our channels.
+func routesInbound(routes []*route.Route,
+	inbound map[route.Vertex]lnwire.MilliSatoshi) lnwire.MilliSatoshi {
+
+	var (
+		fromUs bool
+		peers  = make(map[route.Vertex]bool, len(routes))
+	)
+	for _, r := range routes {
+		switch len(r.Hops) {
+		case 0:
+			fromUs = true
+
+		case 1:
+			peers[r.SourcePubKey] = true
+
+		default:
+			peers[r.Hops[len(r.Hops)-2].PubKeyBytes] = true
+		}
+	}
+
+	var total lnwire.MilliSatoshi
+	for peer, amt := range inbound {
+		if fromUs || peers[peer] {
+			total += amt
+		}
+	}
+
+	return total
 }
 
 // buildBlindedPaymentPath takes a route from an introduction node to this node

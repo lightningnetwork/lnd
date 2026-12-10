@@ -2,6 +2,7 @@ package input
 
 import (
 	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/shrincs"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
@@ -419,6 +420,52 @@ const (
 	//	- control_block: 33 bytes
 	ShrincsWalletWitnessSize = 1 + 3 + ShrincsWalletSigSize + 1 +
 		ShrincsWalletScriptSize + 1 + 33
+
+	// ShrincsStatelessSigSize 5778 bytes
+	//	- stateless signature: 5777 bytes
+	//	- sighash type: 1 byte
+	//
+	// The size of a stateless SHRINCS signature with its sighash byte. A
+	// key of any tree depth makes it: once its stateful signatures are
+	// used up, and always if it is a recovered key.
+	ShrincsStatelessSigSize = shrincs.StatelessSignatureSize + 1
+
+	// ShrincsToLocalStatelessWitnessSize 5874 bytes
+	//
+	// The witness that spends a to_local output through its delay leaf
+	// with a stateless signature. Like the three witnesses that follow,
+	// it differs from its stateful counterpart in the signature only,
+	// whose length still takes three bytes.
+	ShrincsToLocalStatelessWitnessSize = ShrincsToLocalWitnessSize -
+		ShrincsCommitSigSize + ShrincsStatelessSigSize
+
+	// ShrincsToLocalRevokeStatelessWitnessSize 5936 bytes
+	//
+	// The witness that spends a to_local output through its revocation
+	// leaf with a stateless signature.
+	ShrincsToLocalRevokeStatelessWitnessSize = ShrincsStatelessSigSize +
+		ShrincsToLocalRevokeWitnessSize - ShrincsCommitSigSize
+
+	// ShrincsToRemoteStatelessWitnessSize 5870 bytes
+	//
+	// The witness that spends a to_remote output with a stateless
+	// signature.
+	ShrincsToRemoteStatelessWitnessSize = ShrincsToRemoteWitnessSize -
+		ShrincsCommitSigSize + ShrincsStatelessSigSize
+
+	// ShrincsWalletStatelessWitnessSize 5868 bytes
+	//
+	// The witness that spends an output of a P2MR wallet address with a
+	// stateless signature.
+	ShrincsWalletStatelessWitnessSize = ShrincsWalletWitnessSize -
+		ShrincsWalletSigSize + ShrincsStatelessSigSize
+
+	// ShrincsFundingStatelessSigExtra 4891 bytes
+	//
+	// What a stateless signature adds to the witness of a funding spend,
+	// which is estimated for stateful signatures of the largest size.
+	ShrincsFundingStatelessSigExtra = ShrincsStatelessSigSize -
+		ShrincsFundingMaxSigSize
 
 	// ShrincsCommitmentTxWitnessWeight 1920 weight
 	//

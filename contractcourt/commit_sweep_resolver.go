@@ -480,12 +480,23 @@ func (c *commitSweepResolver) decideWitnessType() (input.WitnessType, error) {
 	var witnessType input.WitnessType
 	switch {
 	// The local delayed output for a channel with SHRINCS funding keys.
+	// The witness type follows the kind of signature that our SHRINCS
+	// commitment key makes: a stateless one if the key is a recovered
+	// one, as after a restore of the channel from a backup.
 	case isLocalCommitTx && c.chanType.HasShrincsFunding():
-		witnessType = input.ShrincsLocalCommitSpend
+		witnessType = input.ShrincsWitnessType(
+			c.Signer, signDesc.KeyDesc.KeyLocator,
+			input.ShrincsCommitTreeDepth,
+			input.ShrincsLocalCommitSpend,
+		)
 
 	// The CSV 1 delayed output for a channel with SHRINCS funding keys.
 	case !isLocalCommitTx && c.chanType.HasShrincsFunding():
-		witnessType = input.ShrincsRemoteCommitSpend
+		witnessType = input.ShrincsWitnessType(
+			c.Signer, signDesc.KeyDesc.KeyLocator,
+			input.ShrincsCommitTreeDepth,
+			input.ShrincsRemoteCommitSpend,
+		)
 
 	// The local delayed output for a final taproot channel.
 	case isLocalCommitTx && c.chanType.IsTaprootFinal():

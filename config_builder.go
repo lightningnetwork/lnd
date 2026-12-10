@@ -696,6 +696,7 @@ func (d *DefaultWalletImpl) BuildWalletConfig(ctx context.Context,
 		ChainSource:      partialChainControl.ChainSource,
 		WatchOnly:        d.watchOnly,
 		MigrateWatchOnly: d.migrateWatchOnly,
+		ShrincsKeys:      d.cfg.ProtocolOptions.ShrincsFundingChans,
 	}
 
 	// Parse coin selection strategy.

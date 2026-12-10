@@ -298,15 +298,7 @@ func (m *MockSigner) shrincsSigner(keyLoc keychain.KeyLocator,
 		return nil, fmt.Errorf("mock signer without private keys")
 	}
 
-	mockShrincsCachesMu.Lock()
-	cache, ok := mockShrincsCaches[m]
-	if !ok {
-		cache = NewShrincsSignerCache()
-		mockShrincsCaches[m] = cache
-	}
-	mockShrincsCachesMu.Unlock()
-
-	return cache.Signer(
+	return m.shrincsCache().Signer(
 		keyLoc, treeDepth, func() (*btcec.PrivateKey, error) {
 			h := sha256.New()
 			h.Write(m.Privkeys[0].Serialize())
@@ -317,6 +309,20 @@ func (m *MockSigner) shrincsSigner(keyLoc keychain.KeyLocator,
 			return priv, nil
 		},
 	)
+}
+
+// shrincsCache returns the SHRINCS keys of the mock signer, and their state.
+func (m *MockSigner) shrincsCache() *ShrincsSignerCache {
+	mockShrincsCachesMu.Lock()
+	defer mockShrincsCachesMu.Unlock()
+
+	cache, ok := mockShrincsCaches[m]
+	if !ok {
+		cache = NewShrincsSignerCache()
+		mockShrincsCaches[m] = cache
+	}
+
+	return cache
 }
 
 // ShrincsPubKey returns the public key of the SHRINCS key for a key locator.
@@ -344,7 +350,7 @@ func (m *MockSigner) SignShrincs(keyLoc keychain.KeyLocator, treeDepth uint8,
 		return nil, err
 	}
 
-	return SignShrincsDigest(signer, counter, digest)
+	return m.shrincsCache().SignCounter(signer, keyLoc, counter, digest)
 }
 
 // SignShrincsNext signs a digest with the SHRINCS key for a key locator, with
@@ -359,13 +365,43 @@ func (m *MockSigner) SignShrincsNext(keyLoc keychain.KeyLocator,
 		return nil, err
 	}
 
-	mockShrincsCachesMu.Lock()
-	cache := mockShrincsCaches[m]
-	mockShrincsCachesMu.Unlock()
+	return m.shrincsCache().SignNext(signer, keyLoc, treeDepth, digest)
+}
 
-	return SignShrincsDigest(
-		signer, cache.NextCounter(keyLoc, treeDepth), digest,
-	)
+// NextShrincsKey returns the locator of the next unused wallet key of a key
+// family, which the mock signer counts in memory.
+//
+// NOTE: This is part of the ShrincsSigner interface.
+func (m *MockSigner) NextShrincsKey(
+	family keychain.KeyFamily) (keychain.KeyLocator, error) {
+
+	return m.shrincsCache().NextKey(family), nil
+}
+
+// ShrincsKeyRecovered returns whether a key was marked as a recovered one
+// with SetShrincsKeyRecovered.
+//
+// NOTE: This is part of the ShrincsSigner interface.
+func (m *MockSigner) ShrincsKeyRecovered(
+	keyLoc keychain.KeyLocator) (bool, error) {
+
+	return m.shrincsCache().Recovered(keyLoc), nil
+}
+
+// SetShrincsKeyRecovered marks a key as a recovered one, which only signs
+// statelessly from then on.
+func (m *MockSigner) SetShrincsKeyRecovered(keyLoc keychain.KeyLocator) {
+	m.shrincsCache().SetRecovered(keyLoc)
+}
+
+// ShrincsKeyState returns the state of a key that the mock signer keeps the
+// counter of.
+//
+// NOTE: This is part of the ShrincsSigner interface.
+func (m *MockSigner) ShrincsKeyState(keyLoc keychain.KeyLocator,
+	treeDepth uint8) (ShrincsKeyState, error) {
+
+	return m.shrincsCache().State(keyLoc, treeDepth), nil
 }
 
 // A compile time check to ensure MockSigner implements ShrincsSigner.

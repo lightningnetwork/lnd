@@ -308,6 +308,20 @@ const (
 	//A witness that spends an output of a P2MR address of the wallet, with the
 	//SHRINCS key of the address.
 	WitnessType_SHRINCS_WALLET_SPEND WitnessType = 46
+	//
+	//SHRINCS_LOCAL_COMMIT_SPEND with a stateless signature, which is several
+	//times the size of a stateful one. A SHRINCS key signs statelessly once its
+	//stateful signatures are used up, and always if it is a recovered key.
+	WitnessType_SHRINCS_LOCAL_COMMIT_SPEND_STATELESS WitnessType = 47
+	//
+	//SHRINCS_REMOTE_COMMIT_SPEND with a stateless signature.
+	WitnessType_SHRINCS_REMOTE_COMMIT_SPEND_STATELESS WitnessType = 48
+	//
+	//SHRINCS_COMMITMENT_REVOKE with a stateless signature.
+	WitnessType_SHRINCS_COMMITMENT_REVOKE_STATELESS WitnessType = 49
+	//
+	//SHRINCS_WALLET_SPEND with a stateless signature.
+	WitnessType_SHRINCS_WALLET_SPEND_STATELESS WitnessType = 50
 )
 
 // Enum value maps for WitnessType.
@@ -360,6 +374,10 @@ var (
 		44: "SHRINCS_REMOTE_COMMIT_SPEND",
 		45: "SHRINCS_COMMITMENT_REVOKE",
 		46: "SHRINCS_WALLET_SPEND",
+		47: "SHRINCS_LOCAL_COMMIT_SPEND_STATELESS",
+		48: "SHRINCS_REMOTE_COMMIT_SPEND_STATELESS",
+		49: "SHRINCS_COMMITMENT_REVOKE_STATELESS",
+		50: "SHRINCS_WALLET_SPEND_STATELESS",
 	}
 	WitnessType_value = map[string]int32{
 		"UNKNOWN_WITNESS":                                    0,
@@ -409,6 +427,10 @@ var (
 		"SHRINCS_REMOTE_COMMIT_SPEND":                        44,
 		"SHRINCS_COMMITMENT_REVOKE":                          45,
 		"SHRINCS_WALLET_SPEND":                               46,
+		"SHRINCS_LOCAL_COMMIT_SPEND_STATELESS":               47,
+		"SHRINCS_REMOTE_COMMIT_SPEND_STATELESS":              48,
+		"SHRINCS_COMMITMENT_REVOKE_STATELESS":                49,
+		"SHRINCS_WALLET_SPEND_STATELESS":                     50,
 	}
 )
 
@@ -5354,7 +5376,7 @@ const file_walletrpc_walletkit_proto_rawDesc = "" +
 	"\x13WITNESS_PUBKEY_HASH\x10\x01\x12\x1e\n" +
 	"\x1aNESTED_WITNESS_PUBKEY_HASH\x10\x02\x12%\n" +
 	"!HYBRID_NESTED_WITNESS_PUBKEY_HASH\x10\x03\x12\x12\n" +
-	"\x0eTAPROOT_PUBKEY\x10\x04*\xb1\r\n" +
+	"\x0eTAPROOT_PUBKEY\x10\x04*\xd3\x0e\n" +
 	"\vWitnessType\x12\x13\n" +
 	"\x0fUNKNOWN_WITNESS\x10\x00\x12\x18\n" +
 	"\x14COMMITMENT_TIME_LOCK\x10\x01\x12\x17\n" +
@@ -5403,7 +5425,11 @@ const file_walletrpc_walletkit_proto_rawDesc = "" +
 	"\x1aSHRINCS_LOCAL_COMMIT_SPEND\x10+\x12\x1f\n" +
 	"\x1bSHRINCS_REMOTE_COMMIT_SPEND\x10,\x12\x1d\n" +
 	"\x19SHRINCS_COMMITMENT_REVOKE\x10-\x12\x18\n" +
-	"\x14SHRINCS_WALLET_SPEND\x10.*V\n" +
+	"\x14SHRINCS_WALLET_SPEND\x10.\x12(\n" +
+	"$SHRINCS_LOCAL_COMMIT_SPEND_STATELESS\x10/\x12)\n" +
+	"%SHRINCS_REMOTE_COMMIT_SPEND_STATELESS\x100\x12'\n" +
+	"#SHRINCS_COMMITMENT_REVOKE_STATELESS\x101\x12\"\n" +
+	"\x1eSHRINCS_WALLET_SPEND_STATELESS\x102*V\n" +
 	"\x11ChangeAddressType\x12#\n" +
 	"\x1fCHANGE_ADDRESS_TYPE_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18CHANGE_ADDRESS_TYPE_P2TR\x10\x012\x81\x13\n" +

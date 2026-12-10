@@ -7,6 +7,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
@@ -1255,4 +1256,57 @@ func TestAddWalletInputsExactDensityOrder(t *testing.T) {
 				set.inputs[1].SignDesc().Output.Value)
 		})
 	}
+}
+
+// TestCreateWalletTxInputShrincs tests that a P2MR output of the wallet
+// becomes an input with the witness type for the kind of signature that the
+// SHRINCS key of its address makes, so that a sweep which takes the output
+// along pays for its witness.
+func TestCreateWalletTxInputShrincs(t *testing.T) {
+	t.Parallel()
+
+	pkScript, err := txscript.PayToMerkleRootScript(make([]byte, 32))
+	require.NoError(t, err)
+
+	testCases := []struct {
+		stateless   bool
+		witnessType input.StandardWitnessType
+		witnessSize int
+	}{{
+		stateless:   false,
+		witnessType: input.ShrincsWalletSpend,
+		witnessSize: input.ShrincsWalletWitnessSize,
+	}, {
+		stateless:   true,
+		witnessType: input.ShrincsWalletSpendStateless,
+		witnessSize: input.ShrincsWalletStatelessWitnessSize,
+	}}
+	for _, tc := range testCases {
+		inp, err := createWalletTxInput(&lnwallet.Utxo{
+			AddressType:      lnwallet.ShrincsMerkleRoot,
+			Value:            100_000,
+			PkScript:         pkScript,
+			ShrincsStateless: tc.stateless,
+		})
+		require.NoError(t, err)
+		require.Equal(t, tc.witnessType, inp.WitnessType())
+
+		size, _, err := inp.WitnessType().SizeUpperBound()
+		require.NoError(t, err)
+		require.EqualValues(t, tc.witnessSize, size)
+
+		// Only a stateful signature uses up a one-time key, which is
+		// what makes the fee of a sweep rise in larger steps.
+		require.Equal(
+			t, !tc.stateless,
+			input.HasStatefulSignature(inp.WitnessType()),
+		)
+	}
+
+	// A stateless signature is 5084 bytes larger than the stateful one
+	// of a wallet key.
+	require.Equal(
+		t, 5084, input.ShrincsWalletStatelessWitnessSize-
+			input.ShrincsWalletWitnessSize,
+	)
 }

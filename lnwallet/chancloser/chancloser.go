@@ -282,6 +282,14 @@ type ChanCloser struct {
 	auxShape fn.Option[AuxCloseShape]
 }
 
+// shrincsFundingChannel is implemented by the channels that can tell which
+// kind of signature their SHRINCS funding key makes next.
+type shrincsFundingChannel interface {
+	// ShrincsFundingKeyState returns the state of the local SHRINCS
+	// funding key of the channel, and false for a channel without one.
+	ShrincsFundingKeyState() (input.ShrincsKeyState, bool)
+}
+
 // calcCoopCloseFee computes an "ideal" absolute co-op close fee given the
 // delivery scripts of both parties, any extra (e.g. auxiliary) close outputs
 // to include in the weight estimate, and our ideal fee rate.
@@ -477,6 +485,18 @@ func (c *ChanCloser) initFeeBaseline() error {
 		feeChanType, localTxOut, remoteTxOut, extraTxOuts,
 		c.idealFeeRate,
 	)
+
+	// The estimate is for stateful SHRINCS signatures. Our own one is
+	// stateless once the stateful signatures of our funding key are used
+	// up, which makes the witness of the closing transaction larger.
+	if shrincsChan, ok := c.cfg.Channel.(shrincsFundingChannel); ok {
+		state, ok := shrincsChan.ShrincsFundingKeyState()
+		if ok && !state.Stateful() {
+			c.idealFeeSat += c.idealFeeRate.FeeForWeight(
+				input.ShrincsFundingStatelessSigExtra,
+			)
+		}
+	}
 
 	// When we're the initiator, we'll want to also factor in the highest
 	// fee we want to pay. This'll either be 3x the ideal fee, or the

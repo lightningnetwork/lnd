@@ -710,6 +710,17 @@ func executeCommitOutputSpend(t *testing.T, signer input.Signer,
 	require.NoError(t, err)
 	sweepTx.TxIn[0].Witness = script.Witness
 
+	// The witness is no larger than what a sweep pays for, and no more
+	// than the few bytes smaller that a short delay saves in the script.
+	sizeBound, _, err := witnessType.SizeUpperBound()
+	require.NoError(t, err)
+	witnessSize := script.Witness.SerializeSize()
+	require.LessOrEqual(t, witnessSize, int(sizeBound))
+	require.GreaterOrEqual(t, witnessSize, int(sizeBound)-3)
+	if input.StatefulShrincsWitnessType(witnessType) != witnessType {
+		require.Len(t, script.Witness[0], input.ShrincsStatelessSigSize)
+	}
+
 	vm, err := txscript.NewEngine(
 		commitOut.PkScript, sweepTx, 0, p2mrTripwireFlags, nil, hashes,
 		commitOut.Value, prevOuts,
@@ -1292,4 +1303,146 @@ func TestShrincsKeyReserve(t *testing.T) {
 	require.False(t, ok)
 	_, ok = plainAlice.channelState.ShrincsSignaturesLeft()
 	require.False(t, ok)
+}
+
+// TestShrincsRecoveredKeys checks what a channel with SHRINCS funding keys
+// does once its keys are recovered keys, whose state counters can't be
+// trusted: it signs no commitment for the remote party anymore, counts as
+// out of stateful signatures, and still gets its funds back, with stateless
+// signatures that the witness types of its sweeps are sized for.
+func TestShrincsRecoveredKeys(t *testing.T) {
+	t.Parallel()
+
+	alice, bob, err := CreateTestChannels(t, shrincsChanType)
+	require.NoError(t, err)
+
+	addTestHTLC(t, alice, bob, 0)
+	require.NoError(t, ForceStateTransition(alice, bob))
+
+	shrincsFunding := alice.channelState.ShrincsFunding
+	signer, ok := alice.Signer.(*input.MockSigner)
+	require.True(t, ok)
+
+	// With keys of its own, the channel has stateful signatures left,
+	// and sweeps its outputs with the usual witness types.
+	state, ok := alice.ShrincsFundingKeyState()
+	require.True(t, ok)
+	require.Equal(t, input.ShrincsKeyLive, state)
+	left, _, ok := alice.ShrincsKeyReserve(0)
+	require.True(t, ok)
+	require.Positive(t, left)
+
+	witnessType := func(
+		stateful input.StandardWitnessType) input.StandardWitnessType {
+
+		return input.ShrincsWitnessType(
+			alice.Signer, shrincsFunding.LocalCommitKeyLoc,
+			input.ShrincsCommitTreeDepth, stateful,
+		)
+	}
+	require.Equal(
+		t, input.ShrincsLocalCommitSpend,
+		witnessType(input.ShrincsLocalCommitSpend),
+	)
+
+	// A signer without SHRINCS keys knows no key state, and a witness
+	// type that is not signed with a SHRINCS key has no other form.
+	require.Equal(
+		t, input.ShrincsLocalCommitSpend, input.ShrincsWitnessType(
+			&input.MockSigner{}, shrincsFunding.LocalCommitKeyLoc,
+			input.ShrincsCommitTreeDepth,
+			input.ShrincsLocalCommitSpend,
+		),
+	)
+	signer.SetShrincsKeyRecovered(shrincsFunding.LocalKeyLoc)
+	signer.SetShrincsKeyRecovered(shrincsFunding.LocalCommitKeyLoc)
+	require.Equal(
+		t, input.CommitmentTimeLock,
+		witnessType(input.CommitmentTimeLock),
+	)
+
+	// The keys are recovered keys now.
+	state, ok = alice.ShrincsFundingKeyState()
+	require.True(t, ok)
+	require.Equal(t, input.ShrincsKeyRecovered, state)
+	left, reserve, ok := alice.ShrincsKeyReserve(0)
+	require.True(t, ok)
+	require.Zero(t, left)
+	require.Positive(t, reserve)
+
+	for _, stateful := range []input.StandardWitnessType{
+		input.ShrincsLocalCommitSpend, input.ShrincsRemoteCommitSpend,
+		input.ShrincsCommitmentRevoke,
+	} {
+		stateless := witnessType(stateful)
+		require.NotEqual(t, stateful, stateless)
+		require.Equal(
+			t, input.StatelessShrincsWitnessType(stateful),
+			input.WitnessType(stateless),
+		)
+		require.Equal(
+			t, input.WitnessType(stateful),
+			input.StatefulShrincsWitnessType(stateless),
+		)
+		require.False(t, input.HasStatefulSignature(stateless))
+	}
+
+	// Alice doesn't sign another commitment for Bob: her signature would
+	// be a stateless one, which the fee of a commitment doesn't pay for.
+	addTestHTLC(t, alice, bob, 1)
+	_, err = alice.SignNextCommitment(ctxb)
+	require.ErrorIs(t, err, ErrShrincsKeyExhausted)
+
+	// She goes to chain with a stateless signature of her own.
+	alice.ResetState()
+	summary, err := alice.ForceClose()
+	require.NoError(t, err)
+	commitTx := summary.CloseTx
+
+	witness := commitTx.TxIn[0].Witness
+	require.Len(t, witness, 4)
+	require.True(
+		t, txscript.IsStatelessShrincsSig(witness[0]) !=
+			txscript.IsStatelessShrincsSig(witness[1]),
+	)
+	require.NoError(t, executeFundingSpend(
+		t, alice, commitTx, p2mrTripwireFlags,
+	))
+
+	// Her output is swept with a stateless signature too, which the
+	// witness type for the state of her key is sized for.
+	aliceRes := summary.ContractResolutions.UnwrapOrFail(t).CommitResolution
+	require.NotNil(t, aliceRes)
+	csvDelay := uint32(alice.channelState.LocalChanCfg.CsvDelay)
+	require.NoError(t, executeCommitOutputSpend(
+		t, alice.Signer, commitTx, aliceRes.SelfOutPoint,
+		aliceRes.SelfOutputSignDesc,
+		witnessType(input.ShrincsLocalCommitSpend), csvDelay,
+	))
+
+	// Bob's keys are his own. He sweeps his output from the commitment
+	// of Alice with a stateful signature.
+	commitTxHash := commitTx.TxHash()
+	bobSummary, err := NewUnilateralCloseSummary(
+		bob.channelState, bob.Signer, &chainntnfs.SpendDetail{
+			SpendingTx:    commitTx,
+			SpenderTxHash: &commitTxHash,
+		}, bob.channelState.RemoteCommitment,
+		bob.channelState.RemoteCurrentRevocation,
+		fn.None[AuxLeafStore](), fn.None[AuxContractResolver](),
+		fn.None[AuxSigner](),
+	)
+	require.NoError(t, err)
+	bobRes := bobSummary.CommitResolution
+	require.NotNil(t, bobRes)
+
+	bobType := input.ShrincsWitnessType(
+		bob.Signer, bobRes.SelfOutputSignDesc.KeyDesc.KeyLocator,
+		input.ShrincsCommitTreeDepth, input.ShrincsRemoteCommitSpend,
+	)
+	require.Equal(t, input.ShrincsRemoteCommitSpend, bobType)
+	require.NoError(t, executeCommitOutputSpend(
+		t, bob.Signer, commitTx, bobRes.SelfOutPoint,
+		bobRes.SelfOutputSignDesc, bobType, 1,
+	))
 }

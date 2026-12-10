@@ -37,6 +37,13 @@ func TestCommitSweepResolverShrincsWitnessType(t *testing.T) {
 	require.NoError(t, err)
 	theirKey := input.ShrincsPubKey{1}
 
+	// A second signer has the same key as a recovered key, which only
+	// signs statelessly.
+	recoveredSigner := input.NewMockSigner(
+		[]*btcec.PrivateKey{priv}, &chaincfg.RegressionNetParams,
+	)
+	recoveredSigner.SetShrincsKeyRecovered(keyLoc)
+
 	const csvDelay = 144
 	toLocal, err := input.NewShrincsLocalCommitScript(
 		csvDelay, ourKey, theirKey, [32]byte{2},
@@ -50,6 +57,7 @@ func TestCommitSweepResolverShrincsWitnessType(t *testing.T) {
 		script        *input.ShrincsCommitScript
 		path          input.ScriptPath
 		maturityDelay uint32
+		signer        input.Signer
 		witnessType   input.WitnessType
 	}{{
 		name:          "our commitment",
@@ -71,6 +79,31 @@ func TestCommitSweepResolverShrincsWitnessType(t *testing.T) {
 		path:          input.ScriptPathDelay,
 		maturityDelay: 1,
 		witnessType:   input.ShrincsLocalCommitSpend,
+	}, {
+		// A key with stateful signatures left sweeps with the usual
+		// witness type.
+		name:          "their commitment, key of the wallet",
+		script:        toRemote,
+		path:          input.ScriptPathSuccess,
+		maturityDelay: 1,
+		signer:        signer,
+		witnessType:   input.ShrincsRemoteCommitSpend,
+	}, {
+		// A recovered key signs statelessly, as after the restore of
+		// a channel backup. The sweep must pay for that witness.
+		name:          "their commitment, recovered key",
+		script:        toRemote,
+		path:          input.ScriptPathSuccess,
+		maturityDelay: 1,
+		signer:        recoveredSigner,
+		witnessType:   input.ShrincsRemoteCommitSpendStateless,
+	}, {
+		name:          "our commitment, recovered key",
+		script:        toLocal,
+		path:          input.ScriptPathDelay,
+		maturityDelay: csvDelay,
+		signer:        recoveredSigner,
+		witnessType:   input.ShrincsLocalCommitSpendStateless,
 	}}
 
 	for _, test := range tests {
@@ -91,6 +124,7 @@ func TestCommitSweepResolverShrincsWitnessType(t *testing.T) {
 				t, resolution, 100,
 			)
 			ctx.resolver.chanType = shrincsChanType
+			ctx.resolver.Signer = test.signer
 
 			witnessType, err := ctx.resolver.decideWitnessType()
 			require.NoError(t, err)
@@ -106,6 +140,7 @@ func TestCommitSweepResolverShrincsWitnessType(t *testing.T) {
 			)
 			require.NoError(t, err)
 			restored.chanType = shrincsChanType
+			restored.Signer = test.signer
 			require.Equal(
 				t, signDesc.WitnessScript,
 				restored.commitResolution.SelfOutputSignDesc.

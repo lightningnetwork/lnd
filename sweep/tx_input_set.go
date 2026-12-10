@@ -99,6 +99,9 @@ func createWalletTxInput(utxo *lnwallet.Utxo) (input.Input, error) {
 		signDesc.HashType = txscript.SigHashDefault
 	case lnwallet.ShrincsMerkleRoot:
 		witnessType = input.ShrincsWalletSpend
+		if utxo.ShrincsStateless {
+			witnessType = input.ShrincsWalletSpendStateless
+		}
 	default:
 		return nil, fmt.Errorf("unknown address type %v",
 			utxo.AddressType)

@@ -303,10 +303,22 @@ func newTestWallet(t *testing.T, netParams *chaincfg.Params,
 
 	chainBackend, miner := getChainBackend(t, netParams)
 
+	return newTestWalletOnChain(
+		t, netParams, seedBytes, chainBackend, time.Time{},
+	), miner
+}
+
+// newTestWalletOnChain creates a new test wallet with the given birthday on
+// top of a chain backend, and starts it.
+func newTestWalletOnChain(t *testing.T, netParams *chaincfg.Params,
+	seedBytes []byte, chainBackend chain.Interface,
+	birthday time.Time) *BtcWallet {
+
 	loaderOpt := LoaderWithLocalWalletDB(t.TempDir(), false, time.Minute)
 	config := Config{
 		PrivatePass: []byte("some-pass"),
 		HdSeed:      seedBytes,
+		Birthday:    birthday,
 		NetParams:   netParams,
 		CoinType:    netParams.HDCoinType,
 		ChainSource: chainBackend,
@@ -331,7 +343,36 @@ func newTestWallet(t *testing.T, netParams *chaincfg.Params,
 		require.NoError(t, w.Stop())
 	})
 
-	return w, miner
+	return w
+}
+
+// newChainBackend returns another chain backend on top of a miner.
+func newChainBackend(t *testing.T, netParams *chaincfg.Params,
+	miner *rpctest.Harness) chain.Interface {
+
+	rpcConfig := miner.RPCConfig()
+	chainClient, err := chain.NewRPCClient(
+		netParams, rpcConfig.Host, rpcConfig.User, rpcConfig.Pass,
+		rpcConfig.Certificates, false, 20,
+	)
+	require.NoError(t, err)
+
+	return chainClient
+}
+
+// waitShrincsKeys waits until the wallet can hand out SHRINCS keys, and
+// returns the epoch of its keys.
+func waitShrincsKeys(t *testing.T, w *BtcWallet) uint32 {
+	t.Helper()
+
+	require.Eventually(
+		t, w.ShrincsKeysReady, time.Minute, 20*time.Millisecond,
+	)
+	epoch, ok, err := w.shrincsEpoch()
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	return epoch
 }
 
 // getChainBackend returns a simple btcd based chain backend to back the wallet.
@@ -661,16 +702,13 @@ func TestSignCompactWithAddrError(t *testing.T) {
 func TestShrincsSignerCounters(t *testing.T) {
 	netParams := &chaincfg.RegressionNetParams
 	w, _ := newTestWallet(t, netParams, seedBytes)
+	waitShrincsKeys(t, w)
 
 	const treeDepth = 2
-	keyLoc := keychain.KeyLocator{
-		Family: keychain.KeyFamilyShrincsCommit,
-		Index:  1,
-	}
-	otherKeyLoc := keychain.KeyLocator{
-		Family: keychain.KeyFamilyShrincsCommit,
-		Index:  2,
-	}
+	keyLoc, err := w.NextShrincsKey(keychain.KeyFamilyShrincsCommit)
+	require.NoError(t, err)
+	otherKeyLoc, err := w.NextShrincsKey(keychain.KeyFamilyShrincsCommit)
+	require.NoError(t, err)
 
 	pubKey, err := w.ShrincsPubKey(keyLoc, treeDepth)
 	require.NoError(t, err)

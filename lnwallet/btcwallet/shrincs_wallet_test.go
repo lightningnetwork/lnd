@@ -24,6 +24,7 @@ import (
 func TestShrincsWalletAddress(t *testing.T) {
 	netParams := &chaincfg.RegressionNetParams
 	w, miner := newTestWallet(t, netParams, seedBytes)
+	epoch := waitShrincsKeys(t, w)
 
 	newAddr := func(change bool) (address.Address, []byte) {
 		t.Helper()
@@ -48,12 +49,15 @@ func TestShrincsWalletAddress(t *testing.T) {
 	addr2, pkScript2 := newAddr(true)
 	require.NotEqual(t, addr1.String(), addr2.String())
 
-	// The addresses are those of the next wallet keys of their key
-	// family, so they can be found again from the seed.
-	for index, pkScript := range [][]byte{pkScript1, pkScript2} {
+	// The addresses are those of the first wallet keys of the epoch of
+	// the wallet in their key family, so they can be found again from
+	// the seed.
+	for number, pkScript := range [][]byte{pkScript1, pkScript2} {
 		keyLoc := keychain.KeyLocator{
 			Family: keychain.KeyFamilyShrincsWallet,
-			Index:  uint32(index),
+			Index: input.ShrincsKeyIndex(
+				epoch, uint32(number),
+			),
 		}
 		pubKey, err := w.ShrincsPubKey(
 			keyLoc, input.ShrincsWalletTreeDepth,

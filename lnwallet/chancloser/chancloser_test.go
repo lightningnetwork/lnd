@@ -515,6 +515,72 @@ func TestInitFeeBaselineShrincs(t *testing.T) {
 	require.Less(t, v0Fee, relayFee)
 }
 
+// shrincsMockChannel is a mock channel with SHRINCS funding keys that tells
+// the state of its funding key.
+type shrincsMockChannel struct {
+	mockChannel
+
+	keyState input.ShrincsKeyState
+}
+
+// ShrincsFundingKeyState returns the state of the funding key of the mock.
+func (m *shrincsMockChannel) ShrincsFundingKeyState() (input.ShrincsKeyState,
+	bool) {
+
+	return m.keyState, true
+}
+
+// TestInitFeeBaselineShrincsStateless tests that the fee baseline of a
+// channel with SHRINCS funding keys pays for a stateless signature of ours
+// when our funding key makes no stateful ones anymore, and for stateful
+// signatures as long as it does.
+func TestInitFeeBaselineShrincsStateless(t *testing.T) {
+	t.Parallel()
+
+	const feeRate = chainfee.SatPerKWeight(1000)
+
+	baseline := func(keyState input.ShrincsKeyState) (btcutil.Amount,
+		btcutil.Amount) {
+
+		channel := &shrincsMockChannel{keyState: keyState}
+		channel.chanType = channeldb.SingleFunderTweaklessBit |
+			channeldb.AnchorOutputsBit |
+			channeldb.ZeroHtlcTxFeeBit | channeldb.ShrincsFundingBit
+
+		chanCloser := NewChanCloser(
+			ChanCloseCfg{
+				Channel:      channel,
+				FeeEstimator: &SimpleCoopFeeEstimator{},
+			}, DeliveryAddrWithKey{}, feeRate, 0, nil,
+			lntypes.Local,
+		)
+		require.NoError(t, chanCloser.initFeeBaseline())
+
+		return chanCloser.idealFeeSat, chanCloser.maxFee
+	}
+
+	statefulFee, statefulMaxFee := baseline(input.ShrincsKeyFresh)
+	liveFee, _ := baseline(input.ShrincsKeyLive)
+	require.Equal(t, statefulFee, liveFee)
+
+	// A stateless signature is 4891 bytes larger than the largest
+	// stateful one that the estimate is made for.
+	const extraWeight = input.ShrincsStatelessSigSize -
+		input.ShrincsFundingMaxSigSize
+	require.EqualValues(t, 4891, extraWeight)
+	extraFee := feeRate.FeeForWeight(extraWeight)
+	require.Positive(t, extraFee)
+
+	for _, keyState := range []input.ShrincsKeyState{
+		input.ShrincsKeyExhausted, input.ShrincsKeyRecovered,
+	} {
+		fee, maxFee := baseline(keyState)
+		require.Equal(t, statefulFee+extraFee, fee)
+		require.Greater(t, maxFee, statefulMaxFee)
+		require.Equal(t, fee*defaultMaxFeeMultiplier, maxFee)
+	}
+}
+
 // TestInitFeeBaselineWithAuxCloseOutputs tests that aux close outputs are
 // accounted for in the initial fee baseline calculation.
 func TestInitFeeBaselineWithAuxCloseOutputs(t *testing.T) {

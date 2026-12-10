@@ -1359,6 +1359,28 @@ enum WitnessType {
     SHRINCS key of the address.
     */
     SHRINCS_WALLET_SPEND = 46;
+
+    /*
+    SHRINCS_LOCAL_COMMIT_SPEND with a stateless signature, which is several
+    times the size of a stateful one. A SHRINCS key signs statelessly once its
+    stateful signatures are used up, and always if it is a recovered key.
+    */
+    SHRINCS_LOCAL_COMMIT_SPEND_STATELESS = 47;
+
+    /*
+    SHRINCS_REMOTE_COMMIT_SPEND with a stateless signature.
+    */
+    SHRINCS_REMOTE_COMMIT_SPEND_STATELESS = 48;
+
+    /*
+    SHRINCS_COMMITMENT_REVOKE with a stateless signature.
+    */
+    SHRINCS_COMMITMENT_REVOKE_STATELESS = 49;
+
+    /*
+    SHRINCS_WALLET_SPEND with a stateless signature.
+    */
+    SHRINCS_WALLET_SPEND_STATELESS = 50;
 }
 
 message PendingSweep {

@@ -72,6 +72,11 @@ type Config struct {
 	// coins when funding a transaction.
 	CoinSelectionStrategy wallet.CoinSelectionStrategy
 
+	// ShrincsKeys is set if the wallet hands out SHRINCS keys as a matter
+	// of course. Such a wallet doesn't count as synced before it knows
+	// which SHRINCS keys the earlier wallets of its seed handed out.
+	ShrincsKeys bool
+
 	// WatchOnly indicates that the wallet was initialized with public key
 	// material only and does not contain any private keys.
 	WatchOnly bool

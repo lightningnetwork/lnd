@@ -321,6 +321,25 @@ const (
 	// ShrincsWalletSpend is a witness that spends an output of a P2MR
 	// address of the wallet, with the SHRINCS key of the address.
 	ShrincsWalletSpend StandardWitnessType = 45
+
+	// ShrincsLocalCommitSpendStateless is ShrincsLocalCommitSpend with a
+	// stateless signature: the witness of a SHRINCS commitment key whose
+	// stateful signatures are used up, or that is a recovered key. Like
+	// the three types that follow, it differs from its counterpart in
+	// its size only. Which signature a key makes is up to the signer.
+	ShrincsLocalCommitSpendStateless StandardWitnessType = 46
+
+	// ShrincsRemoteCommitSpendStateless is ShrincsRemoteCommitSpend with
+	// a stateless signature.
+	ShrincsRemoteCommitSpendStateless StandardWitnessType = 47
+
+	// ShrincsCommitmentRevokeStateless is ShrincsCommitmentRevoke with a
+	// stateless signature.
+	ShrincsCommitmentRevokeStateless StandardWitnessType = 48
+
+	// ShrincsWalletSpendStateless is ShrincsWalletSpend with a stateless
+	// signature.
+	ShrincsWalletSpendStateless StandardWitnessType = 49
 )
 
 // String returns a human readable version of the target WitnessType.
@@ -465,6 +484,18 @@ func (wt StandardWitnessType) String() string {
 
 	case ShrincsWalletSpend:
 		return "ShrincsWalletSpend"
+
+	case ShrincsLocalCommitSpendStateless:
+		return "ShrincsLocalCommitSpendStateless"
+
+	case ShrincsRemoteCommitSpendStateless:
+		return "ShrincsRemoteCommitSpendStateless"
+
+	case ShrincsCommitmentRevokeStateless:
+		return "ShrincsCommitmentRevokeStateless"
+
+	case ShrincsWalletSpendStateless:
+		return "ShrincsWalletSpendStateless"
 
 	default:
 		return fmt.Sprintf("Unknown WitnessType: %v", uint32(wt))
@@ -612,12 +643,15 @@ func (wt StandardWitnessType) WitnessGenerator(signer Signer,
 			fallthrough
 		case TaprootPubKeySpend:
 			fallthrough
-		case ShrincsWalletSpend:
+		case ShrincsWalletSpend, ShrincsWalletSpendStateless:
 			fallthrough
 		case NestedWitnessKeyHash:
 			return signer.ComputeInputScript(tx, desc)
 
-		case ShrincsLocalCommitSpend, ShrincsRemoteCommitSpend:
+		case ShrincsLocalCommitSpend, ShrincsRemoteCommitSpend,
+			ShrincsLocalCommitSpendStateless,
+			ShrincsRemoteCommitSpendStateless:
+
 			witness, err := ShrincsCommitSpendDelay(
 				signer, desc, tx,
 			)
@@ -629,7 +663,9 @@ func (wt StandardWitnessType) WitnessGenerator(signer Signer,
 				Witness: witness,
 			}, nil
 
-		case ShrincsCommitmentRevoke:
+		case ShrincsCommitmentRevoke,
+			ShrincsCommitmentRevokeStateless:
+
 			witness, err := ShrincsCommitSpendRevoke(
 				signer, desc, tx,
 			)
@@ -1061,6 +1097,19 @@ func (wt StandardWitnessType) SizeUpperBound() (lntypes.WeightUnit,
 
 	case ShrincsWalletSpend:
 		return ShrincsWalletWitnessSize, false, nil
+
+	// The same spends with a stateless signature.
+	case ShrincsLocalCommitSpendStateless:
+		return ShrincsToLocalStatelessWitnessSize, false, nil
+
+	case ShrincsRemoteCommitSpendStateless:
+		return ShrincsToRemoteStatelessWitnessSize, false, nil
+
+	case ShrincsCommitmentRevokeStateless:
+		return ShrincsToLocalRevokeStatelessWitnessSize, false, nil
+
+	case ShrincsWalletSpendStateless:
+		return ShrincsWalletStatelessWitnessSize, false, nil
 	}
 
 	return 0, false, fmt.Errorf("unexpected witness type: %v", wt)

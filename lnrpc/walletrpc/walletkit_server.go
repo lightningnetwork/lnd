@@ -293,6 +293,10 @@ var (
 		input.ShrincsRemoteCommitSpend:                     WitnessType_SHRINCS_REMOTE_COMMIT_SPEND,
 		input.ShrincsCommitmentRevoke:                      WitnessType_SHRINCS_COMMITMENT_REVOKE,
 		input.ShrincsWalletSpend:                           WitnessType_SHRINCS_WALLET_SPEND,
+		input.ShrincsLocalCommitSpendStateless:             WitnessType_SHRINCS_LOCAL_COMMIT_SPEND_STATELESS,
+		input.ShrincsRemoteCommitSpendStateless:            WitnessType_SHRINCS_REMOTE_COMMIT_SPEND_STATELESS,
+		input.ShrincsCommitmentRevokeStateless:             WitnessType_SHRINCS_COMMITMENT_REVOKE_STATELESS,
+		input.ShrincsWalletSpendStateless:                  WitnessType_SHRINCS_WALLET_SPEND_STATELESS,
 	}
 )
 

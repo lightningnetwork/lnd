@@ -1480,9 +1480,7 @@ func (l *LightningWallet) initOurContribution(reservation *ChannelReservation,
 	// A channel with SHRINCS funding keys needs a SHRINCS key of ours,
 	// which the remote party learns with our contribution.
 	if reservation.partialState.ChanType.HasShrincsFunding() {
-		err := l.initShrincsFunding(
-			reservation, keyRing, firstPreimage[:],
-		)
+		err := l.initShrincsFunding(reservation, firstPreimage[:])
 		if err != nil {
 			return err
 		}
@@ -2868,6 +2866,18 @@ func (c *CoinSource) ListCoins(minConfs int32,
 			walletLog.Infof("Cannot use unconfirmed "+
 				"utxo=%v because it is unstable and could be "+
 				"replaced", utxo.OutPoint)
+
+			continue
+		}
+
+		// The fee of a funding transaction is estimated for the
+		// usual witness of an input. A P2MR output whose key only
+		// signs statelessly has a witness of several times that
+		// size, so it is left for a sweep, which pays for it.
+		if utxo.ShrincsStateless {
+			walletLog.Debugf("Not funding with utxo=%v: its "+
+				"SHRINCS key only signs statelessly",
+				utxo.OutPoint)
 
 			continue
 		}

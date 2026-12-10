@@ -57,11 +57,11 @@ func (l *LightningWallet) OwnAddrType() AddressType {
 	return TaprootPubkey
 }
 
-// initShrincsFunding derives the SHRINCS keys of a new channel from fresh
-// wallet keys, and adds them to our contribution, together with the
-// revocation hash of our first commitment.
+// initShrincsFunding derives the SHRINCS keys of a new channel from wallet
+// keys that no SHRINCS key was derived from before, and adds them to our
+// contribution, together with the revocation hash of our first commitment.
 func (l *LightningWallet) initShrincsFunding(res *ChannelReservation,
-	keyRing keychain.KeyRing, firstCommitSecret []byte) error {
+	firstCommitSecret []byte) error {
 
 	signer, err := shrincsSigner(l.Cfg.Signer)
 	if err != nil {
@@ -70,13 +70,13 @@ func (l *LightningWallet) initShrincsFunding(res *ChannelReservation,
 
 	// Every channel gets keys of its own, so that the state counter of
 	// a key belongs to one channel.
-	fundingKeyDesc, err := keyRing.DeriveNextKey(
+	fundingKeyLoc, err := signer.NextShrincsKey(
 		keychain.KeyFamilyShrincsFunding,
 	)
 	if err != nil {
 		return err
 	}
-	commitKeyDesc, err := keyRing.DeriveNextKey(
+	commitKeyLoc, err := signer.NextShrincsKey(
 		keychain.KeyFamilyShrincsCommit,
 	)
 	if err != nil {
@@ -84,24 +84,22 @@ func (l *LightningWallet) initShrincsFunding(res *ChannelReservation,
 	}
 
 	treeDepth := l.shrincsTreeDepth()
-	fundingKey, err := signer.ShrincsPubKey(
-		fundingKeyDesc.KeyLocator, treeDepth,
-	)
+	fundingKey, err := signer.ShrincsPubKey(fundingKeyLoc, treeDepth)
 	if err != nil {
 		return err
 	}
 	commitKey, err := signer.ShrincsPubKey(
-		commitKeyDesc.KeyLocator, input.ShrincsCommitTreeDepth,
+		commitKeyLoc, input.ShrincsCommitTreeDepth,
 	)
 	if err != nil {
 		return err
 	}
 
 	res.partialState.ShrincsFunding = &chanstate.ShrincsFunding{
-		LocalKeyLoc:       fundingKeyDesc.KeyLocator,
+		LocalKeyLoc:       fundingKeyLoc,
 		LocalKey:          fundingKey,
 		TreeDepth:         treeDepth,
-		LocalCommitKeyLoc: commitKeyDesc.KeyLocator,
+		LocalCommitKeyLoc: commitKeyLoc,
 		LocalCommitKey:    commitKey,
 	}
 
@@ -364,6 +362,12 @@ func (lc *LightningChannel) ShrincsKeyReserve(
 		return 0, 0, false
 	}
 
+	// A funding key that became a recovered key has no stateful
+	// signature left to give, whatever its counter says.
+	if state, _ := lc.ShrincsFundingKeyState(); !state.Stateful() {
+		left = 0
+	}
+
 	maxHtlcs := uint64(lc.channelState.LocalChanCfg.MaxAcceptedHtlcs) +
 		uint64(lc.channelState.RemoteChanCfg.MaxAcceptedHtlcs)
 	reserve := ShrincsCloseReserve(
@@ -372,6 +376,34 @@ func (lc *LightningChannel) ShrincsKeyReserve(
 	)
 
 	return left, reserve, true
+}
+
+// ShrincsFundingKeyState returns the state of the local SHRINCS funding key
+// of the channel, which tells whether its next signature is a stateful one.
+// It returns false for a channel without SHRINCS funding keys.
+func (lc *LightningChannel) ShrincsFundingKeyState() (input.ShrincsKeyState,
+	bool) {
+
+	left, ok := lc.channelState.ShrincsSignaturesLeft()
+	if !ok {
+		return 0, false
+	}
+	shrincsFunding := lc.channelState.ShrincsFunding
+
+	// A signer that can't tell says the key is its own.
+	signer, err := shrincsSigner(lc.Signer)
+	if err == nil {
+		recovered, err := signer.ShrincsKeyRecovered(
+			shrincsFunding.LocalKeyLoc,
+		)
+		if err == nil && recovered {
+			return input.ShrincsKeyRecovered, true
+		}
+	}
+
+	capacity := shrincsFunding.Capacity()
+
+	return input.ShrincsCounterState(capacity-left, capacity), true
 }
 
 // ErrShrincsKeyExhausted is returned when the SHRINCS funding key of a

@@ -20,6 +20,10 @@ import (
 // counter must never sign two different messages. A key is signed with in one
 // of two ways, never both: either the caller keeps the counter and persists
 // the next one before it releases a signature, or the signer does.
+//
+// A key signs statelessly instead, with a signature of several times the
+// size, once its stateful signatures are used up, and from the start if it
+// is a recovered key, whose counter nobody has.
 type ShrincsSigner interface {
 	// ShrincsPubKey returns the public key of the SHRINCS key derived
 	// from the wallet key at the locator.
@@ -41,6 +45,26 @@ type ShrincsSigner interface {
 	// chain.
 	SignShrincsNext(keyLoc keychain.KeyLocator, treeDepth uint8,
 		digest []byte) ([]byte, error)
+
+	// NextShrincsKey returns the locator of a wallet key of the given key
+	// family that no SHRINCS key was derived from yet, by this wallet or
+	// by a wallet of the same seed before it. It fails with
+	// ErrShrincsKeysNotReady while the signer doesn't know yet which
+	// keys the earlier wallets used.
+	NextShrincsKey(family keychain.KeyFamily) (keychain.KeyLocator,
+		error)
+
+	// ShrincsKeyRecovered returns whether the SHRINCS key derived from
+	// the wallet key at the locator is a recovered one: a key that an
+	// earlier wallet of the same seed handed out. The signer makes only
+	// stateless signatures with such a key, whatever the counter.
+	ShrincsKeyRecovered(keyLoc keychain.KeyLocator) (bool, error)
+
+	// ShrincsKeyState returns the state of a SHRINCS key that the signer
+	// keeps the counter of, which tells whether SignShrincsNext makes a
+	// stateful signature next.
+	ShrincsKeyState(keyLoc keychain.KeyLocator,
+		treeDepth uint8) (ShrincsKeyState, error)
 }
 
 // ErrNoShrincsSigner is returned when a signer can't sign with SHRINCS keys.
@@ -80,6 +104,12 @@ type ShrincsSignerCache struct {
 	// counters are the next unused state counters of the keys that a
 	// signer without a database keeps the counters of itself.
 	counters map[shrincsCacheKey]uint64
+
+	// nextKeys and recovered are the rest of the state that a signer
+	// without a database keeps: the number of the next key of every key
+	// family, and the keys that were marked as recovered ones.
+	nextKeys  map[keychain.KeyFamily]uint32
+	recovered map[keychain.KeyLocator]struct{}
 }
 
 // NewShrincsSignerCache returns an empty cache.
@@ -87,6 +117,9 @@ func NewShrincsSignerCache() *ShrincsSignerCache {
 	return &ShrincsSignerCache{
 		signers:  make(map[shrincsCacheKey]*ShrincsKey),
 		counters: make(map[shrincsCacheKey]uint64),
+
+		nextKeys:  make(map[keychain.KeyFamily]uint32),
+		recovered: make(map[keychain.KeyLocator]struct{}),
 	}
 }
 
@@ -104,6 +137,87 @@ func (c *ShrincsSignerCache) NextCounter(keyLoc keychain.KeyLocator,
 	c.counters[cacheKey] = counter + 1
 
 	return counter
+}
+
+// NextKey returns the locator of the next unused wallet key of a key family,
+// for signers of tests, which keep the numbers in memory.
+func (c *ShrincsSignerCache) NextKey(
+	family keychain.KeyFamily) keychain.KeyLocator {
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	number := c.nextKeys[family]
+	c.nextKeys[family] = number + 1
+
+	return keychain.KeyLocator{
+		Family: family,
+		Index:  ShrincsKeyIndex(0, number),
+	}
+}
+
+// SetRecovered marks a key as a recovered one, for signers of tests.
+func (c *ShrincsSignerCache) SetRecovered(keyLoc keychain.KeyLocator) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.recovered[keyLoc] = struct{}{}
+}
+
+// Recovered returns whether a key was marked as a recovered one.
+func (c *ShrincsSignerCache) Recovered(keyLoc keychain.KeyLocator) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	_, ok := c.recovered[keyLoc]
+
+	return ok
+}
+
+// State returns the state of a key that the cache keeps the counter of in
+// memory, for signers of tests.
+func (c *ShrincsSignerCache) State(keyLoc keychain.KeyLocator,
+	treeDepth uint8) ShrincsKeyState {
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if _, ok := c.recovered[keyLoc]; ok {
+		return ShrincsKeyRecovered
+	}
+
+	cacheKey := shrincsCacheKey{keyLoc: keyLoc, treeDepth: treeDepth}
+
+	return ShrincsCounterState(
+		c.counters[cacheKey], uint64(1)<<min(treeDepth, 63),
+	)
+}
+
+// SignNext signs a digest with a key and the next state counter that the
+// cache keeps for it in memory, for signers of tests. A recovered key signs
+// statelessly, and uses no counter.
+func (c *ShrincsSignerCache) SignNext(signer *ShrincsKey,
+	keyLoc keychain.KeyLocator, treeDepth uint8,
+	digest []byte) ([]byte, error) {
+
+	if c.Recovered(keyLoc) {
+		return signer.SignStateless(digest)
+	}
+
+	return signer.Sign(digest, c.NextCounter(keyLoc, treeDepth))
+}
+
+// SignCounter signs a digest with a key and a state counter of the caller,
+// for signers of tests. A recovered key signs statelessly.
+func (c *ShrincsSignerCache) SignCounter(signer *ShrincsKey,
+	keyLoc keychain.KeyLocator, counter uint64,
+	digest []byte) ([]byte, error) {
+
+	if c.Recovered(keyLoc) {
+		return signer.SignStateless(digest)
+	}
+
+	return signer.Sign(digest, counter)
 }
 
 // Signer returns the SHRINCS key for a wallet key. The wallet key is only

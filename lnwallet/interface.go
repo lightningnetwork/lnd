@@ -138,6 +138,12 @@ type Utxo struct {
 	PkScript      []byte
 	wire.OutPoint
 	PrevTx *wire.MsgTx
+
+	// ShrincsStateless is set for the output of a P2MR address whose
+	// SHRINCS key only makes stateless signatures: its stateful ones are
+	// used up, or it is a recovered key. The witness that spends the
+	// output is several times the size of the usual one.
+	ShrincsStateless bool
 }
 
 // OutputDetail contains additional information on a destination address.

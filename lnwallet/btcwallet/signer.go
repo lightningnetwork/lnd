@@ -551,6 +551,16 @@ func (b *BtcWallet) SignShrincs(keyLoc keychain.KeyLocator, treeDepth uint8,
 		return nil, err
 	}
 
+	// Nobody has the counter of a recovered key. The one of the caller
+	// starts over, and must not select a one-time key.
+	recovered, err := b.ShrincsKeyRecovered(keyLoc)
+	if err != nil {
+		return nil, err
+	}
+	if recovered {
+		return signer.SignStateless(digest)
+	}
+
 	return input.SignShrincsDigest(signer, counter, digest)
 }
 
@@ -565,10 +575,7 @@ var shrincsCounterBucket = []byte("lnd-shrincs-counters")
 func (b *BtcWallet) reserveShrincsCounter(keyLoc keychain.KeyLocator,
 	treeDepth uint8) (uint64, error) {
 
-	var key [9]byte
-	binary.BigEndian.PutUint32(key[0:4], uint32(keyLoc.Family))
-	binary.BigEndian.PutUint32(key[4:8], keyLoc.Index)
-	key[8] = treeDepth
+	key := shrincsDBKey(keyLoc, treeDepth)
 
 	var counter uint64
 	err := walletdb.Update(b.db, func(tx walletdb.ReadWriteTx) error {
@@ -578,14 +585,14 @@ func (b *BtcWallet) reserveShrincsCounter(keyLoc keychain.KeyLocator,
 		}
 
 		counter = 0
-		if stored := bucket.Get(key[:]); len(stored) == 8 {
+		if stored := bucket.Get(key); len(stored) == 8 {
 			counter = binary.BigEndian.Uint64(stored)
 		}
 
 		var next [8]byte
 		binary.BigEndian.PutUint64(next[:], counter+1)
 
-		return bucket.Put(key[:], next[:])
+		return bucket.Put(key, next[:])
 	})
 	if err != nil {
 		return 0, fmt.Errorf("unable to reserve shrincs counter: %w",
@@ -607,6 +614,16 @@ func (b *BtcWallet) SignShrincsNext(keyLoc keychain.KeyLocator,
 	signer, err := b.shrincsSigner(keyLoc, treeDepth)
 	if err != nil {
 		return nil, err
+	}
+
+	// A recovered key has signed before, with counters that the wallet
+	// doesn't have. It signs statelessly, and has no counter.
+	recovered, err := b.ShrincsKeyRecovered(keyLoc)
+	if err != nil {
+		return nil, err
+	}
+	if recovered {
+		return signer.SignStateless(digest)
 	}
 
 	counter, err := b.reserveShrincsCounter(keyLoc, treeDepth)

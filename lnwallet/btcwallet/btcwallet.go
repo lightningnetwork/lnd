@@ -112,8 +112,11 @@ type BtcWallet struct {
 
 	blockCache *blockcache.BlockCache
 
-	// shrincsSigners holds the SHRINCS funding keys of the wallet.
+	// shrincsSigners holds the SHRINCS keys of the wallet.
 	shrincsSigners *input.ShrincsSignerCache
+
+	// shrincs is the state of the SHRINCS keys of the wallet.
+	shrincs shrincsKeys
 
 	*input.MusigSessionManager
 }
@@ -568,21 +571,18 @@ func (b *BtcWallet) NewAddress(t lnwallet.AddressType, change bool,
 // imported script. It can't sign for them: what is needed to spend an output
 // is stored with the address, and ComputeInputScript makes the witness.
 func (b *BtcWallet) newShrincsAddress() (address.Address, error) {
-	keyRing := keychain.NewBtcWalletKeyRing(b.wallet, b.cfg.CoinType)
-	keyDesc, err := keyRing.DeriveNextKey(keychain.KeyFamilyShrincsWallet)
+	keyLoc, err := b.NextShrincsKey(keychain.KeyFamilyShrincsWallet)
 	if err != nil {
 		return nil, err
 	}
 
-	pubKey, err := b.ShrincsPubKey(
-		keyDesc.KeyLocator, input.ShrincsWalletTreeDepth,
-	)
+	pubKey, err := b.ShrincsPubKey(keyLoc, input.ShrincsWalletTreeDepth)
 	if err != nil {
 		return nil, err
 	}
 
 	walletAddr, err := input.NewShrincsWalletAddr(
-		keyDesc.KeyLocator, input.ShrincsWalletTreeDepth, pubKey,
+		keyLoc, input.ShrincsWalletTreeDepth, pubKey,
 	)
 	if err != nil {
 		return nil, err
@@ -631,6 +631,22 @@ func (b *BtcWallet) shrincsWalletAddr(
 	}
 
 	return input.DecodeShrincsWalletAddr(stored, pkScript)
+}
+
+// shrincsStateless returns whether the SHRINCS key of the P2MR address of the
+// wallet that an output script pays to only makes stateless signatures.
+func (b *BtcWallet) shrincsStateless(pkScript []byte) bool {
+	walletAddr, err := b.shrincsWalletAddr(pkScript)
+	if err != nil {
+		return false
+	}
+
+	state, err := b.ShrincsKeyState(walletAddr.KeyLoc, walletAddr.TreeDepth)
+	if err != nil {
+		return false
+	}
+
+	return !state.Stateful()
 }
 
 // LastUnusedAddress returns the last *unused* address known by the wallet. An
@@ -1406,6 +1422,15 @@ func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 				},
 				Confirmations: output.Confirmations,
 			}
+
+			// Whoever spends the output of a P2MR address must
+			// know which kind of signature its key makes.
+			if addressType == lnwallet.ShrincsMerkleRoot {
+				utxo.ShrincsStateless = b.shrincsStateless(
+					pkScript,
+				)
+			}
+
 			witnessOutputs = append(witnessOutputs, utxo)
 		}
 
@@ -2127,6 +2152,14 @@ func (b *BtcWallet) IsSynced() (bool, int64, error) {
 	// past, then we're not yet synced.
 	minus24Hours := time.Now().Add(-2 * time.Hour)
 	if blockHeader.Timestamp.Before(minus24Hours) {
+		return false, bestTimestamp, nil
+	}
+
+	// A wallet that hands out SHRINCS keys must know which keys the
+	// wallets of its seed before it handed out, and it has their funds
+	// only once it does. It finds out once it is in sync with the chain.
+	// A watch-only wallet can't derive SHRINCS keys at all.
+	if b.cfg.ShrincsKeys && !b.cfg.WatchOnly && !b.ShrincsKeysReady() {
 		return false, bestTimestamp, nil
 	}
 

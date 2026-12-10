@@ -354,6 +354,9 @@ func CraftSweepAllTx(feeRate, maxFeeRate chainfee.SatPerKWeight,
 		// of its address.
 		case lnwallet.ShrincsMerkleRoot:
 			witnessType = input.ShrincsWalletSpend
+			if output.ShrincsStateless {
+				witnessType = input.ShrincsWalletSpendStateless
+			}
 
 		// All other output types we count as unknown and will fail to
 		// sweep.

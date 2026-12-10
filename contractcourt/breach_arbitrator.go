@@ -656,6 +656,7 @@ func updateBreachInfo(breachInfo *retributionInfo, spends []spend) (
 		case input.CommitmentRevoke, input.TaprootCommitmentRevoke,
 			input.TaprootCommitmentRevokeFinal,
 			input.ShrincsCommitmentRevoke,
+			input.ShrincsCommitmentRevokeStateless,
 			input.HtlcSecondLevelRevoke,
 			input.TaprootHtlcSecondLevelRevoke,
 			input.TaprootHtlcOfferedRevoke, input.HtlcOfferedRevoke:
@@ -1039,6 +1040,17 @@ func (b *BreachArbitrator) handleBreachHandoff(
 	// will be persisted to disk.
 	retInfo := newRetributionInfo(&chanPoint, breachInfo)
 
+	// The outputs of a channel with SHRINCS funding keys are spent with
+	// our SHRINCS commitment key. If that key only signs statelessly,
+	// the justice transaction has to pay for larger witnesses.
+	for i := range retInfo.breachedOutputs {
+		bo := &retInfo.breachedOutputs[i]
+		bo.witnessType = input.ShrincsWitnessType(
+			b.cfg.Signer, bo.signDesc.KeyDesc.KeyLocator,
+			input.ShrincsCommitTreeDepth, bo.witnessType,
+		)
+	}
+
 	// Persist the pending retribution state to disk.
 	err = b.cfg.Store.Add(retInfo)
 	b.Unlock()
@@ -1199,7 +1211,8 @@ func (bo *breachedOutput) BlocksToMaturity() uint32 {
 	case input.CommitmentToRemoteConfirmed,
 		input.TaprootRemoteCommitSpend,
 		input.TaprootRemoteCommitSpendFinal,
-		input.ShrincsRemoteCommitSpend:
+		input.ShrincsRemoteCommitSpend,
+		input.ShrincsRemoteCommitSpendStateless:
 
 		return 1
 	}

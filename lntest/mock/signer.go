@@ -189,7 +189,7 @@ func (s *SingleSigner) SignShrincs(keyLoc keychain.KeyLocator,
 		return nil, err
 	}
 
-	return input.SignShrincsDigest(signer, counter, digest)
+	return s.shrincsKeys.SignCounter(signer, keyLoc, counter, digest)
 }
 
 // SignShrincsNext signs a digest with the SHRINCS key for a key locator, with
@@ -204,9 +204,55 @@ func (s *SingleSigner) SignShrincsNext(keyLoc keychain.KeyLocator,
 		return nil, err
 	}
 
-	return input.SignShrincsDigest(
-		signer, s.shrincsKeys.NextCounter(keyLoc, treeDepth), digest,
-	)
+	return s.shrincsKeys.SignNext(signer, keyLoc, treeDepth, digest)
+}
+
+// NextShrincsKey returns the locator of the next unused wallet key of a key
+// family, which the signer counts in memory.
+//
+// NOTE: This is part of the input.ShrincsSigner interface.
+func (s *SingleSigner) NextShrincsKey(
+	family keychain.KeyFamily) (keychain.KeyLocator, error) {
+
+	if s.shrincsKeys == nil {
+		return keychain.KeyLocator{}, input.ErrNoShrincsSigner
+	}
+
+	return s.shrincsKeys.NextKey(family), nil
+}
+
+// ShrincsKeyRecovered returns whether a key was marked as a recovered one
+// with SetShrincsKeyRecovered.
+//
+// NOTE: This is part of the input.ShrincsSigner interface.
+func (s *SingleSigner) ShrincsKeyRecovered(
+	keyLoc keychain.KeyLocator) (bool, error) {
+
+	if s.shrincsKeys == nil {
+		return false, input.ErrNoShrincsSigner
+	}
+
+	return s.shrincsKeys.Recovered(keyLoc), nil
+}
+
+// SetShrincsKeyRecovered marks a key as a recovered one, which only signs
+// statelessly from then on.
+func (s *SingleSigner) SetShrincsKeyRecovered(keyLoc keychain.KeyLocator) {
+	s.shrincsKeys.SetRecovered(keyLoc)
+}
+
+// ShrincsKeyState returns the state of a key that the signer keeps the
+// counter of.
+//
+// NOTE: This is part of the input.ShrincsSigner interface.
+func (s *SingleSigner) ShrincsKeyState(keyLoc keychain.KeyLocator,
+	treeDepth uint8) (input.ShrincsKeyState, error) {
+
+	if s.shrincsKeys == nil {
+		return 0, input.ErrNoShrincsSigner
+	}
+
+	return s.shrincsKeys.State(keyLoc, treeDepth), nil
 }
 
 // A compile time check to ensure SingleSigner implements ShrincsSigner.

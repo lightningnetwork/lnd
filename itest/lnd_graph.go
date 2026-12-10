@@ -45,6 +45,13 @@ func testPeerBootstrapping(ht *lntest.HarnessTest) {
 	ht.EnsureConnected(dave, alice)
 	ht.AssertNumEdges(dave, 2, false)
 
+	// Wait until Dave's graph also carries an address for each of the
+	// three nodes. The edges are persisted before the node announcements
+	// that carry the addresses, so the edge count alone is not enough —
+	// restarting Dave inside that window would leave his graph without
+	// any addresses and the peer bootstrapper with nothing to dial.
+	ht.AssertNumNodesWithAddresses(dave, 3)
+
 	// Disconnect Dave from Alice and restart Dave. Since Alice and Dave
 	// did not have channels between them, the nodes should not reconnect
 	// to each other.

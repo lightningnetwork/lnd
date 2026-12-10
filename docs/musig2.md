@@ -119,7 +119,7 @@ combined key and then spend it through a Taproot script spend with an
 # Versions and compatibility matrix
 
 The [MuSig2 BIP
-draft](https://github.com/jonasnick/bips/blob/musig2/bip-musig2.mediawiki)
+draft (BIP 327)](https://github.com/bitcoin/bips/blob/master/bip-0327.mediawiki)
 underwent (and is likely still undergoing) multiple changes and is being
 versioned for that reason. Starting with `lnd v0.16.0-beta` the MuSig2 RPCs will
 offer backward compatibility in order to support applications that might already

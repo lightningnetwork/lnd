@@ -14,7 +14,7 @@ import (
 
 // MuSig2Version is a type that defines the different versions of the MuSig2
 // as defined in the BIP draft:
-// (https://github.com/jonasnick/bips/blob/musig2/bip-musig2.mediawiki)
+// (https://github.com/bitcoin/bips/blob/master/bip-0327.mediawiki)
 type MuSig2Version uint8
 
 const (

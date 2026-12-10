@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
@@ -52,17 +53,25 @@ func initHintCache(t *testing.T) *channeldb.HeightHintCache {
 // setUpNotifier is a helper function to start a new notifier backed by a
 // bitcoind driver.
 func setUpNotifier(t *testing.T, bitcoindConn *chain.BitcoindConn,
-	spendHintCache chainntnfs.SpendHintCache,
+	netParams *chaincfg.Params, spendHintCache chainntnfs.SpendHintCache,
 	confirmHintCache chainntnfs.ConfirmHintCache,
 	blockCache *blockcache.BlockCache) *BitcoindNotifier {
 
 	t.Helper()
 
+	// Verify the caller passed an isolated copy of unittest.NetParams so
+	// concurrent tests do not race on the shared default parameters.
+	require.NotSame(t, unittest.NetParams, netParams)
+
 	notifier, err := New(
-		bitcoindConn, unittest.NetParams, spendHintCache,
-		confirmHintCache, blockCache,
+		bitcoindConn, netParams, spendHintCache, confirmHintCache,
+		blockCache,
 	)
 	require.NoError(t, err, "unable to create notifier")
+	require.NotEmpty(t, notifier.chainParams.DefaultPort)
+	require.Equal(
+		t, netParams.DefaultPort, notifier.chainParams.DefaultPort,
+	)
 	require.NoError(t, notifier.Start(), "unable to start notifier")
 	t.Cleanup(func() {
 		require.NoError(t, notifier.Stop())
@@ -177,15 +186,19 @@ func testHistoricalConfDetailsTxIndex(t *testing.T, rpcPolling bool) {
 		t, unittest.NetParams, []string{"--txindex"}, true, 25,
 	)
 
-	bitcoindConn := unittest.NewBitcoindBackend(
+	// Snapshot the shared default port before starting bitcoind to verify
+	// NewBitcoindBackend returns an isolated copy without mutating it.
+	origPort := unittest.NetParams.DefaultPort
+	bitcoindConn, netParams := unittest.NewBitcoindBackend(
 		t, unittest.NetParams, miner, true, rpcPolling,
 	)
+	require.Equal(t, origPort, unittest.NetParams.DefaultPort)
 
 	hintCache := initHintCache(t)
 	blockCache := blockcache.NewBlockCache(10000)
 
 	notifier := setUpNotifier(
-		t, bitcoindConn, hintCache, hintCache, blockCache,
+		t, bitcoindConn, netParams, hintCache, hintCache, blockCache,
 	)
 
 	// A transaction unknown to the node should not be found within the
@@ -275,15 +288,19 @@ func TestHistoricalConfDetailsNoTxIndex(t *testing.T) {
 func testHistoricalConfDetailsNoTxIndex(t *testing.T, rpcpolling bool) {
 	miner := unittest.NewMiner(t, unittest.NetParams, nil, true, 25)
 
-	bitcoindConn := unittest.NewBitcoindBackend(
+	// Snapshot the shared default port before starting bitcoind to verify
+	// NewBitcoindBackend returns an isolated copy without mutating it.
+	origPort := unittest.NetParams.DefaultPort
+	bitcoindConn, netParams := unittest.NewBitcoindBackend(
 		t, unittest.NetParams, miner, false, rpcpolling,
 	)
+	require.Equal(t, origPort, unittest.NetParams.DefaultPort)
 
 	hintCache := initHintCache(t)
 	blockCache := blockcache.NewBlockCache(10000)
 
 	notifier := setUpNotifier(
-		t, bitcoindConn, hintCache, hintCache, blockCache,
+		t, bitcoindConn, netParams, hintCache, hintCache, blockCache,
 	)
 
 	// Since the node has its txindex disabled, we fall back to scanning the

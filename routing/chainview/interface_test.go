@@ -701,7 +701,7 @@ var interfaceImpls = []struct {
 			FilteredChainView, error) {
 
 			// Start a bitcoind instance.
-			chainConn := unittest.NewBitcoindBackend(
+			chainConn, _ := unittest.NewBitcoindBackend(
 				t, unittest.NetParams, miner, true,
 				false,
 			)
@@ -724,7 +724,7 @@ var interfaceImpls = []struct {
 			FilteredChainView, error) {
 
 			// Wait for the bitcoind instance to start up.
-			chainConn := unittest.NewBitcoindBackend(
+			chainConn, _ := unittest.NewBitcoindBackend(
 				t, unittest.NetParams, miner, true,
 				true,
 			)

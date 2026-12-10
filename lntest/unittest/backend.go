@@ -81,10 +81,12 @@ func NewMiner(t *testing.T, netParams *chaincfg.Params, extraArgs []string,
 // backend node should maintain a transaction index. The rpcpolling boolean
 // can be set to determine whether bitcoind's RPC polling interface should be
 // used for block and tx notifications or if its ZMQ interface should be used.
-// A connection to the newly spawned bitcoind node is returned once the bitcoind
-// is synced to the miner's best height.
+// A connection to the newly spawned bitcoind node and an isolated copy of the
+// chain parameters carrying its P2P port are returned once bitcoind is synced
+// to the miner's best height.
 func NewBitcoindBackend(t *testing.T, netParams *chaincfg.Params,
-	miner *rpctest.Harness, txindex, rpcpolling bool) *chain.BitcoindConn {
+	miner *rpctest.Harness, txindex, rpcpolling bool) (*chain.BitcoindConn,
+	*chaincfg.Params) {
 
 	t.Helper()
 
@@ -97,10 +99,11 @@ func NewBitcoindBackend(t *testing.T, netParams *chaincfg.Params,
 	zmqBlockHost := fmt.Sprintf("tcp://127.0.0.1:%d", zmqBlockPort)
 	zmqTxHost := fmt.Sprintf("tcp://127.0.0.1:%d", zmqTxPort)
 
-	// TODO(yy): Make this configurable via `chain.BitcoindConfig` and
-	// replace the default P2P port when set.
+	// Copy the caller's chain parameters before setting DefaultPort so
+	// concurrent tests sharing unittest.NetParams do not race on it.
 	p2pPort := port.NextAvailablePort()
-	netParams.DefaultPort = fmt.Sprintf("%d", p2pPort)
+	netParamsCopy := *netParams
+	netParamsCopy.DefaultPort = fmt.Sprintf("%d", p2pPort)
 
 	args := []string{
 		"-datadir=" + tempBitcoindDir,
@@ -144,12 +147,9 @@ func NewBitcoindBackend(t *testing.T, netParams *chaincfg.Params,
 		require.NoError(t, err)
 	})
 
-	// Wait for the bitcoind instance to start up.
-	time.Sleep(time.Second)
-
 	host := fmt.Sprintf("127.0.0.1:%d", rpcPort)
 	cfg := &chain.BitcoindConfig{
-		ChainParams: netParams,
+		ChainParams: &netParamsCopy,
 		Host:        host,
 		User:        "weks",
 		Pass:        "weks",
@@ -245,7 +245,7 @@ func NewBitcoindBackend(t *testing.T, netParams *chaincfg.Params,
 	}
 	t.Cleanup(conn.Stop)
 
-	return conn
+	return conn, &netParamsCopy
 }
 
 // syncBitcoindWithMiner waits until the bitcoind node is synced with the miner.

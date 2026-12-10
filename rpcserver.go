@@ -6032,8 +6032,9 @@ func (r *rpcServer) LookupInvoice(ctx context.Context,
 	rpcsLog.Tracef("[lookupinvoice] located invoice %v",
 		lnutils.SpewLogClosure(invoice))
 
-	rpcInvoice, err := invoicesrpc.CreateRPCInvoice(
+	rpcInvoice, err := invoicesrpc.CreateRPCInvoiceWithStatus(
 		&invoice, r.cfg.ActiveNetParams.Params,
+		r.cfg.Invoices.UseStatusPendingSettle,
 	)
 	if err != nil {
 		return nil, err
@@ -6100,8 +6101,9 @@ func (r *rpcServer) ListInvoices(ctx context.Context,
 		LastIndexOffset:  invoiceSlice.LastIndexOffset,
 	}
 	for i, invoice := range invoiceSlice.Invoices {
-		resp.Invoices[i], err = invoicesrpc.CreateRPCInvoice(
+		resp.Invoices[i], err = invoicesrpc.CreateRPCInvoiceWithStatus(
 			&invoice, r.cfg.ActiveNetParams.Params,
+			r.cfg.Invoices.UseStatusPendingSettle,
 		)
 		if err != nil {
 			return nil, err
@@ -6142,9 +6144,12 @@ func (r *rpcServer) SubscribeInvoices(req *lnrpc.InvoiceSubscription,
 	for {
 		select {
 		case newInvoice := <-invoiceClient.NewInvoices:
-			rpcInvoice, err := invoicesrpc.CreateRPCInvoice(
-				newInvoice, r.cfg.ActiveNetParams.Params,
-			)
+			rpcInvoice, err :=
+				invoicesrpc.CreateRPCInvoiceWithStatus(
+					newInvoice,
+					r.cfg.ActiveNetParams.Params,
+					r.cfg.Invoices.UseStatusPendingSettle,
+				)
 			if err != nil {
 				return err
 			}
@@ -6169,9 +6174,12 @@ func (r *rpcServer) SubscribeInvoices(req *lnrpc.InvoiceSubscription,
 			}
 
 		case settledInvoice := <-invoiceClient.SettledInvoices:
-			rpcInvoice, err := invoicesrpc.CreateRPCInvoice(
-				settledInvoice, r.cfg.ActiveNetParams.Params,
-			)
+			rpcInvoice, err :=
+				invoicesrpc.CreateRPCInvoiceWithStatus(
+					settledInvoice,
+					r.cfg.ActiveNetParams.Params,
+					r.cfg.Invoices.UseStatusPendingSettle,
+				)
 			if err != nil {
 				return err
 			}

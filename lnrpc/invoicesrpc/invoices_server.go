@@ -275,11 +275,25 @@ func (s *Server) SubscribeSingleInvoice(req *SubscribeSingleInvoiceRequest,
 
 	log.Debugf("Created new single invoice(pay_hash=%v) subscription", hash)
 
+	// The first update gives a new subscriber its current state, even if
+	// the invoice is already pending settlement when the stream opens.
+	var sentUpdate bool
 	for {
 		select {
 		case newInvoice := <-invoiceClient.Updates:
-			rpcInvoice, err := CreateRPCInvoice(
+			// Legacy clients already following the invoice can
+			// wait for the terminal outcome. A pending event
+			// would add an ACCEPTED update to their stream.
+			legacyPending := !s.cfg.UseStatusPendingSettle &&
+				newInvoice.State ==
+					invoices.ContractPendingSettle
+			if sentUpdate && legacyPending {
+				continue
+			}
+
+			rpcInvoice, err := CreateRPCInvoiceWithStatus(
 				newInvoice, s.cfg.ChainParams,
+				s.cfg.UseStatusPendingSettle,
 			)
 			if err != nil {
 				return err
@@ -296,6 +310,7 @@ func (s *Server) SubscribeSingleInvoice(req *SubscribeSingleInvoiceRequest,
 			if err := updateStream.Send(rpcInvoice); err != nil {
 				return err
 			}
+			sentUpdate = true
 
 			// If we have reached a terminal state, close the
 			// stream with no error.
@@ -480,7 +495,9 @@ func (s *Server) LookupInvoiceV2(ctx context.Context,
 		return nil, err
 	}
 
-	rpcInvoice, err := CreateRPCInvoice(&invoice, s.cfg.ChainParams)
+	rpcInvoice, err := CreateRPCInvoiceWithStatus(
+		&invoice, s.cfg.ChainParams, s.cfg.UseStatusPendingSettle,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -502,7 +519,9 @@ func (s *Server) LookupInvoiceV2(ctx context.Context,
 func (s *Server) HtlcModifier(
 	modifierServer Invoices_HtlcModifierServer) error {
 
-	modifier := newHtlcModifier(s.cfg.ChainParams, modifierServer)
+	modifier := newHtlcModifier(
+		s.cfg.ChainParams, s.cfg.UseStatusPendingSettle, modifierServer,
+	)
 	reset, modifierQuit, err := s.cfg.HtlcModifier.RegisterInterceptor(
 		modifier.onIntercept,
 	)

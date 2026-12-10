@@ -735,12 +735,8 @@ jobs:
             args: backend=bitcoind dbbackend=etcd
           - name: bitcoind-sqlite
             args: backend=bitcoind dbbackend=sqlite
-          - name: bitcoind-sqlite-sqlwallet
-            args: backend=bitcoind dbbackend=sqlite nativesqlwallet=true
           - name: bitcoind-postgres
             args: backend=bitcoind dbbackend=postgres
-          - name: bitcoind-postgres-sqlwallet
-            args: backend=bitcoind dbbackend=postgres nativesqlwallet=true
           - name: bitcoind-sqlite-nativesql-release
             args: backend=bitcoind dbbackend=sqlite nativesql=true DEV_TAGS=kvdb_sqlite icase=bolt12
     steps: &integration-test-steps

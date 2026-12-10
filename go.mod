@@ -49,7 +49,7 @@ require (
 	github.com/lightningnetwork/lnd/sqldb v1.1.0
 	github.com/lightningnetwork/lnd/ticker v1.2.0
 	github.com/lightningnetwork/lnd/tlv v1.4.1
-	github.com/lightningnetwork/lnd/tor v1.2.0
+	github.com/lightningnetwork/lnd/tor v1.2.1
 	github.com/ltcsuite/ltcd v0.0.0-20190101042124-f37f8bf35796
 	github.com/miekg/dns v1.1.43
 	github.com/pmezard/go-difflib v1.0.0
@@ -222,8 +222,6 @@ retract v0.0.2
 replace github.com/lightningnetwork/lnd/actor => ./actor
 
 replace github.com/lightningnetwork/lnd/kvdb => ./kvdb
-
-replace github.com/lightningnetwork/lnd/tor => ./tor
 
 // The neutrino SQL backends require the lightninglabs fork of golang-migrate,
 // which adds support for programmatic migrations. Replace directives only apply

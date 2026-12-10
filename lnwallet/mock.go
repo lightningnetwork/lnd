@@ -310,6 +310,11 @@ func (w *mockWalletController) GetRecoveryInfo() (bool, float64, error) {
 	return true, float64(1), nil
 }
 
+// Birthday currently returns the zero time as a dummy value.
+func (w *mockWalletController) Birthday() time.Time {
+	return time.Time{}
+}
+
 // Start currently does nothing.
 func (w *mockWalletController) Start() error {
 	return nil

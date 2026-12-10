@@ -293,6 +293,11 @@ func (w *WalletController) GetRecoveryInfo() (bool, float64, error) {
 	return true, float64(1), nil
 }
 
+// Birthday currently returns the zero time as a dummy value.
+func (w *WalletController) Birthday() time.Time {
+	return time.Time{}
+}
+
 // Start currently does nothing.
 func (w *WalletController) Start() error {
 	return nil

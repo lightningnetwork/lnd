@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
@@ -314,7 +315,9 @@ mnemonicCheck:
 			return err
 		}
 
-		recoveryWindow, err = askRecoveryWindow()
+		recoveryWindow, err = askRecoveryWindow(
+			bufio.NewReader(os.Stdin), os.Stdout,
+		)
 		if err != nil {
 			return err
 		}
@@ -332,12 +335,16 @@ mnemonicCheck:
 		}
 		extendedRootKey = strings.TrimSpace(extendedRootKey)
 
-		extendedRootKeyBirthday, err = askBirthdayTimestamp()
+		// An extended master key carries no birthday, so there is no
+		// default to offer here.
+		extendedRootKeyBirthday, err = askBirthdayTimestamp(
+			0, reader, os.Stdout,
+		)
 		if err != nil {
 			return err
 		}
 
-		recoveryWindow, err = askRecoveryWindow()
+		recoveryWindow, err = askRecoveryWindow(reader, os.Stdout)
 		if err != nil {
 			return err
 		}
@@ -897,9 +904,50 @@ var createWatchOnlyCommand = cli.Command{
 	Action: actionDecorator(createWatchOnly),
 }
 
+// unmarshalWatchOnlyAccounts decodes a JSON-serialized ListAccountsResponse
+// exported for watch-only wallet initialization. It uses a local copy of
+// lnrpc.ProtoJSONUnmarshalOpts with DiscardUnknown enabled so future fields
+// added to ListAccountsResponse or Account do not break this importer, without
+// weakening strict unknown-field checks relied on by other CLI commands such
+// as sendtoroute.
+func unmarshalWatchOnlyAccounts(
+	jsonBytes []byte) (*walletrpc.ListAccountsResponse, error) {
+
+	unmarshalOpts := *lnrpc.ProtoJSONUnmarshalOpts
+	unmarshalOpts.DiscardUnknown = true
+
+	jsonAccts := &walletrpc.ListAccountsResponse{}
+	err := unmarshalOpts.Unmarshal(jsonBytes, jsonAccts)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing JSON: %w", err)
+	}
+	if len(jsonAccts.Accounts) == 0 {
+		return nil, fmt.Errorf("cannot import empty account list")
+	}
+
+	return jsonAccts, nil
+}
+
+// createWatchOnly is the lncli entry point for creating a watch-only wallet
+// from an exported accounts JSON file.
 func createWatchOnly(ctx *cli.Context) error {
-	ctxc := getContext()
-	client, cleanUp := getWalletUnlockerClient(ctx)
+	return createWatchOnlyWithDeps(
+		getContext(), ctx, capturePassword, getWalletUnlockerClient,
+		os.Stdin, os.Stdout,
+	)
+}
+
+// createWatchOnlyWithDeps executes watch-only wallet creation with injected
+// dependencies so the JSON import, birthday default prompt, and InitWallet
+// handoff can be unit tested deterministically.
+func createWatchOnlyWithDeps(ctxc context.Context, ctx *cli.Context,
+	capturePasswordFn func(string, bool,
+		func([]byte) error) ([]byte, error),
+	getUnlockerClientFn func(*cli.Context) (lnrpc.WalletUnlockerClient,
+		func()),
+	stdin io.Reader, stdout io.Writer) error {
+
+	client, cleanUp := getUnlockerClientFn(ctx)
 	defer cleanUp()
 
 	if ctx.NArg() != 1 {
@@ -922,16 +970,12 @@ func createWatchOnly(ctx *cli.Context) error {
 			jsonFile, err)
 	}
 
-	jsonAccts := &walletrpc.ListAccountsResponse{}
-	err = lnrpc.ProtoJSONUnmarshalOpts.Unmarshal(jsonBytes, jsonAccts)
+	jsonAccts, err := unmarshalWatchOnlyAccounts(jsonBytes)
 	if err != nil {
-		return fmt.Errorf("error parsing JSON: %w", err)
-	}
-	if len(jsonAccts.Accounts) == 0 {
-		return fmt.Errorf("cannot import empty account list")
+		return err
 	}
 
-	walletPassword, err := capturePassword(
+	walletPassword, err := capturePasswordFn(
 		"Input wallet password: ", false,
 		walletunlocker.ValidatePassword,
 	)
@@ -939,12 +983,23 @@ func createWatchOnly(ctx *cli.Context) error {
 		return err
 	}
 
-	extendedRootKeyBirthday, err := askBirthdayTimestamp()
+	// Reuse a single buffered reader across the interactive prompts so
+	// piped multi-line input is not lost between consecutive reads.
+	reader := bufio.NewReader(stdin)
+
+	// A wallet exported by a recent enough lnd tells us the birthday of
+	// the master key its accounts were derived from. This is more accurate
+	// than anything the operator is likely to type in, so we offer it as
+	// the default. An older export leaves this at zero, and the prompt
+	// behaves as it always did.
+	extendedRootKeyBirthday, err := askBirthdayTimestamp(
+		jsonAccts.MasterKeyBirthdayTimestamp, reader, stdout,
+	)
 	if err != nil {
 		return err
 	}
 
-	recoveryWindow, err := askRecoveryWindow()
+	recoveryWindow, err := askRecoveryWindow(reader, stdout)
 	if err != nil {
 		return err
 	}
@@ -1031,19 +1086,23 @@ func storeOrPrintAdminMac(ctx *cli.Context, adminMac []byte) error {
 	return nil
 }
 
-func askRecoveryWindow() (int32, error) {
+// askRecoveryWindow prompts for the optional address look-ahead window using
+// the provided reader and writer.
+func askRecoveryWindow(reader *bufio.Reader, w io.Writer) (int32, error) {
 	for {
-		fmt.Println()
-		fmt.Printf("Input an optional address look-ahead used to scan "+
-			"for used keys (default %d): ", defaultRecoveryWindow)
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintf(
+			w, "Input an optional address look-ahead used to scan "+
+				"for used keys (default %d): ",
+			defaultRecoveryWindow,
+		)
 
-		reader := bufio.NewReader(os.Stdin)
 		answer, err := reader.ReadString('\n')
 		if err != nil {
 			return 0, err
 		}
 
-		fmt.Println()
+		_, _ = fmt.Fprintln(w)
 
 		answer = strings.TrimSpace(answer)
 
@@ -1053,7 +1112,9 @@ func askRecoveryWindow() (int32, error) {
 
 		lookAhead, err := strconv.ParseInt(answer, 10, 32)
 		if err != nil {
-			fmt.Printf("Unable to parse recovery window: %v\n", err)
+			_, _ = fmt.Fprintf(
+				w, "Unable to parse recovery window: %v\n", err,
+			)
 			continue
 		}
 
@@ -1061,30 +1122,54 @@ func askRecoveryWindow() (int32, error) {
 	}
 }
 
-func askBirthdayTimestamp() (uint64, error) {
-	for {
-		fmt.Println()
-		fmt.Printf("Input an optional wallet birthday unix timestamp " +
-			"of first block to start scanning from (default 0): ")
+// askBirthdayTimestamp prompts for the wallet's birthday as a unix timestamp in
+// seconds. The given default is what an empty answer resolves to, which lets a
+// caller that already knows the birthday offer it up for confirmation, instead
+// of making the user dig it out by hand.
+func askBirthdayTimestamp(defaultTimestamp uint64, reader *bufio.Reader,
+	w io.Writer) (uint64, error) {
 
-		reader := bufio.NewReader(os.Stdin)
+	// Spell a non-zero default out as a date as well. An empty answer
+	// accepts it, and it decides where the rescan starts, so the operator
+	// should be able to sanity check it without converting a bare unix
+	// timestamp in their head.
+	defaultHint := fmt.Sprintf("%d", defaultTimestamp)
+	if defaultTimestamp != 0 {
+		birthday := time.Unix(int64(defaultTimestamp), 0).UTC()
+		defaultHint = fmt.Sprintf(
+			"%d, which is %s", defaultTimestamp,
+			birthday.Format(time.RFC3339),
+		)
+	}
+
+	for {
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintf(
+			w, "Input an optional wallet birthday unix timestamp "+
+				"of first block to start scanning from "+
+				"(default %s): ",
+			defaultHint,
+		)
+
 		answer, err := reader.ReadString('\n')
 		if err != nil {
 			return 0, err
 		}
 
-		fmt.Println()
+		_, _ = fmt.Fprintln(w)
 
 		answer = strings.TrimSpace(answer)
 
 		if len(answer) == 0 {
-			return 0, nil
+			return defaultTimestamp, nil
 		}
 
 		birthdayTimestamp, err := strconv.ParseUint(answer, 10, 64)
 		if err != nil {
-			fmt.Printf("Unable to parse birthday timestamp: %v\n",
-				err)
+			_, _ = fmt.Fprintf(
+				w, "Unable to parse birthday timestamp: %v\n",
+				err,
+			)
 
 			continue
 		}

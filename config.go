@@ -697,6 +697,50 @@ func validateOnionMsgLimiter(name string, kbps, burstBytes uint64) error {
 	return nil
 }
 
+// validateOnionMsgConfig validates all onion message rate limiter options and
+// their mutual-exclusivity constraints.
+func validateOnionMsgConfig(opts *lncfg.ProtocolOptions) error {
+	if err := validateOnionMsgLimiter(
+		"protocol.onion-msg-peer",
+		opts.OnionMsgPeerKbps,
+		opts.OnionMsgPeerBurstBytes,
+	); err != nil {
+		return err
+	}
+	if err := validateOnionMsgLimiter(
+		"protocol.onion-msg-global",
+		opts.OnionMsgGlobalKbps,
+		opts.OnionMsgGlobalBurstBytes,
+	); err != nil {
+		return err
+	}
+	if err := validateOnionMsgLimiter(
+		"protocol.onion-msg-freebie",
+		opts.OnionMsgFreebieKbps,
+		opts.OnionMsgFreebieBurstBytes,
+	); err != nil {
+		return err
+	}
+
+	// The freebie bucket and relay-all are mutually exclusive: relay-all
+	// already admits strangers into the full per-peer onion message
+	// pipeline, so layering a narrower shared freebie bucket on top has
+	// no effect. validateOnionMsgLimiter above has already enforced the
+	// both-zero-or-both-positive invariant on the freebie pair, so it is
+	// sufficient to check a single field to detect "freebie enabled".
+	freebieEnabled := opts.OnionMsgFreebieKbps > 0 ||
+		opts.OnionMsgFreebieBurstBytes > 0
+	if opts.OnionMsgRelayAll && freebieEnabled {
+		return errors.New("protocol.onion-msg-relay-all and " +
+			"protocol.onion-msg-freebie-kbps are mutually " +
+			"exclusive: relay-all already admits strangers to " +
+			"the full per-peer pipeline, so layering a freebie " +
+			"bucket on top has no effect")
+	}
+
+	return nil
+}
+
 // DefaultConfig returns all default values for the Config struct.
 //
 //nolint:ll
@@ -1205,18 +1249,7 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 	// limiter and leave the operator unprotected. Both zero is fine and
 	// explicitly means "disabled"; both positive is fine and enables
 	// the limiter.
-	if err := validateOnionMsgLimiter(
-		"protocol.onion-msg-peer",
-		cfg.ProtocolOptions.OnionMsgPeerKbps,
-		cfg.ProtocolOptions.OnionMsgPeerBurstBytes,
-	); err != nil {
-		return nil, mkErr("%s", err)
-	}
-	if err := validateOnionMsgLimiter(
-		"protocol.onion-msg-global",
-		cfg.ProtocolOptions.OnionMsgGlobalKbps,
-		cfg.ProtocolOptions.OnionMsgGlobalBurstBytes,
-	); err != nil {
+	if err := validateOnionMsgConfig(cfg.ProtocolOptions); err != nil {
 		return nil, mkErr("%s", err)
 	}
 

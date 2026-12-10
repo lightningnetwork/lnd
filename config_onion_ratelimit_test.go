@@ -3,6 +3,7 @@ package lnd
 import (
 	"testing"
 
+	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
 )
@@ -80,6 +81,80 @@ func TestValidateOnionMsgLimiter(t *testing.T) {
 			)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+// TestValidateOnionMsgConfig verifies the freebie bucket validation and the
+// mutual-exclusivity rule between protocol.onion-msg-relay-all and the freebie
+// onion message bucket options.
+func TestValidateOnionMsgConfig(t *testing.T) {
+	t.Parallel()
+
+	const minBurst = 2 + lnwire.MaxMsgBody
+
+	cases := []struct {
+		name    string
+		opts    lncfg.ProtocolOptions
+		wantErr string
+	}{
+		{
+			name: "defaults disabled",
+			opts: lncfg.ProtocolOptions{},
+		},
+		{
+			name: "relay-all without freebie allowed",
+			opts: lncfg.ProtocolOptions{
+				OnionMsgRelayAll: true,
+			},
+		},
+		{
+			name: "freebie without relay-all allowed",
+			opts: lncfg.ProtocolOptions{
+				OnionMsgFreebieKbps:       64,
+				OnionMsgFreebieBurstBytes: minBurst,
+			},
+		},
+		{
+			name: "relay-all and freebie mutually exclusive",
+			opts: lncfg.ProtocolOptions{
+				OnionMsgRelayAll:          true,
+				OnionMsgFreebieKbps:       64,
+				OnionMsgFreebieBurstBytes: minBurst,
+			},
+			wantErr: "mutually exclusive",
+		},
+		{
+			name: "mismatched freebie pair rejected",
+			opts: lncfg.ProtocolOptions{
+				OnionMsgFreebieKbps: 64,
+			},
+			wantErr: "protocol.onion-msg-freebie kbps and " +
+				"burst-bytes must both be positive or both " +
+				"be zero",
+		},
+		{
+			name: "undersized freebie burst rejected",
+			opts: lncfg.ProtocolOptions{
+				OnionMsgFreebieKbps:       64,
+				OnionMsgFreebieBurstBytes: minBurst - 1,
+			},
+			wantErr: "protocol.onion-msg-freebie burst-bytes=",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			opts := tc.opts
+			err := validateOnionMsgConfig(&opts)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+
 				return
 			}
 			require.Error(t, err)

@@ -7387,13 +7387,15 @@ func TestChannelLinkLegacyReleasedExitReplay(t *testing.T) {
 	ctx.sendRevAndAckBobToAlice()
 	ctx.receiveSettleAliceToBob()
 
+	// Alice signs the settle right away, and signing acks the Add, so the
+	// package is only stable once her commitment has been received.
+	ctx.receiveCommitSigAliceToBob(0)
+
 	pkgs, err := link.channel.LoadFwdPkgs()
 	require.NoError(t, err)
 	require.Len(t, pkgs, 1)
-	require.Equal(t, channeldb.FwdStateProcessed, pkgs[0].State)
+	require.Equal(t, channeldb.FwdStateCompleted, pkgs[0].State)
 	require.True(t, pkgs[0].FwdFilter.Contains(0))
-
-	ctx.receiveCommitSigAliceToBob(0)
 }
 
 // TestChannelLinkLegacyAcceptedHoldExitReplay checks that a hold-invoice HTLC

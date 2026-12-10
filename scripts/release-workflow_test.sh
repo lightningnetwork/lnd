@@ -20,7 +20,13 @@ steps = workflow.fetch('jobs').fetch('main').fetch('steps')
 # implementation text inside the workflow's shell commands.
 push = events.fetch('push')
 release = steps.find { |step| step['name'] == 'Create Release' }.fetch('with')
-version = steps.find { |step| step['id'] == 'version' }
+jobs = workflow.fetch('jobs')
+preflight = jobs.fetch('preflight')
+version = preflight.fetch('steps').find { |step| step['id'] == 'version' }
+raise 'CI must wait for preflight' unless jobs['ci']['needs'] == 'preflight'
+raise 'CI must skip non-releases' unless jobs['ci']['if'] == "needs.preflight.outputs.version != ''"
+raise 'build must wait for CI' unless jobs['main']['needs'] == ['preflight', 'ci']
+raise 'quarantines missing from draft' unless release['body'].include?('${{ steps.coverage.outputs.summary }}')
 
 # Assert that version-file pushes prepare drafts at an exact commit and that
 # pushing the human-signed tag cannot rerun this release build.
@@ -69,22 +75,21 @@ git -C "$REPO" config tag.gpgSign true
 # supplying the same environment-file interface used by the Actions runner.
 (
     cd "$REPO"
-    PATH="$WORK/bin:$PATH" TEST_VERSION=0.21.9-beta GITHUB_ENV="$REPO/env" \
+    PATH="$WORK/bin:$PATH" TEST_VERSION=0.21.9-beta GITHUB_ENV="$REPO/env" GITHUB_OUTPUT="$REPO/output" \
         bash -eo pipefail "$WORK/prepare.sh"
 )
 
-# Assert that CI exports the derived version and creates only an unsigned
-# local tag at the tested commit; nothing reaches even the local bare origin.
+# Assert that CI exports the derived version and does not create any
+# tag before CI; nothing reaches even the local bare origin.
 grep -qx 'RELEASE_VERSION=v0.21.9-beta' "$REPO/env"
-test "$(git -C "$REPO" rev-parse refs/tags/v0.21.9-beta)" = \
-    "$(git -C "$REPO" rev-parse HEAD)"
-test "$(git -C "$REPO" cat-file -t refs/tags/v0.21.9-beta)" = commit
+grep -qx 'version=v0.21.9-beta' "$REPO/output"
+test -z "$(git -C "$REPO" tag --list)"
 if git --git-dir="$REPO.git" show-ref --verify --quiet \
     refs/tags/v0.21.9-beta; then
     echo 'FAIL: preparation published a tag' >&2
     exit 1
 fi
-echo 'ok: new release prepares only a local unsigned tag'
+echo 'ok: preflight selects a release without creating a tag'
 
 # Arrange the documented development version in a fresh repository, so no
 # release from another case can accidentally make the skip assertions pass.
@@ -93,7 +98,7 @@ new_repo development
 # Act through the same workflow block with the development CLI version.
 (
     cd "$REPO"
-    PATH="$WORK/bin:$PATH" TEST_VERSION=0.21.99-beta GITHUB_ENV="$REPO/env" \
+    PATH="$WORK/bin:$PATH" TEST_VERSION=0.21.99-beta GITHUB_ENV="$REPO/env" GITHUB_OUTPUT="$REPO/output" \
         bash -eo pipefail "$WORK/prepare.sh"
 )
 
@@ -112,7 +117,7 @@ TAG_OBJECT="$(git -C "$REPO" rev-parse refs/tags/v0.21.9-beta)"
 # Act by requesting preparation of that same version through the workflow.
 (
     cd "$REPO"
-    PATH="$WORK/bin:$PATH" TEST_VERSION=0.21.9-beta GITHUB_ENV="$REPO/env" \
+    PATH="$WORK/bin:$PATH" TEST_VERSION=0.21.9-beta GITHUB_ENV="$REPO/env" GITHUB_OUTPUT="$REPO/output" \
         bash -eo pipefail "$WORK/prepare.sh"
 )
 

@@ -431,6 +431,10 @@ type TxPublisher struct {
 	// currentHeight is the current block height.
 	currentHeight atomic.Int32
 
+	// blockEpoch advances on each block notification, including a
+	// replacement block at the same height.
+	blockEpoch atomic.Uint64
+
 	// records is a map keyed by the requestCounter and the value is the tx
 	// being monitored.
 	records lnutils.SyncMap[uint64, *monitorRecord]
@@ -493,7 +497,7 @@ func (t *TxPublisher) Broadcast(req *BumpRequest) <-chan *BumpResult {
 	// Publish the tx immediately if specified, holding bumpRunning until
 	// the initial result is delivered and the live record is registered.
 	if req.Immediate {
-		record.initialHeight = fn.Some(t.currentHeight.Load())
+		record.initialEpoch = fn.Some(t.blockEpoch.Load())
 		record.bumpRunning.Store(true)
 		t.handleInitialBroadcast(record)
 	} else {
@@ -1601,8 +1605,8 @@ func (t *TxPublisher) handleInitialResult(r *monitorRecord,
 		t.records.Store(r.requestID, r)
 		r.bumpRunning.Store(false)
 		missedBlock := r.pendingBlock.Swap(false)
-		height := t.currentHeight.Load()
-		if missedBlock || height > r.initialHeight.UnwrapOr(height) {
+		epoch := t.blockEpoch.Load()
+		if missedBlock || epoch != r.initialEpoch.UnwrapOr(epoch) {
 			t.dispatchPendingRecord(r)
 		}
 
@@ -1625,8 +1629,8 @@ type monitorRecord struct {
 	// upon completion instead of dropping it.
 	pendingBlock atomic.Bool
 
-	// initialHeight is set for requests that publish before registration.
-	initialHeight fn.Option[int32]
+	// initialEpoch is set for requests that publish before registration.
+	initialEpoch fn.Option[uint64]
 
 	// retryCandidate records an attempted replacement rate that did not
 	// displace the accepted transaction and must be retried when the fee
@@ -1716,6 +1720,7 @@ func (t *TxPublisher) monitor() {
 
 			// Update the best known height for the publisher.
 			t.currentHeight.Store(height)
+			t.blockEpoch.Add(1)
 
 			// Check all monitored txns to see if any of them needs
 			// to be bumped.
@@ -2206,9 +2211,6 @@ func (t *TxPublisher) dispatchPendingRecord(r *monitorRecord) {
 		return
 	}
 	if !r.bumpRunning.CompareAndSwap(false, true) {
-		return
-	}
-	if _, ok := t.records.Load(r.requestID); !ok {
 		return
 	}
 

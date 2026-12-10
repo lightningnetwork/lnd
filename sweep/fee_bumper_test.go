@@ -15,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
+	"github.com/lightningnetwork/lnd/chainio"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -609,6 +610,15 @@ func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
 	t.Parallel()
 
 	tp, mocks := createTestPublisherNoAux(t)
+	const height = 1
+	require.NoError(t, tp.Start(chainio.NewBeat(chainntnfs.BlockEpoch{
+		Height: height,
+		Hash:   &chainhash.Hash{1},
+	})))
+	t.Cleanup(func() {
+		require.NoError(t, tp.Stop())
+	})
+
 	req := createTestBumpRequest()
 	req.Immediate = true
 	req.DeadlineHeight = 10
@@ -623,6 +633,8 @@ func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
 	).Return(nil).Once()
 	publishing := make(chan struct{})
 	release := make(chan struct{})
+	releasePublish := sync.OnceFunc(func() { close(release) })
+	defer releasePublish()
 	mocks.wallet.On(
 		"PublishTransaction", mock.Anything, mock.Anything,
 	).Run(func(mock.Arguments) {
@@ -642,7 +654,7 @@ func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
 		require.FailNow(t, "timeout waiting for immediate publication")
 	}
 
-	// A block changes the publisher height while the record is hidden.
+	// A replacement block arrives at the same height while the record is hidden.
 	spend := make(chan *chainntnfs.SpendDetail, 1)
 	spend <- &chainntnfs.SpendDetail{
 		SpendingTx: &wire.MsgTx{LockTime: 99},
@@ -653,15 +665,17 @@ func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
 	).Return(&chainntnfs.SpendEvent{
 		Spend: spend, Cancel: func() {},
 	}, nil).Once()
-	tp.currentHeight.Store(1)
-	tp.processRecords()
+	require.NoError(t, tp.ProcessBlock(chainio.NewBeat(chainntnfs.BlockEpoch{
+		Height: height,
+		Hash:   &chainhash.Hash{2},
+	})))
 	count := 0
 	tp.records.ForEach(func(_ uint64, _ *monitorRecord) error {
 		count++
 		return nil
 	})
 	require.Zero(t, count)
-	close(release)
+	releasePublish()
 
 	select {
 	case result := <-resultChan:
@@ -678,7 +692,6 @@ func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
 	case <-time.After(time.Second):
 		require.FailNow(t, "timeout waiting for immediate catch-up")
 	}
-	tp.wg.Wait()
 
 	// Arrange an unbuffered subscriber on handleInitialResult so delivery
 	// blocks until the caller receives TxPublished.

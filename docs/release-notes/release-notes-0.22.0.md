@@ -155,10 +155,11 @@
 
 ## BOLT 12 (Offers)
 
-* [Initial BOLT 12 Offer codec](https://github.com/lightningnetwork/lnd/pull/10789):
-  add a new `bolt12/` package with the BOLT 12 `offer` TLV codec and full
-  reader/writer validation, plus a typed `lnwire.BlindedPath` introduction-node
-  codec shared by HTLC routing and onion messaging.
+* [Initial BOLT 12 Offer
+  codec](https://github.com/lightningnetwork/lnd/pull/10789): add a new
+  `bolt12/` package with the BOLT 12 `offer` TLV codec and full reader/writer
+  validation, plus a typed `lnwire.BlindedPath` introduction-node codec shared
+  by HTLC routing and onion messaging.
 
 * [BOLT 12 invoice request
   codec](https://github.com/lightningnetwork/lnd/pull/10832): add the
@@ -212,8 +213,9 @@
 
 ## Testing
 
-* [BOLT 12 spec test vectors](https://github.com/lightningnetwork/lnd/pull/11001):
-  add spec test vectors for offer decoding and format string parsing in
+* [BOLT 12 spec test
+  vectors](https://github.com/lightningnetwork/lnd/pull/11001): add spec test
+  vectors for offer decoding and format string parsing in
   `bolt12/test-vectors/`.
 
 * [BOLT 12 signature test

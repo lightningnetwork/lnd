@@ -2357,6 +2357,7 @@ func (s *UtxoSweeper) walletTopUpStillCurrent(set *BudgetInputSet) bool {
 			if s.excludedWalletInputs.Contains(op) {
 				return false
 			}
+
 			continue
 		}
 

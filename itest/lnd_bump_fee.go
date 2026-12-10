@@ -36,19 +36,10 @@ func testBumpFeeLowBudget(ht *lntest.HarnessTest) {
 	tx := ht.SendCoins(alice, alice, coin/2)
 	txid := tx.TxHash()
 
-	// Get Alice's wallet balance to calculate the fees used in the above
-	// tx.
+	// Record Alice's balance after the parent transaction fee and before
+	// the sweep fee.
 	resp := alice.RPC.WalletBalance()
-
-	// balance is the expected final balance. Alice's initial balance is
-	// 200k sats, with 100k sats as the budget for the sweeping tx, which
-	// means her final balance should be 100k sats minus the mining fees
-	// used in the above `SendCoins`.
-	balance := btcutil.Amount(
-		resp.UnconfirmedBalance + resp.ConfirmedBalance,
-	)
-	fee := coin*2 - balance
-	ht.Logf("Alice's expected final balance=%v, fee=%v", balance, fee)
+	balance := btcutil.Amount(resp.UnconfirmedBalance + resp.ConfirmedBalance)
 
 	// Alice now tries to bump the first output on this tx.
 	op := &lnrpc.OutPoint{
@@ -177,42 +168,13 @@ func testBumpFeeLowBudget(ht *lntest.HarnessTest) {
 	))
 	ht.AssertTxInMempool(sweepTx3.TxHash())
 
-	// Fund Alice 200k sats, which will be used to cover the budget.
-	//
-	// TODO(yy): We are funding Alice more than enough - at this stage Alice
-	// has a confirmed UTXO of `coin` amount in her wallet, so ideally we
-	// should only fund another UTXO of `coin` amount. However, since the
-	// confirmed wallet UTXO has already been used in sweepTx3, there's no
-	// easy way to tell her wallet to reuse that UTXO in the upcoming
-	// sweeping tx.
-	// To properly fix it, we should provide more granular UTXO management
-	// here by leveraing `LeaseOutput` - whenever we use a wallet UTXO, we
-	// should lock it first. And when the sweeping attempt fails, we should
-	// release it so the UTXO can be used again in another batch.
-	walletTx := ht.FundCoinsUnconfirmed(coin*2, alice)
-
-	// Mine a block to confirm the above funding coin.
-	//
-	// Fourth bump request - we expect it to succeed as Alice's current
-	// funds can cover the full budget.
-	ht.MineBlockWithTx(walletTx)
-
-	flakeRaceInBitcoinClientNotifications(ht)
-
-	// Assert Alice's previous sweeping tx has been replaced.
-	ht.AssertTxNotInMempool(sweepTx3.TxHash())
-
-	// Assert the pending sweep is created with the expected values:
-	// - deadline: 3+current height.
-	// - budget: 2x the wallet balance.
-	sweepTx4 := assertPendingSweepResp(uint64(budget), deadline)
-	require.NotEqual(ht, sweepTx3.TxHash(), sweepTx4.TxHash())
-
 	// Mine the sweeping tx.
 	ht.MineBlocksAndAssertNumTxes(1, 2)
 
 	// Assert Alice's wallet balance.
-	ht.WaitForBalanceConfirmed(alice, balance)
+	ht.WaitForBalanceConfirmed(
+		alice, balance-btcutil.Amount(cappedFee),
+	)
 }
 
 // testBumpFee checks that when a new input is requested, it's first bumped via

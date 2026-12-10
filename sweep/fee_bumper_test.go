@@ -4715,62 +4715,6 @@ func TestProcessRecordsPendingBlockDispatchesOnCompletion(t *testing.T) {
 	require.False(t, record.pendingBlock.Load())
 }
 
-// TestHandleFeeBumpTxWalletTopUp keeps the record live until the sweeper has
-// prepared a replacement, and skips selection at the configured ceiling.
-func TestHandleFeeBumpTxWalletTopUp(t *testing.T) {
-	t.Parallel()
-
-	tp, m := createTestPublisher(t)
-	req := createTestBumpRequest()
-	req.MaxFeeRate = 300_000
-	rate := chainfee.SatPerKWeight(208_454)
-	var selections int
-	req.prepareWalletTopUp = func(got chainfee.SatPerKWeight) bool {
-		require.Equal(t, rate, got)
-		selections++
-		return selections == 2
-	}
-
-	record := &monitorRecord{
-		requestID:   1,
-		req:         req,
-		feeFunction: m.feeFunc,
-		tx:          &wire.MsgTx{LockTime: 1},
-	}
-	sub := make(chan *BumpResult, 1)
-	tp.records.Store(record.requestID, record)
-	tp.subscriberChans.Store(record.requestID, sub)
-
-	m.feeFunc.On("IncreaseFeeRate", mock.Anything).Return(
-		false, ErrMaxPosition,
-	).Times(3)
-	m.feeFunc.On("FeeRate").Return(req.MaxFeeRate).Once()
-	m.feeFunc.On("FeeRate").Return(rate).Twice()
-
-	for range 2 {
-		record.bumpRunning.Store(true)
-		tp.wg.Add(1)
-		tp.handleFeeBumpTx(record, req.DeadlineHeight)
-		require.Empty(t, sub)
-		require.False(t, record.bumpRunning.Load())
-		_, live := tp.records.Load(record.requestID)
-		require.True(t, live)
-	}
-	require.Equal(t, 1, selections)
-
-	record.bumpRunning.Store(true)
-	tp.wg.Add(1)
-	tp.handleFeeBumpTx(record, req.DeadlineHeight)
-	select {
-	case res := <-sub:
-		require.Equal(t, TxFailed, res.Event)
-		require.ErrorIs(t, res.Err, errWalletTopUp)
-		require.Equal(t, rate, res.FeeRate)
-	default:
-		t.Fatal("wallet top-up did not retire the sweep")
-	}
-}
-
 // TestHandleInitialBroadcastSuccess checks `handleInitialBroadcast` method can
 // successfully broadcast a tx based on the request.
 func TestHandleInitialBroadcastSuccess(t *testing.T) {

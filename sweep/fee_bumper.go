@@ -32,10 +32,6 @@ var (
 	// current budget cannot cover the fee.
 	ErrNotEnoughBudget = errors.New("not enough budget")
 
-	errWalletTopUp = fmt.Errorf(
-		"wallet top-up ready: %w", ErrNotEnoughBudget,
-	)
-
 	// ErrLocktimeImmature is returned when sweeping an input whose
 	// locktime is not reached.
 	ErrLocktimeImmature = errors.New("immature input")
@@ -174,10 +170,6 @@ type BumpRequest struct {
 	// Budget gives the total amount that can be used as fees by these
 	// inputs.
 	Budget btcutil.Amount
-
-	// prepareWalletTopUp asks the sweeper to select and reserve a better
-	// funded replacement while the current transaction is still live.
-	prepareWalletTopUp func(chainfee.SatPerKWeight) bool
 
 	// Inputs is the set of inputs to sweep.
 	Inputs []input.Input
@@ -2160,29 +2152,6 @@ func (t *TxPublisher) handleFeeBumpTx(r *monitorRecord, currentHeight int32) {
 			handled, terminal = t.handleStalledBump(r, false)
 			if handled {
 				return
-			}
-
-			// If this sweep was partially funded below its
-			// configured budget and the wallet now holds confirmed
-			// outputs that can raise the effective budget, return
-			// TxFailed so the sweeper re-clusters with the new
-			// wallet inputs.
-			if r.req.prepareWalletTopUp != nil {
-				rate := r.feeFunction.FeeRate()
-				if rate < r.req.MaxFeeRate &&
-					r.req.prepareWalletTopUp(rate) {
-
-					terminal = true
-					t.handleResult(&BumpResult{
-						Event:     TxFailed,
-						Tx:        r.tx,
-						Err:       errWalletTopUp,
-						FeeRate:   rate,
-						requestID: r.requestID,
-					})
-
-					return
-				}
 			}
 		}
 

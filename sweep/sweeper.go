@@ -519,9 +519,6 @@ type inFlightAttempt struct {
 	// result (TxPublished or TxReplaced), meaning selected wallet UTXOs are
 	// now reflected in wallet state rather than only queued in flight.
 	initialDone bool
-
-	// topUp reserves the selected replacement until the terminal result.
-	topUp *BudgetInputSet
 }
 
 // New returns a new Sweeper instance.
@@ -843,10 +840,6 @@ func (s *UtxoSweeper) collector() {
 			}
 
 		case resp := <-s.bumpRespChan:
-			if resp.prepareTopUp != nil {
-				resp.prepareTopUp()
-				continue
-			}
 			// Handle the bump event.
 			err := s.handleBumpEvent(resp)
 			if err != nil {
@@ -1025,10 +1018,9 @@ func (s *UtxoSweeper) sweep(set InputSet,
 	// Create a fee bump request and ask the publisher to broadcast it. The
 	// publisher will then take over and start monitoring the tx for
 	// potential fee bump.
-	effectiveBudget := feeBudget(set, sweepAddr.DeliveryAddress)
 	req := &BumpRequest{
 		Inputs:          set.Inputs(),
-		Budget:          effectiveBudget,
+		Budget:          feeBudget(set, sweepAddr.DeliveryAddress),
 		DeadlineHeight:  set.DeadlineHeight(),
 		DeliveryAddress: sweepAddr,
 		MaxFeeRate:      s.cfg.MaxFeeRate.FeePerKWeight(),
@@ -1076,19 +1068,6 @@ func (s *UtxoSweeper) sweep(set InputSet,
 	s.nextAttemptID++
 	attemptID := s.nextAttemptID
 	s.inFlightAttempts[attemptID] = &inFlightAttempt{set: set}
-	if budgetSet, ok := set.(*BudgetInputSet); ok &&
-		budgetSet.Budget() > effectiveBudget &&
-		budgetSet.NeedWalletInput() {
-
-		req.prepareWalletTopUp = func(
-			rate chainfee.SatPerKWeight) bool {
-
-			return s.requestWalletTopUp(
-				attemptID, budgetSet, req, walletConflicts,
-				rate,
-			)
-		}
-	}
 
 	// Broadcast will return a read-only chan that we will listen to for
 	// this publish result and future RBF attempt.
@@ -1906,12 +1885,6 @@ func (s *UtxoSweeper) reservedWalletOutpoints(excluded fn.Set[wire.OutPoint],
 	}
 
 	for _, attempt := range s.inFlightAttempts {
-		if attempt.topUp != nil {
-			outpoints := attempt.topUp.WalletInputOutpoints()
-			for _, op := range outpoints {
-				excluded.Add(op)
-			}
-		}
 		if attempt.initialDone {
 			continue
 		}
@@ -1999,105 +1972,6 @@ func (s *UtxoSweeper) recoverForeignConflicts() bool {
 	return true
 }
 
-// addWalletInputs applies the sweeper's exclusions under the coin select lock.
-func (s *UtxoSweeper) addWalletInputs(set InputSet,
-	walletConflicts fn.Set[wire.OutPoint],
-	relayFeeRate chainfee.SatPerKWeight) error {
-
-	excluded := s.excludedWalletInputs.Union(walletConflicts)
-
-	return set.AddWalletInputs(
-		s.cfg.Wallet, relayFeeRate,
-		s.reservedWalletOutpoints(excluded, set),
-	)
-}
-
-// requestWalletTopUp evaluates wallet selection on the sweeper loop, which owns
-// the input state and reservations. The publisher keeps monitoring until the
-// loop has selected a candidate with a higher allowed fee rate.
-func (s *UtxoSweeper) requestWalletTopUp(attemptID uint64,
-	set *BudgetInputSet, req *BumpRequest, conflicts fn.Set[wire.OutPoint],
-	rate chainfee.SatPerKWeight) bool {
-
-	reply := make(chan bool, 1)
-	select {
-	case s.bumpRespChan <- &bumpResp{prepareTopUp: func() {
-		reply <- s.prepareWalletTopUp(
-			attemptID, set, req, conflicts, rate,
-		)
-	}}:
-	case <-s.quit:
-		return false
-	}
-
-	select {
-	case ready := <-reply:
-		return ready
-	case <-s.quit:
-		return false
-	}
-}
-
-func (s *UtxoSweeper) prepareWalletTopUp(attemptID uint64, set *BudgetInputSet,
-	req *BumpRequest, conflicts fn.Set[wire.OutPoint],
-	rate chainfee.SatPerKWeight) bool {
-
-	attempt, ok := s.inFlightAttempts[attemptID]
-	if !ok {
-		return false
-	}
-
-	candidate := *set
-	candidate.inputs = make([]*SweeperInput, 0, len(set.inputs))
-	candidate.walletInputs = nil
-	walletInputs := fn.NewSet(set.walletInputs...)
-	for _, inp := range set.inputs {
-		op := inp.OutPoint()
-		if walletInputs.Contains(op) {
-			continue
-		}
-
-		live, ok := s.inputs[op]
-		if !ok || live.terminated() || live.manualUpdatePending {
-			return false
-		}
-		snapshot := *live
-		snapshot.params.StartingFeeRate = fn.Some(rate)
-		candidate.inputs = append(candidate.inputs, &snapshot)
-	}
-	if len(candidate.inputs) == 0 || !candidate.NeedWalletInput() {
-		return false
-	}
-
-	relayFeeRate := s.cfg.FeeEstimator.RelayFeePerKW()
-	err := s.cfg.Wallet.WithCoinSelectLock(func() error {
-		err := s.addWalletInputs(&candidate, conflicts, relayFeeRate)
-		if err != nil {
-			return err
-		}
-
-		replacement := *req
-		replacement.Inputs = candidate.Inputs()
-		replacement.Budget = feeBudget(
-			&candidate, req.DeliveryAddress.DeliveryAddress,
-		)
-		maxRate, err := replacement.MaxFeeRateAllowed()
-		if err != nil {
-			return err
-		}
-		if replacement.Budget > req.Budget && maxRate > rate {
-			attempt.topUp = &candidate
-		}
-
-		return nil
-	})
-	if err != nil {
-		log.Debugf("Unable to select sweep wallet top-up: %v", err)
-	}
-
-	return err == nil && attempt.topUp != nil
-}
-
 // sweepPendingInputs clusters inputs and attempts to publish their sweeps.
 // walletConflicts excludes transient funders within an immediate retry chain;
 // normal block retries supply nil so those funders can be considered again.
@@ -2121,8 +1995,15 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 		relayFeeRate := s.cfg.FeeEstimator.RelayFeePerKW()
 
 		return s.cfg.Wallet.WithCoinSelectLock(func() error {
-			err := s.addWalletInputs(
-				set, walletConflicts, relayFeeRate,
+			// Combine permanent quarantine, retry-chain conflicts,
+			// and queued pre-publication reservations without
+			// mutating any source set.
+			baseExcluded := s.excludedWalletInputs.Union(
+				walletConflicts,
+			)
+			err := set.AddWalletInputs(
+				s.cfg.Wallet, relayFeeRate,
+				s.reservedWalletOutpoints(baseExcluded, set),
 			)
 			if err != nil {
 				return err
@@ -2202,13 +2083,6 @@ func (s *UtxoSweeper) sweepRecoveredInputs(inputs InputsMap,
 // bumpResp wraps the result of a bump attempt returned from the fee bumper and
 // the inputs being used.
 type bumpResp struct {
-	// prepareTopUp asks the main loop to evaluate a replacement before
-	// the publisher retires the live attempt.
-	prepareTopUp func()
-
-	// topUp is the prepared replacement associated with a top-up result.
-	topUp *BudgetInputSet
-
 	// result is the result of the bump attempt returned from the fee
 	// bumper.
 	result *BumpResult
@@ -2330,46 +2204,7 @@ func (s *UtxoSweeper) handleBumpEventTxFailed(resp *bumpResp) {
 
 		feeRate = fn.Some(fn.None[chainfee.SatPerKWeight]())
 	}
-	topUp := resp.topUp
-	if !errors.Is(err, errWalletTopUp) || topUp == nil ||
-		!s.walletTopUpStillCurrent(topUp) {
-
-		s.markInputsPublishFailed(resp.set, feeRate, true)
-		return
-	}
-
-	s.markInputsPublishFailed(resp.set, feeRate, false)
-	err = s.cfg.Wallet.WithCoinSelectLock(func() error {
-		return s.sweep(topUp, resp.walletConflicts)
-	})
-	if err != nil {
-		log.Warnf("Unable to publish sweep wallet top-up: %v", err)
-	}
-}
-
-// walletTopUpStillCurrent checks for spend or parameter updates received
-// between candidate selection and the publisher's terminal result.
-func (s *UtxoSweeper) walletTopUpStillCurrent(set *BudgetInputSet) bool {
-	walletInputs := fn.NewSet(set.walletInputs...)
-	for _, inp := range set.inputs {
-		op := inp.OutPoint()
-		if walletInputs.Contains(op) {
-			if s.excludedWalletInputs.Contains(op) {
-				return false
-			}
-
-			continue
-		}
-
-		live, ok := s.inputs[op]
-		if !ok || live.state != Published || live.manualUpdatePending ||
-			live.refreshAfterPublish {
-
-			return false
-		}
-	}
-
-	return true
+	s.markInputsPublishFailed(resp.set, feeRate, true)
 }
 
 // handleBumpEventBadInputs handles a failed tx after the fee bumper diagnosed a
@@ -2602,9 +2437,6 @@ func (s *UtxoSweeper) handleBumpEvent(r *bumpResp) error {
 	// the pre-publication wallet-UTXO reservation while keeping the set
 	// protected as active.
 	if isTerminalBumpEvent(r.result.Event) {
-		if attempt := s.inFlightAttempts[r.attemptID]; attempt != nil {
-			r.topUp = attempt.topUp
-		}
 		delete(s.inFlightAttempts, r.attemptID)
 	} else {
 		s.inFlightAttempts[r.attemptID].initialDone = true

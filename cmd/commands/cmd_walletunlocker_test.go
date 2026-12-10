@@ -1,14 +1,20 @@
 package commands
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli"
 	"google.golang.org/grpc"
@@ -658,4 +664,354 @@ func TestUnlock(t *testing.T) {
 			}
 		})
 	}
+}
+
+// mockWalletUnlockerClient mocks lnrpc.WalletUnlockerClient using testify's
+// mock.Mock so createwatchonly handoff tests can assert exact InitWallet
+// requests.
+type mockWalletUnlockerClient struct {
+	lnrpc.WalletUnlockerClient
+	mock.Mock
+}
+
+// InitWallet records an InitWallet RPC call and returns the mocked response.
+func (m *mockWalletUnlockerClient) InitWallet(ctx context.Context,
+	in *lnrpc.InitWalletRequest,
+	opts ...grpc.CallOption) (*lnrpc.InitWalletResponse, error) {
+
+	args := m.Called(ctx, in)
+	resp, _ := args.Get(0).(*lnrpc.InitWalletResponse)
+
+	return resp, args.Error(1)
+}
+
+// newCreateWatchOnlyContext builds a cli.Context with createwatchonly flags
+// and positional arguments parsed.
+func newCreateWatchOnlyContext(t *testing.T, args []string) *cli.Context {
+	t.Helper()
+
+	flagSet := flag.NewFlagSet("createwatchonly", flag.ContinueOnError)
+	flagSet.SetOutput(io.Discard)
+	flagSet.Bool(statelessInitFlag.Name, false, "")
+	flagSet.String(saveToFlag.Name, "", "")
+	flagSet.String(macRootKeyFlag.Name, "", "")
+
+	err := flagSet.Parse(args)
+	require.NoError(t, err)
+
+	return cli.NewContext(cli.NewApp(), flagSet, nil)
+}
+
+// TestUnmarshalWatchOnlyAccountsSuccess verifies that watch-only account
+// exports decode cleanly both when an export includes the birthday alongside
+// unknown future fields and when an older export omits the birthday field.
+func TestUnmarshalWatchOnlyAccountsSuccess(t *testing.T) {
+	t.Parallel()
+
+	const sampleXpub = "tpubDDWAWrSLRSFrG1KdqXMQQyTKYGSKLKaY7gxpvK7RdV3e3" +
+		"DkhvuW2GgsFvsPN4RGmuoYtUgZ1LHZE8oftz7T4mzc1BxGt5rt8zJcVQiKTPPV"
+
+	newExportJSON := `{"accounts":[{"name":"default",` +
+		`"address_type":"WITNESS_PUBKEY_HASH",` +
+		`"extended_public_key":"` + sampleXpub + `",` +
+		`"derivation_path":"m/84'/0'/0'",` +
+		`"future_account_field":"ignored"}],` +
+		`"master_key_birthday_timestamp":"1719792000",` +
+		`"future_top_level_field":true}`
+
+	oldExportJSON := `{"accounts":[{"name":"default",` +
+		`"address_type":"WITNESS_PUBKEY_HASH",` +
+		`"extended_public_key":"` + sampleXpub + `",` +
+		`"derivation_path":"m/84'/0'/0'"}]}`
+
+	testCases := []struct {
+		name             string
+		rawJSON          string
+		expectedBirthday uint64
+		expectedName     string
+	}{
+		{
+			// A newer export carrying master_key_birthday_timestamp
+			// plus an unknown future field must succeed with
+			// DiscardUnknown enabled and preserve both the account
+			// entry and the birthday timestamp.
+			name:             "populated birthday with extra field",
+			rawJSON:          newExportJSON,
+			expectedBirthday: 1719792000,
+			expectedName:     "default",
+		},
+		{
+			// An older export produced before this change omits
+			// master_key_birthday_timestamp and must leave the
+			// birthday at zero to preserve the unknown fallback.
+			name:             "old export omitting birthday",
+			rawJSON:          oldExportJSON,
+			expectedBirthday: 0,
+			expectedName:     "default",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			// Arrange: Convert the JSON fixture string into raw
+			// bytes matching what os.ReadFile returns for an
+			// accounts export file.
+			jsonBytes := []byte(tc.rawJSON)
+
+			// Act: Decode the watch-only accounts payload using
+			// unmarshalWatchOnlyAccounts.
+			resp, err := unmarshalWatchOnlyAccounts(jsonBytes)
+
+			// Assert: Confirm decoding succeeded and preserved the
+			// expected account entry and master key birthday.
+			require.NoError(tt, err)
+			require.Len(tt, resp.Accounts, 1)
+			require.Equal(
+				tt, tc.expectedName, resp.Accounts[0].Name,
+			)
+			require.Equal(
+				tt, tc.expectedBirthday,
+				resp.MasterKeyBirthdayTimestamp,
+			)
+		})
+	}
+}
+
+// TestUnmarshalWatchOnlyAccountsError verifies that enabling DiscardUnknown
+// does not weaken rejection of malformed JSON or empty account lists.
+func TestUnmarshalWatchOnlyAccountsError(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		rawJSON   string
+		expectErr string
+	}{
+		{
+			name:      "malformed json",
+			rawJSON:   `{"accounts": [}`,
+			expectErr: "error parsing JSON",
+		},
+		{
+			name: "empty account list",
+			rawJSON: `{"accounts":[],` +
+				`"master_key_birthday_timestamp":"1719792000"}`,
+			expectErr: "cannot import empty account list",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			// Arrange: Prepare invalid or empty JSON bytes to feed
+			// into the watch-only accounts decoder.
+			jsonBytes := []byte(tc.rawJSON)
+
+			// Act: Attempt to unmarshal the invalid watch-only
+			// accounts JSON payload.
+			resp, err := unmarshalWatchOnlyAccounts(jsonBytes)
+
+			// Assert: Confirm a nil response and the expected
+			// validation error are returned.
+			require.Nil(tt, resp)
+			require.ErrorContains(tt, err, tc.expectErr)
+		})
+	}
+}
+
+// TestAskBirthdayTimestampSuccess verifies default acceptance, prompt hint
+// formatting, explicit operator overrides (including zero), and invalid input
+// retry behavior in askBirthdayTimestamp.
+func TestAskBirthdayTimestampSuccess(t *testing.T) {
+	t.Parallel()
+
+	const (
+		defaultBirthday uint64 = 1719792000
+		defaultHint            = "(default 1719792000, " +
+			"which is 2024-07-01T00:00:00Z):"
+	)
+
+	testCases := []struct {
+		name           string
+		defaultTS      uint64
+		input          string
+		expectedTS     uint64
+		expectedOutput string
+	}{
+		{
+			// Pressing Enter with no default (old export or xprv)
+			// must return zero and show bare 0 without a 1970 date.
+			name:           "zero default accepted on empty input",
+			defaultTS:      0,
+			input:          "\n",
+			expectedTS:     0,
+			expectedOutput: "(default 0):",
+		},
+		{
+			// Entering a numeric timestamp must override the
+			// file-provided default.
+			name:           "explicit timestamp overrides default",
+			defaultTS:      defaultBirthday,
+			input:          "1700000000\n",
+			expectedTS:     1700000000,
+			expectedOutput: defaultHint,
+		},
+		{
+			// Entering explicit 0 must override a non-zero default
+			// so an operator can force the unknown fallback.
+			name:           "explicit zero overrides default",
+			defaultTS:      defaultBirthday,
+			input:          "0\n",
+			expectedTS:     0,
+			expectedOutput: defaultHint,
+		},
+		{
+			// Non-numeric input must print a parse error and
+			// re-prompt using the same buffered reader until a
+			// valid timestamp is entered.
+			name:           "invalid input retries until valid",
+			defaultTS:      defaultBirthday,
+			input:          "not-a-timestamp\n1700000000\n",
+			expectedTS:     1700000000,
+			expectedOutput: "Unable to parse birthday timestamp",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			// Arrange: Create an in-memory buffered reader with the
+			// scripted user response and a buffer to capture prompt
+			// output.
+			reader := bufio.NewReader(strings.NewReader(tc.input))
+			var out bytes.Buffer
+
+			// Act: Prompt for the wallet birthday with the case's
+			// default timestamp.
+			got, err := askBirthdayTimestamp(
+				tc.defaultTS, reader, &out,
+			)
+
+			// Assert: Confirm the returned timestamp matches the
+			// expected value and the prompt output contains the
+			// expected hint or error feedback.
+			require.NoError(tt, err)
+			require.Equal(tt, tc.expectedTS, got)
+			require.Contains(tt, out.String(), tc.expectedOutput)
+		})
+	}
+}
+
+// TestAskBirthdayTimestampError verifies that askBirthdayTimestamp propagates
+// input stream read errors such as io.EOF instead of looping forever.
+func TestAskBirthdayTimestampError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Provide an empty reader that immediately returns io.EOF and
+	// a buffer to discard prompt output.
+	reader := bufio.NewReader(strings.NewReader(""))
+	var out bytes.Buffer
+
+	// Act: Call askBirthdayTimestamp against the EOF reader.
+	got, err := askBirthdayTimestamp(1719792000, reader, &out)
+
+	// Assert: Confirm io.EOF is returned with a zero timestamp.
+	require.ErrorIs(t, err, io.EOF)
+	require.Zero(t, got)
+}
+
+// TestCreateWatchOnlyBirthdayHandoff verifies the full CLI handoff from a
+// ProtoJSON-marshaled ListAccountsResponse export file through default birthday
+// acceptance in createWatchOnlyWithDeps to InitWalletRequest.WatchOnly.
+func TestCreateWatchOnlyBirthdayHandoff(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Marshal a realistic ListAccountsResponse using lnrpc's
+	// ProtoJSONMarshalOpts (the exact format emitted by lncli wallet
+	// accounts list) and write it to a temporary accounts file.
+	const expectedBirthday uint64 = 1719792000
+	expectedFingerprint := []byte{0xde, 0xad, 0xbe, 0xef}
+	const sampleXpub = "tpubDDWAWrSLRSFrG1KdqXMQQyTKYGSKLKaY7gxpvK7RdV3e3" +
+		"DkhvuW2GgsFvsPN4RGmuoYtUgZ1LHZE8oftz7T4mzc1BxGt5rt8zJcVQiKTPPV"
+
+	p2wkhAddrType := walletrpc.AddressType_WITNESS_PUBKEY_HASH
+	exportResp := &walletrpc.ListAccountsResponse{
+		Accounts: []*walletrpc.Account{
+			{
+				Name:                 "default",
+				AddressType:          p2wkhAddrType,
+				ExtendedPublicKey:    sampleXpub,
+				MasterKeyFingerprint: expectedFingerprint,
+				DerivationPath:       "m/84'/0'/0'",
+			},
+		},
+		MasterKeyBirthdayTimestamp: expectedBirthday,
+	}
+	jsonBytes, err := lnrpc.ProtoJSONMarshalOpts.Marshal(exportResp)
+	require.NoError(t, err)
+
+	accountsPath := filepath.Join(t.TempDir(), "accounts-signer.json")
+	err = os.WriteFile(accountsPath, jsonBytes, 0600)
+	require.NoError(t, err)
+
+	cliCtx := newCreateWatchOnlyContext(t, []string{accountsPath})
+	expectedPassword := []byte("testpassword")
+
+	unlockerMock := &mockWalletUnlockerClient{}
+	defer unlockerMock.AssertExpectations(t)
+
+	unlockerMock.On(
+		"InitWallet", mock.Anything,
+		mock.MatchedBy(func(req *lnrpc.InitWalletRequest) bool {
+			return bytes.Equal(
+				req.WalletPassword, expectedPassword,
+			) &&
+				req.RecoveryWindow == defaultRecoveryWindow &&
+				req.WatchOnly != nil &&
+				req.WatchOnly.MasterKeyBirthdayTimestamp ==
+					expectedBirthday &&
+				bytes.Equal(
+					req.WatchOnly.MasterKeyFingerprint,
+					expectedFingerprint,
+				) &&
+				len(req.WatchOnly.Accounts) == 1 &&
+				req.WatchOnly.Accounts[0].Xpub == sampleXpub
+		}),
+	).Return(&lnrpc.InitWalletResponse{}, nil).Once()
+
+	cleanedUp := false
+	getClientFn := func(*cli.Context) (lnrpc.WalletUnlockerClient, func()) {
+		return unlockerMock, func() {
+			cleanedUp = true
+		}
+	}
+	capturePasswordFn := func(string, bool,
+		func([]byte) error) ([]byte, error) {
+
+		return expectedPassword, nil
+	}
+
+	// Script two empty lines to accept both the exported birthday default
+	// and the default recovery window.
+	stdin := strings.NewReader("\n\n")
+	var stdout bytes.Buffer
+
+	// Act: Run createWatchOnlyWithDeps against the marshaled accounts file.
+	err = createWatchOnlyWithDeps(
+		t.Context(), cliCtx, capturePasswordFn, getClientFn, stdin,
+		&stdout,
+	)
+
+	// Assert: Confirm InitWallet succeeded with the exported birthday, the
+	// client cleanup callback ran, and the RFC3339 birthday hint was shown.
+	require.NoError(t, err)
+	require.True(t, cleanedUp)
+	require.Contains(
+		t, stdout.String(),
+		"(default 1719792000, which is 2024-07-01T00:00:00Z):",
+	)
 }

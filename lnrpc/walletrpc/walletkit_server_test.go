@@ -1152,6 +1152,24 @@ func (w *walletAccountMock) ListAddresses(accountName string,
 	return addrs, args.Error(1)
 }
 
+// ListAccounts records an account-listing invocation on the mock wallet.
+func (w *walletAccountMock) ListAccounts(name string,
+	keyScope *waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+
+	args := w.Called(name, keyScope)
+	accts, _ := args.Get(0).([]*waddrmgr.AccountProperties)
+
+	return accts, args.Error(1)
+}
+
+// Birthday records a master-key birthday lookup on the mock wallet.
+func (w *walletAccountMock) Birthday() time.Time {
+	args := w.Called()
+	birthday, _ := args.Get(0).(time.Time)
+
+	return birthday
+}
+
 // cloneKeyWithHDVersion clones an extended key with the supplied HD version.
 func cloneKeyWithHDVersion(t *testing.T, key *hdkeychain.ExtendedKey,
 	ver waddrmgr.HDVersion) *hdkeychain.ExtendedKey {
@@ -1653,4 +1671,86 @@ func TestSignMessageWithAddrError(t *testing.T) {
 		require.Nil(t, resp)
 		require.ErrorIs(t, rpcErr, signErr)
 	})
+}
+
+// TestListAccountsBirthday makes sure ListAccounts reports the birthday of the
+// wallet's master key. The exported accounts are extended public keys, which
+// carry no creation time of their own, so this timestamp is the only thing that
+// lets an importing watch-only wallet start its rescan at the right height
+// instead of at lnd's default birthday.
+func TestListAccountsBirthday(t *testing.T) {
+	t.Parallel()
+
+	birthday := time.Unix(1719792000, 0)
+	preEpochBirthday := time.Unix(1, 0).Add(-48 * time.Hour)
+
+	testCases := []struct {
+		name     string
+		birthday time.Time
+		expected uint64
+	}{
+		{
+			name:     "birthday is reported in unix seconds",
+			birthday: birthday,
+			expected: uint64(birthday.Unix()),
+		},
+		{
+			// A wallet without a birthday must report zero, which
+			// is what InitWallet already reads as "unknown".
+			name:     "wallet without a birthday reports zero",
+			birthday: time.Time{},
+			expected: 0,
+		},
+		{
+			// A non-zero pre-epoch time (for example an extended
+			// key restored with birthday 1 minus btcwallet's 48h
+			// safety margin) has a negative Unix timestamp and must
+			// still collapse to zero rather than wrapping into a
+			// huge uint64 if the positivity guard were refactored
+			// to IsZero.
+			name:     "pre-epoch non-zero birthday reports zero",
+			birthday: preEpochBirthday,
+			expected: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			// Arrange: Set up a mocked wallet controller expecting
+			// one unfiltered ListAccounts call and one Birthday
+			// lookup returning the case's configured timestamp.
+			walletMock := &walletAccountMock{}
+			defer walletMock.AssertExpectations(tt)
+
+			var nilScope *waddrmgr.KeyScope
+			var nilAccts []*waddrmgr.AccountProperties
+			walletMock.On(
+				"ListAccounts", "", nilScope,
+			).Return(nilAccts, nil).Once()
+			walletMock.On("Birthday").Return(tc.birthday).Once()
+
+			rpcServer, _, err := New(&Config{
+				Wallet:      walletMock,
+				ChainParams: &chaincfg.RegressionNetParams,
+			})
+			require.NoError(tt, err)
+
+			// Act: Call ListAccounts on the WalletKit RPC server
+			// with an empty request to fetch accounts and the
+			// master key birthday.
+			resp, err := rpcServer.ListAccounts(
+				tt.Context(), &ListAccountsRequest{},
+			)
+
+			// Assert: Confirm the RPC succeeds and returns the
+			// expected master key birthday timestamp in seconds.
+			require.NoError(tt, err)
+			require.Equal(
+				tt, tc.expected,
+				resp.MasterKeyBirthdayTimestamp,
+			)
+		})
+	}
 }

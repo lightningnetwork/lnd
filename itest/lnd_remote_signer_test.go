@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/lightningnetwork/lnd/aezeed"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
@@ -187,6 +188,12 @@ var (
 // remoteSignerTestCase defines a test case for the remote signer test suite.
 type remoteSignerTestCase struct {
 	randomSeed bool
+
+	// verifyBirthday enables deterministic aezeed initialization on the
+	// inbound random-seed signer and asserts master key birthday
+	// propagation into the watch-only wallet.
+	verifyBirthday bool
+
 	sendCoins  bool
 	commitType lnrpc.CommitmentType
 	isOutbound bool
@@ -207,14 +214,53 @@ func prepareInboundRemoteSignerTest(ht *lntest.HarnessTest,
 	var (
 		signerNodePubKey  = nodePubKey
 		watchOnlyAccounts = deriveCustomScopeAccounts(ht.T)
+		watchOnlyBirthday uint64
 		signer            *node.HarnessNode
-		err               error
 	)
-	if !tc.randomSeed {
+	switch {
+	case !tc.randomSeed:
 		signer = ht.RestoreNodeWithSeed(
 			"Signer", nil, password, nil, rootKey, 0, nil,
 		)
-	} else {
+
+	case tc.verifyBirthday:
+		// Initialize the signer with a real aezeed wallet so its
+		// address manager stores a deterministic birthday we can verify
+		// through ListAccounts and propagate into the watch-only node.
+		var mnemonic []string
+		signer, mnemonic, _ = ht.NewNodeWithSeed(
+			"Signer", nil, password, false,
+		)
+		signerNodePubKey = signer.PubKeyStr
+
+		var seedMnemonic aezeed.Mnemonic
+		require.Equal(ht, len(seedMnemonic), len(mnemonic))
+		copy(seedMnemonic[:], mnemonic)
+
+		cipherSeed, err := seedMnemonic.ToCipherSeed(password)
+		require.NoError(ht, err)
+
+		// btcwallet subtracts a 48-hour safety margin when storing the
+		// wallet birthday in waddrmgr.
+		expectedBirthday := uint64(
+			cipherSeed.BirthdayTime().Add(-48 * time.Hour).Unix(),
+		)
+
+		rpcAccts := signer.RPC.ListAccounts(
+			&walletrpc.ListAccountsRequest{},
+		)
+		require.Equal(
+			ht, expectedBirthday,
+			rpcAccts.MasterKeyBirthdayTimestamp,
+		)
+		watchOnlyBirthday = rpcAccts.MasterKeyBirthdayTimestamp
+
+		watchOnlyAccounts, err = walletrpc.AccountsToWatchOnly(
+			rpcAccts.Accounts,
+		)
+		require.NoError(ht, err)
+
+	default:
 		signer = ht.NewNode("Signer", nil)
 		signerNodePubKey = signer.PubKeyStr
 
@@ -222,6 +268,7 @@ func prepareInboundRemoteSignerTest(ht *lntest.HarnessTest,
 			&walletrpc.ListAccountsRequest{},
 		)
 
+		var err error
 		watchOnlyAccounts, err = walletrpc.AccountsToWatchOnly(
 			rpcAccts.Accounts,
 		)
@@ -269,7 +316,7 @@ func prepareInboundRemoteSignerTest(ht *lntest.HarnessTest,
 			"--healthcheck.remotesigner.attempts=3",
 		}, commitArgs...),
 		password, &lnrpc.WatchOnly{
-			MasterKeyBirthdayTimestamp: 0,
+			MasterKeyBirthdayTimestamp: watchOnlyBirthday,
 			MasterKeyFingerprint:       nil,
 			Accounts:                   watchOnlyAccounts,
 		},
@@ -277,6 +324,21 @@ func prepareInboundRemoteSignerTest(ht *lntest.HarnessTest,
 
 	resp := watchOnly.RPC.GetInfo()
 	require.Equal(ht, signerNodePubKey, resp.IdentityPubkey)
+
+	// Confirm the watch-only wallet persisted the exported birthday when
+	// birthday verification is enabled, accounting for btcwallet's 48-hour
+	// safety margin applied during wallet creation.
+	if tc.verifyBirthday {
+		watchOnlyAccts := watchOnly.RPC.ListAccounts(
+			&walletrpc.ListAccountsRequest{},
+		)
+		expectedWatchOnlyBirthday := watchOnlyBirthday -
+			uint64((48 * time.Hour).Seconds())
+		require.Equal(
+			ht, expectedWatchOnlyBirthday,
+			watchOnlyAccts.MasterKeyBirthdayTimestamp,
+		)
+	}
 
 	if tc.sendCoins {
 		ht.FundCoins(btcutil.SatoshiPerBitcoin, watchOnly)
@@ -445,7 +507,9 @@ func randomSeedTestCase(isOutbound bool) remoteSignerTestCase {
 // testRemoteSignerRandomSeed tests that a watch-only wallet can use a remote
 // signing wallet to perform any signing or ECDH operations.
 func testRemoteSignerRandomSeed(ht *lntest.HarnessTest) {
-	executeRemoteSignerTestCase(ht, randomSeedTestCase(false))
+	tc := randomSeedTestCase(false)
+	tc.verifyBirthday = true
+	executeRemoteSignerTestCase(ht, tc)
 }
 
 // testRemoteSignerRandomSeed tests that a watch-only wallet can use an outbound

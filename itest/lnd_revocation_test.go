@@ -836,10 +836,18 @@ func testRevokedCloseRetributionFeeBump(ht *lntest.HarnessTest) {
 	ht.MineEmptyBlocks(1)
 	tx1, fee1 := waitReplacement(tx0.TxHash(), fee0)
 
-	// Restart Alice mid-bumping, mine another empty block, and assert she
+	// Restart Alice mid-bumping, mine empty block(s), and assert she
 	// resumes RBF fee progression within the same budget cap.
 	ht.RestartNode(alice)
-	ht.MineEmptyBlocks(1)
+	ht.AssertNumPendingSweeps(alice, 3)
+	if ht.IsNeutrinoBackend() {
+		// Neutrino has no mempool to inspect tx1's fee rate across
+		// restart, so the restarted linear fee curve starts from the
+		// initial estimate and needs an extra block to overtake tx1.
+		ht.MineEmptyBlocks(2)
+	} else {
+		ht.MineEmptyBlocks(1)
+	}
 	tx2, _ := waitReplacement(tx1.TxHash(), fee1)
 
 	// Confirm the bumped justice sweep and Alice's separate to_remote

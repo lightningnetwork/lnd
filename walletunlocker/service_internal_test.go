@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/macaroons"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -209,4 +210,103 @@ func TestRotatePassphrasesMidRotationCancelSuccess(t *testing.T) {
 	require.Equal(t, newPw, cfg.KVDBPubPassphrase)
 	assertMacaroonStorePassword(t, macDB, newPw, true)
 	assertMacaroonStorePassword(t, macDB, oldPw, false)
+}
+
+// TestResolveManagerConfigSuccess verifies that resolveManagerConfig threads
+// the legacy KVDB public passphrase from unlock callers, falls back to the
+// default public passphrase when unset, preserves an already-configured KVDB
+// passphrase when no override is supplied, and leaves native SQLite configs
+// without a KVDB passphrase.
+//
+// TODO(yy): remove KVDB cases once kvdb is deprecated.
+func TestResolveManagerConfigSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Define distinct backend and passphrase combinations that exercise
+	// every KVDB passphrase resolution branch alongside native SQLite.
+	customPass := []byte("custom-pub-passphrase")
+	presetPass := []byte("preset-pub-passphrase")
+
+	testCases := []struct {
+		// name identifies the subtest scenario.
+		name string
+
+		// mgrCfg is the initial wallet manager config injected into
+		// the unlocker service.
+		mgrCfg wallet.ManagerConfig
+
+		// pubPass is the public passphrase supplied by the unlock or
+		// wallet initialization caller.
+		pubPass []byte
+
+		// expectedPubPass is the KVDB public passphrase expected on
+		// the resolved manager config.
+		expectedPubPass []byte
+	}{
+		{
+			name: "kvdb applies caller passphrase override",
+			mgrCfg: wallet.ManagerConfig{
+				Backend:           wallet.DBBackendKVDB,
+				KVDBPubPassphrase: presetPass,
+			},
+			pubPass:         customPass,
+			expectedPubPass: customPass,
+		},
+		{
+			name: "kvdb falls back to default passphrase",
+			mgrCfg: wallet.ManagerConfig{
+				Backend: wallet.DBBackendKVDB,
+			},
+			pubPass:         nil,
+			expectedPubPass: lnwallet.DefaultPublicPassphrase,
+		},
+		{
+			name: "kvdb preserves preset passphrase",
+			mgrCfg: wallet.ManagerConfig{
+				Backend:           wallet.DBBackendKVDB,
+				KVDBPubPassphrase: presetPass,
+			},
+			pubPass:         nil,
+			expectedPubPass: presetPass,
+		},
+		{
+			name: "sqlite ignores caller kvdb passphrase",
+			mgrCfg: wallet.ManagerConfig{
+				Backend: wallet.DBBackendSQLite,
+			},
+			pubPass:         customPass,
+			expectedPubPass: nil,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange an unlocker service populated with mainnet
+			// parameters and the case-specific manager config.
+			service := New(&chaincfg.MainNetParams, nil)
+			service.SetManagerConfig(tc.mgrCfg, nil)
+
+			// Resolve the manager config using the caller-supplied
+			// public passphrase without changing the recovery
+			// window.
+			cfg, err := service.resolveManagerConfig(0, tc.pubPass)
+
+			// Verify resolution succeeds with the expected KVDB
+			// public passphrase and populated chain parameters,
+			// while leaving the injected config untouched.
+			require.NoError(t, err)
+			require.Equal(
+				t, tc.expectedPubPass, cfg.KVDBPubPassphrase,
+			)
+			require.Equal(
+				t, chaincfg.MainNetParams, cfg.ChainParams,
+			)
+			require.Equal(
+				t, tc.mgrCfg.KVDBPubPassphrase,
+				service.mgrCfg.KVDBPubPassphrase,
+			)
+		})
+	}
 }

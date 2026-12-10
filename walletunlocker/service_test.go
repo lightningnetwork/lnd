@@ -54,12 +54,35 @@ var (
 	)
 )
 
-// testManagerConfig resolves a local wallet.ManagerConfig for testDir through
-// lncfg.ResolveBoltWalletConfig so walletunlocker tests exercise the production
-// storage-selection rule.
+// testManagerConfig resolves a local native SQLite wallet.ManagerConfig for
+// testDir.
+func testManagerConfig(t *testing.T, testDir string) (wallet.ManagerConfig,
+	func(context.Context) (walletdb.DB, error)) {
+
+	t.Helper()
+
+	dbDir := btcwallet.NetworkDir(testDir, testNetParams)
+	require.NoError(t, os.MkdirAll(dbDir, 0700))
+
+	mgrCfg := wallet.ManagerConfig{
+		Backend:     wallet.DBBackendSQLite,
+		DataSource:  filepath.Join(dbDir, lncfg.SqliteWalletDBName),
+		ChainParams: *testNetParams,
+		ChainSource: &chainreg.NoChainSource{
+			BestBlockTime: time.Now(),
+			GenesisHash:   testNetParams.GenesisHash,
+		},
+	}
+
+	return mgrCfg, nil
+}
+
+// testBoltManagerConfig resolves a legacy Bolt KVDB wallet.ManagerConfig for
+// testDir.
 //
 // TODO(yy): remove it once kvdb is deprecated.
-func testManagerConfig(t *testing.T, testDir string) (wallet.ManagerConfig,
+func testBoltManagerConfig(t *testing.T,
+	testDir string) (wallet.ManagerConfig,
 	func(context.Context) (walletdb.DB, error)) {
 
 	t.Helper()
@@ -112,26 +135,24 @@ func init() {
 	waddrmgr.DefaultScryptOptions = fastScrypt
 }
 
-// createTestWalletWithPw creates a new legacy KVDB test wallet on disk.
-//
-// TODO(yy): remove it once kvdb is deprecated.
+// createTestWalletWithPw creates a new native SQLite test wallet on disk.
 func createTestWalletWithPw(t *testing.T, pubPw, privPw []byte, dir string,
 	netParams *chaincfg.Params) {
 
-	// Create a new legacy KVDB test wallet on disk at <netDir>/wallet.db.
+	// Create a new native SQLite test wallet on disk at
+	// <netDir>/wallet.sqlite.
 	netDir := btcwallet.NetworkDir(dir, netParams)
 	require.NoError(t, os.MkdirAll(netDir, 0700))
 
-	mgrCfg, _ := lncfg.ResolveBoltWalletConfig(netDir, &kvdb.BoltConfig{
-		NoFreelistSync: true,
-		DBTimeout:      kvdb.DefaultDBTimeout,
-	})
-	mgrCfg.ChainParams = *netParams
-	mgrCfg.ChainSource = &chainreg.NoChainSource{
-		BestBlockTime: time.Now(),
-		GenesisHash:   netParams.GenesisHash,
+	mgrCfg := wallet.ManagerConfig{
+		Backend:     wallet.DBBackendSQLite,
+		DataSource:  filepath.Join(netDir, lncfg.SqliteWalletDBName),
+		ChainParams: *netParams,
+		ChainSource: &chainreg.NoChainSource{
+			BestBlockTime: time.Now(),
+			GenesisHash:   netParams.GenesisHash,
+		},
 	}
-	mgrCfg.KVDBPubPassphrase = pubPw
 
 	ctx := t.Context()
 	mgr, err := wallet.NewManager(ctx, mgrCfg)
@@ -459,16 +480,11 @@ func TestUnlockWallet(t *testing.T) {
 			t, testRecoveryWindow,
 			unlockMsg.ManagerConfig.RecoveryWindow,
 		)
-		// TODO(yy): remove it once kvdb is deprecated.
 		require.Equal(
-			t, wallet.DBBackendKVDB,
+			t, wallet.DBBackendSQLite,
 			unlockMsg.ManagerConfig.Backend,
 		)
-		// TODO(yy): remove it once kvdb is deprecated.
-		require.Equal(
-			t, testPassword,
-			unlockMsg.ManagerConfig.KVDBPubPassphrase,
-		)
+		require.Empty(t, unlockMsg.ManagerConfig.KVDBPubPassphrase)
 		require.Equal(
 			t, testNetParams.Name,
 			unlockMsg.ManagerConfig.ChainParams.Name,
@@ -568,16 +584,11 @@ func TestChangeWalletPasswordNewRootKey(t *testing.T) {
 
 	case unlockMsg := <-service.UnlockMsgs:
 		require.Equal(t, newPassword, unlockMsg.Passphrase)
-		// TODO(yy): remove it once kvdb is deprecated.
 		require.Equal(
-			t, wallet.DBBackendKVDB,
+			t, wallet.DBBackendSQLite,
 			unlockMsg.ManagerConfig.Backend,
 		)
-		// TODO(yy): remove it once kvdb is deprecated.
-		require.Equal(
-			t, newPassword,
-			unlockMsg.ManagerConfig.KVDBPubPassphrase,
-		)
+		require.Empty(t, unlockMsg.ManagerConfig.KVDBPubPassphrase)
 		require.Equal(
 			t, testNetParams.Name,
 			unlockMsg.ManagerConfig.ChainParams.Name,
@@ -698,11 +709,11 @@ func TestChangeWalletPasswordStateless(t *testing.T) {
 
 	case unlockMsg := <-service.UnlockMsgs:
 		require.Equal(t, testPassword, unlockMsg.Passphrase)
-		// TODO(yy): remove it once kvdb is deprecated.
 		require.Equal(
-			t, testPassword,
-			unlockMsg.ManagerConfig.KVDBPubPassphrase,
+			t, wallet.DBBackendSQLite,
+			unlockMsg.ManagerConfig.Backend,
 		)
+		require.Empty(t, unlockMsg.ManagerConfig.KVDBPubPassphrase)
 
 		// Send a fake macaroon that should be returned in the response
 		// in the async code above.
@@ -780,7 +791,7 @@ func TestWalletExistsNilProbeDoesNotCreateBoltWallet(t *testing.T) {
 	// Arrange: Resolve a Bolt wallet config inside a fresh directory and
 	// inject it with a nil KVDB probe.
 	testDir := t.TempDir()
-	mgrCfg, _ := testManagerConfig(t, testDir)
+	mgrCfg, _ := testBoltManagerConfig(t, testDir)
 	walletPath := filepath.Join(
 		btcwallet.NetworkDir(testDir, testNetParams),
 		lncfg.WalletDBName,
@@ -805,8 +816,9 @@ func TestWalletExistsNilProbeDoesNotCreateBoltWallet(t *testing.T) {
 func TestWalletExistsOfflineWithoutChainStarter(t *testing.T) {
 	t.Parallel()
 
-	// Arrange a Bolt wallet config without a pre-started ChainSource and a
-	// starter callback that must never execute during WalletExists.
+	// Arrange a native SQLite wallet config without a pre-started
+	// ChainSource and a starter callback that must never execute during
+	// WalletExists.
 	testDir := t.TempDir()
 	mgrCfg, probe := testManagerConfig(t, testDir)
 	mgrCfg.ChainSource = nil

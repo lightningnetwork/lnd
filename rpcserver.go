@@ -8191,6 +8191,8 @@ func (r *rpcServer) RestoreChannelBackups(ctx context.Context,
 		db:         r.server.chanStateDB,
 		secretKeys: r.server.cc.KeyRing,
 		chainArb:   r.server.chainArb,
+		wallet:     r.server.cc.Wallet.WalletController,
+		signer:     r.server.cc.Wallet.Cfg.Signer,
 	}
 
 	// We'll accept either a list of Single backups, or a single Multi

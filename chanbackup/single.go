@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/shrincs"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -63,6 +64,13 @@ const (
 	// using the production musig2 based taproot commitment format with
 	// final scripts (OP_CHECKSIGVERIFY instead of OP_CHECKSIG + OP_DROP).
 	SimpleTaprootFinalVersion = 7
+
+	// ShrincsVersion is a version that denotes this channel has SHRINCS
+	// funding keys: its funding output and the outputs of its commitments
+	// that pay to the parties are P2MR outputs of SHRINCS keys. The
+	// backup holds those keys, as no other key of the channel tells what
+	// its outputs look like.
+	ShrincsVersion = 8
 
 	// closeTxVersionMask is the byte mask used that is ORed to version byte
 	// on wire indicating that the backup has CloseTxInputs.
@@ -194,11 +202,100 @@ type Single struct {
 	// - ScriptEnforcedLeaseVersion
 	LeaseExpiry uint32
 
+	// ShrincsKeys holds the SHRINCS keys of the channel.
+	//
+	// NOTE: This field will only be present for the following versions:
+	//
+	// - ShrincsVersion
+	ShrincsKeys *ShrincsKeys
+
 	// CloseTxInputs contains data needed to produce a force close tx
 	// using for example the "chantools scbforceclose" command.
 	//
 	// The field is optional.
 	CloseTxInputs fn.Option[CloseTxInputs]
+}
+
+// ShrincsKeys are the SHRINCS keys of a channel with SHRINCS funding keys.
+// The local keys come with the locators of the wallet keys they are derived
+// from. A wallet that restores the channel signs with them statelessly: the
+// state counters of the keys are not part of a backup, and must not be.
+type ShrincsKeys struct {
+	// LocalKeyLoc locates the wallet key of the local funding key.
+	LocalKeyLoc keychain.KeyLocator
+
+	// LocalKey is the local funding key.
+	LocalKey [shrincs.PublicKeySize]byte
+
+	// TreeDepth is the depth of the stateful tree of the local funding
+	// key.
+	TreeDepth uint8
+
+	// LocalCommitKeyLoc locates the wallet key of the local commitment
+	// key.
+	LocalCommitKeyLoc keychain.KeyLocator
+
+	// LocalCommitKey is the local commitment key. Our outputs on the
+	// commitments of both parties pay to it.
+	LocalCommitKey [shrincs.PublicKeySize]byte
+
+	// RemoteKey is the funding key of the remote party.
+	RemoteKey [shrincs.PublicKeySize]byte
+
+	// RemoteCommitKey is the commitment key of the remote party.
+	RemoteCommitKey [shrincs.PublicKeySize]byte
+}
+
+// errNoShrincsKeys is returned for a backup of a channel with SHRINCS funding
+// keys that doesn't hold them.
+var errNoShrincsKeys = errors.New("field ShrincsKeys is not filled")
+
+// encode writes the keys.
+func (k *ShrincsKeys) encode(w *bytes.Buffer) error {
+	err := lnwire.WriteElements(
+		w, uint32(k.LocalKeyLoc.Family), k.LocalKeyLoc.Index,
+		k.TreeDepth, uint32(k.LocalCommitKeyLoc.Family),
+		k.LocalCommitKeyLoc.Index,
+	)
+	if err != nil {
+		return err
+	}
+
+	for _, key := range [][]byte{
+		k.LocalKey[:], k.LocalCommitKey[:], k.RemoteKey[:],
+		k.RemoteCommitKey[:],
+	} {
+		if _, err := w.Write(key); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// decode reads the keys.
+func (k *ShrincsKeys) decode(r io.Reader) error {
+	var keyFam, commitKeyFam uint32
+	err := lnwire.ReadElements(
+		r, &keyFam, &k.LocalKeyLoc.Index, &k.TreeDepth,
+		&commitKeyFam, &k.LocalCommitKeyLoc.Index,
+	)
+	if err != nil {
+		return err
+	}
+	k.LocalKeyLoc.Family = keychain.KeyFamily(keyFam)
+	k.LocalCommitKeyLoc.Family = keychain.KeyFamily(commitKeyFam)
+
+	for _, key := range [][]byte{
+		k.LocalKey[:], k.LocalCommitKey[:], k.RemoteKey[:],
+		k.RemoteCommitKey[:],
+	} {
+		if _, err := io.ReadFull(r, key); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // CloseTxInputs contains data needed to produce a force close transaction
@@ -308,6 +405,21 @@ func NewSingle(channel *chanstate.OpenChannel,
 	}
 
 	switch {
+	case channel.ChanType.HasShrincsFunding() &&
+		channel.ShrincsFunding != nil:
+
+		shrincsFunding := channel.ShrincsFunding
+		single.Version = ShrincsVersion
+		single.ShrincsKeys = &ShrincsKeys{
+			LocalKeyLoc:       shrincsFunding.LocalKeyLoc,
+			LocalKey:          shrincsFunding.LocalKey,
+			TreeDepth:         shrincsFunding.TreeDepth,
+			LocalCommitKeyLoc: shrincsFunding.LocalCommitKeyLoc,
+			LocalCommitKey:    shrincsFunding.LocalCommitKey,
+			RemoteKey:         shrincsFunding.RemoteKey,
+			RemoteCommitKey:   shrincsFunding.RemoteCommitKey,
+		}
+
 	case channel.ChanType.IsTaprootFinal():
 		single.Version = SimpleTaprootFinalVersion
 
@@ -361,6 +473,7 @@ func (s *Single) Serialize(w io.Writer) error {
 	case SimpleTaprootVersion:
 	case TapscriptRootVersion:
 	case SimpleTaprootFinalVersion:
+	case ShrincsVersion:
 	default:
 		return fmt.Errorf("unable to serialize w/ unknown "+
 			"version: %v", s.Version)
@@ -425,6 +538,14 @@ func (s *Single) Serialize(w io.Writer) error {
 	if s.Version == ScriptEnforcedLeaseVersion {
 		err := lnwire.WriteElements(&singleBytes, s.LeaseExpiry)
 		if err != nil {
+			return err
+		}
+	}
+	if s.Version == ShrincsVersion {
+		if s.ShrincsKeys == nil {
+			return errNoShrincsKeys
+		}
+		if err := s.ShrincsKeys.encode(&singleBytes); err != nil {
 			return err
 		}
 	}
@@ -596,6 +717,7 @@ func (s *Single) Deserialize(r io.Reader) error {
 	case SimpleTaprootVersion:
 	case TapscriptRootVersion:
 	case SimpleTaprootFinalVersion:
+	case ShrincsVersion:
 	default:
 		return fmt.Errorf("unable to de-serialize w/ unknown "+
 			"version: %v", s.Version)
@@ -696,6 +818,12 @@ func (s *Single) Deserialize(r io.Reader) error {
 
 	if s.Version == ScriptEnforcedLeaseVersion {
 		if err := lnwire.ReadElement(r, &s.LeaseExpiry); err != nil {
+			return err
+		}
+	}
+	if s.Version == ShrincsVersion {
+		s.ShrincsKeys = &ShrincsKeys{}
+		if err := s.ShrincsKeys.decode(r); err != nil {
 			return err
 		}
 	}

@@ -2874,6 +2874,8 @@ func (s *server) Start(ctx context.Context) error {
 			db:         s.chanStateDB,
 			secretKeys: s.cc.KeyRing,
 			chainArb:   s.chainArb,
+			wallet:     s.cc.Wallet.WalletController,
+			signer:     s.cc.Wallet.Cfg.Signer,
 		}
 		if len(s.chansToRestore.PackedSingleChanBackups) != 0 {
 			_, err := chanbackup.UnpackAndRecoverSingles(

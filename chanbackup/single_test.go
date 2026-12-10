@@ -10,6 +10,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/shrincs"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/chanstate"
@@ -673,3 +674,118 @@ func TestSingleUnconfirmedChannel(t *testing.T) {
 }
 
 // TODO(roasbsef): fuzz parsing
+
+// TestSingleShrincsKeys tests that the backup of a channel with SHRINCS
+// funding keys has a version of its own, and carries the SHRINCS keys of the
+// channel through packing and unpacking, with or without the inputs of a
+// force close transaction.
+func TestSingleShrincsKeys(t *testing.T) {
+	t.Parallel()
+
+	channel, err := genRandomOpenChannelShell()
+	require.NoError(t, err)
+
+	fill := func(b byte) [shrincs.PublicKeySize]byte {
+		var key [shrincs.PublicKeySize]byte
+		for i := range key {
+			key[i] = b
+		}
+
+		return key
+	}
+	channel.ChanType |= chanstate.ShrincsFundingBit
+	channel.ShrincsFunding = &chanstate.ShrincsFunding{
+		LocalKeyLoc: keychain.KeyLocator{
+			Family: keychain.KeyFamilyShrincsFunding,
+			Index:  0x12345678,
+		},
+		LocalKey:    fill(1),
+		RemoteKey:   fill(2),
+		TreeDepth:   16,
+		NextCounter: 99,
+		LocalCommitKeyLoc: keychain.KeyLocator{
+			Family: keychain.KeyFamilyShrincsCommit,
+			Index:  0x0abcdef0,
+		},
+		LocalCommitKey:  fill(3),
+		RemoteCommitKey: fill(4),
+	}
+
+	single := NewSingle(channel, []net.Addr{addr1})
+	require.EqualValues(t, ShrincsVersion, single.Version)
+	require.False(t, single.Version.IsTaproot())
+
+	// The backup has the keys of the channel, and nothing of the state
+	// of its funding key.
+	shrincsFunding := channel.ShrincsFunding
+	wantKeys := &ShrincsKeys{
+		LocalKeyLoc:       shrincsFunding.LocalKeyLoc,
+		LocalKey:          shrincsFunding.LocalKey,
+		TreeDepth:         shrincsFunding.TreeDepth,
+		LocalCommitKeyLoc: shrincsFunding.LocalCommitKeyLoc,
+		LocalCommitKey:    shrincsFunding.LocalCommitKey,
+		RemoteKey:         shrincsFunding.RemoteKey,
+		RemoteCommitKey:   shrincsFunding.RemoteCommitKey,
+	}
+	require.Equal(t, wantKeys, single.ShrincsKeys)
+
+	keyRing := &lnencrypt.MockKeyRing{}
+	roundTrip := func(single Single) Single {
+		t.Helper()
+
+		var b bytes.Buffer
+		require.NoError(t, single.PackToWriter(&b, keyRing))
+
+		var unpacked Single
+		require.NoError(t, unpacked.UnpackFromReader(&b, keyRing))
+
+		return unpacked
+	}
+
+	// The SHRINCS signature of the remote party for our commitment is
+	// far larger than the signature of any other channel type.
+	for _, closeTxInputs := range []fn.Option[CloseTxInputs]{
+		fn.None[CloseTxInputs](),
+		fn.Some(CloseTxInputs{
+			CommitTx:  sampleCommitTx,
+			CommitSig: bytes.Repeat([]byte{5}, 887),
+		}),
+	} {
+		single.CloseTxInputs = closeTxInputs
+
+		unpacked := roundTrip(single)
+		assertSingleEqual(t, single, unpacked)
+		require.Equal(t, wantKeys, unpacked.ShrincsKeys)
+		require.Equal(
+			t, closeTxInputs.IsSome(),
+			unpacked.CloseTxInputs.IsSome(),
+		)
+	}
+
+	// A backup of this version without the keys is not written.
+	noKeys := single
+	noKeys.ShrincsKeys = nil
+	var b bytes.Buffer
+	require.ErrorIs(t, noKeys.Serialize(&b), errNoShrincsKeys)
+
+	// A backup that ends within the keys is not read.
+	single.CloseTxInputs = fn.None[CloseTxInputs]()
+	b.Reset()
+	require.NoError(t, single.Serialize(&b))
+	raw := b.Bytes()
+	for _, cut := range []int{1, shrincs.PublicKeySize, 4*48 + 17} {
+		var truncated Single
+		err := truncated.Deserialize(
+			bytes.NewReader(raw[:len(raw)-cut]),
+		)
+		require.Error(t, err, "cut of %d bytes", cut)
+	}
+
+	// The backup of any other channel has no SHRINCS keys.
+	channel.ChanType &^= chanstate.ShrincsFundingBit
+	channel.ShrincsFunding = nil
+	other := NewSingle(channel, []net.Addr{addr1})
+	require.NotEqualValues(t, ShrincsVersion, other.Version)
+	require.Nil(t, other.ShrincsKeys)
+	require.Nil(t, roundTrip(other).ShrincsKeys)
+}

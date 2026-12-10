@@ -13,7 +13,9 @@ import (
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/contractcourt"
+	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
+	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/shachain"
 )
@@ -41,6 +43,86 @@ type chanDBRestorer struct {
 	secretKeys keychain.SecretKeyRing
 
 	chainArb *contractcourt.ChainArbitrator
+
+	// wallet is the wallet of the node. A backup of a channel with
+	// SHRINCS funding keys tells it which SHRINCS keys an earlier wallet
+	// of its seed handed out.
+	wallet lnwallet.WalletController
+
+	// signer derives the SHRINCS keys of the wallet.
+	signer input.Signer
+}
+
+// shrincsEpochRaiser is implemented by the wallets that keep their SHRINCS
+// keys apart from the ones of the earlier wallets of their seed.
+type shrincsEpochRaiser interface {
+	// RaiseShrincsEpoch makes sure that the wallet hands out no SHRINCS
+	// key of the given epoch or of an epoch before it anymore.
+	RaiseShrincsEpoch(usedEpoch uint32) error
+}
+
+// restoreShrincsFunding returns the SHRINCS keys of the channel of a backup
+// as the channel state holds them, and makes the wallet treat the local keys
+// as the recovered keys they are.
+func (c *chanDBRestorer) restoreShrincsFunding(
+	backup chanbackup.Single) (*chanstate.ShrincsFunding, error) {
+
+	keys := backup.ShrincsKeys
+	if keys == nil {
+		return nil, fmt.Errorf("backup of channel %v holds no "+
+			"shrincs keys", backup.FundingOutpoint)
+	}
+
+	// The keys of the backup were handed out by a wallet before this
+	// one. This wallet must never hand them out again, and it only signs
+	// statelessly with them: nobody knows which of their one-time keys
+	// have signed. Both follow from moving the wallet past their epoch.
+	raiser, ok := c.wallet.(shrincsEpochRaiser)
+	if !ok {
+		return nil, fmt.Errorf("wallet can't restore channel %v "+
+			"with shrincs funding keys", backup.FundingOutpoint)
+	}
+	usedEpoch := max(
+		input.ShrincsKeyEpoch(keys.LocalKeyLoc.Index),
+		input.ShrincsKeyEpoch(keys.LocalCommitKeyLoc.Index),
+	)
+	if err := raiser.RaiseShrincsEpoch(usedEpoch); err != nil {
+		return nil, err
+	}
+
+	// Our funds on a commitment of the channel pay to the commitment
+	// key. A backup whose key is not the one of this wallet is of no use.
+	signer, ok := c.signer.(input.ShrincsSigner)
+	if !ok {
+		return nil, input.ErrNoShrincsSigner
+	}
+	commitKey, err := signer.ShrincsPubKey(
+		keys.LocalCommitKeyLoc, input.ShrincsCommitTreeDepth,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if commitKey != keys.LocalCommitKey {
+		return nil, fmt.Errorf("shrincs commitment key of the "+
+			"backup of channel %v is not a key of this wallet",
+			backup.FundingOutpoint)
+	}
+
+	shrincsFunding := &chanstate.ShrincsFunding{
+		LocalKeyLoc:       keys.LocalKeyLoc,
+		LocalKey:          keys.LocalKey,
+		RemoteKey:         keys.RemoteKey,
+		TreeDepth:         keys.TreeDepth,
+		LocalCommitKeyLoc: keys.LocalCommitKeyLoc,
+		LocalCommitKey:    keys.LocalCommitKey,
+		RemoteCommitKey:   keys.RemoteCommitKey,
+	}
+
+	// The counter of the funding key starts past its stateful tree, so
+	// that nothing ever takes a one-time key of the restored channel.
+	shrincsFunding.NextCounter = shrincsFunding.Capacity()
+
+	return shrincsFunding, nil
 }
 
 // openChannelShell maps the static channel back up into an open channel
@@ -135,7 +217,10 @@ func (c *chanDBRestorer) openChannelShell(backup chanbackup.Single) (
 
 	shaChainProducer := shachain.NewRevocationProducer(*revRoot)
 
-	var chanType channeldb.ChannelType
+	var (
+		chanType       channeldb.ChannelType
+		shrincsFunding *chanstate.ShrincsFunding
+	)
 	switch backup.Version {
 	case chanbackup.DefaultSingleVersion:
 		chanType = channeldb.SingleFunderBit
@@ -178,6 +263,17 @@ func (c *chanDBRestorer) openChannelShell(backup chanbackup.Single) (
 		chanType |= channeldb.SimpleTaprootFeatureBit
 		chanType |= channeldb.TaprootFinalBit
 
+	case chanbackup.ShrincsVersion:
+		chanType = channeldb.ZeroHtlcTxFeeBit
+		chanType |= channeldb.AnchorOutputsBit
+		chanType |= channeldb.SingleFunderTweaklessBit
+		chanType |= channeldb.ShrincsFundingBit
+
+		shrincsFunding, err = c.restoreShrincsFunding(backup)
+		if err != nil {
+			return nil, err
+		}
+
 	default:
 		return nil, fmt.Errorf("unknown Single version: %w", err)
 	}
@@ -202,6 +298,7 @@ func (c *chanDBRestorer) openChannelShell(backup chanbackup.Single) (
 			RevocationStore:         shachain.NewRevocationStore(),
 			RevocationProducer:      shaChainProducer,
 			ThawHeight:              backup.LeaseExpiry,
+			ShrincsFunding:          shrincsFunding,
 		},
 	}
 

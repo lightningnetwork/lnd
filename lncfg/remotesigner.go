@@ -19,15 +19,15 @@ const (
 
 	// DefaultRemoteSignerRequestTimeout is the default request timeout,
 	// i.e. the time allowed for a single request sent over an already
-	// established remote signer connection to be responded to. It is not
-	// used by a watch-only node that dials the remote signer, which bounds
-	// its requests with the connection timeout instead.
+	// established remote signer connection to be responded to. On a signer
+	// that dials out, it bounds queued/backend work and response writes.
+	// It is not used by a watch-only node that dials the remote signer,
+	// which bounds its requests with the connection timeout instead.
 	DefaultRemoteSignerRequestTimeout = 5 * time.Second
 
 	// DefaultStartupTimeout is the default startup timeout, i.e. the time
-	// a watch-only node with
-	// 'remotesigner.experimentalallowinboundconnection' set to true will
-	// wait for the remote signer to connect to it during startup.
+	// a watch-only node with 'remotesigner.allowinboundconnection' set to
+	// true will wait for the remote signer to connect to it during startup.
 	DefaultStartupTimeout = 5 * time.Minute
 )
 
@@ -40,10 +40,10 @@ type RemoteSigner struct {
 	// setup.
 	Enable bool `long:"enable" description:"Use a remote signer for signing any on-chain related transactions or messages. Only recommended if local wallet is initialized as watch-only. Remote signer must use the same seed/root key as the local watch-only wallet but must have private keys."`
 
-	// ExperimentalAllowInboundConnection is true if the remote signer dials
-	// this node. When false, which is the default, this node dials the
-	// remote signer instead.
-	ExperimentalAllowInboundConnection bool `long:"experimentalallowinboundconnection" description:"EXPERIMENTAL: Signals that we allow an inbound connection from a remote signer to this node."`
+	// AllowInboundConnection is true if the remote signer dials this node.
+	// When false, which is the default, this node dials the remote signer
+	// instead.
+	AllowInboundConnection bool `long:"allowinboundconnection" description:"Signals that we allow an inbound connection from a remote signer to this node."`
 
 	// MigrateWatchOnly migrates the wallet to a watch-only wallet by
 	// purging all private keys from the wallet after first unlock with this
@@ -63,11 +63,11 @@ type RemoteSigner struct {
 // DefaultRemoteSignerCfg returns the default RemoteSigner config.
 func DefaultRemoteSignerCfg() *RemoteSigner {
 	return &RemoteSigner{
-		Enable:                             false,
-		ExperimentalAllowInboundConnection: false,
-		ConnectionCfg:                      defaultConnectionCfg(),
+		Enable:                 false,
+		AllowInboundConnection: false,
+		ConnectionCfg:          defaultConnectionCfg(),
 		InboundWatchOnlyCfg: InboundWatchOnlyCfg{
-			ExperimentalStartupTimeout: DefaultStartupTimeout,
+			StartupTimeout: DefaultStartupTimeout,
 		},
 	}
 }
@@ -81,28 +81,25 @@ func (r *RemoteSigner) Validate() error {
 				"signing is not enabled")
 		}
 
-		if r.ExperimentalAllowInboundConnection {
+		if r.AllowInboundConnection {
 			return fmt.Errorf("remote signer: cannot enable " +
-				"'experimentalallowinboundconnection' if " +
-				"remote signing is not enabled")
+				"'allowinboundconnection' if remote signing " +
+				"is not enabled")
 		}
 
 		return nil
 	}
 
-	if r.ExperimentalAllowInboundConnection {
-		if len(r.ExperimentalRPCListeners) == 0 {
-			//nolint:ll
-			return fmt.Errorf("remotesigner.experimentalrpclisten " +
-				"must be set when " +
-				"experimentalallowinboundconnection is enabled")
+	if r.AllowInboundConnection {
+		if len(r.RPCListeners) == 0 {
+			return fmt.Errorf("remotesigner.rpclisten must be " +
+				"set when allowinboundconnection is enabled")
 		}
 
-		if r.ExperimentalStartupTimeout < 0 {
-			return fmt.Errorf("remotesigner."+
-				"experimentalstartuptimeout of %v is "+
-				"invalid, cannot be smaller than %v",
-				r.ExperimentalStartupTimeout, 0)
+		if r.StartupTimeout < 0 {
+			return fmt.Errorf("remotesigner.startuptimeout of "+
+				"%v is invalid, cannot be smaller than %v",
+				r.StartupTimeout, 0)
 		}
 	}
 
@@ -115,7 +112,7 @@ func (r *RemoteSigner) Validate() error {
 
 	// The host and credential settings are required only when this
 	// watch-only node is the side that dials the remote signer.
-	if r.ExperimentalAllowInboundConnection {
+	if r.AllowInboundConnection {
 		return nil
 	}
 
@@ -129,19 +126,19 @@ func (r *RemoteSigner) Validate() error {
 
 // InboundWatchOnlyCfg holds the configuration options specific to watch-only
 // nodes that are dialled by the remote signer, i.e. nodes with the
-// `experimentalallowinboundconnection` option set.
+// `allowinboundconnection` option set.
 //
 //nolint:ll
 type InboundWatchOnlyCfg struct {
-	ExperimentalStartupTimeout time.Duration `long:"experimentalstartuptimeout" description:"EXPERIMENTAL: The startup timeout, i.e. the time the watch-only node will wait for the remote signer to connect to it during startup. This only has an effect when 'remotesigner.experimentalallowinboundconnection' is set, as it is otherwise this node that connects to the remote signer. If the remote signer has not connected once the timeout expires, the watch-only node will shut down. Set this to 0 to wait indefinitely. Note that this is not the timeout for individual requests once the remote signer is connected, which is set with 'remotesigner.experimentalrequesttimeout'. Valid time units are {s, m, h}."`
+	StartupTimeout time.Duration `long:"startuptimeout" description:"The startup timeout, i.e. the time the watch-only node will wait for the remote signer to connect to it during startup. This only has an effect when 'remotesigner.allowinboundconnection' is set, as it is otherwise this node that connects to the remote signer. If the remote signer has not connected once the timeout expires, the watch-only node will shut down. Set this to 0 to wait indefinitely. Note that this is not the timeout for individual requests once the remote signer is connected, which is set with 'remotesigner.requesttimeout'. Valid time units are {s, m, h}."`
 
 	// RPCListeners is the set of dedicated gRPC listener addresses that
 	// serve only the SignCoordinatorStreams RPC, which is the endpoint a
 	// remote signer dials to reach this node. This must be set when
-	// experimentalallowinboundconnection is enabled.
+	// allowinboundconnection is enabled.
 	// If a listener omits a port, the default remote signer RPC port is
 	// used.
-	ExperimentalRPCListeners []string `long:"experimentalrpclisten" description:"EXPERIMENTAL: Dedicated RPC listen address(es) on which this node accepts the connection dialled by a remote signer. When experimentalallowinboundconnection is enabled, lnd starts a separate gRPC server on these listeners that serves only the SignCoordinatorStreams RPC. If no port is specified, the default remote signer RPC port 10019 is used."`
+	RPCListeners []string `long:"rpclisten" description:"Dedicated RPC listen address(es) on which this node accepts the connection dialled by a remote signer. When allowinboundconnection is enabled, lnd starts a separate gRPC server on these listeners that serves only the SignCoordinatorStreams RPC. If no port is specified, the default remote signer RPC port 10019 is used."`
 }
 
 // WatchOnlyNode holds the configuration options for how to connect to a watch
@@ -149,9 +146,9 @@ type InboundWatchOnlyCfg struct {
 //
 //nolint:ll
 type WatchOnlyNode struct {
-	// ExperimentalEnable signals that this node acts as a remote signer
-	// that dials a watch-only node.
-	ExperimentalEnable bool `long:"experimentalenable" description:"EXPERIMENTAL: Signals that this node functions as a remote signer that will connect to a watch-only node."`
+	// Enable signals that this node acts as a remote signer that dials a
+	// watch-only node.
+	Enable bool `long:"enable" description:"Signals that this node functions as a remote signer that will connect to a watch-only node."`
 
 	// ConnectionCfg holds the options this signer node uses when it dials
 	// the watch-only node.
@@ -161,20 +158,15 @@ type WatchOnlyNode struct {
 // DefaultWatchOnlyNodeCfg returns the default WatchOnlyNode config.
 func DefaultWatchOnlyNodeCfg() *WatchOnlyNode {
 	return &WatchOnlyNode{
-		ExperimentalEnable: false,
-		ConnectionCfg:      defaultConnectionCfg(),
+		Enable:        false,
+		ConnectionCfg: defaultConnectionCfg(),
 	}
 }
 
 // IsSignerNode returns true if the node has been configured to act as a remote
 // signer node that connects to a watch-only node.
-//
-// NOTE: This is the single place that decides whether the outbound remote
-// signer feature has been requested. Callers should use this rather than
-// reading the configuration fields directly, so that when the feature graduates
-// out of experimental mode only this function needs to change.
 func (w *WatchOnlyNode) IsSignerNode() bool {
-	return w.ExperimentalEnable
+	return w.Enable
 }
 
 // Validate checks the values set in the WatchOnlyNode config are valid.
@@ -195,23 +187,23 @@ func (w *WatchOnlyNode) Validate() error {
 // On a watch-only node that dials the signer it describes the signer, and on a
 // signer node that dials the watch-only node it describes the watch-only node.
 // On a watch-only node that is dialled by the signer, the host, credential and
-// connection timeout settings are unused, but ExperimentalRequestTimeout still
-// bounds each request this node sends to the signer.
+// connection timeout settings are unused, but RequestTimeout still bounds each
+// request this node sends to the signer.
 //
 //nolint:ll
 type ConnectionCfg struct {
-	RPCHost                    string        `long:"rpchost" description:"The RPC host:port of the remote signer or watch-only node. For watch-only nodes with 'remotesigner.experimentalallowinboundconnection' set to false (the default value if not specifically set), this should be set to the remote signer's RPC host:port. For remote signer nodes connecting to a watch-only node with 'remotesigner.experimentalallowinboundconnection' set to true, this should be set to the watch-only node's RPC host:port."`
-	MacaroonPath               string        `long:"macaroonpath" description:"The macaroon to use for authenticating with the remote signer or the watch-only node. For watch-only nodes with 'remotesigner.experimentalallowinboundconnection' set to false (the default value if not specifically set), this should be set to the remote signer's macaroon. For remote signer nodes connecting to a watch-only node with 'remotesigner.experimentalallowinboundconnection' set to true, this should be set to the watch-only node's macaroon."`
-	TLSCertPath                string        `long:"tlscertpath" description:"The TLS certificate to use for establishing the remote signer's or watch-only node's identity. For watch-only nodes with 'remotesigner.experimentalallowinboundconnection' set to false (the default value if not specifically set), this should be set to the remote signer's TLS certificate. For remote signer nodes connecting to a watch-only node with 'remotesigner.experimentalallowinboundconnection' set to true, this should be set to the watch-only node's TLS certificate."`
-	Timeout                    time.Duration `long:"timeout" description:"The connection timeout, i.e. the time allowed for a single attempt at establishing the connection to the remote signer or watch-only node, depending on whether this node acts as a watch-only node or a signer. For watch-only nodes with 'remotesigner.experimentalallowinboundconnection' set to false (the default value if not specifically set), this is also the time allowed for each request sent to the remote signer over the established connection, and 'remotesigner.experimentalrequesttimeout' has no effect. For watch-only nodes with 'remotesigner.experimentalallowinboundconnection' set to true, this timeout value has no effect, as the remote signer connects to this node rather than the other way around. For remote signer nodes, this covers setting the connection up only, and the time allowed for sending a response is set with 'watchonlynode.experimentalrequesttimeout'. Valid time units are {s, m, h}."`
-	ExperimentalRequestTimeout time.Duration `long:"experimentalrequesttimeout" description:"EXPERIMENTAL: The request timeout, i.e. the time allowed for a single request or response sent over an already established connection. For watch-only nodes with 'remotesigner.experimentalallowinboundconnection' set to true, this is the time we will wait for the remote signer to respond to each request. For remote signer nodes, this is the time we will wait when sending each response to the watch-only node. For watch-only nodes with 'remotesigner.experimentalallowinboundconnection' set to false (the default value if not specifically set), this value has no effect, as requests to the remote signer are bounded by 'remotesigner.timeout' instead. This applies per request, for as long as the connection is up. It is unrelated to the time a watch-only node spends waiting for the remote signer to connect during startup, which is set with 'remotesigner.experimentalstartuptimeout'. Valid time units are {s, m, h}."`
+	RPCHost        string        `long:"rpchost" description:"The RPC host:port of the remote signer or watch-only node. For watch-only nodes with 'remotesigner.allowinboundconnection' set to false (the default value if not specifically set), this should be set to the remote signer's RPC host:port. For remote signer nodes connecting to a watch-only node with 'remotesigner.allowinboundconnection' set to true, this should be set to the watch-only node's RPC host:port."`
+	MacaroonPath   string        `long:"macaroonpath" description:"The macaroon to use for authenticating with the remote signer or the watch-only node. For watch-only nodes with 'remotesigner.allowinboundconnection' set to false (the default value if not specifically set), this should be set to the remote signer's macaroon. For remote signer nodes connecting to a watch-only node with 'remotesigner.allowinboundconnection' set to true, this should be set to the watch-only node's macaroon."`
+	TLSCertPath    string        `long:"tlscertpath" description:"The TLS certificate to use for establishing the remote signer's or watch-only node's identity. For watch-only nodes with 'remotesigner.allowinboundconnection' set to false (the default value if not specifically set), this should be set to the remote signer's TLS certificate. For remote signer nodes connecting to a watch-only node with 'remotesigner.allowinboundconnection' set to true, this should be set to the watch-only node's TLS certificate."`
+	Timeout        time.Duration `long:"timeout" description:"The connection timeout, i.e. the time allowed for a single attempt at establishing the connection to the remote signer or watch-only node, depending on whether this node acts as a watch-only node or a signer. For watch-only nodes with 'remotesigner.allowinboundconnection' set to false (the default value if not specifically set), this is also the time allowed for each request sent to the remote signer over the established connection, and 'remotesigner.requesttimeout' has no effect. For watch-only nodes with 'remotesigner.allowinboundconnection' set to true, this timeout value has no effect, as the remote signer connects to this node rather than the other way around. For remote signer nodes, this covers setting the connection up only, and queued requests and response writes are bounded by 'watchonlynode.requesttimeout'. Valid time units are {s, m, h}."`
+	RequestTimeout time.Duration `long:"requesttimeout" description:"The request timeout, i.e. the time allowed for a single request or response sent over an already established connection. For watch-only nodes with 'remotesigner.allowinboundconnection' set to true, this is the time we will wait for the remote signer to respond to each request. For remote signer nodes, request dispatch uses a single FIFO signing worker and up to 32 pending signing requests (returning a busy error immediately when saturated, while Ping bypasses the signing queue); this timeout bounds each signing request from queue admission through backend processing (checked on worker dequeue and completion), and separately bounds each response write. Expired or disconnected queued requests retain buffered queue slots until the worker drains them, and a synchronous backend call may finish after the deadline with its signature discarded while shutdown waits for the entered call to return. For watch-only nodes with 'remotesigner.allowinboundconnection' set to false (the default value if not specifically set), this value has no effect, as requests to the remote signer are bounded by 'remotesigner.timeout' instead. This applies per request, for as long as the connection is up. It is unrelated to the time a watch-only node spends waiting for the remote signer to connect during startup, which is set with 'remotesigner.startuptimeout'. Valid time units are {s, m, h}."`
 }
 
 // defaultConnectionCfg returns the default ConnectionCfg config.
 func defaultConnectionCfg() ConnectionCfg {
 	return ConnectionCfg{
-		Timeout:                    DefaultRemoteSignerRPCTimeout,
-		ExperimentalRequestTimeout: DefaultRemoteSignerRequestTimeout,
+		Timeout:        DefaultRemoteSignerRPCTimeout,
+		RequestTimeout: DefaultRemoteSignerRequestTimeout,
 	}
 }
 
@@ -233,10 +225,9 @@ func (c *ConnectionCfg) validateTimeouts() error {
 			"smaller than %v", c.Timeout, time.Millisecond)
 	}
 
-	if c.ExperimentalRequestTimeout < time.Second {
-		return fmt.Errorf("experimentalrequesttimeout of %v is "+
-			"invalid, cannot be smaller than %v",
-			c.ExperimentalRequestTimeout, time.Second)
+	if c.RequestTimeout < time.Second {
+		return fmt.Errorf("requesttimeout of %v is invalid, cannot "+
+			"be smaller than %v", c.RequestTimeout, time.Second)
 	}
 
 	return nil

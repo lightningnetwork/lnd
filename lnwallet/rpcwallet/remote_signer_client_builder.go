@@ -126,6 +126,6 @@ func (b *rscBuilder) Build(subServers []lnrpc.SubServer) (
 
 	return NewOutboundClient(
 		walletServer, signerServer, streamFeeder,
-		b.cfg.ExperimentalRequestTimeout,
+		b.cfg.RequestTimeout,
 	)
 }

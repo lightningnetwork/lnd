@@ -2,6 +2,8 @@ package lnd
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"testing"
@@ -10,21 +12,28 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
+	"github.com/lightningnetwork/lnd/cert"
 	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/rpcwallet"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/routing"
+	"github.com/lightningnetwork/lnd/rpcperms"
 	"github.com/lightningnetwork/lnd/signal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -326,6 +335,223 @@ func TestRpcCommitmentType(t *testing.T) {
 			)
 		})
 	}
+}
+
+// recoveryReaderMock observes the wallet query without introducing another
+// production interface or storing a duplicate copy of recovery progress.
+type recoveryReaderMock struct {
+	mock.Mock
+}
+
+// GetRecoveryInfo returns the test's current recovery result for one RPC.
+func (m *recoveryReaderMock) GetRecoveryInfo() (bool, float64, error) {
+	args := m.Called()
+	progress, _ := args.Get(1).(float64)
+
+	return args.Bool(0), progress, args.Error(2)
+}
+
+// setupStopDaemonRecoveryTest arranges a real signal interceptor and publishes
+// one single-call recovery reader before full server dependencies are wired.
+func setupStopDaemonRecoveryTest(t *testing.T, recovering bool,
+	progress float64, backendErr error) (*rpcServer, signal.Interceptor) {
+
+	t.Helper()
+
+	var interceptor signal.Interceptor
+	require.Eventually(t, func() bool {
+		var err error
+		interceptor, err = signal.Intercept()
+
+		return err == nil
+	}, time.Second, time.Millisecond)
+	t.Cleanup(func() {
+		interceptor.RequestShutdown()
+		<-interceptor.ShutdownChannel()
+	})
+
+	r := &rpcServer{
+		interceptor: interceptor,
+	}
+	reader := &recoveryReaderMock{}
+	reader.On("GetRecoveryInfo").Return(
+		recovering, progress, backendErr,
+	).Once()
+	t.Cleanup(func() {
+		reader.AssertExpectations(t)
+	})
+	r.setRecoveryReader(reader.GetRecoveryInfo)
+
+	return r, interceptor
+}
+
+// TestStopDaemonAllowedAfterRecovery verifies StopDaemon succeeds once wallet
+// recovery has completed even while the rest of startup awaits signer setup.
+func TestStopDaemonAllowedAfterRecovery(t *testing.T) {
+	// Arrange an rpcServer with completed wallet recovery.
+	r, interceptor := setupStopDaemonRecoveryTest(t, true, 1, nil)
+
+	// Act by requesting daemon shutdown before full server deps exist.
+	response, err := r.StopDaemon(t.Context(), &lnrpc.StopRequest{})
+
+	// Assert shutdown is accepted and reaches the signal handler.
+	require.NoError(t, err)
+	require.NotNil(t, response)
+
+	select {
+	case <-interceptor.ShutdownChannel():
+
+	case <-time.After(time.Second):
+		require.FailNow(
+			t, "permitted shutdown did not reach signal handler",
+		)
+	}
+}
+
+// TestStopDaemonRefusedDuringRecovery verifies StopDaemon rejects shutdown with
+// FailedPrecondition while wallet rescan is still active.
+func TestStopDaemonRefusedDuringRecovery(t *testing.T) {
+	// Arrange an rpcServer reporting an active in-progress recovery scan.
+	r, interceptor := setupStopDaemonRecoveryTest(t, true, 0.5, nil)
+
+	// Act by requesting daemon shutdown during active recovery.
+	response, err := r.StopDaemon(t.Context(), &lnrpc.StopRequest{})
+
+	// Assert FailedPrecondition is returned and no shutdown is signaled.
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Nil(t, response)
+
+	select {
+	case <-interceptor.ShutdownChannel():
+		require.FailNow(
+			t, "rejected shutdown reached signal handler",
+		)
+
+	case <-time.After(10 * time.Millisecond):
+	}
+}
+
+// TestStopDaemonFailsOnRecoveryQueryError verifies StopDaemon propagates the
+// recovery reader error without requesting shutdown.
+func TestStopDaemonFailsOnRecoveryQueryError(t *testing.T) {
+	// Arrange an rpcServer whose live recovery query fails.
+	queryErr := errors.New("wallet query failed")
+	r, interceptor := setupStopDaemonRecoveryTest(t, false, 0, queryErr)
+
+	// Act by calling StopDaemon when the recovery query returns an error.
+	response, err := r.StopDaemon(t.Context(), &lnrpc.StopRequest{})
+
+	// Assert Unknown status with the wrapped cause and no shutdown signal.
+	require.Equal(t, codes.Unknown, status.Code(err))
+	require.ErrorIs(t, err, queryErr)
+	require.Nil(t, response)
+
+	select {
+	case <-interceptor.ShutdownChannel():
+		require.FailNow(
+			t, "rejected shutdown reached signal handler",
+		)
+
+	case <-time.After(10 * time.Millisecond):
+	}
+}
+
+// TestRemoteSignerMandatoryMiddleware proves unregistered main-chain mandatory
+// middleware cannot block authenticated registration on the dedicated server.
+func TestRemoteSignerMandatoryMiddleware(t *testing.T) {
+	// Arrange the production dedicated-server startup path with mandatory
+	// middleware configured but never registered on the main chain.
+	// Transport TLS remains real; macaroon authorization has its separate
+	// daemon itest.
+	cfg := DefaultConfig()
+	cfg.NoMacaroons = true
+	cfg.RPCMiddleware.Enable = true
+	cfg.RPCMiddleware.Mandatory = []string{"unregistered"}
+	cfg.RemoteSigner.Enable = true
+	cfg.RemoteSigner.AllowInboundConnection = true
+	cfg.RemoteSigner.RPCListeners = []string{"127.0.0.1:0"}
+	mainChain := rpcperms.NewInterceptorChain(
+		rpcsLog, true, cfg.RPCMiddleware.Mandatory,
+	)
+	require.NoError(t, mainChain.Start())
+	t.Cleanup(func() {
+		require.NoError(t, mainChain.Stop())
+	})
+	mainChain.SetWalletUnlocked()
+	coordinator := rpcwallet.NewInboundConnection(time.Second, time.Second)
+	t.Cleanup(coordinator.Stop)
+	certBytes, keyBytes, err := cert.GenCertPair(
+		"mandatory middleware test", nil, nil, false, time.Hour,
+	)
+	require.NoError(t, err)
+	pair, err := tls.X509KeyPair(certBytes, keyBytes)
+	require.NoError(t, err)
+	tlsCredentials := credentials.NewTLS(cert.TLSConfFromCert(pair))
+	server, listeners, chain, err := startInboundWatchOnlyRPCServer(
+		&cfg, []grpc.ServerOption{
+			grpc.Creds(tlsCredentials),
+		}, keepalive.ServerParameters{}, keepalive.EnforcementPolicy{},
+		mainChain, coordinator,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		server.Stop()
+		require.NoError(t, chain.Stop())
+	})
+	roots := x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM(certBytes))
+	clientCredentials := credentials.NewClientTLSFromCert(roots, "")
+	connection, err := grpc.NewClient(
+		listeners[0].Addr().String(),
+		grpc.WithTransportCredentials(clientCredentials),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, connection.Close())
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	client := watchonlyrpc.NewWatchOnlyClient(connection)
+	stream, err := client.SignCoordinatorStreams(ctx)
+	require.NoError(t, err)
+	challenge := make([]byte, 32)
+	version := rpcwallet.RegistrationVersion
+
+	// Act by registering over the actual TLS stream while the main server
+	// still has no middleware registration or active signing dependencies.
+	require.NoError(t, stream.Send(&watchonlyrpc.SignCoordinatorResponse{
+		RefRequestId: 1,
+		SignResponseType: &rpcwallet.RSRegistration{
+			SignerRegistration: &watchonlyrpc.SignerRegistration{
+				RegistrationChallenge: challenge,
+				RegistrationInfo:      version,
+			},
+		},
+	}))
+	response, err := stream.Recv()
+
+	// Assert registration completes with a connection-bound proof instead
+	// of waiting forever for middleware that can only register later.
+	require.NoError(t, err)
+	complete := response.GetRegistrationResponse().GetRegistrationComplete()
+	require.NotNil(t, complete)
+	require.NoError(t, rpcwallet.VerifyRegistrationProof(
+		stream.Context(), challenge, complete.GetRegistrationInfo(),
+		complete.GetSignature(),
+	))
+
+	// The probe follows proof verification; replying proves the dedicated
+	// stream can admit work without waiting for main-server middleware.
+	ping, err := stream.Recv()
+	require.NoError(t, err)
+	require.True(t, ping.GetPing())
+	require.NoError(t, stream.Send(&rpcwallet.RSResponse{
+		RefRequestId: ping.GetRequestId(),
+		SignResponseType: &watchonlyrpc.SignCoordinatorResponse_Pong{
+			Pong: true,
+		},
+	}))
+	require.NoError(t, coordinator.WaitUntilConnected(ctx))
 }
 
 // TestMarshalDBEdgeVersions checks that the graph RPC marshalers read the

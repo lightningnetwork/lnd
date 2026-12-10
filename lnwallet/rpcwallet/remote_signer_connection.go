@@ -2,7 +2,10 @@ package rpcwallet
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -14,7 +17,10 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
 	"github.com/lightningnetwork/lnd/macaroons"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 	"gopkg.in/macaroon.v2"
 )
 
@@ -185,7 +191,7 @@ func (r *OutboundConnection) Ping(ctx context.Context,
 	newConn, err := r.connectRPC(ctx, timeout)
 	if err != nil {
 		return fmt.Errorf("error connecting to the remote "+
-			"signing node through RPC: %v", err)
+			"signing node through RPC: %w", err)
 	}
 
 	defer func() {
@@ -252,10 +258,18 @@ func (r *OutboundConnection) connect(ctx context.Context,
 func (r *OutboundConnection) connectRPC(ctx context.Context,
 	timeout time.Duration) (*grpc.ClientConn, error) {
 
-	certBytes, err := os.ReadFile(r.cfg.TLSCertPath)
+	return dialRemoteSignerRPC(ctx, r.cfg, timeout)
+}
+
+// dialRemoteSignerRPC keeps both connection directions on the same pinned-TLS,
+// macaroon and bounded-dial path; the caller owns the returned connection.
+func dialRemoteSignerRPC(ctx context.Context, cfg lncfg.ConnectionCfg,
+	timeout time.Duration) (*grpc.ClientConn, error) {
+
+	certBytes, err := os.ReadFile(cfg.TLSCertPath)
 	if err != nil {
 		return nil, fmt.Errorf("error reading TLS cert file %v: %w",
-			r.cfg.TLSCertPath, err)
+			cfg.TLSCertPath, err)
 	}
 
 	cp := x509.NewCertPool()
@@ -264,10 +278,10 @@ func (r *OutboundConnection) connectRPC(ctx context.Context,
 			"certificate")
 	}
 
-	macBytes, err := os.ReadFile(r.cfg.MacaroonPath)
+	macBytes, err := os.ReadFile(cfg.MacaroonPath)
 	if err != nil {
 		return nil, fmt.Errorf("error reading macaroon file %v: %w",
-			r.cfg.MacaroonPath, err)
+			cfg.MacaroonPath, err)
 	}
 	mac := &macaroon.Macaroon{}
 	if err := mac.UnmarshalBinary(macBytes); err != nil {
@@ -290,7 +304,7 @@ func (r *OutboundConnection) connectRPC(ctx context.Context,
 	ctxt, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	conn, err := grpc.DialContext(ctxt, r.cfg.RPCHost, opts...)
+	conn, err := grpc.DialContext(ctxt, cfg.RPCHost, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("unable to connect to RPC server: %w",
 			err)
@@ -408,6 +422,82 @@ func (r *InboundConnection) Ping(ctx context.Context,
 // NOTE: This is part of the InboundRemoteSignerConnection interface.
 func (r *InboundConnection) AddConnection(stream StreamServer) error {
 	return r.SignCoordinator.Run(stream)
+}
+
+// RegistrationVersion identifies the remote signer protocol version supported
+// by this implementation. Unsigned registration is refused.
+const RegistrationVersion = "lnd-remote-signer-v1"
+
+// RegistrationProof confirms a fresh registration on this stream's actual TLS
+// connection. TLS authenticates the watch-only endpoint and the macaroon
+// authorizes the signer; this proof adds no independent wallet identity.
+// Invalid protocol versions and challenge lengths return codes.InvalidArgument.
+func RegistrationProof(ctx context.Context, challenge []byte,
+	version string) (string, error) {
+
+	// Validate the protocol before touching transport state. In particular,
+	// plaintext streams and incomplete TLS states have no usable exporter.
+	if version != RegistrationVersion {
+		return "", status.Errorf(codes.InvalidArgument,
+			"incompatible remote signer version %q", version)
+	}
+
+	// Reject truncated challenges before deriving a connection-bound proof.
+	if len(challenge) != sha256.Size {
+		return "", status.Error(
+			codes.InvalidArgument,
+			"registration challenge must be 32 bytes",
+		)
+	}
+
+	// Use this RPC's actual peer so the proof binds to its TLS connection.
+	remote, ok := peer.FromContext(ctx)
+	if !ok {
+		return "", fmt.Errorf("registration requires a TLS peer")
+	}
+
+	// Exporter state exists only after this transport completes TLS.
+	tlsInfo, ok := remote.AuthInfo.(credentials.TLSInfo)
+	if !ok || !tlsInfo.State.HandshakeComplete {
+		return "", fmt.Errorf("registration requires a completed " +
+			"TLS handshake")
+	}
+
+	// Export from this connection rather than selecting a certificate key
+	// again: reload, SNI and static certificates cannot change its
+	// identity.
+	binding := append([]byte("watch-only\x00"+version+"\x00"), challenge...)
+	proof, err := tlsInfo.State.ExportKeyingMaterial(
+		"EXPORTER-lnd-remote-signer-registration-v1", binding,
+		sha256.Size,
+	)
+	if err != nil {
+		return "", fmt.Errorf("export registration proof: %w", err)
+	}
+
+	return hex.EncodeToString(proof), nil
+}
+
+// VerifyRegistrationProof rejects missing, changed or cross-connection proofs
+// before any signing request is accepted on the stream. Invalid proofs return
+// codes.Unauthenticated.
+func VerifyRegistrationProof(ctx context.Context, challenge []byte,
+	version, proof string) error {
+
+	expected, err := RegistrationProof(ctx, challenge, version)
+	if err != nil {
+		return err
+	}
+
+	// The protocol has one canonical hex encoding; comparison does not
+	// reveal a matching prefix of the connection's exported proof.
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(proof)) != 1 {
+		return status.Error(
+			codes.Unauthenticated, "invalid registration proof",
+		)
+	}
+
+	return nil
 }
 
 // A compile time assertion to ensure InboundConnection meets the

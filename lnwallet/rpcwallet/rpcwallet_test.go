@@ -289,7 +289,7 @@ func TestRPCKeyRingUsesRequestTimeoutForInboundSigner(t *testing.T) {
 	// This test then verifies that this value remains scoped to startup
 	// waiting and is not used as the per-request RPC timeout.
 	conn := NewInboundConnection(requestTimeout, 0)
-	stream, runErrChan := setupNewStream(t, conn.SignCoordinator)
+	stream, runErrChan := setupNewStream(t, conn.SignCoordinator, 2, 2)
 
 	keyRing, err := NewRPCKeyRing(nil, nil, conn, nil)
 	require.NoError(t, err)
@@ -448,7 +448,10 @@ func TestRPCKeyRingFinalizePsbtMultisigFallback(t *testing.T) {
 
 	t.Run("remote SignPsbt supplies missing signature", func(t *testing.T) {
 		conn := NewInboundConnection(2*time.Second, 0)
-		stream, runErrChan := setupNewStream(t, conn.SignCoordinator)
+		t.Cleanup(conn.Stop)
+		stream, runErrChan := setupNewStream(
+			t, conn.SignCoordinator, 2, 2,
+		)
 
 		ctrl := &notMineWalletController{
 			WalletController: &mock.WalletController{},
@@ -523,7 +526,10 @@ func TestRPCKeyRingFinalizePsbtMultisigFallback(t *testing.T) {
 
 	t.Run("remote SignPsbt error is surfaced", func(t *testing.T) {
 		conn := NewInboundConnection(2*time.Second, 0)
-		stream, runErrChan := setupNewStream(t, conn.SignCoordinator)
+		t.Cleanup(conn.Stop)
+		stream, runErrChan := setupNewStream(
+			t, conn.SignCoordinator, 2, 2,
+		)
 
 		ctrl := &notMineWalletController{
 			WalletController: &mock.WalletController{},

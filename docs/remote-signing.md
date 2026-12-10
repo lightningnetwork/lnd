@@ -60,9 +60,16 @@ Be aware that the same connection has the opposite name on the other side, so
 the labels appear inverted depending on which node you are looking at. A setup
 using an "outbound" remote signer is one where the watch-only node accepts an
 *inbound* connection, which is why the option that selects it is called
-`remotesigner.experimentalallowinboundconnection` and why the watch-only node's
+`remotesigner.allowinboundconnection` and why the watch-only node's
 internals refer to it as an inbound connection. Where it matters, this document
 says which node dials rather than relying on the labels.
+
+The signer that dials out uses a single signing worker and accepts up to 32 pending
+signing requests in FIFO order, returning a busy error immediately when full.
+Queued requests are checked against `watchonlynode.requesttimeout`
+for backend entry when dequeued by the worker, while expired or disconnected
+queued requests retain their buffered queue slots until the worker finishes the
+entered call and drains them. Ping bypasses the signing queue.
 
 ## Security model
 
@@ -142,10 +149,11 @@ the funds still leave.
     theft-capable. YOU MUST rotate it, and stop the signer until the rotation is
     done.
   * **The watch-only node's macaroon**, used when the signer dials the
-    watch-only node. As the registration challenge is not verified yet (see
-    below), whoever holds it can connect to the watch-only node as if it were
-    the signer. The watch-only node accepts only one signer connection at a
-    time, so if the holder connects while the real signer is not connected, the
+    watch-only node. The registration proof authenticates the watch-only TLS
+    connection to the signer, not the signer wallet to the watch-only node.
+    Whoever holds this macaroon can still connect as if it were the signer.
+    The watch-only node accepts only one signer connection at a time, so if
+    the holder connects while the real signer is not connected, the
     real signer is refused and the holder receives every signing request the
     watch-only node sends. It cannot produce valid signatures, so the node can
     no longer sign, and it learns everything the node asks to have signed.
@@ -244,7 +252,7 @@ remotesigner.macaroonpath=/home/watch-only/example/signer.custom.macaroon
 # Optionally, specify that the watch-only doesn't allow any inbound connections
 # from the remote signer.
 # However, since this is the default behaviour, this isn't required.
-remotesigner.experimentalallowinboundconnection=false
+remotesigner.allowinboundconnection=false
 ```
 
 After starting "watch-only", the wallet can be created in watch-only mode by
@@ -290,6 +298,10 @@ See the [installation guide](INSTALL.md) for the full list of tags. A signer
 node built without them exits with an error naming the missing tags once its
 wallet has been unlocked.
 
+Note: Outbound registration requires a connection-bound TLS proof with TLS 1.3
+or TLS 1.2 Extended Master Secret; missing or incompatible proofs close
+registration. Classic RPC signing keeps its existing protocol.
+
 #### Step 1: export the `xpub`s of the outbound signer node's wallet
 
 When starting the signer node to export the `xpub`s of the wallet, these entries
@@ -320,7 +332,7 @@ bitcoin.mainnet=true
 bitcoin.node=nochainbackend
 
 # Specify that signer will make an outbound connection to the watch-only node.
-watchonlynode.experimentalenable=true
+watchonlynode.enable=true
 
 # The watch-only node's dedicated remote signer RPC host.
 watchonlynode.rpchost=zane.example.internal:10019
@@ -390,13 +402,18 @@ remotesigner.enable=true
 
 # Specify that the watch-only node will accept an incoming connection from the
 # remote signer.
-remotesigner.experimentalallowinboundconnection=true
+remotesigner.allowinboundconnection=true
 
 # Dedicated RPC listen address for the remote signer connection. This should
 # match the watchonlynode.rpchost configured on the signer node in
 # step 1.
-remotesigner.experimentalrpclisten=zane.example.internal:10019
+remotesigner.rpclisten=zane.example.internal:10019
 ```
+
+**Note:** The dedicated signing listener applies TLS and macaroon
+authorization, but bypasses RPC middleware, including mandatory middleware,
+because main-server middleware registration can itself require the signer
+during startup. Enforce any additional signing policy outside that middleware.
 
 It is also recommended to set the following parameter, which defines the
 interval at which the watch-only node will check if the signer node is still
@@ -405,8 +422,8 @@ node will shut down:
 
 ```text
 # Set the interval for how often the watch-only node will check that the signer
-# node is still connected.
-healthcheck.remotesigner.interval=5s
+# node is still connected; use the documented one-minute minimum.
+healthcheck.remotesigner.interval=1m
 ```
 
 If the signer disconnects after startup, it may take some time to reconnect.
@@ -427,6 +444,9 @@ watch-only node shuts down. Note that other regular requests sent concurrently
 to the remote signer may still time out and return errors while waiting for the
 signer to reconnect. Therefore, setting this value too high is experimental and
 may have unexpected side effects.
+
+During wallet recovery, `StopDaemon` refuses to interrupt a rescan even while
+startup waits for the signer.
 
 After starting the watch-only node, you can create a new watch-only wallet by
 following the example below:

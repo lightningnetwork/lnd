@@ -5,10 +5,13 @@ package sqldb
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"strings"
@@ -37,6 +40,11 @@ var (
 	sharedExternalPgMu  sync.Mutex
 	sharedExternalPg    *TestPgFixture
 	sharedExternalPgDSN string
+
+	// schemaHashOnce memoizes the hash of embedded schemas and migrations.
+	schemaHashOnce      sync.Once
+	cachedSchemaHash    string
+	cachedSchemaHashErr error
 )
 
 // TestPgFixture is a test fixture that starts a Postgres 11 instance in a
@@ -49,6 +57,12 @@ type TestPgFixture struct {
 
 	// baseURL is the parsed admin URL used to derive per-test DSNs.
 	baseURL *url.URL
+
+	// adminDB is the maintenance database used for advisory locks.
+	adminDB string
+
+	// adminUser is the effective role owning databases created here.
+	adminUser string
 
 	// external is true when reusing an external Postgres server.
 	external bool
@@ -73,15 +87,20 @@ func newExternalPgFixture(dsn string) (*TestPgFixture, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := testDB.Ping(); err != nil {
+	var adminDB, adminUser string
+	if err := testDB.QueryRow(
+		"SELECT current_database(), current_user",
+	).Scan(&adminDB, &adminUser); err != nil {
 		_ = testDB.Close()
 		return nil, err
 	}
 
 	sharedExternalPg = &TestPgFixture{
-		db:       testDB,
-		baseURL:  parsedURL,
-		external: true,
+		db:        testDB,
+		baseURL:   parsedURL,
+		adminDB:   adminDB,
+		adminUser: adminUser,
+		external:  true,
 	}
 	sharedExternalPgDSN = dsn
 
@@ -147,6 +166,8 @@ func NewTestPgFixture(t testing.TB, expiry time.Duration) *TestPgFixture {
 			Path:     "/" + testPgDBName,
 			RawQuery: "sslmode=disable",
 		},
+		adminDB:   testPgDBName,
+		adminUser: testPgUser,
 	}
 	databaseURL := fixture.GetConfig(testPgDBName).Dsn
 	log.Infof("Connecting to Postgres fixture: %v\n", databaseURL)
@@ -288,22 +309,186 @@ func (f *TestPgFixture) createEmptyDB(t testing.TB) string {
 	return dbName
 }
 
+// schemaMigrationsHash returns a deterministic hash of all embedded SQL schema
+// files and registered migrations for the active build tags.
+func schemaMigrationsHash() (string, error) {
+	schemaHashOnce.Do(func() {
+		h := sha256.New()
+		cachedSchemaHashErr = fs.WalkDir(
+			sqlSchemas, ".",
+			func(p string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				data, err := fs.ReadFile(sqlSchemas, p)
+				if err != nil {
+					return err
+				}
+				_, _ = fmt.Fprintf(h, "%s\x00%s\x00", p, data)
+
+				return nil
+			},
+		)
+		if cachedSchemaHashErr != nil {
+			return
+		}
+
+		for _, m := range GetMigrations() {
+			_, _ = fmt.Fprintf(
+				h, "%d:%d:%s\x00",
+				m.Version, m.SchemaVersion, m.Name,
+			)
+		}
+
+		cachedSchemaHash = hex.EncodeToString(h.Sum(nil))
+	})
+
+	return cachedSchemaHash, cachedSchemaHashErr
+}
+
+// templateIdentity derives a deterministic template name and matching advisory
+// lock key scoped to adminDB, adminUser, and the active migration set.
+func templateIdentity(adminDB, adminUser string) (string, int64, error) {
+	schemaHash, err := schemaMigrationsHash()
+	if err != nil {
+		return "", 0, err
+	}
+
+	sum := sha256.Sum256([]byte(
+		adminDB + "\x00" + adminUser + "\x00" + schemaHash,
+	))
+	name := "lnd_tpl_" + hex.EncodeToString(sum[:8])
+	lockID := int64(binary.BigEndian.Uint64(sum[:8]))
+
+	return name, lockID, nil
+}
+
+// ensureTemplateDB creates and atomically publishes the migrated template DB
+// when absent. Caller must hold the matching pg_advisory_lock on conn.
+func (f *TestPgFixture) ensureTemplateDB(ctx context.Context, conn *sql.Conn,
+	templateName string) error {
+
+	var exists bool
+	const existsQuery = "SELECT EXISTS(" +
+		"SELECT 1 FROM pg_database WHERE datname = $1)"
+	err := conn.QueryRowContext(ctx, existsQuery, templateName).Scan(
+		&exists,
+	)
+	if err != nil || exists {
+		return err
+	}
+
+	// Migrate a staging database and rename it into place only after all
+	// migrations succeed so partial templates are never published.
+	stagingName := randomDBName()
+	if _, err := conn.ExecContext(
+		ctx, fmt.Sprintf("CREATE DATABASE %s", stagingName),
+	); err != nil {
+		return err
+	}
+
+	published := false
+	defer func() {
+		if !published {
+			_ = f.dropTestDB(stagingName)
+		}
+	}()
+
+	store, err := NewPostgresStore(f.GetConfig(stagingName))
+	if err != nil {
+		return err
+	}
+	if err := store.ApplyAllMigrations(ctx, GetMigrations()); err != nil {
+		_ = store.DB.Close()
+		return err
+	}
+	if err := store.DB.Close(); err != nil {
+		return err
+	}
+	if err := f.terminateDBBackends(ctx, stagingName); err != nil {
+		return err
+	}
+
+	renameQuery := fmt.Sprintf(
+		"ALTER DATABASE %s RENAME TO %s", stagingName, templateName,
+	)
+	if _, err := conn.ExecContext(ctx, renameQuery); err != nil {
+		return err
+	}
+	published = true
+
+	return nil
+}
+
+// createClonedDB clones a fresh database from the migrated template under a
+// Postgres session advisory lock so concurrent processes never hit SQLSTATE
+// 55006.
+func (f *TestPgFixture) createClonedDB() (string, error) {
+	templateName, lockID, err := templateIdentity(f.adminDB, f.adminUser)
+	if err != nil {
+		return "", err
+	}
+
+	// Use an independent background context so cancellation of one test
+	// cannot interrupt template setup or leave an advisory lock held.
+	ctx := context.Background()
+	conn, err := f.db.Conn(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	if _, err := conn.ExecContext(
+		ctx, "SELECT pg_advisory_lock($1)", lockID,
+	); err != nil {
+		return "", err
+	}
+	defer func() {
+		_, _ = conn.ExecContext(
+			ctx, "SELECT pg_advisory_unlock($1)", lockID,
+		)
+	}()
+
+	if err := f.ensureTemplateDB(ctx, conn, templateName); err != nil {
+		return "", err
+	}
+
+	dbName := randomDBName()
+	cloneQuery := fmt.Sprintf(
+		"CREATE DATABASE %s TEMPLATE %s", dbName, templateName,
+	)
+	if _, err := conn.ExecContext(ctx, cloneQuery); err != nil {
+		return "", err
+	}
+
+	return dbName, nil
+}
+
 // NewTestPostgresDB is a helper function that creates a Postgres database for
 // testing using the given fixture.
 func NewTestPostgresDB(t testing.TB, fixture *TestPgFixture) *PostgresStore {
 	t.Helper()
 
-	dbName := fixture.createEmptyDB(t)
+	dbName, err := fixture.createClonedDB()
+	require.NoError(t, err)
+
+	// Register database drop before closing the store so LIFO cleanup
+	// closes connections first and still cleans up if NewPostgresStore
+	// fails.
+	if fixture.external {
+		t.Cleanup(func() {
+			require.NoError(t, fixture.dropTestDB(dbName))
+		})
+	}
 
 	t.Logf("Creating new Postgres DB '%s' for testing", dbName)
 
-	cfg := fixture.GetConfig(dbName)
-	store, err := NewPostgresStore(cfg)
+	// Keep SkipMigrations false so explicit caller ApplyAllMigrations
+	// calls still run, while omitting the redundant fixture migration pass.
+	store, err := NewPostgresStore(fixture.GetConfig(dbName))
 	require.NoError(t, err)
-
-	require.NoError(t, store.ApplyAllMigrations(
-		t.Context(), GetMigrations()),
-	)
 
 	t.Cleanup(func() {
 		require.NoError(t, store.DB.Close())

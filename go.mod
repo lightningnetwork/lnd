@@ -40,14 +40,14 @@ require (
 	github.com/lightninglabs/neutrino/cache v1.1.4
 	github.com/lightningnetwork/lightning-onion v1.4.0
 	github.com/lightningnetwork/lnd/actor v0.0.8
-	github.com/lightningnetwork/lnd/cert v1.2.2
-	github.com/lightningnetwork/lnd/clock v1.1.1
+	github.com/lightningnetwork/lnd/cert v1.3.0
+	github.com/lightningnetwork/lnd/clock v1.2.0
 	github.com/lightningnetwork/lnd/fn/v2 v2.0.10
-	github.com/lightningnetwork/lnd/healthcheck v1.2.6
+	github.com/lightningnetwork/lnd/healthcheck v1.3.0
 	github.com/lightningnetwork/lnd/kvdb v1.5.1
 	github.com/lightningnetwork/lnd/queue v1.2.1
-	github.com/lightningnetwork/lnd/sqldb v1.0.13
-	github.com/lightningnetwork/lnd/ticker v1.1.1
+	github.com/lightningnetwork/lnd/sqldb v1.1.0
+	github.com/lightningnetwork/lnd/ticker v1.2.0
 	github.com/lightningnetwork/lnd/tlv v1.4.1
 	github.com/lightningnetwork/lnd/tor v1.2.0
 	github.com/ltcsuite/ltcd v0.0.0-20190101042124-f37f8bf35796
@@ -206,9 +206,6 @@ require (
 	sigs.k8s.io/yaml v1.2.0 // indirect
 )
 
-// TODO(elle): remove once the gossip V2 sqldb changes have been made.
-replace github.com/lightningnetwork/lnd/sqldb => ./sqldb
-
 // We want to format raw bytes as hex instead of base64. The forked version
 // allows us to specify that as an option.
 replace google.golang.org/protobuf => github.com/lightninglabs/protobuf-go-hex-display v1.36.11-hex-display
@@ -224,17 +221,9 @@ retract v0.0.2
 
 replace github.com/lightningnetwork/lnd/actor => ./actor
 
-replace github.com/lightningnetwork/lnd/cert => ./cert
-
-replace github.com/lightningnetwork/lnd/clock => ./clock
-
-replace github.com/lightningnetwork/lnd/healthcheck => ./healthcheck
-
 replace github.com/lightningnetwork/lnd/kvdb => ./kvdb
 
 replace github.com/lightningnetwork/lnd/queue => ./queue
-
-replace github.com/lightningnetwork/lnd/ticker => ./ticker
 
 replace github.com/lightningnetwork/lnd/tor => ./tor
 

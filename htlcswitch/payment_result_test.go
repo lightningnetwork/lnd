@@ -790,15 +790,38 @@ func TestDeleteAttempts(t *testing.T) {
 func TestDeleteAttemptsProperties(t *testing.T) {
 	t.Parallel()
 
+	// resetStore clears the network result bucket before each rapid
+	// iteration so each subtest reuses one bbolt DB instead of opening and
+	// fsyncing 100 fresh DB files per property.
+	resetStore := func(t testing.TB, db *channeldb.DB) *networkResultStore {
+		t.Helper()
+
+		err := kvdb.Update(db, func(tx kvdb.RwTx) error {
+			if tx.ReadBucket(networkResultStoreBucketKey) == nil {
+				return nil
+			}
+
+			return tx.DeleteTopLevelBucket(
+				networkResultStoreBucketKey,
+			)
+		}, func() {})
+		require.NoError(t, err)
+
+		store, err := newNetworkResultStore(db, false)
+		require.NoError(t, err)
+
+		return store
+	}
+
 	// Property 1: Pending records are never deleted. No matter what mix of
 	// IDs is requested, pending attempts must always survive.
 	t.Run("pending records always survive", func(t *testing.T) {
 		t.Parallel()
 
+		db := channeldb.OpenForTesting(t, t.TempDir())
+
 		rapid.Check(t, func(rt *rapid.T) {
-			db := channeldb.OpenForTesting(t, t.TempDir())
-			store, err := newNetworkResultStore(db, false)
-			require.NoError(t, err)
+			store := resetStore(t, db)
 
 			// Generate a random number of records.
 			numPending := rapid.IntRange(1, 10).Draw(
@@ -889,10 +912,10 @@ func TestDeleteAttemptsProperties(t *testing.T) {
 	t.Run("result count equals request count", func(t *testing.T) {
 		t.Parallel()
 
+		db := channeldb.OpenForTesting(t, t.TempDir())
+
 		rapid.Check(t, func(rt *rapid.T) {
-			db := channeldb.OpenForTesting(t, t.TempDir())
-			store, err := newNetworkResultStore(db, false)
-			require.NoError(t, err)
+			store := resetStore(t, db)
 
 			numIDs := rapid.IntRange(0, 20).Draw(rt, "numIDs")
 			ids := make([]uint64, numIDs)
@@ -950,10 +973,10 @@ func TestDeleteAttemptsProperties(t *testing.T) {
 	t.Run("deletion is idempotent", func(t *testing.T) {
 		t.Parallel()
 
+		db := channeldb.OpenForTesting(t, t.TempDir())
+
 		rapid.Check(t, func(rt *rapid.T) {
-			db := channeldb.OpenForTesting(t, t.TempDir())
-			store, err := newNetworkResultStore(db, false)
-			require.NoError(t, err)
+			store := resetStore(t, db)
 
 			numTerminal := rapid.IntRange(1, 10).Draw(
 				rt, "numTerminal",
@@ -1005,10 +1028,10 @@ func TestDeleteAttemptsProperties(t *testing.T) {
 	t.Run("terminal records are removed", func(t *testing.T) {
 		t.Parallel()
 
+		db := channeldb.OpenForTesting(t, t.TempDir())
+
 		rapid.Check(t, func(rt *rapid.T) {
-			db := channeldb.OpenForTesting(t, t.TempDir())
-			store, err := newNetworkResultStore(db, false)
-			require.NoError(t, err)
+			store := resetStore(t, db)
 
 			numTerminal := rapid.IntRange(1, 15).Draw(
 				rt, "numTerminal",
@@ -1064,10 +1087,10 @@ func TestDeleteAttemptsProperties(t *testing.T) {
 	t.Run("non-target IDs unaffected", func(t *testing.T) {
 		t.Parallel()
 
+		db := channeldb.OpenForTesting(t, t.TempDir())
+
 		rapid.Check(t, func(rt *rapid.T) {
-			db := channeldb.OpenForTesting(t, t.TempDir())
-			store, err := newNetworkResultStore(db, false)
-			require.NoError(t, err)
+			store := resetStore(t, db)
 
 			numTarget := rapid.IntRange(1, 10).Draw(
 				rt, "numTarget",
@@ -1123,7 +1146,7 @@ func TestDeleteAttemptsProperties(t *testing.T) {
 			}
 
 			// Delete only the target IDs.
-			_, err = store.DeleteAttempts(targetIDs)
+			_, err := store.DeleteAttempts(targetIDs)
 			require.NoError(t, err)
 
 			// PROPERTY: Every bystander record is still in the

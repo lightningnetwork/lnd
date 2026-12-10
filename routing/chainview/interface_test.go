@@ -853,16 +853,15 @@ func TestFilteredChainView(t *testing.T) {
 			testName := fmt.Sprintf("%v: %v", chainViewImpl.name,
 				chainViewTest.name)
 
-			success := t.Run(testName, func(t *testing.T) {
+			// Run each independent backend/case subtest in parallel
+			// now that NewBitcoindBackend isolates chain params.
+			t.Run(testName, func(t *testing.T) {
+				t.Parallel()
+
 				chainViewTest.test(
 					t, chainViewImpl.chainViewInit,
 				)
 			})
-
-			if !success {
-				break
-			}
 		}
-
 	}
 }

@@ -978,11 +978,10 @@ func (s signerSet) combinedKey() *btcec.PublicKey {
 	return key.FinalKey
 }
 
-// testMultiPartySign executes a multi-party signing context w/ 100 signers.
-func testMultiPartySign(t *testing.T, taprootTweak []byte,
+// testMultiPartySign executes a multi-party signing context with numSigners
+// signers.
+func testMultiPartySign(t *testing.T, numSigners int, taprootTweak []byte,
 	tweaks ...KeyTweakDesc) {
-
-	const numSigners = 100
 
 	// First generate the set of signers along with their public keys.
 	signerKeys := make([]*btcec.PrivateKey, numSigners)
@@ -1118,7 +1117,7 @@ func testMultiPartySign(t *testing.T, taprootTweak []byte,
 	}
 }
 
-// TestMuSigMultiParty tests that for a given set of 100 signers, we're able to
+// TestMuSigMultiParty tests that for multi-party signer sets, we're able to
 // properly generate valid sub signatures, which ultimately can be combined
 // into a single valid signature.
 func TestMuSigMultiParty(t *testing.T) {
@@ -1131,16 +1130,19 @@ func TestMuSigMultiParty(t *testing.T) {
 		0x80, 0x2B, 0x26, 0x3C, 0xDF, 0xCD, 0x83, 0xBB,
 	}
 
+	// Exercise a larger signer set once on the base path and use smaller
+	// multi-party sets for the tweak variants to avoid redundant O(n^2)
+	// nonce registration work across five identical 100-signer loops.
 	t.Run("no_tweak", func(t *testing.T) {
 		t.Parallel()
 
-		testMultiPartySign(t, nil)
+		testMultiPartySign(t, 25, nil)
 	})
 
 	t.Run("tweaked", func(t *testing.T) {
 		t.Parallel()
 
-		testMultiPartySign(t, nil, KeyTweakDesc{
+		testMultiPartySign(t, 5, nil, KeyTweakDesc{
 			Tweak: testTweak,
 		})
 	})
@@ -1148,7 +1150,7 @@ func TestMuSigMultiParty(t *testing.T) {
 	t.Run("tweaked_x_only", func(t *testing.T) {
 		t.Parallel()
 
-		testMultiPartySign(t, nil, KeyTweakDesc{
+		testMultiPartySign(t, 5, nil, KeyTweakDesc{
 			Tweak:   testTweak,
 			IsXOnly: true,
 		})
@@ -1157,13 +1159,13 @@ func TestMuSigMultiParty(t *testing.T) {
 	t.Run("taproot_tweaked_x_only", func(t *testing.T) {
 		t.Parallel()
 
-		testMultiPartySign(t, testTweak[:])
+		testMultiPartySign(t, 5, testTweak[:])
 	})
 
 	t.Run("taproot_bip_86", func(t *testing.T) {
 		t.Parallel()
 
-		testMultiPartySign(t, []byte{})
+		testMultiPartySign(t, 5, []byte{})
 	})
 }
 

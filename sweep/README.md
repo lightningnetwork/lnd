@@ -278,3 +278,25 @@ as the budget, to customize it, either use
 `--sweeper.budget.anchorcpfp` to specify sats, or use
 `--sweeper.budget.anchorcpfpratio` to specify a ratio.
 
+#### Sweeping Breached Channel Outputs
+
+When a counterparty broadcasts a revoked commitment transaction,
+`BreachArbitrator` offers each breached output directly to `UtxoSweeper` once
+the breach transaction confirms:
+
+- Our own `to_remote` output is offered as a normal sweep using the `ToLocal`
+  budget, no deadline (`DeadlineHeight: None`), `NoInputBatch: false`, and
+  `Immediate: false`. Script-enforced lease `to_remote` outputs expose their
+  CLTV maturity via `RequiredLockTime()` so `UtxoSweeper` isolates and sweeps
+  them once mature without blocking revoked penalty claims.
+- Revoked `to_local` and second-level HTLC outputs are isolated with
+  `NoInputBatch: true`, `Immediate: true`, a hard deadline one block before
+  the peer's CSV delay expires (anchored to the breach or second-level
+  confirmation height), and the `DeadlineHTLC` budget capped at the output
+  value minus the dust floor.
+- Revoked first-level HTLC outputs are isolated with `NoInputBatch: true`,
+  `Immediate: false`, a soft deadline, and the same capped `DeadlineHTLC`
+  budget. If the peer takes a first-level HTLC to the second level, the
+  converted second-level output is offered immediately with its hard deadline
+  anchored to the second-level confirmation height.
+

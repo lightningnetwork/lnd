@@ -1567,22 +1567,15 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 	s.breachArbitrator = contractcourt.NewBreachArbitrator(
 		&contractcourt.BreachConfig{
-			CloseLink: closeLink,
-			DB:        s.chanStateDB,
-			Estimator: s.cc.FeeEstimator,
-			GenSweepScript: newSweepPkScriptGen(
-				cc.Wallet, s.cfg.ActiveNetParams.Params,
-			),
-			Notifier:           cc.ChainNotifier,
-			PublishTransaction: cc.Wallet.PublishTransaction,
-			ContractBreaches:   contractBreaches,
-			Signer:             cc.Wallet.Cfg.Signer,
+			CloseLink:        closeLink,
+			DB:               s.chanStateDB,
+			Notifier:         cc.ChainNotifier,
+			ContractBreaches: contractBreaches,
 			Store: contractcourt.NewRetributionStore(
 				dbs.ChanStateDB,
 			),
-			AuxSweeper: s.implCfg.AuxSweeper,
-			MaxFeeRate: cfg.Sweeper.MaxFeeRate.FeePerKWeight(),
-			Budget:     *s.cfg.Sweeper.Budget,
+			Sweeper: s.sweeper,
+			Budget:  *s.cfg.Sweeper.Budget,
 		},
 	)
 

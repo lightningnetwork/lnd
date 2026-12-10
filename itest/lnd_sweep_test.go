@@ -2057,8 +2057,8 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 		uint64(feeRate), 0.02, "want %d, got %d in tx=%v",
 		currentFeeRate, feeRate, outgoingSweep2.TxHash())
 
-	// Finally, confirm Bob's sweep. The harness mines out anything else
-	// left in the mempool, such as Carol's anchor sweeps, when the test
-	// ends.
-	ht.MineBlockWithTx(outgoingSweep2)
+	// Finally, clean the mempool, asserting that Bob's sweep confirms. The
+	// mempool may also hold Carol's anchor sweep, so we mine whatever is
+	// in it.
+	ht.MineBlockAndAssertOutpointSpent(len(ht.GetRawMempool()), *bobHtlcOp)
 }

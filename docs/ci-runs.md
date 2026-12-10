@@ -57,8 +57,8 @@ read, the run stays held.
 | --- | --- | --- | --- |
 | `held` | New PRs, and PRs with `ci-hold` | Use no runners until a maintainer looks at the PR. `CI result` fails. | 2 |
 | `pr` | PR pushes, reopen, draft and ready toggles | Fast checks: static checks, lint, commits, cross-compilation, fast unit tests, release notes. | 13 (11 as draft, 6 docs-only; 1 fewer on external PRs) |
-| `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: adds the full unit matrix, Linux itests, ARM build, backwards compatibility. | 29 (31 on a member PR, 30 on an external PR) |
-| `nightly` | 03:00 UTC daily and manual dispatch, on master | Everything: adds the remaining DB itest variants, Windows and macOS itests, coverage. | 36 (37 scheduled, including `Report nightly result`) |
+| `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: adds the full unit matrix, Linux itests, ARM build, backwards compatibility. | 27 (29 on a member PR, 28 on an external PR) |
+| `nightly` | 03:00 UTC daily and manual dispatch, on master | Everything: adds the remaining DB itest variants, Windows and macOS itests, coverage. | 34 (35 scheduled, including `Report nightly result`) |
 
 Runner counts are jobs per run, including `CI gate` and `CI result` (plus
 `Report nightly result` in `nightly.yml` on scheduled runs). External PRs skip
@@ -94,7 +94,7 @@ merge-group commit (the PR on top of master and the PRs ahead of it), so a
 
 Each row is one job in `main.yml`; matrix jobs list their legs. Split jobs
 share a display name, so `Run unit tests` is one check name whether two or
-ten legs run.
+eight legs run.
 
 | Check name (job) | held | pr | merge | nightly |
 | --- | :-: | :-: | :-: | :-: |
@@ -107,8 +107,8 @@ ten legs run.
 | `Check release notes consistency` (`release-notes-consistency`) | | ✅ | ✅ | |
 | `Cross compilation` i386, amd64 (`cross-compile`) | | ✅ not on drafts | ✅ | ✅ |
 | `Cross compilation` arm (`cross-compile-arm`) | | | ✅ | ✅ |
-| `Run unit tests` unit-cover, unit-module (`unit-test`) | | ✅ | ✅ | ✅ |
-| `Run unit tests` DB tags and race, 8 legs (`unit-test-merge`) | | | ✅ | ✅ |
+| `Run unit tests` unit-cover (unit on PR/merge), unit-module (`unit-test`) | | ✅ | ✅ | ✅ |
+| `Run unit tests` DB tags and race, 6 legs (`unit-test-merge`) | | | ✅ | ✅ |
 | `Run basic itests`, 5 backends (`basic-integration-test`) | | | ✅ | ✅ |
 | `Run itests` etcd, sqlite, postgres (`integration-test`) | | | ✅ | ✅ |
 | `Run itests` rpcpolling, native SQL, 5 legs (`integration-test-nightly`) | | | | ✅ |
@@ -290,7 +290,7 @@ filling the repository's shared 10 GB cache space.
 | Cache | Key | Notes |
 | --- | --- | --- |
 | Go module cache | OS, Go version, `go.sum` hash | Shared across all Go jobs on the same OS regardless of job prefix (`~/go/pkg/mod`). |
-| Go build cache | OS, Go version, job-family prefix (`unit-test`, `integration-test`, `static-checks`, `cross-compile-{i386,amd64,arm}`), `go.sum` hash, run id | Saved by one nightly writer per OS and prefix; all other jobs restore the newest matching snapshot without uploading. Lint and commit checks restore the `unit-test` prefix. |
+| Go build cache | OS, Go version, job-family prefix (`unit-test`, `unit-test-race`, `integration-test`, `static-checks`, `cross-compile-{i386,amd64,arm}`), `go.sum` hash, run id | Saved by one nightly writer per OS and prefix; all other jobs restore the newest matching snapshot without uploading. Lint and commit checks restore the `unit-test` prefix, and `unit-race*` legs restore `unit-test-race`. |
 | Native custom linter | OS, Go version, hash of `tools/` module, config, and custom linters | Caches `tools/custom-gcl` so CI lint runs natively against the host `GOROOT` and restored `GOCACHE`. |
 | Embedded Postgres archive | OS, architecture, Postgres version | The archive the kvdb Postgres fixtures start (`~/.embedded-postgres-go`). Saved by the nightly `unit-module` job; every unit-test job restores it, and `scripts/fetch-embedded-postgres.sh` downloads it with retries on a miss. |
 | Linter analysis | OS, Go version, hash of the lint config, tools module and custom linters, run id | Saved after both lint steps, even if lint failed; not on cancellation. |

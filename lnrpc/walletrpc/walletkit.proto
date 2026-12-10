@@ -679,6 +679,19 @@ message ListAccountsRequest {
 
 message ListAccountsResponse {
     repeated Account accounts = 1;
+
+    /*
+    The birthday of the wallet's master key, expressed in seconds since the unix
+    epoch. This is the earliest time keys derived from the wallet's own master
+    key could have been used, so it is where a chain rescan for those keys has
+    to start. Independently imported accounts added via ImportAccount can have
+    older on-chain history and are not bounded by this timestamp. A value of 0
+    means the birthday is unknown. The accounts above are extended public keys,
+    which carry no notion of when they were created, so this value is exported
+    alongside them for watch-only wallet imports and corresponds to the
+    WatchOnly.master_key_birthday_timestamp field of the InitWallet request.
+    */
+    uint64 master_key_birthday_timestamp = 2;
 }
 
 message XCreateAccountRequest {

@@ -386,20 +386,17 @@ func TestCustomMigration(t *testing.T) {
 				fixture.TearDown(t)
 			})
 
-			dbName := randomDBName(t)
-
-			// Next instantiate the database and run the migrations
-			// including the custom migrations.
+			// Create a fresh Postgres database with cleanup wired
+			// for external clusters before running migrations.
+			dbName := fixture.createEmptyDB(t)
 			t.Logf("Creating new Postgres DB '%s' for testing "+
 				"migrations", dbName)
 
-			_, err := fixture.db.ExecContext(
-				t.Context(), "CREATE DATABASE "+dbName,
-			)
-			require.NoError(t, err)
-
 			cfg := fixture.GetConfig(dbName)
-			var db *PostgresStore
+			var (
+				db  *PostgresStore
+				err error
+			)
 
 			// Run the migration 3 times to test that the migrations
 			// are idempotent.
@@ -561,20 +558,17 @@ func TestMigrationSucceedsAfterDirtyStateMigrationFailure19RC1(t *testing.T) {
 			fixture.TearDown(t)
 		})
 
-		dbName := randomDBName(t)
-
-		// Next instantiate the database and run the migrations
-		// including the custom migrations.
+		// Create a fresh Postgres database with cleanup wired for
+		// external clusters before running migrations.
+		dbName := fixture.createEmptyDB(t)
 		t.Logf("Creating new Postgres DB '%s' for testing "+
 			"migrations", dbName)
 
-		_, err := fixture.db.ExecContext(
-			t.Context(), "CREATE DATABASE "+dbName,
-		)
-		require.NoError(t, err)
-
 		cfg := fixture.GetConfig(dbName)
-		var db *PostgresStore
+		var (
+			db  *PostgresStore
+			err error
+		)
 
 		cfg.SkipMigrations = false
 		db, err = NewPostgresStore(cfg)

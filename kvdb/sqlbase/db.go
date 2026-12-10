@@ -382,15 +382,43 @@ func (db *db) Close() error {
 	return dbConns.Close(db.cfg.Dsn)
 }
 
+// errNoTxActiveMsg is a partial error string that is returned by SQLite when a
+// rollback is attempted but no transaction is active. This can occur when
+// SQLite has already auto-rolled-back the transaction due to a critical error
+// such as SQLITE_IOERR, SQLITE_FULL, or SQLITE_NOMEM.
+const errNoTxActiveMsg = "no transaction is active"
+
+// isRollbackIgnorable returns true if the given rollback error should be
+// treated as a non-fatal condition (i.e., the transaction was already closed
+// or rolled back).
+func isRollbackIgnorable(err error) bool {
+	if err == nil {
+		return true
+	}
+
+	if errors.Is(err, walletdb.ErrTxClosed) {
+		return true
+	}
+
+	if strings.Contains(err.Error(), "conn closed") {
+		return true
+	}
+
+	if strings.Contains(err.Error(), errNoTxActiveMsg) {
+		return true
+	}
+
+	return false
+}
+
 // attemptRollback attempts to roll back the transaction, and if it fails, it
 // will return the error. If the transaction was already closed, it will return
-// nil.
+// nil. This also handles the case where the underlying database engine (e.g.,
+// SQLite) has already rolled back the transaction automatically due to a
+// critical error.
 func attemptRollback(tx *readWriteTx) error {
 	rollbackErr := tx.Rollback()
-	if rollbackErr != nil &&
-		!errors.Is(rollbackErr, walletdb.ErrTxClosed) &&
-		!strings.Contains(rollbackErr.Error(), "conn closed") {
-
+	if !isRollbackIgnorable(rollbackErr) {
 		return fmt.Errorf("error rolling back tx: %w", rollbackErr)
 	}
 

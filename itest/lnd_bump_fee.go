@@ -144,20 +144,27 @@ func testBumpFeeLowBudget(ht *lntest.HarnessTest) {
 
 	// Mine a block to trigger Alice's sweeper to fee bump the tx.
 	//
-	// Third bump request - we expect it to fail as Alice's current funds
-	// cannot cover the fees now, which is 133.3% of her available funds
-	// given the position of the fee func is at 2.
+	// Third bump request - with effective budget capping, the partially
+	// funded input set ramps to its full available capacity while
+	// reserving a spendable change output.
 	ht.MineEmptyBlocks(1)
 
-	// Assert the above sweeping tx is still in the mempool.
-	ht.AssertTxInMempool(sweepTx2.TxHash())
+	// Assert the old sweeping tx has been replaced by the capped sweep.
+	ht.AssertTxNotInMempool(sweepTx2.TxHash())
+	sweepTx3 := assertPendingSweepResp(uint64(budget), deadline)
+	require.NotEqual(ht, sweepTx2.TxHash(), sweepTx3.TxHash())
+
+	// Mine another empty block without adding funds - the sweep is now at
+	// its effective budget ceiling, so it stays in the mempool.
+	ht.MineEmptyBlocks(1)
+	ht.AssertTxInMempool(sweepTx3.TxHash())
 
 	// Fund Alice 200k sats, which will be used to cover the budget.
 	//
 	// TODO(yy): We are funding Alice more than enough - at this stage Alice
 	// has a confirmed UTXO of `coin` amount in her wallet, so ideally we
 	// should only fund another UTXO of `coin` amount. However, since the
-	// confirmed wallet UTXO has already been used in sweepTx2, there's no
+	// confirmed wallet UTXO has already been used in sweepTx3, there's no
 	// easy way to tell her wallet to reuse that UTXO in the upcoming
 	// sweeping tx.
 	// To properly fix it, we should provide more granular UTXO management
@@ -175,18 +182,18 @@ func testBumpFeeLowBudget(ht *lntest.HarnessTest) {
 	flakeRaceInBitcoinClientNotifications(ht)
 
 	// Assert Alice's previous sweeping tx has been replaced.
-	ht.AssertTxNotInMempool(sweepTx2.TxHash())
+	ht.AssertTxNotInMempool(sweepTx3.TxHash())
 
 	// Assert the pending sweep is created with the expected values:
 	// - deadline: 3+current height.
 	// - budget: 2x the wallet balance.
-	sweepTx3 := assertPendingSweepResp(uint64(budget), deadline)
-	require.NotEqual(ht, sweepTx2.TxHash(), sweepTx3.TxHash())
+	sweepTx4 := assertPendingSweepResp(uint64(budget), deadline)
+	require.NotEqual(ht, sweepTx3.TxHash(), sweepTx4.TxHash())
 
 	// Mine the sweeping tx.
 	ht.MineBlocksAndAssertNumTxes(1, 2)
 
-	// Assert Alice's wallet balance.       a
+	// Assert Alice's wallet balance.
 	ht.WaitForBalanceConfirmed(alice, balance)
 }
 

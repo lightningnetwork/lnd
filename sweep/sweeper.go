@@ -824,20 +824,18 @@ func (s *UtxoSweeper) collector() {
 			}
 
 			// Perform a sweep immediately if asked and the update
-			// scheduled a fresh attempt.
+			// scheduled a fresh attempt. Only sweep the updated
+			// input so sibling inputs (e.g., peer anchors in
+			// BumpForceCloseFee) are not prematurely marked
+			// PendingPublish with stale parameters.
 			if err == nil && sweepNow {
 				inputs := s.updateSweeperInputs()
-				if req.params.StrengthenOnly {
-					ready, ok := inputs[req.input]
-					if ok {
-						single := InputsMap{}
-						single[req.input] = ready
-						s.sweepPendingInputs(
-							single, nil,
-						)
+				ready, ok := inputs[req.input]
+				if ok {
+					single := InputsMap{
+						req.input: ready,
 					}
-				} else {
-					s.sweepPendingInputs(inputs, nil)
+					s.sweepPendingInputs(single, nil)
 				}
 			}
 
@@ -1020,15 +1018,28 @@ func (s *UtxoSweeper) sweep(set InputSet,
 	// Create a fee bump request and ask the publisher to broadcast it. The
 	// publisher will then take over and start monitoring the tx for
 	// potential fee bump.
+	effectiveBudget := feeBudget(set, sweepAddr.DeliveryAddress)
 	req := &BumpRequest{
 		Inputs:          set.Inputs(),
-		Budget:          feeBudget(set, sweepAddr.DeliveryAddress),
+		Budget:          effectiveBudget,
 		DeadlineHeight:  set.DeadlineHeight(),
 		DeliveryAddress: sweepAddr,
 		MaxFeeRate:      s.cfg.MaxFeeRate.FeePerKWeight(),
 		StartingFeeRate: set.StartingFeeRate(),
 		Immediate:       set.Immediate(),
 		// TODO(yy): pass the strategy here.
+	}
+
+	// If the set is partially funded below its configured budget, record
+	// the full target budget and tracked input capacity so TxPublisher can
+	// re-cluster once additional confirmed wallet UTXOs become available.
+	if budgetSet, ok := set.(*BudgetInputSet); ok {
+		configuredBudget := budgetSet.Budget()
+		if configuredBudget > effectiveBudget {
+			req.TargetBudget = configuredBudget
+			req.TrackedCapacity, req.HasRequiredOutput =
+				budgetSet.trackedFeeCapacity()
+		}
 	}
 
 	// Retain group identity and sole tracked input before publication; a
@@ -2207,6 +2218,24 @@ func (s *UtxoSweeper) handleBumpEventTxFailed(resp *bumpResp) {
 		feeRate = fn.Some(fn.None[chainfee.SatPerKWeight]())
 	}
 	s.markInputsPublishFailed(resp.set, feeRate, true)
+
+	// When an existing underfunded sweep failed at its effective budget
+	// ceiling because additional confirmed wallet funding is now available,
+	// immediately re-sweep the tracked inputs on the current block so they
+	// do not wait another block to pick up the new wallet UTXOs.
+	if tx != nil && errors.Is(r.Err, ErrNotEnoughBudget) {
+		pending := s.updateSweeperInputs()
+		retryInputs := make(InputsMap, len(resp.set.Inputs()))
+		for _, inp := range resp.set.Inputs() {
+			op := inp.OutPoint()
+			if pi, ok := pending[op]; ok {
+				retryInputs[op] = pi
+			}
+		}
+		if len(retryInputs) != 0 {
+			s.sweepPendingInputs(retryInputs, resp.walletConflicts)
+		}
+	}
 }
 
 // handleBumpEventBadInputs handles a failed tx after the fee bumper diagnosed a
@@ -2319,8 +2348,15 @@ func (s *UtxoSweeper) handleBumpEventTxReplaced(resp *bumpResp) error {
 		return err
 	}
 
-	// Cancel the rebroadcasting of the replaced tx.
+	// Cancel the rebroadcasting of the replaced tx and remove it from the
+	// wallet's unconfirmed transactions so ListSweeps and wallet balances
+	// only reflect the active replacement, while keeping the old txid in
+	// SweeperStore so a late confirmation is still recognized as ours.
 	s.cfg.Wallet.CancelRebroadcast(oldTxid)
+	if err := s.cfg.Wallet.RemoveDescendants(oldTx); err != nil {
+		log.Warnf("Unable to remove replaced sweep tx %v from "+
+			"wallet: %v", oldTxid, err)
+	}
 
 	log.Infof("RBFed tx=%v(fee=%v sats, feerate=%v sats/kw) with new "+
 		"tx=%v(fee=%v sats, feerate=%v sats/kw)", record.Txid,

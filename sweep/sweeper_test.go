@@ -2345,8 +2345,10 @@ func TestHandleBumpEventTxReplaced(t *testing.T) {
 		Txid: tx.TxHash(),
 	}, nil).Once()
 
-	// We expect to cancel rebroadcasting the replaced tx.
+	// We expect to cancel rebroadcasting and remove the replaced tx from
+	// the wallet's unconfirmed set.
 	wallet.On("CancelRebroadcast", tx.TxHash()).Once()
+	wallet.On("RemoveDescendants", tx).Return(nil).Once()
 
 	// Save the replacement record and retain the old record for
 	// late-confirmation recognition.
@@ -3713,4 +3715,86 @@ func TestHandleBumpEventTxUnknownSpendWithRetry(t *testing.T) {
 	require.Equal(
 		t, fn.Some(br.FeeRate), s.inputs[op2].params.StartingFeeRate,
 	)
+}
+
+// TestUpdateParamsImmediateSweepsOnlyTargetInput verifies that a manual
+// immediate UpdateParams call (such as BumpForceCloseFee iterating over local
+// and remote anchors) sweeps only the updated input rather than sweeping
+// sibling Init inputs with stale parameters into PendingPublish.
+func TestUpdateParamsImmediateSweepsOnlyTargetInput(t *testing.T) {
+	t.Parallel()
+
+	local := createTestInput(330, input.CommitmentAnchor)
+	remote := createTestInput(330, input.CommitmentAnchor)
+
+	var clustered []InputsMap
+	aggregator := &mockUtxoAggregator{}
+	aggregator.On("ClusterInputs", mock.Anything).Run(
+		func(args mock.Arguments) {
+			inps, ok := args.Get(0).(InputsMap)
+			require.True(t, ok)
+			clustered = append(clustered, inps)
+		},
+	).Return([]InputSet(nil)).Twice()
+	defer aggregator.AssertExpectations(t)
+
+	estimator := &chainfee.MockEstimator{}
+	estimator.On("RelayFeePerKW").Return(chainfee.FeePerKwFloor).Maybe()
+
+	s := New(&UtxoSweeperConfig{
+		Notifier:     NewMockNotifier(t),
+		FeeEstimator: estimator,
+		Aggregator:   aggregator,
+	})
+
+	group := uint64(99)
+	s.inputs[local.OutPoint()] = &SweeperInput{
+		Input:          &local,
+		state:          Init,
+		DeadlineHeight: mockChainHeight + 100,
+		params: Params{
+			Budget:         330,
+			ExclusiveGroup: &group,
+		},
+	}
+	s.inputs[remote.OutPoint()] = &SweeperInput{
+		Input:          &remote,
+		state:          Init,
+		DeadlineHeight: mockChainHeight + 100,
+		params: Params{
+			Budget:         330,
+			ExclusiveGroup: &group,
+		},
+	}
+
+	require.NoError(t, s.Start(chainio.NewBeat(
+		chainntnfs.BlockEpoch{Height: mockChainHeight},
+	)))
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+	})
+
+	bumpParams := Params{
+		Budget:          100_000,
+		StartingFeeRate: fn.Some(chainfee.SatPerKWeight(5000)),
+		Immediate:       true,
+	}
+
+	// Updating remote first must sweep only remote, leaving local in Init.
+	_, err := s.UpdateParams(remote.OutPoint(), bumpParams)
+	require.NoError(t, err)
+	_, err = s.PendingInputs()
+	require.NoError(t, err)
+	require.Len(t, clustered, 1)
+	require.Contains(t, clustered[0], remote.OutPoint())
+	require.NotContains(t, clustered[0], local.OutPoint())
+
+	// Updating local next must also sweep immediately instead of deferring.
+	_, err = s.UpdateParams(local.OutPoint(), bumpParams)
+	require.NoError(t, err)
+	_, err = s.PendingInputs()
+	require.NoError(t, err)
+	require.Len(t, clustered, 2)
+	require.Contains(t, clustered[1], local.OutPoint())
+	require.NotContains(t, clustered[1], remote.OutPoint())
 }

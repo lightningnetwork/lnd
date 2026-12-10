@@ -3,6 +3,7 @@ package sweep
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -170,6 +171,20 @@ type BumpRequest struct {
 	// Budget gives the total amount that can be used as fees by these
 	// inputs.
 	Budget btcutil.Amount
+
+	// TargetBudget is the set's full configured fee budget when it exceeds
+	// Budget due to partial wallet funding. Zero when the request is
+	// already funded to its configured budget.
+	TargetBudget btcutil.Amount
+
+	// TrackedCapacity is the fee capacity contributed by non-wallet inputs
+	// in this request after accounting for required outputs. Populated
+	// when TargetBudget exceeds Budget.
+	TrackedCapacity btcutil.Amount
+
+	// HasRequiredOutput reports whether any input in this request carries
+	// a required output. Populated when TargetBudget exceeds Budget.
+	HasRequiredOutput bool
 
 	// Inputs is the set of inputs to sweep.
 	Inputs []input.Input
@@ -1599,6 +1614,9 @@ func (t *TxPublisher) handleInitialResult(r *monitorRecord,
 		t.notifyResult(result)
 		t.records.Store(r.requestID, r)
 		r.bumpRunning.Store(false)
+		if r.pendingBlock.Swap(false) {
+			t.dispatchPendingRecord(r)
+		}
 
 		return
 	}
@@ -1613,6 +1631,11 @@ type monitorRecord struct {
 	// this record while a worker is active, and stays true as a tombstone
 	// once the record reaches a terminal result.
 	bumpRunning atomic.Bool
+
+	// pendingBlock records that a new block arrived while a worker held
+	// bumpRunning so the worker immediately re-processes the missed block
+	// upon completion instead of dropping it.
+	pendingBlock atomic.Bool
 
 	// retryCandidate records an attempted replacement rate that did not
 	// displace the accepted transaction and must be retried when the fee
@@ -1740,8 +1763,12 @@ func (t *TxPublisher) processRecords() {
 	visitor := func(requestID uint64, r *monitorRecord) error {
 		log.Tracef("Checking monitor recordID=%v", requestID)
 		if !r.bumpRunning.CompareAndSwap(false, true) {
-			return nil
+			r.pendingBlock.Store(true)
+			if !r.bumpRunning.CompareAndSwap(false, true) {
+				return nil
+			}
 		}
+		r.pendingBlock.Store(false)
 
 		// Check whether the inputs have already been spent.
 		//
@@ -2100,6 +2127,9 @@ func (t *TxPublisher) handleFeeBumpTx(r *monitorRecord, currentHeight int32) {
 	defer func() {
 		if !terminal {
 			r.bumpRunning.Store(false)
+			if r.pendingBlock.Swap(false) {
+				t.dispatchPendingRecord(r)
+			}
 		}
 	}()
 
@@ -2135,6 +2165,24 @@ func (t *TxPublisher) handleFeeBumpTx(r *monitorRecord, currentHeight int32) {
 			var handled bool
 			handled, terminal = t.handleStalledBump(r, false)
 			if handled {
+				return
+			}
+
+			// If this sweep was partially funded below its
+			// configured budget and the wallet now holds confirmed
+			// outputs that can raise the effective budget, return
+			// TxFailed so the sweeper re-clusters with the new
+			// wallet inputs.
+			if t.hasAdditionalWalletFunding(r) {
+				terminal = true
+				t.handleResult(&BumpResult{
+					Event:     TxFailed,
+					Tx:        r.tx,
+					Err:       ErrNotEnoughBudget,
+					FeeRate:   r.feeFunction.FeeRate(),
+					requestID: r.requestID,
+				})
+
 				return
 			}
 		}
@@ -2175,6 +2223,122 @@ func (t *TxPublisher) handleFeeBumpTx(r *monitorRecord, currentHeight int32) {
 		// Notify the new result.
 		t.handleResult(&result)
 	})
+}
+
+// dispatchPendingRecord re-processes a record that missed a block epoch while
+// a prior worker held bumpRunning.
+func (t *TxPublisher) dispatchPendingRecord(r *monitorRecord) {
+	select {
+	case <-t.quit:
+		return
+	default:
+	}
+
+	if _, ok := t.records.Load(r.requestID); !ok {
+		return
+	}
+	if !r.bumpRunning.CompareAndSwap(false, true) {
+		return
+	}
+	if _, ok := t.records.Load(r.requestID); !ok {
+		return
+	}
+
+	t.wg.Add(1)
+	go func() {
+		defer t.wg.Done()
+
+		spends, err := t.getSpentInputs(r)
+		if err != nil {
+			log.Errorf("Unable to check spends for record %v, "+
+				"proceeding as unspent: %v", r.requestID, err)
+		}
+
+		if len(spends) != 0 {
+			r.spentInputs = spends
+			if r.tx == nil || t.isUnknownSpent(r, spends) {
+				t.wg.Add(1)
+				t.handleUnknownSpent(r)
+				return
+			}
+
+			t.wg.Add(1)
+			t.handleTxConfirmed(r)
+
+			return
+		}
+
+		if r.tx == nil {
+			t.handleInitialBroadcast(r)
+			return
+		}
+
+		t.wg.Add(1)
+		t.handleFeeBumpTx(r, t.currentHeight.Load())
+	}()
+}
+
+// hasAdditionalWalletFunding reports whether the wallet currently holds
+// confirmed unspent outputs that can raise the effective fee budget of an
+// underfunded sweep above r.req.Budget.
+func (t *TxPublisher) hasAdditionalWalletFunding(r *monitorRecord) bool {
+	if t.cfg.Wallet == nil || r.req.TargetBudget <= r.req.Budget {
+		return false
+	}
+
+	utxos, err := t.cfg.Wallet.ListUnspentWitnessFromDefaultAccount(
+		1, math.MaxInt32,
+	)
+	if err != nil {
+		log.Warnf("Unable to check wallet UTXOs for underfunded "+
+			"record %v: %v", r.requestID, err)
+
+		return false
+	}
+
+	existing := make(map[wire.OutPoint]struct{}, len(r.req.Inputs))
+	for _, inp := range r.req.Inputs {
+		existing[inp.OutPoint()] = struct{}{}
+	}
+
+	relayFeeRate := chainfee.FeePerKwFloor
+	if t.cfg.Estimator != nil {
+		relayFeeRate = t.cfg.Estimator.RelayFeePerKW()
+	}
+
+	var extraValue btcutil.Amount
+	for _, utxo := range utxos {
+		if _, ok := existing[utxo.OutPoint]; ok {
+			continue
+		}
+
+		walletInp, err := createWalletTxInput(utxo)
+		if err != nil {
+			continue
+		}
+
+		var est input.TxWeightEstimator
+		err = walletInp.WitnessType().AddWeightEstimation(&est)
+		if err != nil {
+			continue
+		}
+
+		if utxo.Value <= relayFeeRate.FeeForWeight(est.Weight()) {
+			continue
+		}
+
+		extraValue += utxo.Value
+	}
+	if extraValue == 0 {
+		return false
+	}
+
+	newBudget, constructible := effectiveBudgetForCapacity(
+		r.req.TargetBudget, r.req.TrackedCapacity+extraValue,
+		r.req.HasRequiredOutput, r.req.DeliveryAddress.DeliveryAddress,
+	)
+
+	return constructible && newBudget > r.req.Budget
 }
 
 // handleStalledBump resolves a fee-bump stall at the fee curve ceiling or when

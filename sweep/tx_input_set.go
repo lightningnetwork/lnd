@@ -488,6 +488,35 @@ func (b *BudgetInputSet) feeCapacity() (btcutil.Amount, bool) {
 	return capacity, hasRequiredOutput
 }
 
+// trackedFeeCapacity returns the fee capacity contributed by non-wallet inputs
+// in the set after paying every required output, along with whether any input
+// carries a required output.
+func (b *BudgetInputSet) trackedFeeCapacity() (btcutil.Amount, bool) {
+	walletOutpoints := fn.NewSet(b.walletInputs...)
+
+	var (
+		capacity          btcutil.Amount
+		hasRequiredOutput bool
+	)
+
+	for _, inp := range b.inputs {
+		if walletOutpoints.Contains(inp.OutPoint()) {
+			continue
+		}
+
+		inputValue := btcutil.Amount(inp.SignDesc().Output.Value)
+		requiredOutput := inp.RequiredTxOut()
+		if requiredOutput != nil {
+			hasRequiredOutput = true
+			inputValue -= btcutil.Amount(requiredOutput.Value)
+		}
+
+		capacity += inputValue
+	}
+
+	return capacity, hasRequiredOutput
+}
+
 // effectiveBudget returns the configured fee budget that the current normal
 // inputs can actually pay. A normal-only sweep also reserves a non-dust change
 // output, because consuming every input satoshi would create a transaction

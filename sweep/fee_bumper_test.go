@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -4641,6 +4642,135 @@ func TestProcessRecordsBumpRunningFencing(t *testing.T) {
 
 	// Assert both ticks ran handleFeeBumpTx and left bumpRunning cleared.
 	require.False(t, busyRecord.bumpRunning.Load())
+}
+
+// TestProcessRecordsPendingBlockDispatchesOnCompletion verifies that if a new
+// block arrives while handleFeeBumpTx is in flight (holding bumpRunning), the
+// worker immediately processes the missed block upon completion rather than
+// dropping it.
+func TestProcessRecordsPendingBlockDispatchesOnCompletion(t *testing.T) {
+	t.Parallel()
+
+	tp, m := createTestPublisher(t)
+	req := createTestBumpRequest()
+	req.DeadlineHeight = 110
+	record := &monitorRecord{
+		requestID:   1,
+		req:         req,
+		feeFunction: m.feeFunc,
+		tx:          &wire.MsgTx{LockTime: 1},
+	}
+	tp.records.Store(record.requestID, record)
+	tp.currentHeight.Store(100)
+
+	op := req.Inputs[0].OutPoint()
+	se := &chainntnfs.SpendEvent{Cancel: func() {}}
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondDone := make(chan struct{})
+
+	m.notifier.On(
+		"RegisterSpendNtfn", &op, mock.Anything, mock.Anything,
+	).Return(se, nil).Twice()
+
+	m.feeFunc.On("IncreaseFeeRate", uint32(10)).Run(func(mock.Arguments) {
+		close(firstStarted)
+		<-releaseFirst
+	}).Return(false, nil).Once()
+
+	m.feeFunc.On("IncreaseFeeRate", uint32(9)).Run(func(mock.Arguments) {
+		close(secondDone)
+	}).Return(false, nil).Once()
+
+	// Process block 100 and wait until the worker is mid-flight.
+	tp.processRecords()
+	<-firstStarted
+
+	// Block 101 arrives while the block-100 worker still holds bumpRunning.
+	tp.currentHeight.Store(101)
+	tp.processRecords()
+	require.True(t, record.pendingBlock.Load())
+
+	// Release the block-100 worker and assert it dispatches block 101.
+	close(releaseFirst)
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		require.FailNow(t, "timeout waiting for missed block dispatch")
+	}
+
+	tp.wg.Wait()
+	require.False(t, record.bumpRunning.Load())
+	require.False(t, record.pendingBlock.Load())
+}
+
+// TestHandleFeeBumpTxUnderfundedRetriesWhenWalletFunded checks that an
+// underfunded sweep at ErrMaxPosition stays alive when no sufficient wallet
+// UTXOs exist, and emits TxFailed(ErrNotEnoughBudget) once new confirmed
+// wallet funding can raise its effective budget.
+func TestHandleFeeBumpTxUnderfundedRetriesWhenWalletFunded(t *testing.T) {
+	t.Parallel()
+
+	tp, m := createTestPublisher(t)
+	req := createTestBumpRequest()
+	req.Budget = 149_670
+	req.TargetBudget = 200_000
+	req.TrackedCapacity = 50_000
+	req.DeliveryAddress = changePkScript
+
+	record := &monitorRecord{
+		requestID:   1,
+		req:         req,
+		feeFunction: m.feeFunc,
+		tx:          &wire.MsgTx{LockTime: 1},
+	}
+	sub := make(chan *BumpResult, 1)
+	tp.records.Store(record.requestID, record)
+	tp.subscriberChans.Store(record.requestID, sub)
+
+	// First tick: at ErrMaxPosition with no additional confirmed UTXOs.
+	// The record must stay alive without emitting TxFailed.
+	m.feeFunc.On("IncreaseFeeRate", mock.Anything).Return(
+		false, ErrMaxPosition,
+	).Twice()
+	m.wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return([]*lnwallet.Utxo(nil), nil).Once()
+	m.estimator.On("RelayFeePerKW").Return(chainfee.FeePerKwFloor).Twice()
+
+	record.bumpRunning.Store(true)
+	tp.wg.Add(1)
+	tp.handleFeeBumpTx(record, req.DeadlineHeight)
+	require.Empty(t, sub)
+	require.False(t, record.bumpRunning.Load())
+
+	// Second tick: a new confirmed 200k UTXO is available, raising the
+	// effective budget above 149,670. TxPublisher must emit
+	// TxFailed(ErrNotEnoughBudget) so the sweeper re-clusters.
+	m.wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return([]*lnwallet.Utxo{{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       200_000,
+		OutPoint:    wire.OutPoint{Hash: chainhash.Hash{9}, Index: 1},
+	}}, nil).Once()
+	m.feeFunc.On("FeeRate").Return(chainfee.SatPerKWeight(208_454)).Once()
+
+	record.bumpRunning.Store(true)
+	tp.wg.Add(1)
+	tp.handleFeeBumpTx(record, req.DeadlineHeight)
+
+	select {
+	case res := <-sub:
+		require.Equal(t, TxFailed, res.Event)
+		require.ErrorIs(t, res.Err, ErrNotEnoughBudget)
+		require.Equal(t, chainfee.SatPerKWeight(208_454), res.FeeRate)
+	case <-time.After(time.Second):
+		require.FailNow(t, "timeout waiting for underfunded retry")
+	}
 }
 
 // TestHandleInitialBroadcastSuccess checks `handleInitialBroadcast` method can

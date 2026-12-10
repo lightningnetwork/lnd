@@ -16,8 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// testBumpFeeLowBudget checks that when the requested ideal budget cannot be
-// met, the sweeper still sweeps the input with the actual budget.
+// testBumpFeeLowBudget checks that a partially funded sweep bumps to the fee
+// ceiling of its selected inputs, leaves spendable change, and can confirm
+// after the fee schedule reaches its maximum.
 func testBumpFeeLowBudget(ht *lntest.HarnessTest) {
 	// Create a new node with a large `maxfeerate` so it's easier to run the
 	// test.

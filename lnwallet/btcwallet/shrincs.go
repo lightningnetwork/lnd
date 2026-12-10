@@ -28,6 +28,11 @@ var (
 	// wallet has it once it knows which keys the wallets of its seed
 	// before it handed out.
 	shrincsEpochKey = []byte("epoch")
+
+	// shrincsTreeBucket is the top level bucket of the wallet database
+	// that holds the tops of the stateful trees of the SHRINCS keys of
+	// the wallet. They are public tree nodes.
+	shrincsTreeBucket = []byte("lnd-shrincs-trees")
 )
 
 const (
@@ -60,6 +65,52 @@ func shrincsDBKey(keyLoc keychain.KeyLocator, treeDepth uint8) []byte {
 	key[8] = treeDepth
 
 	return key[:]
+}
+
+// shrincsTreeStore keeps the tops of the trees of the SHRINCS keys of a
+// wallet in its database.
+type shrincsTreeStore struct {
+	db walletdb.DB
+}
+
+// FetchShrincsTree returns what was stored for a key, or nil.
+//
+// NOTE: This is part of the input.ShrincsTreeStore interface.
+func (s *shrincsTreeStore) FetchShrincsTree(keyLoc keychain.KeyLocator,
+	treeDepth uint8) ([]byte, error) {
+
+	var tree []byte
+	err := walletdb.View(s.db, func(tx walletdb.ReadTx) error {
+		bucket := tx.ReadBucket(shrincsTreeBucket)
+		if bucket == nil {
+			return nil
+		}
+
+		stored := bucket.Get(shrincsDBKey(keyLoc, treeDepth))
+		if stored != nil {
+			tree = append([]byte{}, stored...)
+		}
+
+		return nil
+	})
+
+	return tree, err
+}
+
+// StoreShrincsTree stores the tree of a key.
+//
+// NOTE: This is part of the input.ShrincsTreeStore interface.
+func (s *shrincsTreeStore) StoreShrincsTree(keyLoc keychain.KeyLocator,
+	treeDepth uint8, tree []byte) error {
+
+	return walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {
+		bucket, err := tx.CreateTopLevelBucket(shrincsTreeBucket)
+		if err != nil {
+			return err
+		}
+
+		return bucket.Put(shrincsDBKey(keyLoc, treeDepth), tree)
+	})
 }
 
 // shrincsKeys is the state of the SHRINCS keys of a wallet that lives in

@@ -1882,6 +1882,24 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		TapscriptRoot:    tapscriptRoot,
 	}
 
+	// A channel with SHRINCS funding keys needs the SHRINCS keys of the
+	// initiator and the revocation hash of its first commitment. A
+	// message without them is turned down before the wallet builds the
+	// trees of our own keys for it, which is the expensive part.
+	if commitType == lnwallet.CommitmentTypeShrincs &&
+		(msg.ShrincsFundingKey.IsNone() ||
+			msg.ShrincsCommitKey.IsNone() ||
+			msg.ShrincsRevocationHash.IsNone()) {
+
+		err := errors.New("open_channel for a channel with shrincs " +
+			"funding keys without the shrincs fields")
+		log.Errorf("Rejecting funding flow for pendingChan(%x): %v",
+			msg.PendingChannelID, err)
+		f.failFundingFlow(peer, cid, err)
+
+		return
+	}
+
 	reservation, err := f.cfg.Wallet.InitChannelReservation(req)
 	if err != nil {
 		log.Errorf("Unable to initialize reservation: %v", err)

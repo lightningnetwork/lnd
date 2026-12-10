@@ -8,6 +8,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/lightningnetwork/lnd/input"
+	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lntest/mock"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -520,4 +521,98 @@ func TestFundingManagerShrincsChannelRejects(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	})
+}
+
+// nextShrincsKeyNumber returns the number of the next SHRINCS funding key
+// that the signer of a node hands out, which is the number of funding keys
+// that the node has had built so far. It takes that key.
+func nextShrincsKeyNumber(t *testing.T, node *testNode) uint32 {
+	t.Helper()
+
+	wallet := node.fundingMgr.cfg.Wallet
+	signer, ok := wallet.Cfg.Signer.(input.ShrincsSigner)
+	require.True(t, ok)
+
+	keyLoc, err := signer.NextShrincsKey(keychain.KeyFamilyShrincsFunding)
+	require.NoError(t, err)
+
+	return input.ShrincsKeyNumber(keyLoc.Index)
+}
+
+// TestFundingManagerShrincsSpareKeys checks that a peer can't make a node
+// build the trees of new SHRINCS keys over and over by starting funding
+// flows that go nowhere: the keys of a flow that is cancelled before they
+// signed are the keys of the next flow, and a key that has signed is never
+// handed out again. An open_channel message without the SHRINCS fields is
+// turned down before any key is built for it.
+func TestFundingManagerShrincsSpareKeys(t *testing.T) {
+	t.Parallel()
+
+	f := newShrincsFundingFlow(t)
+	f.pushAmt = 100_000
+
+	alicePub := newSerializedKey(f.alice.privKey.PubKey())
+	bobPub := newSerializedKey(f.bob.privKey.PubKey())
+
+	type keys struct {
+		funding, commit input.ShrincsPubKey
+	}
+	openKeys := func(msg *lnwire.OpenChannel) keys {
+		return keys{
+			funding: shrincsKey(t, msg.ShrincsFundingKey),
+			commit: *shrincsCommitKeyFromWire(
+				msg.ShrincsCommitKey,
+			),
+		}
+	}
+	acceptKeys := func(msg *lnwire.AcceptChannel) keys {
+		return keys{
+			funding: shrincsKey(t, msg.ShrincsFundingKey),
+			commit: *shrincsCommitKeyFromWire(
+				msg.ShrincsCommitKey,
+			),
+		}
+	}
+
+	// An open_channel message without a SHRINCS key costs Bob nothing.
+	openChannel := f.openChannel()
+	aliceKeys := openKeys(openChannel)
+
+	var noKey lnwire.OptShrincsPubKeyTLV
+	badOpenChannel := *openChannel
+	badOpenChannel.ShrincsFundingKey = noKey
+	f.bob.fundingMgr.ProcessFundingMsg(&badOpenChannel, f.alice)
+	assertErrorSent(t, f.bob.msgChan)
+	require.Zero(t, nextShrincsKeyNumber(t, f.bob))
+
+	// The first flow goes as far as Bob's accept_channel message. Then
+	// the peers lose each other, before either of them has signed.
+	bobKeys := acceptKeys(f.acceptChannel(openChannel))
+	f.alice.fundingMgr.CancelPeerReservations(bobPub)
+	f.bob.fundingMgr.CancelPeerReservations(alicePub)
+
+	// The second flow has the keys of the first one on both sides. It
+	// goes on until Alice has signed the first commitment of Bob.
+	openChannel = f.openChannel()
+	require.Equal(t, aliceKeys, openKeys(openChannel))
+	acceptChannel := f.acceptChannel(openChannel)
+	require.Equal(t, bobKeys, acceptKeys(acceptChannel))
+	f.fundingCreated(acceptChannel)
+
+	f.alice.fundingMgr.CancelPeerReservations(bobPub)
+	f.bob.fundingMgr.CancelPeerReservations(alicePub)
+
+	// Alice's funding key has signed, so her keys are new ones in the
+	// third flow. Bob never got to sign, and still has his keys.
+	openChannel = f.openChannel()
+	newAliceKeys := openKeys(openChannel)
+	require.NotEqual(t, aliceKeys.funding, newAliceKeys.funding)
+	require.NotEqual(t, aliceKeys.commit, newAliceKeys.commit)
+	acceptChannel = f.acceptChannel(openChannel)
+	require.Equal(t, bobKeys, acceptKeys(acceptChannel))
+
+	// In all of this, Bob built the tree of one funding key, besides the
+	// one that the check above took. Alice built two.
+	require.EqualValues(t, 2, nextShrincsKeyNumber(t, f.bob))
+	require.EqualValues(t, 2, nextShrincsKeyNumber(t, f.alice))
 }

@@ -139,6 +139,51 @@ func TestShrincsKeyEpochs(t *testing.T) {
 	require.Equal(t, input.ShrincsKeyIndex(newEpoch, 1), newKeyLoc.Index)
 }
 
+// TestShrincsTreeStore checks that the wallet stores the top of the tree of
+// a SHRINCS key in its database, and loads the key from there when the key
+// is not in memory anymore, as after a restart.
+func TestShrincsTreeStore(t *testing.T) {
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+	waitShrincsKeys(t, w)
+
+	const treeDepth = 11
+	keyLoc, err := w.NextShrincsKey(keychain.KeyFamilyShrincsFunding)
+	require.NoError(t, err)
+
+	store := &shrincsTreeStore{db: w.db}
+	stored, err := store.FetchShrincsTree(keyLoc, treeDepth)
+	require.NoError(t, err)
+	require.Nil(t, stored)
+
+	pubKey, err := w.ShrincsPubKey(keyLoc, treeDepth)
+	require.NoError(t, err)
+
+	// What is stored is the public key and the roots of the two bottom
+	// subtrees of the tree.
+	stored, err = store.FetchShrincsTree(keyLoc, treeDepth)
+	require.NoError(t, err)
+	require.Len(t, stored, len(pubKey)+2*16)
+	require.Equal(t, pubKey[:], stored[:len(pubKey)])
+
+	// A wallet that has forgotten the key gets the same key back, and
+	// signs with one-time keys of both bottom subtrees.
+	w.shrincsSigners = input.NewShrincsSignerCache(
+		input.WithShrincsTreeStore(store),
+	)
+	loaded, err := w.ShrincsPubKey(keyLoc, treeDepth)
+	require.NoError(t, err)
+	require.Equal(t, pubKey, loaded)
+
+	digest := bytes.Repeat([]byte{9}, 32)
+	for _, counter := range []uint64{0, 1024, 2047} {
+		sig, err := w.SignShrincs(keyLoc, treeDepth, counter, digest)
+		require.NoError(t, err)
+		require.False(t, txscript.IsStatelessShrincsSig(sig))
+		require.True(t, input.VerifyShrincsDigest(digest, sig, pubKey))
+	}
+}
+
 // TestShrincsSeedRecovery checks what a wallet does that is created from the
 // seed of an earlier wallet: it finds the P2MR addresses of that wallet on
 // chain, also the ones after a gap of unused addresses, takes over their

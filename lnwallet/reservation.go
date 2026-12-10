@@ -262,6 +262,11 @@ type ChannelReservation struct {
 	// fields below.
 	sync.RWMutex
 
+	// shrincsKeysUsed is set once a SHRINCS key of the reservation may
+	// have signed. The keys of a reservation that is cancelled before
+	// that are given to the next reservation.
+	shrincsKeysUsed bool
+
 	// fundingTx is the funding transaction for this pending channel.
 	fundingTx *wire.MsgTx
 

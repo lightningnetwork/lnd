@@ -456,6 +456,12 @@ type LightningWallet struct {
 	// the currently locked outpoints.
 	lockedOutPoints map[wire.OutPoint]struct{}
 
+	// shrincsSpare holds the SHRINCS keys of the reservations that were
+	// cancelled before their keys signed. The next reservation takes
+	// them instead of building the trees of new keys.
+	shrincsSpare    []shrincsSpareKeys
+	shrincsSpareMtx sync.Mutex
+
 	// fundingIntents houses all the "interception" registered by a caller
 	// using the RegisterFundingIntent method.
 	intentMtx      sync.RWMutex
@@ -1547,6 +1553,10 @@ func (l *LightningWallet) handleFundingCancelRequest(req *fundingReserveCancelMs
 	}
 
 	delete(l.fundingLimbo, req.pendingFundingID)
+
+	// The SHRINCS keys of a channel that never came to be are kept for
+	// the next one, unless they have signed.
+	l.releaseShrincsKeys(pendingReservation)
 
 	pid := pendingReservation.pendingChanID
 	delete(l.reservationIDs, pid)

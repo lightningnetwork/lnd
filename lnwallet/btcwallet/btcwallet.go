@@ -189,7 +189,11 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 		chainKeyScope: chainKeyScope,
 		blockCache:    blockCache,
 
-		shrincsSigners: input.NewShrincsSignerCache(),
+		shrincsSigners: input.NewShrincsSignerCache(
+			input.WithShrincsTreeStore(&shrincsTreeStore{
+				db: wallet.Database(),
+			}),
+		),
 	}
 
 	finalWallet.MusigSessionManager = input.NewMusigSessionManager(

@@ -1,6 +1,8 @@
 package input
 
 import (
+	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"fmt"
 	"sync"
@@ -94,12 +96,57 @@ type shrincsCacheKey struct {
 	treeDepth uint8
 }
 
+// DefaultShrincsSignerCacheSize is the number of SHRINCS keys that a signer
+// cache keeps in memory by default. A key holds the top of its tree and one
+// bottom subtree, about 35 kB for a tree of depth 16.
+const DefaultShrincsSignerCacheSize = 2048
+
+// ShrincsTreeStore keeps the tops of the stateful trees of SHRINCS keys, so
+// that a key that is loaded again doesn't compute its tree again. What it
+// stores are public tree nodes, never key material.
+type ShrincsTreeStore interface {
+	// FetchShrincsTree returns what was stored for a key, or nil if
+	// nothing was.
+	FetchShrincsTree(keyLoc keychain.KeyLocator,
+		treeDepth uint8) ([]byte, error)
+
+	// StoreShrincsTree stores the tree of a key.
+	StoreShrincsTree(keyLoc keychain.KeyLocator, treeDepth uint8,
+		tree []byte) error
+}
+
+// shrincsCacheEntry is a SHRINCS key of the cache, or one that is being
+// loaded.
+type shrincsCacheEntry struct {
+	cacheKey shrincsCacheKey
+
+	// ready is closed once signer and err are set.
+	ready chan struct{}
+
+	signer *ShrincsKey
+	err    error
+
+	// elem is the place of the entry in the order of use.
+	elem *list.Element
+}
+
 // ShrincsSignerCache keeps the SHRINCS keys of a wallet in memory. Building
 // the stateful tree of a key takes 2^depth one-time key generations, so it is
-// done once per key.
+// done once per key: the cache holds the keys that were used last, and a
+// store, if there is one, keeps the top of every tree for the keys that are
+// loaded again, after a restart or after they were dropped from the cache.
+//
+// A key that is being built doesn't hold up any other key: only the callers
+// that want the same key wait for it.
 type ShrincsSignerCache struct {
 	mu      sync.Mutex
-	signers map[shrincsCacheKey]*ShrincsKey
+	entries map[shrincsCacheKey]*shrincsCacheEntry
+
+	// order lists the entries with the one that was used last in front.
+	order *list.List
+
+	maxKeys int
+	store   ShrincsTreeStore
 
 	// counters are the next unused state counters of the keys that a
 	// signer without a database keeps the counters of itself.
@@ -112,15 +159,43 @@ type ShrincsSignerCache struct {
 	recovered map[keychain.KeyLocator]struct{}
 }
 
+// ShrincsSignerCacheOption is an option of a signer cache.
+type ShrincsSignerCacheOption func(*ShrincsSignerCache)
+
+// WithShrincsTreeStore makes the cache keep the tops of the trees of its
+// keys in a store.
+func WithShrincsTreeStore(store ShrincsTreeStore) ShrincsSignerCacheOption {
+	return func(c *ShrincsSignerCache) {
+		c.store = store
+	}
+}
+
+// WithShrincsSignerCacheSize sets the number of keys the cache keeps in
+// memory.
+func WithShrincsSignerCacheSize(maxKeys int) ShrincsSignerCacheOption {
+	return func(c *ShrincsSignerCache) {
+		c.maxKeys = max(maxKeys, 1)
+	}
+}
+
 // NewShrincsSignerCache returns an empty cache.
-func NewShrincsSignerCache() *ShrincsSignerCache {
-	return &ShrincsSignerCache{
-		signers:  make(map[shrincsCacheKey]*ShrincsKey),
+func NewShrincsSignerCache(
+	opts ...ShrincsSignerCacheOption) *ShrincsSignerCache {
+
+	c := &ShrincsSignerCache{
+		entries:  make(map[shrincsCacheKey]*shrincsCacheEntry),
+		order:    list.New(),
+		maxKeys:  DefaultShrincsSignerCacheSize,
 		counters: make(map[shrincsCacheKey]uint64),
 
 		nextKeys:  make(map[keychain.KeyFamily]uint32),
 		recovered: make(map[keychain.KeyLocator]struct{}),
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+
+	return c
 }
 
 // NextCounter returns the next unused state counter of a key, and moves past
@@ -221,31 +296,104 @@ func (c *ShrincsSignerCache) SignCounter(signer *ShrincsKey,
 }
 
 // Signer returns the SHRINCS key for a wallet key. The wallet key is only
-// fetched when the SHRINCS key is not in the cache yet.
+// fetched when the SHRINCS key is not in the cache.
 func (c *ShrincsSignerCache) Signer(keyLoc keychain.KeyLocator,
 	treeDepth uint8,
 	fetchPrivKey func() (*btcec.PrivateKey, error)) (*ShrincsKey,
 	error) {
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	cacheKey := shrincsCacheKey{keyLoc: keyLoc, treeDepth: treeDepth}
-	if signer, ok := c.signers[cacheKey]; ok {
-		return signer, nil
+
+	c.mu.Lock()
+	if entry, ok := c.entries[cacheKey]; ok {
+		c.order.MoveToFront(entry.elem)
+		c.mu.Unlock()
+
+		<-entry.ready
+
+		return entry.signer, entry.err
 	}
+
+	entry := &shrincsCacheEntry{
+		cacheKey: cacheKey,
+		ready:    make(chan struct{}),
+	}
+	entry.elem = c.order.PushFront(entry)
+	c.entries[cacheKey] = entry
+	c.mu.Unlock()
+
+	// The key is loaded without the lock of the cache, so that the other
+	// keys keep signing in the meantime.
+	entry.signer, entry.err = c.loadKey(keyLoc, treeDepth, fetchPrivKey)
+
+	c.mu.Lock()
+	if entry.err != nil {
+		// The next caller tries again.
+		c.order.Remove(entry.elem)
+		delete(c.entries, cacheKey)
+	}
+	close(entry.ready)
+	c.dropUnused()
+	c.mu.Unlock()
+
+	return entry.signer, entry.err
+}
+
+// dropUnused removes the keys that were used the longest time ago, until the
+// cache is no larger than it may be. A key that is still being loaded stays.
+// The lock of the cache must be held.
+func (c *ShrincsSignerCache) dropUnused() {
+	elem := c.order.Back()
+	for elem != nil && len(c.entries) > c.maxKeys {
+		entry, _ := elem.Value.(*shrincsCacheEntry)
+		prev := elem.Prev()
+
+		select {
+		case <-entry.ready:
+			c.order.Remove(elem)
+			delete(c.entries, entry.cacheKey)
+		default:
+		}
+
+		elem = prev
+	}
+}
+
+// loadKey returns the SHRINCS key for a wallet key: from the top of its tree
+// if the store has it, and by building the tree otherwise.
+func (c *ShrincsSignerCache) loadKey(keyLoc keychain.KeyLocator,
+	treeDepth uint8,
+	fetchPrivKey func() (*btcec.PrivateKey, error)) (*ShrincsKey,
+	error) {
 
 	priv, err := fetchPrivKey()
 	if err != nil {
 		return nil, err
 	}
-
 	seed := ShrincsSeedFromPrivKey(priv)
+
+	if c.store == nil {
+		return NewShrincsKey(seed, treeDepth)
+	}
+
+	// A stored tree that isn't the one of the key, for whatever reason,
+	// is as good as none: the tree is built and stored again.
+	stored, err := c.store.FetchShrincsTree(keyLoc, treeDepth)
+	if err == nil && stored != nil {
+		signer, err := newShrincsKeyFromTree(seed, treeDepth, stored)
+		if err == nil {
+			return signer, nil
+		}
+	}
+
 	signer, err := NewShrincsKey(seed, treeDepth)
 	if err != nil {
 		return nil, err
 	}
-	c.signers[cacheKey] = signer
+
+	// A key whose tree can't be stored still signs. It is built again
+	// when it is loaded the next time.
+	_ = c.store.StoreShrincsTree(keyLoc, treeDepth, signer.tree())
 
 	return signer, nil
 }
@@ -273,6 +421,49 @@ func NewShrincsKey(seed [shrincs.SeedSize]byte,
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	return &ShrincsKey{priv: priv}, nil
+}
+
+// tree returns what a store keeps of the key: its public key, followed by
+// the top of its stateful tree.
+func (k *ShrincsKey) tree() []byte {
+	pubKey := k.PubKey()
+
+	return append(pubKey[:], k.priv.NodeCacheTop()...)
+}
+
+// newShrincsKeyFromTree returns the SHRINCS key of a seed from what a store
+// kept of it, without building its stateful tree. The first stateful
+// signature of the key builds the bottom subtree it needs.
+//
+// The public key of the key depends on the stored top, so it must be the one
+// that was stored with it. A bottom subtree that is built later is checked
+// against the top too, by the signature that needs it.
+func newShrincsKeyFromTree(seed [shrincs.SeedSize]byte, treeDepth uint8,
+	stored []byte) (*ShrincsKey, error) {
+
+	if len(stored) < shrincs.PublicKeySize {
+		return nil, fmt.Errorf("stored shrincs tree of %d bytes",
+			len(stored))
+	}
+	pubKey, top := stored[:shrincs.PublicKeySize],
+		stored[shrincs.PublicKeySize:]
+
+	priv, err := shrincs.GenerateKey(
+		seed[:], shrincs.Structure{
+			Shape: shrincs.ShapeBalanced,
+			Depth: treeDepth,
+		}, shrincs.WithNodeCacheTop(top),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if !bytes.Equal(priv.PubKey().Serialize(), pubKey) {
+		return nil, fmt.Errorf("stored shrincs tree is not the one " +
+			"of the key")
 	}
 
 	return &ShrincsKey{priv: priv}, nil

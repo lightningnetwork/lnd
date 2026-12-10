@@ -57,55 +57,137 @@ func (l *LightningWallet) OwnAddrType() AddressType {
 	return TaprootPubkey
 }
 
-// initShrincsFunding derives the SHRINCS keys of a new channel from wallet
-// keys that no SHRINCS key was derived from before, and adds them to our
-// contribution, together with the revocation hash of our first commitment.
-func (l *LightningWallet) initShrincsFunding(res *ChannelReservation,
-	firstCommitSecret []byte) error {
+// shrincsSpareKeys are the SHRINCS keys of a channel that was never funded:
+// the keys of a reservation that was cancelled before either key signed.
+type shrincsSpareKeys struct {
+	fundingKeyLoc keychain.KeyLocator
+	fundingKey    input.ShrincsPubKey
+	treeDepth     uint8
+
+	commitKeyLoc keychain.KeyLocator
+	commitKey    input.ShrincsPubKey
+}
+
+// takeSpareShrincsKeys returns the keys of a cancelled reservation whose
+// funding key has a tree of the given depth, if there are any.
+func (l *LightningWallet) takeSpareShrincsKeys(
+	treeDepth uint8) (shrincsSpareKeys, bool) {
+
+	l.shrincsSpareMtx.Lock()
+	defer l.shrincsSpareMtx.Unlock()
+
+	for i, spare := range l.shrincsSpare {
+		if spare.treeDepth != treeDepth {
+			continue
+		}
+		l.shrincsSpare = append(
+			l.shrincsSpare[:i], l.shrincsSpare[i+1:]...,
+		)
+
+		return spare, true
+	}
+
+	return shrincsSpareKeys{}, false
+}
+
+// releaseShrincsKeys keeps the SHRINCS keys of a reservation that is
+// cancelled for the next reservation, if none of them has signed anything.
+// Building the trees of the keys of a channel is the expensive part of
+// answering a request to open one, and a peer can have it done for nothing
+// by not going on with the funding flow. Keys that were never used are as
+// good as new, so the next request doesn't build them again.
+//
+// The lock of the reservation must be held.
+func (l *LightningWallet) releaseShrincsKeys(res *ChannelReservation) {
+	shrincsFunding := res.partialState.ShrincsFunding
+	if shrincsFunding == nil || res.shrincsKeysUsed {
+		return
+	}
+
+	// The reservation is gone, but nothing can sign with its keys behind
+	// our back anymore from here on.
+	res.shrincsKeysUsed = true
+
+	l.shrincsSpareMtx.Lock()
+	defer l.shrincsSpareMtx.Unlock()
+
+	l.shrincsSpare = append(l.shrincsSpare, shrincsSpareKeys{
+		fundingKeyLoc: shrincsFunding.LocalKeyLoc,
+		fundingKey:    shrincsFunding.LocalKey,
+		treeDepth:     shrincsFunding.TreeDepth,
+		commitKeyLoc:  shrincsFunding.LocalCommitKeyLoc,
+		commitKey:     shrincsFunding.LocalCommitKey,
+	})
+}
+
+// newShrincsKeys returns the SHRINCS keys of a new channel: the keys of a
+// reservation that was cancelled before they signed, or keys that are
+// derived from the next wallet keys. Every channel gets keys of its own, so
+// that the state counter of a key belongs to one channel.
+func (l *LightningWallet) newShrincsKeys(
+	treeDepth uint8) (shrincsSpareKeys, error) {
+
+	if spare, ok := l.takeSpareShrincsKeys(treeDepth); ok {
+		return spare, nil
+	}
 
 	signer, err := shrincsSigner(l.Cfg.Signer)
 	if err != nil {
-		return err
+		return shrincsSpareKeys{}, err
 	}
 
-	// Every channel gets keys of its own, so that the state counter of
-	// a key belongs to one channel.
-	fundingKeyLoc, err := signer.NextShrincsKey(
+	keys := shrincsSpareKeys{treeDepth: treeDepth}
+	keys.fundingKeyLoc, err = signer.NextShrincsKey(
 		keychain.KeyFamilyShrincsFunding,
 	)
 	if err != nil {
-		return err
+		return shrincsSpareKeys{}, err
 	}
-	commitKeyLoc, err := signer.NextShrincsKey(
+	keys.commitKeyLoc, err = signer.NextShrincsKey(
 		keychain.KeyFamilyShrincsCommit,
 	)
 	if err != nil {
-		return err
+		return shrincsSpareKeys{}, err
 	}
 
-	treeDepth := l.shrincsTreeDepth()
-	fundingKey, err := signer.ShrincsPubKey(fundingKeyLoc, treeDepth)
-	if err != nil {
-		return err
-	}
-	commitKey, err := signer.ShrincsPubKey(
-		commitKeyLoc, input.ShrincsCommitTreeDepth,
+	keys.fundingKey, err = signer.ShrincsPubKey(
+		keys.fundingKeyLoc, treeDepth,
 	)
+	if err != nil {
+		return shrincsSpareKeys{}, err
+	}
+	keys.commitKey, err = signer.ShrincsPubKey(
+		keys.commitKeyLoc, input.ShrincsCommitTreeDepth,
+	)
+	if err != nil {
+		return shrincsSpareKeys{}, err
+	}
+
+	return keys, nil
+}
+
+// initShrincsFunding gives a new channel its SHRINCS keys, and adds them to
+// our contribution, together with the revocation hash of our first
+// commitment.
+func (l *LightningWallet) initShrincsFunding(res *ChannelReservation,
+	firstCommitSecret []byte) error {
+
+	keys, err := l.newShrincsKeys(l.shrincsTreeDepth())
 	if err != nil {
 		return err
 	}
 
 	res.partialState.ShrincsFunding = &chanstate.ShrincsFunding{
-		LocalKeyLoc:       fundingKeyLoc,
-		LocalKey:          fundingKey,
-		TreeDepth:         treeDepth,
-		LocalCommitKeyLoc: commitKeyLoc,
-		LocalCommitKey:    commitKey,
+		LocalKeyLoc:       keys.fundingKeyLoc,
+		LocalKey:          keys.fundingKey,
+		TreeDepth:         keys.treeDepth,
+		LocalCommitKeyLoc: keys.commitKeyLoc,
+		LocalCommitKey:    keys.commitKey,
 	}
 
 	revHash := input.ShrincsRevocationHash(firstCommitSecret)
-	res.ourContribution.ShrincsFundingKey = &fundingKey
-	res.ourContribution.ShrincsCommitKey = &commitKey
+	res.ourContribution.ShrincsFundingKey = &keys.fundingKey
+	res.ourContribution.ShrincsCommitKey = &keys.commitKey
 	res.ourContribution.FirstRevocationHash = &revHash
 
 	return nil
@@ -231,6 +313,11 @@ func (l *LightningWallet) signShrincsCommit(res *ChannelReservation,
 	if shrincsFunding == nil {
 		return nil, chanstate.ErrNoShrincsFunding
 	}
+
+	// From here on the keys of the reservation are no longer new. This
+	// is set before the signature exists, so that a reservation can't be
+	// cancelled into handing out a key that has signed.
+	res.shrincsKeysUsed = true
 
 	counter := shrincsFunding.NextCounter
 	sig, err := signShrincsFunding(

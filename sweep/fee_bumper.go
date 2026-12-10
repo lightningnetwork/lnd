@@ -3,7 +3,6 @@ package sweep
 import (
 	"errors"
 	"fmt"
-	"math"
 	"sync"
 	"sync/atomic"
 
@@ -32,6 +31,8 @@ var (
 	// ErrNotEnoughBudget is returned when the fee bumper decides the
 	// current budget cannot cover the fee.
 	ErrNotEnoughBudget = errors.New("not enough budget")
+
+	errWalletTopUp = fmt.Errorf("wallet top-up ready: %w", ErrNotEnoughBudget)
 
 	// ErrLocktimeImmature is returned when sweeping an input whose
 	// locktime is not reached.
@@ -172,19 +173,9 @@ type BumpRequest struct {
 	// inputs.
 	Budget btcutil.Amount
 
-	// TargetBudget is the set's full configured fee budget when it exceeds
-	// Budget due to partial wallet funding. Zero when the request is
-	// already funded to its configured budget.
-	TargetBudget btcutil.Amount
-
-	// TrackedCapacity is the fee capacity contributed by non-wallet inputs
-	// in this request after accounting for required outputs. Populated
-	// when TargetBudget exceeds Budget.
-	TrackedCapacity btcutil.Amount
-
-	// HasRequiredOutput reports whether any input in this request carries
-	// a required output. Populated when TargetBudget exceeds Budget.
-	HasRequiredOutput bool
+	// prepareWalletTopUp asks the sweeper to select and reserve a better
+	// funded replacement while the current transaction is still live.
+	prepareWalletTopUp func(chainfee.SatPerKWeight) bool
 
 	// Inputs is the set of inputs to sweep.
 	Inputs []input.Input
@@ -508,6 +499,7 @@ func (t *TxPublisher) Broadcast(req *BumpRequest) <-chan *BumpResult {
 	// Publish the tx immediately if specified, holding bumpRunning until
 	// the initial result is delivered and the live record is registered.
 	if req.Immediate {
+		record.initialHeight = fn.Some(t.currentHeight.Load())
 		record.bumpRunning.Store(true)
 		t.handleInitialBroadcast(record)
 	} else {
@@ -1614,7 +1606,9 @@ func (t *TxPublisher) handleInitialResult(r *monitorRecord,
 		t.notifyResult(result)
 		t.records.Store(r.requestID, r)
 		r.bumpRunning.Store(false)
-		if r.pendingBlock.Swap(false) {
+		missedBlock := r.pendingBlock.Swap(false)
+		height := t.currentHeight.Load()
+		if missedBlock || height > r.initialHeight.UnwrapOr(height) {
 			t.dispatchPendingRecord(r)
 		}
 
@@ -1636,6 +1630,9 @@ type monitorRecord struct {
 	// bumpRunning so the worker immediately re-processes the missed block
 	// upon completion instead of dropping it.
 	pendingBlock atomic.Bool
+
+	// initialHeight is set for requests that publish before registration.
+	initialHeight fn.Option[int32]
 
 	// retryCandidate records an attempted replacement rate that did not
 	// displace the accepted transaction and must be retried when the fee
@@ -1740,6 +1737,40 @@ func (t *TxPublisher) monitor() {
 	}
 }
 
+type recordAction uint8
+
+const (
+	recordInitial recordAction = iota
+	recordConfirmed
+	recordUnknownSpend
+	recordFeeBump
+)
+
+// classifyRecord checks confirmed spends while the caller holds bumpRunning.
+func (t *TxPublisher) classifyRecord(r *monitorRecord) recordAction {
+	// An inconclusive spend check must not stall deadline-based fee bumps.
+	spends, err := t.getSpentInputs(r)
+	if err != nil {
+		log.Errorf("Unable to check spends for record %v, "+
+			"proceeding as unspent: %v", r.requestID, err)
+	}
+
+	if len(spends) != 0 {
+		r.spentInputs = spends
+		if r.tx == nil || t.isUnknownSpent(r, spends) {
+			return recordUnknownSpend
+		}
+
+		return recordConfirmed
+	}
+
+	if r.tx == nil {
+		return recordInitial
+	}
+
+	return recordFeeBump
+}
+
 // processRecords checks all the txns being monitored, and checks if any of
 // them needs to be bumped. If so, it will attempt to bump the fee of the tx.
 func (t *TxPublisher) processRecords() {
@@ -1770,70 +1801,17 @@ func (t *TxPublisher) processRecords() {
 		}
 		r.pendingBlock.Store(false)
 
-		// Check whether the inputs have already been spent.
-		//
-		// An inconclusive check doesn't show that any input was spent,
-		// so we proceed as if none were. Skipping the record instead
-		// would stop fee bumps for as long as the check keeps failing,
-		// which a deadline sweep can't afford. If an input was in fact
-		// spent, the mempool rejects the attempt for missing inputs
-		// and the missing input handling takes over.
-		spends, err := t.getSpentInputs(r)
-		if err != nil {
-			log.Errorf("Unable to check spends for record %v, "+
-				"proceeding as unspent: %v", requestID, err)
-		}
-
-		// If the any of the inputs has been spent, the record will be
-		// marked as failed or confirmed.
-		if len(spends) != 0 {
-			// Attach the spending txns.
-			r.spentInputs = spends
-
-			// When tx is nil, it means we haven't tried the initial
-			// broadcast yet the input is already spent. This could
-			// happen when the node shuts down, a previous sweeping
-			// tx confirmed, then the node comes back online and
-			// reoffers the inputs. Another case is the remote node
-			// spends the input quickly before we even attempt the
-			// sweep. In either case we will fail the record and let
-			// the sweeper handles it.
-			if r.tx == nil {
-				failedRecords[requestID] = r
-				return nil
-			}
-
-			// Check whether the inputs has been spent by a unknown
-			// tx.
-			if t.isUnknownSpent(r, spends) {
-				failedRecords[requestID] = r
-
-				// Move to the next record.
-				return nil
-			}
-
-			// The tx is ours, we can move it to the confirmed queue
-			// and stop monitoring it.
-			confirmedRecords[requestID] = r
-
-			// Move to the next record.
-			return nil
-		}
-
-		// This is the first time we see this record, so we put it in
-		// the initial queue.
-		if r.tx == nil {
+		switch t.classifyRecord(r) {
+		case recordInitial:
 			initialRecords[requestID] = r
-
-			return nil
+		case recordConfirmed:
+			confirmedRecords[requestID] = r
+		case recordUnknownSpend:
+			failedRecords[requestID] = r
+		case recordFeeBump:
+			feeBumpRecords[requestID] = r
 		}
 
-		// We can only get here when the inputs are not spent and a
-		// previous sweeping tx has been attempted. In this case we will
-		// perform an RBF on it in the current block.
-		feeBumpRecords[requestID] = r
-
-		// Return nil to move to the next record.
 		return nil
 	}
 
@@ -1848,8 +1826,7 @@ func (t *TxPublisher) processRecords() {
 	// For records that are confirmed, we'll notify the caller about this
 	// result.
 	for _, r := range confirmedRecords {
-		t.wg.Add(1)
-		go t.handleTxConfirmed(r)
+		t.dispatchRecord(r, recordConfirmed, 0)
 	}
 
 	// Get the current height to be used in the following goroutines.
@@ -1858,15 +1835,30 @@ func (t *TxPublisher) processRecords() {
 	// For records that are not confirmed, we perform a fee bump if needed.
 	// visitor already claimed bumpRunning for every queued record.
 	for _, r := range feeBumpRecords {
-		t.wg.Add(1)
-		go t.handleFeeBumpTx(r, currentHeight)
+		t.dispatchRecord(r, recordFeeBump, currentHeight)
 	}
 
 	// For records that are failed, we'll notify the caller about this
 	// result.
 	for _, r := range failedRecords {
+		t.dispatchRecord(r, recordUnknownSpend, 0)
+	}
+}
+
+// dispatchRecord starts a worker for a classified record with bumpRunning held.
+func (t *TxPublisher) dispatchRecord(r *monitorRecord, action recordAction,
+	height int32) {
+
+	switch action {
+	case recordConfirmed:
+		t.wg.Add(1)
+		go t.handleTxConfirmed(r)
+	case recordUnknownSpend:
 		t.wg.Add(1)
 		go t.handleUnknownSpent(r)
+	case recordFeeBump:
+		t.wg.Add(1)
+		go t.handleFeeBumpTx(r, height)
 	}
 }
 
@@ -2173,17 +2165,22 @@ func (t *TxPublisher) handleFeeBumpTx(r *monitorRecord, currentHeight int32) {
 			// outputs that can raise the effective budget, return
 			// TxFailed so the sweeper re-clusters with the new
 			// wallet inputs.
-			if t.hasAdditionalWalletFunding(r) {
-				terminal = true
-				t.handleResult(&BumpResult{
-					Event:     TxFailed,
-					Tx:        r.tx,
-					Err:       ErrNotEnoughBudget,
-					FeeRate:   r.feeFunction.FeeRate(),
-					requestID: r.requestID,
-				})
+			if r.req.prepareWalletTopUp != nil {
+				rate := r.feeFunction.FeeRate()
+				if rate < r.req.MaxFeeRate &&
+					r.req.prepareWalletTopUp(rate) {
 
-				return
+					terminal = true
+					t.handleResult(&BumpResult{
+						Event:     TxFailed,
+						Tx:        r.tx,
+						Err:       errWalletTopUp,
+						FeeRate:   rate,
+						requestID: r.requestID,
+					})
+
+					return
+				}
 			}
 		}
 
@@ -2248,97 +2245,8 @@ func (t *TxPublisher) dispatchPendingRecord(r *monitorRecord) {
 	go func() {
 		defer t.wg.Done()
 
-		spends, err := t.getSpentInputs(r)
-		if err != nil {
-			log.Errorf("Unable to check spends for record %v, "+
-				"proceeding as unspent: %v", r.requestID, err)
-		}
-
-		if len(spends) != 0 {
-			r.spentInputs = spends
-			if r.tx == nil || t.isUnknownSpent(r, spends) {
-				t.wg.Add(1)
-				t.handleUnknownSpent(r)
-				return
-			}
-
-			t.wg.Add(1)
-			t.handleTxConfirmed(r)
-
-			return
-		}
-
-		if r.tx == nil {
-			t.handleInitialBroadcast(r)
-			return
-		}
-
-		t.wg.Add(1)
-		t.handleFeeBumpTx(r, t.currentHeight.Load())
+		t.dispatchRecord(r, t.classifyRecord(r), t.currentHeight.Load())
 	}()
-}
-
-// hasAdditionalWalletFunding reports whether the wallet currently holds
-// confirmed unspent outputs that can raise the effective fee budget of an
-// underfunded sweep above r.req.Budget.
-func (t *TxPublisher) hasAdditionalWalletFunding(r *monitorRecord) bool {
-	if t.cfg.Wallet == nil || r.req.TargetBudget <= r.req.Budget {
-		return false
-	}
-
-	utxos, err := t.cfg.Wallet.ListUnspentWitnessFromDefaultAccount(
-		1, math.MaxInt32,
-	)
-	if err != nil {
-		log.Warnf("Unable to check wallet UTXOs for underfunded "+
-			"record %v: %v", r.requestID, err)
-
-		return false
-	}
-
-	existing := make(map[wire.OutPoint]struct{}, len(r.req.Inputs))
-	for _, inp := range r.req.Inputs {
-		existing[inp.OutPoint()] = struct{}{}
-	}
-
-	relayFeeRate := chainfee.FeePerKwFloor
-	if t.cfg.Estimator != nil {
-		relayFeeRate = t.cfg.Estimator.RelayFeePerKW()
-	}
-
-	var extraValue btcutil.Amount
-	for _, utxo := range utxos {
-		if _, ok := existing[utxo.OutPoint]; ok {
-			continue
-		}
-
-		walletInp, err := createWalletTxInput(utxo)
-		if err != nil {
-			continue
-		}
-
-		var est input.TxWeightEstimator
-		err = walletInp.WitnessType().AddWeightEstimation(&est)
-		if err != nil {
-			continue
-		}
-
-		if utxo.Value <= relayFeeRate.FeeForWeight(est.Weight()) {
-			continue
-		}
-
-		extraValue += utxo.Value
-	}
-	if extraValue == 0 {
-		return false
-	}
-
-	newBudget, constructible := effectiveBudgetForCapacity(
-		r.req.TargetBudget, r.req.TrackedCapacity+extraValue,
-		r.req.HasRequiredOutput, r.req.DeliveryAddress.DeliveryAddress,
-	)
-
-	return constructible && newBudget > r.req.Budget
 }
 
 // handleStalledBump resolves a fee-bump stall at the fee curve ceiling or when

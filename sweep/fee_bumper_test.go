@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -631,9 +630,11 @@ func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
 		<-release
 	}).Return(nil).Once()
 
-	resultChan := make(chan *BumpResult, 1)
+	resultChan := make(chan *BumpResult, 2)
 	go func() {
-		resultChan <- <-tp.Broadcast(req)
+		sub := tp.Broadcast(req)
+		resultChan <- <-sub
+		resultChan <- <-sub
 	}()
 	select {
 	case <-publishing:
@@ -641,6 +642,18 @@ func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
 		require.FailNow(t, "timeout waiting for immediate publication")
 	}
 
+	// A block changes the publisher height while the record is hidden.
+	spend := make(chan *chainntnfs.SpendDetail, 1)
+	spend <- &chainntnfs.SpendDetail{
+		SpendingTx: &wire.MsgTx{LockTime: 99},
+	}
+	op := req.Inputs[0].OutPoint()
+	mocks.notifier.On(
+		"RegisterSpendNtfn", &op, mock.Anything, mock.Anything,
+	).Return(&chainntnfs.SpendEvent{
+		Spend: spend, Cancel: func() {},
+	}, nil).Once()
+	tp.currentHeight.Store(1)
 	tp.processRecords()
 	count := 0
 	tp.records.ForEach(func(_ uint64, _ *monitorRecord) error {
@@ -657,18 +670,15 @@ func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
 		require.FailNow(t, "timeout waiting for immediate publication")
 	}
 
-	// Once notified and stored, bumpRunning is released for block bumps.
-	require.Eventually(t, func() bool {
-		var stored *monitorRecord
-		count = 0
-		tp.records.ForEach(func(_ uint64, rec *monitorRecord) error {
-			count++
-			stored = rec
-			return nil
-		})
-
-		return count == 1 && stored != nil && !stored.bumpRunning.Load()
-	}, time.Second, 10*time.Millisecond)
+	// Catch-up observes the spend without another block and queues its
+	// result after TxPublished.
+	select {
+	case result := <-resultChan:
+		require.Equal(t, TxUnknownSpend, result.Event)
+	case <-time.After(time.Second):
+		require.FailNow(t, "timeout waiting for immediate catch-up")
+	}
+	tp.wg.Wait()
 
 	// Arrange an unbuffered subscriber on handleInitialResult so delivery
 	// blocks until the caller receives TxPublished.
@@ -4705,19 +4715,21 @@ func TestProcessRecordsPendingBlockDispatchesOnCompletion(t *testing.T) {
 	require.False(t, record.pendingBlock.Load())
 }
 
-// TestHandleFeeBumpTxUnderfundedRetriesWhenWalletFunded checks that an
-// underfunded sweep at ErrMaxPosition stays alive when no sufficient wallet
-// UTXOs exist, and emits TxFailed(ErrNotEnoughBudget) once new confirmed
-// wallet funding can raise its effective budget.
-func TestHandleFeeBumpTxUnderfundedRetriesWhenWalletFunded(t *testing.T) {
+// TestHandleFeeBumpTxWalletTopUp keeps the record live until the sweeper has
+// prepared a replacement, and skips selection at the configured ceiling.
+func TestHandleFeeBumpTxWalletTopUp(t *testing.T) {
 	t.Parallel()
 
 	tp, m := createTestPublisher(t)
 	req := createTestBumpRequest()
-	req.Budget = 149_670
-	req.TargetBudget = 200_000
-	req.TrackedCapacity = 50_000
-	req.DeliveryAddress = changePkScript
+	req.MaxFeeRate = 300_000
+	rate := chainfee.SatPerKWeight(208_454)
+	var selections int
+	req.prepareWalletTopUp = func(got chainfee.SatPerKWeight) bool {
+		require.Equal(t, rate, got)
+		selections++
+		return selections == 2
+	}
 
 	record := &monitorRecord{
 		requestID:   1,
@@ -4729,47 +4741,33 @@ func TestHandleFeeBumpTxUnderfundedRetriesWhenWalletFunded(t *testing.T) {
 	tp.records.Store(record.requestID, record)
 	tp.subscriberChans.Store(record.requestID, sub)
 
-	// First tick: at ErrMaxPosition with no additional confirmed UTXOs.
-	// The record must stay alive without emitting TxFailed.
 	m.feeFunc.On("IncreaseFeeRate", mock.Anything).Return(
 		false, ErrMaxPosition,
-	).Twice()
-	m.wallet.On(
-		"ListUnspentWitnessFromDefaultAccount",
-		int32(1), int32(math.MaxInt32),
-	).Return([]*lnwallet.Utxo(nil), nil).Once()
-	m.estimator.On("RelayFeePerKW").Return(chainfee.FeePerKwFloor).Twice()
+	).Times(3)
+	m.feeFunc.On("FeeRate").Return(req.MaxFeeRate).Once()
+	m.feeFunc.On("FeeRate").Return(rate).Twice()
+
+	for range 2 {
+		record.bumpRunning.Store(true)
+		tp.wg.Add(1)
+		tp.handleFeeBumpTx(record, req.DeadlineHeight)
+		require.Empty(t, sub)
+		require.False(t, record.bumpRunning.Load())
+		_, live := tp.records.Load(record.requestID)
+		require.True(t, live)
+	}
+	require.Equal(t, 1, selections)
 
 	record.bumpRunning.Store(true)
 	tp.wg.Add(1)
 	tp.handleFeeBumpTx(record, req.DeadlineHeight)
-	require.Empty(t, sub)
-	require.False(t, record.bumpRunning.Load())
-
-	// Second tick: a new confirmed 200k UTXO is available, raising the
-	// effective budget above 149,670. TxPublisher must emit
-	// TxFailed(ErrNotEnoughBudget) so the sweeper re-clusters.
-	m.wallet.On(
-		"ListUnspentWitnessFromDefaultAccount",
-		int32(1), int32(math.MaxInt32),
-	).Return([]*lnwallet.Utxo{{
-		AddressType: lnwallet.WitnessPubKey,
-		Value:       200_000,
-		OutPoint:    wire.OutPoint{Hash: chainhash.Hash{9}, Index: 1},
-	}}, nil).Once()
-	m.feeFunc.On("FeeRate").Return(chainfee.SatPerKWeight(208_454)).Once()
-
-	record.bumpRunning.Store(true)
-	tp.wg.Add(1)
-	tp.handleFeeBumpTx(record, req.DeadlineHeight)
-
 	select {
 	case res := <-sub:
 		require.Equal(t, TxFailed, res.Event)
-		require.ErrorIs(t, res.Err, ErrNotEnoughBudget)
-		require.Equal(t, chainfee.SatPerKWeight(208_454), res.FeeRate)
-	case <-time.After(time.Second):
-		require.FailNow(t, "timeout waiting for underfunded retry")
+		require.ErrorIs(t, res.Err, errWalletTopUp)
+		require.Equal(t, rate, res.FeeRate)
+	default:
+		t.Fatal("wallet top-up did not retire the sweep")
 	}
 }
 

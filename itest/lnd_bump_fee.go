@@ -10,6 +10,7 @@ import (
 	"github.com/lightningnetwork/lnd/lntest"
 	"github.com/lightningnetwork/lnd/lntest/node"
 	"github.com/lightningnetwork/lnd/lntest/wait"
+	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/sweep"
 	"github.com/stretchr/testify/require"
@@ -154,9 +155,26 @@ func testBumpFeeLowBudget(ht *lntest.HarnessTest) {
 	sweepTx3 := assertPendingSweepResp(uint64(budget), deadline)
 	require.NotEqual(ht, sweepTx2.TxHash(), sweepTx3.TxHash())
 
+	var inputValue int64
+	for _, txIn := range sweepTx3.TxIn {
+		prev := txIn.PreviousOutPoint
+		parent := ht.GetRawTransaction(prev.Hash).MsgTx()
+		inputValue += parent.TxOut[prev.Index].Value
+	}
+	require.Len(ht, sweepTx3.TxOut, 1)
+	change := sweepTx3.TxOut[0]
+	dust := lnwallet.DustLimitForSize(len(change.PkScript))
+	require.GreaterOrEqual(ht, change.Value, int64(dust))
+	cappedFee := inputValue - change.Value
+	require.InDelta(ht, inputValue-int64(dust), cappedFee, 1)
+
 	// Mine another empty block without adding funds - the sweep is now at
 	// its effective budget ceiling, so it stays in the mempool.
 	ht.MineEmptyBlocks(1)
+	ht.AssertNodeLogContains(alice, fmt.Sprintf(
+		"Failed to increase fee rate for tx %v at height=%v: %v",
+		sweepTx3.TxHash(), ht.CurrentHeight(), sweep.ErrMaxPosition,
+	))
 	ht.AssertTxInMempool(sweepTx3.TxHash())
 
 	// Fund Alice 200k sats, which will be used to cover the budget.

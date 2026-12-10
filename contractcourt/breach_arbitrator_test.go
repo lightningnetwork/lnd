@@ -3537,6 +3537,7 @@ func TestBreachDeferredJusticeOutputReconsideredAfterRestart(t *testing.T) {
 		fn.Some[lnwallet.AuxContractResolver](
 			&lnwallet.MockAuxContractResolver{},
 		),
+		fn.None[lnwallet.AuxSigner](),
 	)
 	require.NoError(t, err)
 	require.Len(t, retribution.HtlcRetributions, 1)

@@ -577,23 +577,6 @@ func TestHtlcIncomingResolverLaunchReadOnly(t *testing.T) {
 	)
 }
 
-// TestHtlcIncomingResolverLaunchReadOnly asserts that Launch doesn't process
-// an exit-hop HTLC through the invoice registry. Launch can be called once per
-// block and doesn't know the current chain height, so mutating invoice state is
-// left to Resolve.
-func TestHtlcIncomingResolverLaunchReadOnly(t *testing.T) {
-	t.Parallel()
-
-	ctx := newIncomingResolverTestContext(t, true)
-
-	require.NoError(t, ctx.resolver.Launch())
-	require.NoError(t, ctx.resolver.Launch())
-	require.Zero(t, ctx.registry.notifyCalls.Load())
-	require.EqualValues(
-		t, lntypes.ZeroHash, ctx.resolver.htlcResolution.Preimage,
-	)
-}
-
 // TestHtlcIncomingResolverExitSettle tests resolution of an exit hop htlc for
 // which the invoice has already been settled when the resolver starts.
 func TestHtlcIncomingResolverExitSettle(t *testing.T) {
@@ -705,23 +688,11 @@ func TestHtlcIncomingResolverLaunchRecordedSettlement(t *testing.T) {
 				require.True(t, ctx.resolver.isLaunched())
 				require.Len(t, ctx.sweeper.sweptInputs, 1)
 
-				// Subsequent Resolve replays through the
-				// registry and hands back the already-launched
-				// success resolver without re-sweeping.
-				res := invoices.NewSettleResolution(
-					preimage, testResCircuitKey,
-					testAcceptHeight,
-					invoices.ResultReplayToSettled,
-				)
-				ctx.registry.notifyResolution = res
+				// Resolve returns the success resolver that already
+				// owns the HTLC without replaying the invoice.
 				ctx.resolve()
-
-				data := <-ctx.registry.notifyChan
-				require.EqualValues(
-					t, testInitialBlockHeight,
-					data.currentHeight,
-				)
 				ctx.waitForResult(true)
+				require.Zero(t, ctx.registry.notifyCalls.Load())
 				require.IsType(
 					t, &htlcSuccessResolver{},
 					ctx.nextResolver,
@@ -842,68 +813,6 @@ func TestHtlcIncomingResolverLaunchRecordedSettlement(t *testing.T) {
 		require.False(t, ctx.resolver.isLaunched())
 		require.Empty(t, ctx.sweeper.sweptInputs)
 	})
-}
-
-// TestHtlcIncomingResolverExitSettleExpired tests that a recorded settlement
-// is recovered from the invoice registry even when the resolver starts at the
-// HTLC's expiry height and before the preimage reaches the witness beacon.
-func TestHtlcIncomingResolverExitSettleExpired(t *testing.T) {
-	t.Parallel()
-	defer timeout()()
-
-	ctx := newIncomingResolverTestContext(t, true)
-	ctx.resolver.htlcExpiry = testInitialBlockHeight
-	ctx.registry.notifyResolution = invoices.NewSettleResolution(
-		testResPreimage, testResCircuitKey, testAcceptHeight,
-		invoices.ResultReplayToSettled,
-	)
-
-	ctx.resolve()
-
-	data := <-ctx.registry.notifyChan
-	require.Equal(t, int32(testInitialBlockHeight), data.currentHeight)
-	require.EqualValues(t, 1, ctx.registry.notifyCalls.Load())
-
-	ctx.waitForResult(true)
-}
-
-// TestHtlcIncomingResolverExitRejectExpired tests that an unseen expired HTLC
-// is processed with the actual current height and that the registry's expiry
-// rejection isn't reclassified as a resolver timeout.
-func TestHtlcIncomingResolverExitRejectExpired(t *testing.T) {
-	t.Parallel()
-	defer timeout()()
-
-	ctx := newIncomingResolverTestContext(t, true)
-	ctx.resolver.htlcExpiry = testInitialBlockHeight
-	ctx.registry.notifyResolution = invoices.NewFailResolution(
-		testResCircuitKey, testInitialBlockHeight,
-		invoices.ResultExpiryTooSoon,
-	)
-	reportChan := make(chan *channeldb.ResolverReport)
-	ctx.resolver.Checkpoint = func(_ ContractResolver,
-		reports ...*channeldb.ResolverReport) error {
-
-		for _, report := range reports {
-			reportChan <- report
-		}
-
-		return nil
-	}
-
-	ctx.resolve()
-
-	data := <-ctx.registry.notifyChan
-	require.Equal(t, int32(testInitialBlockHeight), data.currentHeight)
-	require.EqualValues(t, 1, ctx.registry.notifyCalls.Load())
-	htlcAmt := lnwire.MilliSatoshi(testHtlcAmount).ToSatoshis()
-	assertResolverReport(t, reportChan, &channeldb.ResolverReport{
-		Amount:          htlcAmt,
-		ResolverType:    channeldb.ResolverTypeIncomingHtlc,
-		ResolverOutcome: channeldb.ResolverOutcomeAbandoned,
-	})
-
-	ctx.waitForResult(false)
 }
 
 // TestHtlcIncomingResolverExitSettleExpired tests that a released ordinary

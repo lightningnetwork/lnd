@@ -180,8 +180,6 @@ func (s *mockSweeper) SweepInput(input input.Input, params sweep.Params) (
 	})
 	s.budgets = append(s.budgets, params.Budget)
 
-	s.budgets = append(s.budgets, params.Budget)
-
 	result := make(chan sweep.Result, 1)
 	result <- sweep.Result{
 		Tx:  s.sweepTx,

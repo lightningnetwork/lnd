@@ -5,6 +5,7 @@ package postgres
 import (
 	"database/sql"
 	"net/url"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -218,4 +219,76 @@ func TestHasRootBucketError(t *testing.T) {
 	var pgErr *pgconn.PgError
 	require.ErrorAs(t, err, &pgErr)
 	require.Equal(t, "42501", pgErr.Code)
+}
+
+// TestStartEmbeddedPostgresIsolated verifies that concurrent embedded Postgres
+// instances bind distinct ephemeral ports, recover from a real port bind
+// conflict by retrying with clean per-attempt runtime directories, and remove
+// their runtime directories when stopped.
+func TestStartEmbeddedPostgresIsolated(t *testing.T) {
+	// Arrange: Isolate TMPDIR so we can count lnd-embedded-postgres-*
+	// runtime directories created and cleaned up by this test alone.
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	runtimeGlob := filepath.Join(tmpDir, "lnd-embedded-postgres-*")
+
+	// Start the first embedded Postgres instance and record its live port.
+	stop1, err := StartEmbeddedPostgres()
+	require.NoError(t, err)
+	port1 := testPostgresPort.Load()
+
+	var stopped1, stopped2 bool
+	t.Cleanup(func() {
+		if !stopped1 {
+			_ = stop1()
+		}
+	})
+
+	// Configure the second instance's allocator to return port1 once to
+	// force a real bind collision against the live server before falling
+	// back to a fresh ephemeral port.
+	var attempts int
+	conflictThenFree := func() (uint32, error) {
+		attempts++
+		if attempts == 1 {
+			return port1, nil
+		}
+
+		return allocateFreePort()
+	}
+
+	// Act: Start the second instance alongside the first so it must retry
+	// past the occupied port, then inspect active runtime directories and
+	// stop both servers.
+	stop2, err := startEmbeddedPostgres(conflictThenFree)
+	require.NoError(t, err)
+	port2 := testPostgresPort.Load()
+	t.Cleanup(func() {
+		if !stopped2 {
+			_ = stop2()
+		}
+	})
+
+	activeDirs, err := filepath.Glob(runtimeGlob)
+	require.NoError(t, err)
+
+	stopped2 = true
+	stopErr2 := stop2()
+	stopped1 = true
+	stopErr1 := stop1()
+
+	remainingDirs, err := filepath.Glob(runtimeGlob)
+	require.NoError(t, err)
+
+	// Assert: Verify retry recovery onto a distinct port, cleanup of the
+	// failed conflict attempt's temp dir (leaving exactly two live runtime
+	// dirs), clean shutdown, and full temp-dir removal afterward.
+	require.Equal(t, 2, attempts)
+	require.NotZero(t, port1)
+	require.NotZero(t, port2)
+	require.NotEqual(t, port1, port2)
+	require.Len(t, activeDirs, 2)
+	require.NoError(t, stopErr2)
+	require.NoError(t, stopErr1)
+	require.Empty(t, remainingDirs)
 }

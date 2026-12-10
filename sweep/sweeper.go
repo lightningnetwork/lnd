@@ -1073,13 +1073,42 @@ func (s *UtxoSweeper) sweep(set InputSet,
 	// this publish result and future RBF attempt.
 	resp := s.cfg.Publisher.Broadcast(req)
 
+	// Immediate requests execute initial construction and broadcast
+	// synchronously, so any failure is already buffered on resp. Release
+	// the wallet reservation immediately on a synchronous terminal failure
+	// so subsequent sets in the same sweep round are not starved.
+	initialResult := s.consumeInitialBumpResult(attemptID, resp)
+
 	// Successfully sent the broadcast attempt, we now handle the result by
 	// subscribing to the result chan and listen for future updates about
 	// this tx.
 	s.wg.Add(1)
-	go s.monitorFeeBumpResult(set, resp, walletConflicts, attemptID)
+	go s.monitorFeeBumpResult(
+		set, initialResult, resp, walletConflicts, attemptID,
+	)
 
 	return nil
+}
+
+// consumeInitialBumpResult performs a non-blocking check on resp for a
+// synchronous initial result returned by an immediate Broadcast call. If a
+// valid terminal result is already buffered, it releases the attempt's
+// in-flight wallet reservation immediately so later sets in the same sweep
+// round can reuse those coins.
+func (s *UtxoSweeper) consumeInitialBumpResult(attemptID uint64,
+	resp <-chan *BumpResult) *BumpResult {
+
+	select {
+	case r := <-resp:
+		if r.Validate() == nil && isTerminalBumpEvent(r.Event) {
+			delete(s.inFlightAttempts, attemptID)
+		}
+
+		return r
+
+	default:
+		return nil
+	}
 }
 
 // markInputsPendingPublish updates the pending inputs with the given tx
@@ -2099,69 +2128,74 @@ type bumpResp struct {
 	attemptID uint64
 }
 
-// monitorFeeBumpResult subscribes to the passed result chan to listen for
-// future updates about the sweeping tx.
+// monitorFeeBumpResult delivers an optional pre-read initial result and then
+// listens on resultChan for future updates about the sweeping tx.
 //
 // NOTE: must run as a goroutine.
 func (s *UtxoSweeper) monitorFeeBumpResult(set InputSet,
-	resultChan <-chan *BumpResult,
+	initialResult *BumpResult, resultChan <-chan *BumpResult,
 	walletConflicts fn.Set[wire.OutPoint], attemptID uint64) {
 
 	defer s.wg.Done()
 
+	deliver := func(r *BumpResult) bool {
+		// Validate the result is valid.
+		if err := r.Validate(); err != nil {
+			log.Errorf("Received invalid result: %v", err)
+			return false
+		}
+
+		// Accepted publication ends the immediate retry chain. Other
+		// terminal results also release its temporary exclusions.
+		if r.Event != TxFailed {
+			walletConflicts = nil
+		}
+		terminal := isTerminalBumpEvent(r.Event)
+		if terminal && r.Tx != nil {
+			log.Debugf("Received %v for sweep tx %v, exit fee "+
+				"bump monitor", r.Event, r.Tx.TxHash())
+
+			// Stop wallet rebroadcast before notifying the sweeper
+			// loop so follow-up retries see rebroadcasting stopped.
+			s.cfg.Wallet.CancelRebroadcast(r.Tx.TxHash())
+		}
+
+		resp := &bumpResp{
+			result:          r,
+			set:             set,
+			walletConflicts: walletConflicts,
+			attemptID:       attemptID,
+		}
+
+		// Send the result back to the main event loop.
+		select {
+		case s.bumpRespChan <- resp:
+		case <-s.quit:
+			log.Debug("Sweeper shutting down, skip sending bump " +
+				"result")
+
+			return true
+		}
+
+		// Terminal results remove the publisher subscription. Exit
+		// instead of waiting forever.
+		return terminal
+	}
+
+	if initialResult != nil && deliver(initialResult) {
+		return
+	}
+
 	for {
 		select {
 		case r := <-resultChan:
-			// Validate the result is valid.
-			if err := r.Validate(); err != nil {
-				log.Errorf("Received invalid result: %v", err)
-				continue
-			}
-
-			// Accepted publication ends the immediate retry chain.
-			// Other terminal results also release its temporary
-			// exclusions.
-			if r.Event != TxFailed {
-				walletConflicts = nil
-			}
-			terminal := isTerminalBumpEvent(r.Event)
-			if terminal && r.Tx != nil {
-				log.Debugf("Received %v for sweep tx %v, "+
-					"exit fee bump monitor", r.Event,
-					r.Tx.TxHash())
-
-				// Stop wallet rebroadcast before notifying
-				// the sweeper loop so follow-up retries see
-				// rebroadcasting stopped.
-				s.cfg.Wallet.CancelRebroadcast(r.Tx.TxHash())
-			}
-
-			resp := &bumpResp{
-				result:          r,
-				set:             set,
-				walletConflicts: walletConflicts,
-				attemptID:       attemptID,
-			}
-
-			// Send the result back to the main event loop.
-			select {
-			case s.bumpRespChan <- resp:
-			case <-s.quit:
-				log.Debug("Sweeper shutting down, skip " +
-					"sending bump result")
-
-				return
-			}
-
-			// Terminal results remove the publisher subscription.
-			// Exit instead of waiting forever.
-			if terminal {
+			if deliver(r) {
 				return
 			}
 
 		case <-s.quit:
-			log.Debugf("Sweeper shutting down, exit fee " +
-				"bump handler")
+			log.Debugf("Sweeper shutting down, exit fee bump " +
+				"handler")
 
 			return
 		}

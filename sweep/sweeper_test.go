@@ -1107,6 +1107,332 @@ func TestSweepPendingInputsExclusiveGroupWalletSharing(t *testing.T) {
 	})
 }
 
+// TestSweepPendingInputsReleasesReservationOnSyncFailure verifies that when
+// immediate sets fail synchronously in Broadcast (for example with
+// ErrZeroFeeRateDelta), their in-flight wallet UTXO reservations are released
+// before later sets in the same sweep round select wallet inputs, while the
+// buffered failure results still transition the tracked inputs to
+// PublishFailed.
+func TestSweepPendingInputsReleasesReservationOnSyncFailure(t *testing.T) {
+	t.Parallel()
+
+	// Arrange two exclusive-group anchor sets that fail synchronously on
+	// Broadcast, followed by an unrelated claim set competing for the same
+	// single wallet UTXO in one sweep round.
+	const (
+		relayFeeRate = chainfee.FeePerKwFloor
+		sweepBudget  = btcutil.Amount(5_000)
+	)
+
+	wallet := &MockWallet{}
+	defer wallet.AssertExpectations(t)
+	aggregator := &mockUtxoAggregator{}
+	defer aggregator.AssertExpectations(t)
+	publisher := &MockBumper{}
+	defer publisher.AssertExpectations(t)
+	estimator := &chainfee.MockEstimator{}
+	defer estimator.AssertExpectations(t)
+
+	sharedCoin := &lnwallet.Utxo{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       100_000,
+		OutPoint: wire.OutPoint{
+			Hash:  chainhash.Hash{0: 9, 31: 1},
+			Index: 1,
+		},
+	}
+	utxos := []*lnwallet.Utxo{sharedCoin}
+
+	estimator.On("RelayFeePerKW").Return(relayFeeRate).Times(3)
+	wallet.On("WithCoinSelectLock", mock.Anything).Return(nil).Times(3)
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return(utxos, nil).Times(3)
+
+	s := New(&UtxoSweeperConfig{
+		Wallet:       wallet,
+		Aggregator:   aggregator,
+		Publisher:    publisher,
+		FeeEstimator: estimator,
+		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
+			return fn.Ok(changePkScript)
+		},
+		MaxFeeRate: DefaultMaxFeeRate,
+	})
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+	})
+
+	registerSet := func(witnessType input.WitnessType, value btcutil.Amount,
+		group *uint64, immediate bool) (*SweeperInput,
+		*BudgetInputSet) {
+
+		inp := createTestInput(int64(value), witnessType)
+		si := &SweeperInput{
+			Input: &inp,
+			state: Init,
+			params: Params{
+				Budget:         sweepBudget,
+				ExclusiveGroup: group,
+				Immediate:      immediate,
+			},
+		}
+		s.inputs[si.OutPoint()] = si
+
+		set, err := NewBudgetInputSet(
+			[]SweeperInput{*si}, testHeight, fn.None[AuxSweeper](),
+		)
+		require.NoError(t, err)
+
+		return si, set
+	}
+
+	group := uint64(42)
+	anchorAIn, anchorA := registerSet(
+		input.CommitmentAnchor, 330, &group, true,
+	)
+	anchorBIn, anchorB := registerSet(
+		input.CommitmentAnchor, 330, &group, true,
+	)
+	claimIn, claimSet := registerSet(
+		input.HtlcAcceptedSuccessSecondLevel, 330, nil, false,
+	)
+
+	makeSyncFailChan := func() chan *BumpResult {
+		ch := make(chan *BumpResult, 1)
+		ch <- &BumpResult{
+			Event: TxFailed,
+			Err:   ErrZeroFeeRateDelta,
+		}
+
+		return ch
+	}
+
+	// Delayed non-immediate requests stay pending on an open channel until
+	// the next block triggers initial broadcast.
+	claimPendingChan := make(chan *BumpResult, 1)
+
+	pis := InputsMap{
+		anchorAIn.OutPoint(): anchorAIn,
+		anchorBIn.OutPoint(): anchorBIn,
+		claimIn.OutPoint():   claimIn,
+	}
+	aggregator.On("ClusterInputs", pis).Return([]InputSet{
+		anchorA, anchorB, claimSet,
+	}).Once()
+	publisher.On("Broadcast", mock.Anything).Return(
+		makeSyncFailChan(),
+	).Once()
+	publisher.On("Broadcast", mock.Anything).Return(
+		makeSyncFailChan(),
+	).Once()
+	publisher.On("Broadcast", mock.Anything).Return(
+		claimPendingChan,
+	).Once()
+
+	// Run one sweep round containing both failing anchors and the
+	// subsequent HTLC claim set.
+	s.sweepPendingInputs(pis, nil)
+
+	// Verify all three sets selected sharedCoin because each failing anchor
+	// released its in-flight reservation before the next set ran.
+	require.Equal(
+		t, []wire.OutPoint{sharedCoin.OutPoint},
+		anchorA.WalletInputOutpoints(),
+	)
+	require.Equal(
+		t, []wire.OutPoint{sharedCoin.OutPoint},
+		anchorB.WalletInputOutpoints(),
+	)
+	require.Equal(
+		t, []wire.OutPoint{sharedCoin.OutPoint},
+		claimSet.WalletInputOutpoints(),
+	)
+	require.NotContains(t, s.inFlightAttempts, uint64(1))
+	require.NotContains(t, s.inFlightAttempts, uint64(2))
+	require.Contains(t, s.inFlightAttempts, uint64(3))
+	require.Equal(t, PendingPublish, anchorAIn.state)
+	require.Equal(t, PendingPublish, anchorBIn.state)
+	require.Equal(t, PendingPublish, claimIn.state)
+
+	// Verify both synchronous failure results are still delivered to the
+	// collector loop and transition both anchor inputs to PublishFailed.
+	seen := make(map[uint64]bool, 2)
+	for range 2 {
+		select {
+		case resp := <-s.bumpRespChan:
+			require.Equal(t, TxFailed, resp.result.Event)
+			require.ErrorIs(t, resp.result.Err, ErrZeroFeeRateDelta)
+			require.NoError(t, s.handleBumpEvent(resp))
+			seen[resp.attemptID] = true
+
+		case <-time.After(time.Second):
+			require.FailNow(t, "timeout waiting for failed resp")
+		}
+	}
+	require.True(t, seen[1])
+	require.True(t, seen[2])
+	require.Equal(t, PublishFailed, anchorAIn.state)
+	require.Equal(t, PublishFailed, anchorBIn.state)
+	require.Equal(t, PendingPublish, claimIn.state)
+}
+
+// TestSweepPendingInputsRetainsReservationOnSyncPublish verifies that a
+// synchronous TxPublished result keeps the attempt's wallet reservation active
+// so a later non-exclusive wallet-funded set in the same round cannot reuse
+// the coin, while an unrelated self-funded set still broadcasts and the
+// buffered TxPublished result transitions the published input once handled.
+func TestSweepPendingInputsRetainsReservationOnSyncPublish(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a wallet-funded set returning synchronous TxPublished, a
+	// second wallet-funded set competing for the same single wallet UTXO,
+	// and a self-funded set that does not require wallet inputs.
+	const (
+		relayFeeRate = chainfee.FeePerKwFloor
+		sweepBudget  = btcutil.Amount(5_000)
+	)
+
+	wallet := &MockWallet{}
+	defer wallet.AssertExpectations(t)
+	aggregator := &mockUtxoAggregator{}
+	defer aggregator.AssertExpectations(t)
+	publisher := &MockBumper{}
+	defer publisher.AssertExpectations(t)
+	estimator := &chainfee.MockEstimator{}
+	defer estimator.AssertExpectations(t)
+	store := &MockSweeperStore{}
+	defer store.AssertExpectations(t)
+
+	coin := &lnwallet.Utxo{
+		AddressType: lnwallet.WitnessPubKey,
+		Value:       100_000,
+		OutPoint: wire.OutPoint{
+			Hash:  chainhash.Hash{0: 7, 31: 1},
+			Index: 0,
+		},
+	}
+	utxos := []*lnwallet.Utxo{coin}
+
+	estimator.On("RelayFeePerKW").Return(relayFeeRate).Times(2)
+	wallet.On("WithCoinSelectLock", mock.Anything).Return(nil).Times(2)
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return(utxos, nil).Times(2)
+	store.On("StoreTx", mock.Anything).Return(nil).Once()
+
+	s := New(&UtxoSweeperConfig{
+		Wallet:       wallet,
+		Aggregator:   aggregator,
+		Publisher:    publisher,
+		FeeEstimator: estimator,
+		Store:        store,
+		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
+			return fn.Ok(changePkScript)
+		},
+		MaxFeeRate: DefaultMaxFeeRate,
+	})
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+	})
+
+	registerSet := func(witnessType input.WitnessType, value btcutil.Amount,
+		immediate bool) (*SweeperInput, *BudgetInputSet) {
+
+		inp := createTestInput(int64(value), witnessType)
+		si := &SweeperInput{
+			Input: &inp,
+			state: Init,
+			params: Params{
+				Budget:    sweepBudget,
+				Immediate: immediate,
+			},
+		}
+		s.inputs[si.OutPoint()] = si
+
+		set, err := NewBudgetInputSet(
+			[]SweeperInput{*si}, testHeight, fn.None[AuxSweeper](),
+		)
+		require.NoError(t, err)
+
+		return si, set
+	}
+
+	firstIn, first := registerSet(input.CommitmentAnchor, 330, true)
+	secondIn, second := registerSet(
+		input.HtlcAcceptedSuccessSecondLevel, 330, true,
+	)
+	selfFundedIn, selfFunded := registerSet(
+		input.CommitmentRevoke, 100_000, false,
+	)
+
+	pubTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: firstIn.OutPoint()},
+			{PreviousOutPoint: coin.OutPoint},
+		},
+		TxOut: []*wire.TxOut{
+			{
+				Value:    95_330,
+				PkScript: changePkScript.DeliveryAddress,
+			},
+		},
+	}
+	pubChan := make(chan *BumpResult, 1)
+	pubChan <- &BumpResult{
+		Event: TxPublished,
+		Tx:    pubTx,
+	}
+	selfPendingChan := make(chan *BumpResult, 1)
+
+	pis := InputsMap{
+		firstIn.OutPoint():      firstIn,
+		secondIn.OutPoint():     secondIn,
+		selfFundedIn.OutPoint(): selfFundedIn,
+	}
+	aggregator.On("ClusterInputs", pis).Return([]InputSet{
+		first, second, selfFunded,
+	}).Once()
+	publisher.On("Broadcast", mock.Anything).Return(pubChan).Once()
+	publisher.On("Broadcast", mock.Anything).Return(selfPendingChan).Once()
+
+	// Run one sweep round so second observes coin still reserved by first,
+	// while selfFunded broadcasts without needing wallet inputs.
+	s.sweepPendingInputs(pis, nil)
+
+	// Verify first claimed coin and kept its reservation with initialDone
+	// false, second failed AddWalletInputs and stayed Init, and selfFunded
+	// proceeded without wallet inputs.
+	require.Equal(
+		t, []wire.OutPoint{coin.OutPoint},
+		first.WalletInputOutpoints(),
+	)
+	require.Empty(t, second.WalletInputOutpoints())
+	require.Empty(t, selfFunded.WalletInputOutpoints())
+	require.Equal(t, PendingPublish, firstIn.state)
+	require.Equal(t, Init, secondIn.state)
+	require.Equal(t, PendingPublish, selfFundedIn.state)
+	require.Contains(t, s.inFlightAttempts, uint64(1))
+	require.False(t, s.inFlightAttempts[1].initialDone)
+	require.Contains(t, s.inFlightAttempts, uint64(2))
+
+	select {
+	case resp := <-s.bumpRespChan:
+		require.Equal(t, uint64(1), resp.attemptID)
+		require.Equal(t, TxPublished, resp.result.Event)
+		require.NoError(t, s.handleBumpEvent(resp))
+
+	case <-time.After(time.Second):
+		require.FailNow(t, "timeout waiting for published resp")
+	}
+
+	require.Contains(t, s.inFlightAttempts, uint64(1))
+	require.True(t, s.inFlightAttempts[1].initialDone)
+	require.Equal(t, Published, firstIn.state)
+}
+
 // TestHandleBumpEventTxFailed checks that the sweeper correctly handles the
 // case where the bump event tx fails to be published.
 func TestHandleBumpEventTxFailed(t *testing.T) {
@@ -2543,7 +2869,7 @@ func TestMonitorFeeBumpResult(t *testing.T) {
 			s.wg.Add(1)
 			go func() {
 				s.monitorFeeBumpResult(
-					set, resultChan, nil, 1,
+					set, nil, resultChan, nil, 1,
 				)
 				close(done)
 			}()

@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -17,6 +19,7 @@ import (
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
 	"github.com/lightningnetwork/lnd/lntest/mock"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -338,4 +341,226 @@ func TestRPCKeyRingUsesRequestTimeoutForInboundSigner(t *testing.T) {
 	require.Equal(t, ErrStreamCanceled, <-runErrChan)
 
 	conn.Stop()
+}
+
+// notMineWalletController is a mock WalletController whose FetchOutpointInfo
+// always reports that the outpoint is not owned by the local wallet.
+type notMineWalletController struct {
+	*mock.WalletController
+}
+
+// FetchOutpointInfo always returns errNotMine.
+func (n *notMineWalletController) FetchOutpointInfo(
+	*wire.OutPoint) (*lnwallet.Utxo, error) {
+
+	return nil, errNotMine
+}
+
+// TestRPCKeyRingFinalizePsbtMultisigFallback verifies that RPCKeyRing's
+// FinalizePsbt delegates unfinalized non-wallet BIP32 inputs (such as a 2-of-2
+// P2WSH multisig input) to the remote signer via SignPsbt before calling
+// MaybeFinalizeAll, and surfaces any remote signing error when finalization
+// fails.
+func TestRPCKeyRingFinalizePsbtMultisigFallback(t *testing.T) {
+	t.Parallel()
+
+	netParams := &chaincfg.RegressionNetParams
+	key1, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	key2, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	addr1, err := address.NewAddressPubKey(
+		key1.PubKey().SerializeCompressed(), netParams,
+	)
+	require.NoError(t, err)
+	addr2, err := address.NewAddressPubKey(
+		key2.PubKey().SerializeCompressed(), netParams,
+	)
+	require.NoError(t, err)
+
+	witnessScript, err := txscript.MultiSigScript(
+		[]*address.AddressPubKey{addr1, addr2}, 2,
+	)
+	require.NoError(t, err)
+
+	wshHash := sha256.Sum256(witnessScript)
+	p2wshAddr, err := address.NewAddressWitnessScriptHash(
+		wshHash[:], netParams,
+	)
+	require.NoError(t, err)
+	pkScript, err := txscript.PayToAddrScript(p2wshAddr)
+	require.NoError(t, err)
+
+	buildPacket := func(t *testing.T) (*psbt.Packet, *wire.TxOut,
+		*txscript.TxSigHashes) {
+
+		t.Helper()
+		const amt int64 = 1_000_000
+		fundingTx := wire.NewMsgTx(2)
+		fundingTx.AddTxIn(&wire.TxIn{})
+		fundingTx.AddTxOut(&wire.TxOut{
+			Value:    amt,
+			PkScript: pkScript,
+		})
+
+		spendTx := wire.NewMsgTx(2)
+		spendTx.AddTxIn(&wire.TxIn{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  fundingTx.TxHash(),
+				Index: 0,
+			},
+		})
+		spendTx.AddTxOut(&wire.TxOut{
+			Value:    amt - 1000,
+			PkScript: pkScript,
+		})
+
+		packet, err := psbt.NewFromUnsignedTx(spendTx)
+		require.NoError(t, err)
+
+		packet.Inputs[0].WitnessUtxo = fundingTx.TxOut[0]
+		packet.Inputs[0].WitnessScript = witnessScript
+		packet.Inputs[0].SighashType = txscript.SigHashAll
+		packet.Inputs[0].Bip32Derivation = []*psbt.Bip32Derivation{{
+			PubKey: key1.PubKey().SerializeCompressed(),
+			Bip32Path: []uint32{
+				0x800003f9, 0x80000001, 0x80000000, 0, 0,
+			},
+		}}
+
+		prevFetcher := txscript.NewCannedPrevOutputFetcher(
+			pkScript, amt,
+		)
+		sigHashes := txscript.NewTxSigHashes(spendTx, prevFetcher)
+		sig2, err := txscript.RawTxInWitnessSignature(
+			spendTx, sigHashes, 0, amt, witnessScript,
+			txscript.SigHashAll, key2,
+		)
+		require.NoError(t, err)
+		packet.Inputs[0].PartialSigs = []*psbt.PartialSig{{
+			PubKey:    key2.PubKey().SerializeCompressed(),
+			Signature: sig2,
+		}}
+
+		return packet, fundingTx.TxOut[0], sigHashes
+	}
+
+	t.Run("remote SignPsbt supplies missing signature", func(t *testing.T) {
+		conn := NewInboundConnection(2*time.Second, 0)
+		stream, runErrChan := setupNewStream(t, conn.SignCoordinator)
+
+		ctrl := &notMineWalletController{
+			WalletController: &mock.WalletController{},
+		}
+		keyRing, err := NewRPCKeyRing(nil, ctrl, conn, nil)
+		require.NoError(t, err)
+
+		packet, prevOut, sigHashes := buildPacket(t)
+
+		finErrChan := make(chan error, 1)
+		go func() {
+			finErrChan <- keyRing.FinalizePsbt(
+				packet, lnwallet.DefaultAccountName,
+			)
+		}()
+
+		req, err := getRequest(stream)
+		require.NoError(t, err)
+		signReq := req.GetSignPsbtRequest()
+		require.NotNil(t, signReq)
+
+		// Simulate remote signer adding key1's partial signature.
+		remotePacket, err := psbt.NewFromRawBytes(
+			bytes.NewReader(signReq.FundedPsbt), false,
+		)
+		require.NoError(t, err)
+
+		sig1, err := txscript.RawTxInWitnessSignature(
+			remotePacket.UnsignedTx, sigHashes, 0, prevOut.Value,
+			witnessScript, txscript.SigHashAll, key1,
+		)
+		require.NoError(t, err)
+		remotePacket.Inputs[0].PartialSigs = append(
+			remotePacket.Inputs[0].PartialSigs, &psbt.PartialSig{
+				PubKey:    key1.PubKey().SerializeCompressed(),
+				Signature: sig1,
+			},
+		)
+
+		var signedBuf bytes.Buffer
+		require.NoError(t, remotePacket.Serialize(&signedBuf))
+
+		rType := &watchonlyrpc.SignCoordinatorResponse_SignPsbtResponse{
+			SignPsbtResponse: &walletrpc.SignPsbtResponse{
+				SignedPsbt:   signedBuf.Bytes(),
+				SignedInputs: []uint32{0},
+			},
+		}
+		stream.sendResponse(&watchonlyrpc.SignCoordinatorResponse{
+			RefRequestId:     req.RequestId,
+			SignResponseType: rType,
+		})
+
+		require.NoError(t, <-finErrChan)
+		require.True(t, packet.IsComplete())
+
+		finalTx, err := psbt.Extract(packet)
+		require.NoError(t, err)
+		vm, err := txscript.NewEngine(
+			pkScript, finalTx, 0, txscript.StandardVerifyFlags,
+			nil, nil, prevOut.Value,
+			txscript.NewCannedPrevOutputFetcher(
+				pkScript, prevOut.Value,
+			),
+		)
+		require.NoError(t, err)
+		require.NoError(t, vm.Execute())
+
+		stream.Cancel()
+		require.Equal(t, ErrStreamCanceled, <-runErrChan)
+	})
+
+	t.Run("remote SignPsbt error is surfaced", func(t *testing.T) {
+		conn := NewInboundConnection(2*time.Second, 0)
+		stream, runErrChan := setupNewStream(t, conn.SignCoordinator)
+
+		ctrl := &notMineWalletController{
+			WalletController: &mock.WalletController{},
+		}
+		keyRing, err := NewRPCKeyRing(nil, ctrl, conn, nil)
+		require.NoError(t, err)
+
+		packet, _, _ := buildPacket(t)
+
+		finErrChan := make(chan error, 1)
+		go func() {
+			finErrChan <- keyRing.FinalizePsbt(
+				packet, lnwallet.DefaultAccountName,
+			)
+		}()
+
+		req, err := getRequest(stream)
+		require.NoError(t, err)
+		require.NotNil(t, req.GetSignPsbtRequest())
+
+		sErr := &watchonlyrpc.SignCoordinatorResponse_SignerError{
+			SignerError: &watchonlyrpc.SignerError{
+				Error: "remote signer rejected key",
+			},
+		}
+		stream.sendResponse(&watchonlyrpc.SignCoordinatorResponse{
+			RefRequestId:     req.RequestId,
+			SignResponseType: sErr,
+		})
+
+		finErr := <-finErrChan
+		require.Error(t, finErr)
+		require.Contains(
+			t, finErr.Error(), "remote signer rejected key",
+		)
+
+		stream.Cancel()
+		require.Equal(t, ErrStreamCanceled, <-runErrChan)
+	})
 }

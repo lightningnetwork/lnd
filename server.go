@@ -6613,7 +6613,7 @@ func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 				// in-flight limit of the handler bound the
 				// cost.
 				return s.chanRouter.FindBlindedPaths(
-					selfNode, value,
+					selfNode, value, nil,
 					s.defaultMC.GetProbability,
 					restrictions,
 				)

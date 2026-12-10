@@ -5908,7 +5908,7 @@ func (r *rpcServer) AddInvoice(ctx context.Context,
 			[]*route.Route, error) {
 
 			return r.server.chanRouter.FindBlindedPaths(
-				r.selfNode, amt,
+				r.selfNode, amt, nil,
 				r.server.defaultMC.GetProbability,
 				blindingRestrictions,
 			)

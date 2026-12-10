@@ -2,12 +2,14 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"time"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
+	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/netann"
 	"github.com/lightningnetwork/lnd/routing/route"
@@ -299,58 +301,60 @@ func (c *ChanSeries) FetchChanAnns(chain chainhash.Hash,
 		if edge1 != nil {
 			chanAnns = append(chanAnns, edge1)
 
-			// If this edge has a validated node announcement, that
-			// we haven't yet sent, then we'll send that as well.
-			nodePub := channel.Node2.PubKeyBytes
-			hasNodeAnn := channel.Node2.HaveAnnouncement()
-			if _, ok := nodePubsSent[nodePub]; !ok && hasNodeAnn {
-				nodeAnn, err := channel.Node2.NodeAnnouncement(
-					true,
-				)
-				if err != nil {
-					return nil, err
-				}
-
-				err = netann.ValidateNodeAnnFields(nodeAnn)
-				if err != nil {
-					log.Debugf("Skipping forwarding "+
-						"invalid node announcement "+
-						"%x: %v", nodeAnn.NodeID, err)
-				} else {
-					chanAnns = append(chanAnns, nodeAnn)
-					nodePubsSent[nodePub] = struct{}{}
-				}
+			chanAnns, err = appendNodeAnnouncement(
+				chanAnns, channel.Node2, nodePubsSent,
+			)
+			if err != nil {
+				return nil, err
 			}
 		}
 		if edge2 != nil {
 			chanAnns = append(chanAnns, edge2)
 
-			// If this edge has a validated node announcement, that
-			// we haven't yet sent, then we'll send that as well.
-			nodePub := channel.Node1.PubKeyBytes
-			hasNodeAnn := channel.Node1.HaveAnnouncement()
-			if _, ok := nodePubsSent[nodePub]; !ok && hasNodeAnn {
-				nodeAnn, err := channel.Node1.NodeAnnouncement(
-					true,
-				)
-				if err != nil {
-					return nil, err
-				}
-
-				err = netann.ValidateNodeAnnFields(nodeAnn)
-				if err != nil {
-					log.Debugf("Skipping forwarding "+
-						"invalid node announcement "+
-						"%x: %v", nodeAnn.NodeID, err)
-				} else {
-					chanAnns = append(chanAnns, nodeAnn)
-					nodePubsSent[nodePub] = struct{}{}
-				}
+			chanAnns, err = appendNodeAnnouncement(
+				chanAnns, channel.Node1, nodePubsSent,
+			)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
 
 	return chanAnns, nil
+}
+
+// appendNodeAnnouncement appends a valid signed announcement once per reply.
+func appendNodeAnnouncement(msgs []lnwire.Message, node *models.Node,
+	sent map[route.Vertex]struct{}) ([]lnwire.Message, error) {
+
+	nodePub := node.PubKeyBytes
+	if _, ok := sent[nodePub]; ok || !node.HaveAnnouncement() {
+		return msgs, nil
+	}
+
+	nodeAnn, err := node.NodeAnnouncement(true)
+	if err != nil {
+		// Older versions could store aliases we now reject.
+		// Omit the node announcement and keep its channel gossip.
+		var invalidAlias *lnwire.ErrInvalidNodeAlias
+		if !errors.As(err, &invalidAlias) {
+			return nil, err
+		}
+
+		log.Debugf("Skipping node announcement %x: %v", nodePub, err)
+
+		return msgs, nil
+	}
+
+	if err := netann.ValidateNodeAnnFields(nodeAnn); err != nil {
+		log.Debugf("Skipping node announcement %x: %v", nodePub, err)
+
+		return msgs, nil
+	}
+
+	sent[nodePub] = struct{}{}
+
+	return append(msgs, nodeAnn), nil
 }
 
 // FetchChanUpdates returns the latest channel update messages for the

@@ -32,7 +32,9 @@ var (
 	// current budget cannot cover the fee.
 	ErrNotEnoughBudget = errors.New("not enough budget")
 
-	errWalletTopUp = fmt.Errorf("wallet top-up ready: %w", ErrNotEnoughBudget)
+	errWalletTopUp = fmt.Errorf(
+		"wallet top-up ready: %w", ErrNotEnoughBudget,
+	)
 
 	// ErrLocktimeImmature is returned when sweeping an input whose
 	// locktime is not reached.

@@ -3835,7 +3835,8 @@ func TestPrepareWalletTopUp(t *testing.T) {
 	}
 	const relayRate = chainfee.FeePerKwFloor
 	wallet.On("ListUnspentWitnessFromDefaultAccount", int32(1),
-		int32(math.MaxInt32)).Return([]*lnwallet.Utxo{original}, nil).Once()
+		int32(math.MaxInt32)).
+		Return([]*lnwallet.Utxo{original}, nil).Once()
 	require.NoError(t, set.AddWalletInputs(
 		wallet, relayRate, fn.NewSet[wire.OutPoint](),
 	))
@@ -3866,14 +3867,17 @@ func TestPrepareWalletTopUp(t *testing.T) {
 	delete(s.excludedWalletInputs, extra.OutPoint)
 
 	s.inFlightAttempts[2] = &inFlightAttempt{
-		set: &BudgetInputSet{walletInputs: []wire.OutPoint{extra.OutPoint}},
+		set: &BudgetInputSet{
+			walletInputs: []wire.OutPoint{extra.OutPoint},
+		},
 	}
 	require.False(t, s.prepareWalletTopUp(1, set, req, nil, rate))
 	require.Nil(t, attempt.topUp)
 	delete(s.inFlightAttempts, 2)
 
 	require.True(t, s.prepareWalletTopUp(1, set, req, nil, rate))
-	require.Equal(t, []wire.OutPoint{extra.OutPoint}, attempt.topUp.walletInputs)
+	require.Equal(t, []wire.OutPoint{extra.OutPoint},
+		attempt.topUp.walletInputs)
 	require.Equal(t, []wire.OutPoint{original.OutPoint}, set.walletInputs)
 	wallet.AssertExpectations(t)
 	estimator.AssertExpectations(t)

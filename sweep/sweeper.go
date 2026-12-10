@@ -1077,11 +1077,15 @@ func (s *UtxoSweeper) sweep(set InputSet,
 	attemptID := s.nextAttemptID
 	s.inFlightAttempts[attemptID] = &inFlightAttempt{set: set}
 	if budgetSet, ok := set.(*BudgetInputSet); ok &&
-		budgetSet.Budget() > effectiveBudget && budgetSet.NeedWalletInput() {
+		budgetSet.Budget() > effectiveBudget &&
+		budgetSet.NeedWalletInput() {
 
-		req.prepareWalletTopUp = func(rate chainfee.SatPerKWeight) bool {
+		req.prepareWalletTopUp = func(
+			rate chainfee.SatPerKWeight) bool {
+
 			return s.requestWalletTopUp(
-				attemptID, budgetSet, req, walletConflicts, rate,
+				attemptID, budgetSet, req, walletConflicts,
+				rate,
 			)
 		}
 	}
@@ -1903,7 +1907,8 @@ func (s *UtxoSweeper) reservedWalletOutpoints(excluded fn.Set[wire.OutPoint],
 
 	for _, attempt := range s.inFlightAttempts {
 		if attempt.topUp != nil {
-			for _, op := range attempt.topUp.WalletInputOutpoints() {
+			outpoints := attempt.topUp.WalletInputOutpoints()
+			for _, op := range outpoints {
 				excluded.Add(op)
 			}
 		}
@@ -2017,7 +2022,9 @@ func (s *UtxoSweeper) requestWalletTopUp(attemptID uint64,
 	reply := make(chan bool, 1)
 	select {
 	case s.bumpRespChan <- &bumpResp{prepareTopUp: func() {
-		reply <- s.prepareWalletTopUp(attemptID, set, req, conflicts, rate)
+		reply <- s.prepareWalletTopUp(
+			attemptID, set, req, conflicts, rate,
+		)
 	}}:
 	case <-s.quit:
 		return false
@@ -2064,7 +2071,8 @@ func (s *UtxoSweeper) prepareWalletTopUp(attemptID uint64, set *BudgetInputSet,
 
 	relayFeeRate := s.cfg.FeeEstimator.RelayFeePerKW()
 	err := s.cfg.Wallet.WithCoinSelectLock(func() error {
-		if err := s.addWalletInputs(&candidate, conflicts, relayFeeRate); err != nil {
+		err := s.addWalletInputs(&candidate, conflicts, relayFeeRate)
+		if err != nil {
 			return err
 		}
 
@@ -2113,7 +2121,9 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
 		relayFeeRate := s.cfg.FeeEstimator.RelayFeePerKW()
 
 		return s.cfg.Wallet.WithCoinSelectLock(func() error {
-			err := s.addWalletInputs(set, walletConflicts, relayFeeRate)
+			err := s.addWalletInputs(
+				set, walletConflicts, relayFeeRate,
+			)
 			if err != nil {
 				return err
 			}

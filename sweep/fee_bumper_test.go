@@ -654,7 +654,7 @@ func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
 		require.FailNow(t, "timeout waiting for immediate publication")
 	}
 
-	// A replacement block arrives at the same height while the record is hidden.
+	// A same-height replacement block arrives while the record is hidden.
 	spend := make(chan *chainntnfs.SpendDetail, 1)
 	spend <- &chainntnfs.SpendDetail{
 		SpendingTx: &wire.MsgTx{LockTime: 99},
@@ -665,10 +665,11 @@ func TestImmediateBroadcastHiddenUntilInitialized(t *testing.T) {
 	).Return(&chainntnfs.SpendEvent{
 		Spend: spend, Cancel: func() {},
 	}, nil).Once()
-	require.NoError(t, tp.ProcessBlock(chainio.NewBeat(chainntnfs.BlockEpoch{
+	replacement := chainio.NewBeat(chainntnfs.BlockEpoch{
 		Height: height,
 		Hash:   &chainhash.Hash{2},
-	})))
+	})
+	require.NoError(t, tp.ProcessBlock(replacement))
 	count := 0
 	tp.records.ForEach(func(_ uint64, _ *monitorRecord) error {
 		count++

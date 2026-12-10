@@ -40,7 +40,9 @@ func testBumpFeeLowBudget(ht *lntest.HarnessTest) {
 	// Record Alice's balance after the parent transaction fee and before
 	// the sweep fee.
 	resp := alice.RPC.WalletBalance()
-	balance := btcutil.Amount(resp.UnconfirmedBalance + resp.ConfirmedBalance)
+	balance := btcutil.Amount(
+		resp.UnconfirmedBalance + resp.ConfirmedBalance,
+	)
 
 	// Alice now tries to bump the first output on this tx.
 	op := &lnrpc.OutPoint{

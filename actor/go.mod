@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/btcsuite/btclog/v2 v2.0.1-0.20250602222548-9967d19bb084
 	github.com/lightningnetwork/lnd/fn/v2 v2.0.10
-	github.com/lightningnetwork/lnd/queue v1.2.1
+	github.com/lightningnetwork/lnd/queue v1.3.0
 	github.com/stretchr/testify v1.8.1
 	pgregory.net/rapid v1.2.0
 )
@@ -19,9 +19,3 @@ require (
 	golang.org/x/sync v0.7.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
-
-replace github.com/lightningnetwork/lnd/queue => ../queue
-
-replace github.com/lightningnetwork/lnd/ticker => ../ticker
-
-replace github.com/lightningnetwork/lnd/fn/v2 => ../fn

@@ -71,6 +71,17 @@ func startup(dbPath string, notifier bool) (sphinx.ReplayLog,
 	return log, chainNotifier, &hashedSecret, stop, nil
 }
 
+// waitForGC blocks until the garbage collector has finished processing every
+// block epoch sent on the notifier before the call. The garbage collector takes
+// one epoch at a time from EpochChan, which buffers a single epoch. The second
+// send below therefore only completes once the garbage collector has taken the
+// first extra epoch, which it does only after the pass for the given height
+// has returned.
+func waitForGC(notifier *mock.ChainNotifier, height int32) {
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: height + 1}
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: height + 2}
+}
+
 // TestDecayedLogGarbageCollector tests the ability of the garbage collector
 // to delete expired cltv values every time a block is received. Expired cltv
 // values are cltv values that are < current block height.
@@ -88,9 +99,6 @@ func TestDecayedLogGarbageCollector(t *testing.T) {
 	// Store <hashedSecret, cltv> in the sharedHashBucket.
 	err = d.Put(hashedSecret, cltv)
 	require.NoError(t, err, "Unable to store in channeldb")
-
-	// Wait for database write (GC is in a goroutine)
-	time.Sleep(500 * time.Millisecond)
 
 	// Send block notifications to garbage collector. The garbage collector
 	// should remove the entry by block 100001.
@@ -113,8 +121,8 @@ func TestDecayedLogGarbageCollector(t *testing.T) {
 		Height: 100001,
 	}
 
-	// Wait for database write (GC is in a goroutine)
-	time.Sleep(500 * time.Millisecond)
+	// Wait for the garbage collector to finish processing the block.
+	waitForGC(notifier, 100001)
 
 	// Assert that hashedSecret is not in the sharedHashBucket
 	_, err = d.Get(hashedSecret)
@@ -174,8 +182,8 @@ func TestDecayedLogPersistentGarbageCollector(t *testing.T) {
 		Height: int32(100001),
 	}
 
-	// Wait for database write (GC is in a goroutine)
-	time.Sleep(500 * time.Millisecond)
+	// Wait for the garbage collector to finish processing the block.
+	waitForGC(notifier2, 100001)
 
 	// Assert that hashedSecret is not in the sharedHashBucket
 	_, err = d2.Get(hashedSecret)

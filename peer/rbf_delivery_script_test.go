@@ -98,7 +98,7 @@ func rbfCloseUnflushedHarness(t *testing.T) (*Brontide,
 	alicePeer.remoteFeatures = lnwire.NewFeatureVector(
 		rbfBits, lnwire.Features,
 	)
-	require.True(t, alicePeer.rbfCoopCloseAllowed(lnChan.ChanType()))
+	require.True(t, alicePeer.rbfCoopCloseAllowed(chanID, lnChan.ChanType()))
 
 	mockLink := newMockUpdateHandler(chanID)
 	harness.mockSwitch.links = append(harness.mockSwitch.links, mockLink)

@@ -150,11 +150,11 @@ func TestProcessRemoteAddRepricesExistingDust(t *testing.T) {
 	existingAmount := max(
 		chanState.LocalChanCfg.DustLimit+
 			lnwallet.HtlcSuccessFee(
-				chanState.ChanType, signedFeeRate,
+				chanState.ChanType, signedFeeRate, false,
 			),
 		chanState.RemoteChanCfg.DustLimit+
 			lnwallet.HtlcTimeoutFee(
-				chanState.ChanType, signedFeeRate,
+				chanState.ChanType, signedFeeRate, false,
 			),
 	)
 

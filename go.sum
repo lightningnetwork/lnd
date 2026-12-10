@@ -292,6 +292,8 @@ github.com/lightninglabs/protobuf-go-hex-display v1.36.11-hex-display h1:fjePiMf
 github.com/lightninglabs/protobuf-go-hex-display v1.36.11-hex-display/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
 github.com/lightningnetwork/lightning-onion v1.4.0 h1:qWE1icOH4AKXRcq1KCzt6P/TesqptgBTP++V7wowTc0=
 github.com/lightningnetwork/lightning-onion v1.4.0/go.mod h1:YDPkvVTVQ6FBBE6Yj93tDd7zA3iTSrryi9xq46i7bKE=
+github.com/lightningnetwork/lnd/actor v0.0.9 h1:XWR6Y1j9jrfV7QdIS9q+Yv0yEYSHwDsszkmJtOvMxbM=
+github.com/lightningnetwork/lnd/actor v0.0.9/go.mod h1:dLEy+8a3n+d0FB5FssYzrqIzuwtAn8TWOaRv1K9JD04=
 github.com/lightningnetwork/lnd/cert v1.3.0 h1:QgREuryGMboTmz6oznzgG5c5yriblwOO4rPVwgXP9mo=
 github.com/lightningnetwork/lnd/cert v1.3.0/go.mod h1:K3NZ285SXZjf+VroWKIXyO5a8TQyung4mvfRVpcJ18Y=
 github.com/lightningnetwork/lnd/clock v1.2.0 h1:Kp0hUGOhoZfRimMNXQSiQvtIcAGFAQNdn5GhFGBtHVE=

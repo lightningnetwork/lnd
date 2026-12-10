@@ -887,6 +887,53 @@ func TestGossipSyncerReplyShortChanIDsWrongChainHash(t *testing.T) {
 	}
 }
 
+// TestGossipSyncerReplyShortChanIDsEmpty tests that a query for an empty set of
+// short channel ID's is still answered with the ending ReplyShortChanIDsEnd
+// message, as BOLT 7 requires, rather than being dropped.
+func TestGossipSyncerReplyShortChanIDsEmpty(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// First, we'll create a GossipSyncer instance with a canned sendToPeer
+	// message to allow us to intercept their potential sends.
+	msgChan, syncer, _ := newTestSyncer(
+		lnwire.NewShortChanIDFromInt(10), defaultEncoding,
+		defaultChunkSize,
+	)
+
+	// We'll now ask the syncer to reply to a chan ID query that carries no
+	// short channel ID's at all, for the chain it is already on.
+	err := syncer.replyShortChanIDs(ctx, &lnwire.QueryShortChanIDs{
+		ChainHash: syncer.cfg.chainHash,
+	})
+	require.NoError(t, err, "unable to reply to blank short chan ID's")
+
+	select {
+	case <-time.After(time.Second * 15):
+		t.Fatalf("no msgs received")
+	case msgs := <-msgChan:
+		// We should get back exactly one message: a ReplyShortChanIDsEnd
+		// with a matching chain hash and a complete value of one.
+		if len(msgs) != 1 {
+			t.Fatalf("wrong messages: expected %v, got %v",
+				1, len(msgs))
+		}
+
+		msg, ok := msgs[0].(*lnwire.ReplyShortChanIDsEnd)
+		if !ok {
+			t.Fatalf("expected lnwire.ReplyShortChanIDsEnd "+
+				"instead got %T", msg)
+		}
+
+		if msg.ChainHash != syncer.cfg.chainHash {
+			t.Fatalf("wrong chain hash: expected %v, got %v",
+				syncer.cfg.chainHash, msg.ChainHash)
+		}
+		if msg.Complete != 1 {
+			t.Fatalf("complete set incorrectly")
+		}
+	}
+}
 // TestGossipSyncerReplyShortChanIDs tests that in the case of a known chain
 // hash for a QueryShortChanIDs, we'll return the set of matching
 // announcements, as well as an ending ReplyShortChanIDsEnd message.

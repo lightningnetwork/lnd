@@ -1598,10 +1598,19 @@ func (g *GossipSyncer) replyShortChanIDs(ctx context.Context,
 		})
 	}
 
+	// A query without any short channel ID's still needs the ending
+	// message: BOLT 7 requires every reply to a QueryShortChanIDs to be
+	// followed by a ReplyShortChanIDsEnd, and the sender may not send
+	// another query until it has seen one. Nothing else is sent, since
+	// there is nothing to query the time series for.
 	if len(query.ShortChanIDs) == 0 {
-		log.Infof("GossipSyncer(%x): ignoring query for blank short chan ID's",
-			g.cfg.peerPub[:])
-		return nil
+		log.Infof("GossipSyncer(%x): replying to a query for blank short "+
+			"chan ID's", g.cfg.peerPub[:])
+
+		return g.sendToPeerSync(ctx, &lnwire.ReplyShortChanIDsEnd{
+			ChainHash: query.ChainHash,
+			Complete:  1,
+		})
 	}
 
 	log.Infof("GossipSyncer(%x): fetching chan anns for %v chans",

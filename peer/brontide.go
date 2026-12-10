@@ -54,6 +54,7 @@ import (
 	"github.com/lightningnetwork/lnd/protofsm"
 	"github.com/lightningnetwork/lnd/queue"
 	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/lightningnetwork/lnd/sqldb"
 	"github.com/lightningnetwork/lnd/subscribe"
 	"github.com/lightningnetwork/lnd/ticker"
 	"github.com/lightningnetwork/lnd/tlv"
@@ -3989,7 +3990,8 @@ func (p *Brontide) fetchActiveChanCloser(chanID lnwire.ChannelID) (
 		if err != nil {
 			p.log.Errorf("unable to gen delivery script: %v",
 				err)
-			return nil, fmt.Errorf("close addr unavailable")
+			return nil, fmt.Errorf("close addr unavailable: %w",
+				err)
 		}
 	}
 
@@ -4000,7 +4002,7 @@ func (p *Brontide) fetchActiveChanCloser(chanID lnwire.ChannelID) (
 	)
 	if err != nil {
 		p.log.Errorf("unable to query fee estimator: %v", err)
-		return nil, fmt.Errorf("unable to estimate fee")
+		return nil, fmt.Errorf("unable to estimate fee: %w", err)
 	}
 
 	addr, err := p.addrWithInternalKey(deliveryScript)
@@ -4012,7 +4014,7 @@ func (p *Brontide) fetchActiveChanCloser(chanID lnwire.ChannelID) (
 	)
 	if err != nil {
 		p.log.Errorf("unable to create chan closer: %v", err)
-		return nil, fmt.Errorf("unable to create chan closer")
+		return nil, fmt.Errorf("unable to create chan closer: %w", err)
 	}
 
 	chanCloser = makeNegotiateCloser(negotiateChanCloser)
@@ -4681,11 +4683,27 @@ func (c *chanErrorReporter) ReportError(chanErr error) {
 	c.peer.log.Errorf("coop close error for channel %v: %v",
 		c.chanID, chanErr)
 
+	// If our own database is what let us down here, then there's nothing
+	// to tell the peer: the channel is fine and the close can be retried
+	// once we're healthy again. Answer any waiting callers with the
+	// underlying error and recycle the connection without sending an error
+	// on the wire.
+	if sqldb.IsInternalDBError(chanErr) {
+		c.peer.abortRemainingCloseReqs(c.chanID, chanErr)
+		c.peer.Disconnect(fmt.Errorf("coop close error for channel "+
+			"%v: %w", c.chanID, chanErr))
+
+		return
+	}
+
 	var errMsg []byte
 	if errors.Is(chanErr, chancloser.ErrInvalidStateTransition) {
 		errMsg = []byte("unexpected protocol message")
 	} else {
-		errMsg = []byte(chanErr.Error())
+		// Never put raw internal error text on the wire, as it can
+		// carry details of our internal state that the peer has no
+		// business seeing.
+		errMsg = []byte("close failed due to internal error")
 	}
 
 	err := c.peer.SendMessageLazy(false, &lnwire.Error{
@@ -6004,11 +6022,28 @@ func (p *Brontide) handleCloseMsg(msg *closeMsg) {
 
 		p.log.Errorf("Unable to respond to remote close msg: %v", err)
 
+		// If our own database is what let us down here, then there's
+		// nothing to tell the peer: the channel is fine and the close
+		// can be retried once we're healthy again. We only recycle the
+		// connection.
+		if sqldb.IsInternalDBError(err) {
+			p.Disconnect(fmt.Errorf("unable to respond to close "+
+				"msg: %w", err))
+
+			return
+		}
+
+		// We never put the raw error text on the wire, as it can carry
+		// details of our internal state that the peer has no business
+		// seeing.
 		errMsg := &lnwire.Error{
 			ChanID: msg.cid,
-			Data:   lnwire.ErrorData(err.Error()),
+			Data: lnwire.ErrorData(
+				"close failed due to internal error",
+			),
 		}
 		p.queueMsg(errMsg, nil)
+
 		return
 	}
 

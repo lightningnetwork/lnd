@@ -36,6 +36,7 @@ import (
 	"github.com/lightningnetwork/lnd/msgmux"
 	"github.com/lightningnetwork/lnd/protofsm"
 	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/lightningnetwork/lnd/sqldb"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/lightningnetwork/lnd/tor"
 	"github.com/stretchr/testify/mock"
@@ -5172,4 +5173,245 @@ func TestRbfIsSameLiveCloserRejectsReplacedOrStopped(t *testing.T) {
 	)
 	require.False(t, p.isSameLiveRbfCloser(chanID, first))
 	require.True(t, p.isSameLiveRbfCloser(chanID, second))
+}
+
+// mockFailingFeeEstimator wraps a chainfee.Estimator and fails
+// EstimateFeePerKW with a configured error.
+type mockFailingFeeEstimator struct {
+	chainfee.Estimator
+
+	err error
+}
+
+// EstimateFeePerKW returns the configured error.
+func (m *mockFailingFeeEstimator) EstimateFeePerKW(
+	_ uint32) (chainfee.SatPerKWeight, error) {
+
+	return 0, m.err
+}
+
+// TestHandleCloseMsgDBErrorSuppression verifies that handleCloseMsg suppresses
+// wire errors and disconnects when fetchActiveChanCloser hits a local DB
+// error, and sends a generic wire error without leaking internal details for
+// non-DB errors.
+func TestHandleCloseMsgDBErrorSuppression(t *testing.T) {
+	t.Parallel()
+
+	dbErr := fmt.Errorf("%w: %w", sqldb.ErrRetriesExceeded,
+		sqldb.MapSQLError(errors.New("ERROR: could not serialize "+
+			"access due to read/write dependencies among "+
+			"transactions (SQLSTATE 40001)")))
+
+	t.Run("db_error_disconnects_without_wire_error", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		p.cfg.FeeEstimator = &mockFailingFeeEstimator{
+			Estimator: p.cfg.FeeEstimator,
+			err:       dbErr,
+		}
+
+		chanID := lnwire.NewChanIDFromOutPoint(h.channel.ChannelPoint())
+		p.handleCloseMsg(&closeMsg{
+			cid: chanID,
+			msg: &lnwire.Shutdown{ChannelID: chanID},
+		})
+
+		// Peer must disconnect on a local DB failure.
+		select {
+		case <-p.QuitSignal():
+		case <-time.After(timeout):
+			t.Fatal("expected peer to disconnect on DB error")
+		}
+
+		// No lnwire.Error may be queued for the peer.
+		select {
+		case out := <-p.outgoingQueue:
+			t.Fatalf("unexpected wire message sent on DB error: %T",
+				out.msg)
+		default:
+		}
+	})
+
+	t.Run("non_db_error_sends_generic_wire_error", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		p.cfg.FeeEstimator = &mockFailingFeeEstimator{
+			Estimator: p.cfg.FeeEstimator,
+			err:       errors.New("secret fee estimator detail"),
+		}
+
+		chanID := lnwire.NewChanIDFromOutPoint(h.channel.ChannelPoint())
+		go p.handleCloseMsg(&closeMsg{
+			cid: chanID,
+			msg: &lnwire.Shutdown{ChannelID: chanID},
+		})
+
+		select {
+		case out := <-p.outgoingQueue:
+			wireErr, ok := out.msg.(*lnwire.Error)
+			require.True(t, ok, "expected lnwire.Error")
+			require.Equal(
+				t,
+				lnwire.ErrorData(
+					"close failed due to internal error",
+				),
+				wireErr.Data,
+			)
+		case <-time.After(timeout):
+			t.Fatal("expected lnwire.Error on outgoingQueue")
+		}
+
+		select {
+		case <-p.QuitSignal():
+			t.Fatal("did not expect peer disconnect on non-DB err")
+		default:
+		}
+	})
+}
+
+// TestRbfReportErrorDBErrorSuppression verifies that RBF coop close
+// ReportError suppresses wire errors and disconnects on local DB errors, while
+// avoiding raw internal error text leaks on non-DB errors.
+func TestRbfReportErrorDBErrorSuppression(t *testing.T) {
+	t.Parallel()
+
+	dbErr := fmt.Errorf("%w: %w", sqldb.ErrRetriesExceeded,
+		sqldb.MapSQLError(errors.New("ERROR: could not serialize "+
+			"access due to read/write dependencies among "+
+			"transactions (SQLSTATE 40001)")))
+
+	t.Run("db_error_disconnects_without_wire_error", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		point := h.channel.ChannelPoint()
+		chanID := lnwire.NewChanIDFromOutPoint(point)
+		useTestCloseRouter(t, p)
+
+		oldCloser := initTestRbfCloser(t, p, h.channel)
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		req := newTestCloseRequest(&point, 5)
+		p.activeCloseReqs.add(chanID, req)
+
+		newChanErrorReporter(chanID, p).ReportError(dbErr)
+
+		// Waiting RPC caller must still receive the underlying error.
+		select {
+		case gotErr := <-req.ErrChan(t.Context()):
+			require.ErrorIs(t, gotErr, dbErr)
+		case <-time.After(timeout):
+			t.Fatal("waiting caller was not answered")
+		}
+
+		// Peer must disconnect and retire the closer without putting
+		// an lnwire.Error on the wire.
+		select {
+		case <-p.QuitSignal():
+		case <-time.After(timeout):
+			t.Fatal("expected peer disconnect on DB error")
+		}
+
+		select {
+		case out := <-p.outgoingQueue:
+			t.Fatalf("unexpected wire message sent on DB error: %T",
+				out.msg)
+		default:
+		}
+
+		_, found := p.activeChanCloses.Load(chanID)
+		require.False(t, found)
+
+		err = wait.Predicate(func() bool {
+			return !oldCloser.IsRunning()
+		}, timeout)
+		require.NoError(t, err)
+	})
+
+	t.Run("non_db_error_does_not_leak_raw_error", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		point := h.channel.ChannelPoint()
+		chanID := lnwire.NewChanIDFromOutPoint(point)
+		useTestCloseRouter(t, p)
+
+		oldCloser := initTestRbfCloser(t, p, h.channel)
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		req := newTestCloseRequest(&point, 5)
+		p.activeCloseReqs.add(chanID, req)
+
+		fsmErr := errors.New("raw internal state detail")
+		go newChanErrorReporter(chanID, p).ReportError(fsmErr)
+
+		select {
+		case out := <-p.outgoingQueue:
+			wireErr, ok := out.msg.(*lnwire.Error)
+			require.True(t, ok, "expected lnwire.Error")
+			require.Equal(
+				t,
+				lnwire.ErrorData(
+					"close failed due to internal error",
+				),
+				wireErr.Data,
+			)
+		case <-time.After(timeout):
+			t.Fatal("expected error message on outgoingQueue")
+		}
+		oldCloser.Stop()
+
+		select {
+		case gotErr := <-req.ErrChan(t.Context()):
+			require.ErrorIs(t, gotErr, fsmErr)
+		case <-time.After(timeout):
+			t.Fatal("waiting caller was not answered")
+		}
+	})
+
+	t.Run("invalid_state_transition_protocol_msg", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		point := h.channel.ChannelPoint()
+		chanID := lnwire.NewChanIDFromOutPoint(point)
+		useTestCloseRouter(t, p)
+
+		oldCloser := initTestRbfCloser(t, p, h.channel)
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		go newChanErrorReporter(chanID, p).ReportError(
+			chancloser.ErrInvalidStateTransition,
+		)
+
+		select {
+		case out := <-p.outgoingQueue:
+			wireErr, ok := out.msg.(*lnwire.Error)
+			require.True(t, ok, "expected lnwire.Error")
+			require.Equal(
+				t,
+				lnwire.ErrorData("unexpected protocol message"),
+				wireErr.Data,
+			)
+		case <-time.After(timeout):
+			t.Fatal("expected error message on outgoingQueue")
+		}
+		oldCloser.Stop()
+	})
 }

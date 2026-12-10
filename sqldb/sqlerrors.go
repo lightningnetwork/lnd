@@ -74,23 +74,21 @@ func MapSQLError(err error) error {
 	return err
 }
 
-// parsePostgresError attempts to parse a sqlite error as a database agnostic
-// SQL error.
+// parseSqliteError attempts to parse a sqlite error as a database agnostic SQL
+// error.
 func parseSqliteError(sqliteErr *sqlite.Error) error {
-	switch sqliteErr.Code() {
+	switch {
 	// Handle unique constraint violation error.
-	case sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+	case sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+		sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+
 		return &ErrSQLUniqueConstraintViolation{
 			DBError: sqliteErr,
 		}
 
-	case sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
-		return &ErrSQLUniqueConstraintViolation{
-			DBError: sqliteErr,
-		}
-
-	// Database is currently busy, so we'll need to try again.
-	case sqlite3.SQLITE_BUSY:
+	// Database is currently busy (including extended busy codes such as
+	// SQLITE_BUSY_SNAPSHOT), so we'll need to try again.
+	case sqliteErr.Code()&0xff == sqlite3.SQLITE_BUSY:
 		return &ErrSerializationError{
 			DBError: sqliteErr,
 		}
@@ -98,6 +96,36 @@ func parseSqliteError(sqliteErr *sqlite.Error) error {
 	default:
 		return fmt.Errorf("unknown sqlite error: %w", sqliteErr)
 	}
+}
+
+// isSQLiteInternalCode returns true if the given SQLite result code (primary or
+// extended) signals local database infrastructure trouble rather than a problem
+// with the data that was read or written.
+func isSQLiteInternalCode(code int) bool {
+	switch code & 0xff {
+	case sqlite3.SQLITE_BUSY,
+		sqlite3.SQLITE_LOCKED,
+		sqlite3.SQLITE_FULL,
+		sqlite3.SQLITE_IOERR,
+		sqlite3.SQLITE_READONLY,
+		sqlite3.SQLITE_CORRUPT:
+
+		return true
+	}
+
+	return false
+}
+
+// isSQLiteInternalError returns true if the passed error is a SQLite driver
+// error whose primary result code signals local database infrastructure
+// trouble.
+func isSQLiteInternalError(err error) bool {
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+
+	return isSQLiteInternalCode(sqliteErr.Code())
 }
 
 // parsePostgresError attempts to parse a postgres error as a database agnostic

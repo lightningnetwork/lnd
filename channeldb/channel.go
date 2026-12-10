@@ -283,14 +283,14 @@ func (c *ChannelStateDB) RefreshChannel(channel *OpenChannel) error {
 		err = fetchChanCommitments(chanBucket, channel)
 		if err != nil {
 			return fmt.Errorf("unable to fetch chan commitments: "+
-				"%v", err)
+				"%w", err)
 		}
 
 		// Also retrieve the current revocation state.
 		err = fetchChanRevocationState(chanBucket, channel)
 		if err != nil {
 			return fmt.Errorf("unable to fetch chan revocations: "+
-				"%v", err)
+				"%w", err)
 		}
 
 		return nil
@@ -970,7 +970,7 @@ func (c *ChannelStateDB) UpdateChannelCommitment(channel *OpenChannel,
 		)
 		if err != nil {
 			return fmt.Errorf("unable to store chan "+
-				"revocations: %v", err)
+				"revocations: %w", err)
 		}
 
 		// Persist unsigned but acked remote updates that need to be
@@ -984,7 +984,7 @@ func (c *ChannelStateDB) UpdateChannelCommitment(channel *OpenChannel,
 		err = chanBucket.Put(unsignedAckedUpdatesKey, b.Bytes())
 		if err != nil {
 			return fmt.Errorf("unable to store dangline remote "+
-				"updates: %v", err)
+				"updates: %w", err)
 		}
 
 		// Since we have just sent the counterparty a revocation, store true
@@ -1505,7 +1505,7 @@ func (c *ChannelStateDB) AdvanceCommitChainTail(channel *OpenChannel,
 		err = chanBucket.Put(remoteUnsignedLocalUpdatesKey, b2.Bytes())
 		if err != nil {
 			return fmt.Errorf("unable to restore remote unsigned "+
-				"local updates: %v", err)
+				"local updates: %w", err)
 		}
 
 		newRemoteCommit = &newCommit.Commitment

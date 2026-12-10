@@ -561,7 +561,7 @@ func FetchOpenChannel(chanBucket kvdb.RBucket,
 		thawHeight, err := FetchThawHeight(chanBucket)
 		if err != nil {
 			return nil, fmt.Errorf("unable to store thaw "+
-				"height: %v", err)
+				"height: %w", err)
 		}
 
 		channel.ThawHeight = thawHeight

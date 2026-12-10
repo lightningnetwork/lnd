@@ -39,7 +39,7 @@ require (
 	github.com/lightninglabs/neutrino v0.18.1-0.20261209214906-faf57182cd5e
 	github.com/lightninglabs/neutrino/cache v1.1.4
 	github.com/lightningnetwork/lightning-onion v1.4.0
-	github.com/lightningnetwork/lnd/actor v0.0.8
+	github.com/lightningnetwork/lnd/actor v0.0.9
 	github.com/lightningnetwork/lnd/cert v1.3.0
 	github.com/lightningnetwork/lnd/clock v1.2.0
 	github.com/lightningnetwork/lnd/fn/v2 v2.0.10
@@ -218,8 +218,6 @@ go 1.27.5
 godebug multipathtcp=0
 
 retract v0.0.2
-
-replace github.com/lightningnetwork/lnd/actor => ./actor
 
 // The neutrino SQL backends require the lightninglabs fork of golang-migrate,
 // which adds support for programmatic migrations. Replace directives only apply

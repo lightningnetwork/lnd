@@ -1128,14 +1128,13 @@ type walletAccountMock struct {
 // ImportAccount records an account import invocation on the mock wallet.
 func (w *walletAccountMock) ImportAccount(name string,
 	accountPubKey *hdkeychain.ExtendedKey, masterKeyFingerprint uint32,
-	addrType *waddrmgr.AddressType, dryRun bool) (
-	*waddrmgr.AccountProperties, []address.Address,
-	[]address.Address, error) {
+	addrType *waddrmgr.AddressType, dryRun bool) (*wallet.AccountInfo,
+	[]address.Address, []address.Address, error) {
 
 	args := w.Called(
 		name, accountPubKey, masterKeyFingerprint, addrType, dryRun,
 	)
-	props, _ := args.Get(0).(*waddrmgr.AccountProperties)
+	props, _ := args.Get(0).(*wallet.AccountInfo)
 	extAddrs, _ := args.Get(1).([]address.Address)
 	intAddrs, _ := args.Get(2).([]address.Address)
 
@@ -1154,10 +1153,10 @@ func (w *walletAccountMock) ListAddresses(accountName string,
 
 // ListAccounts records an account-listing invocation on the mock wallet.
 func (w *walletAccountMock) ListAccounts(name string,
-	keyScope *waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+	keyScope *waddrmgr.KeyScope) ([]*wallet.AccountInfo, error) {
 
 	args := w.Called(name, keyScope)
-	accts, _ := args.Get(0).([]*waddrmgr.AccountProperties)
+	accts, _ := args.Get(0).([]*wallet.AccountInfo)
 
 	return accts, args.Error(1)
 }
@@ -1294,11 +1293,13 @@ func TestImportAccountHybridBIP49Normalization(t *testing.T) {
 				waddrmgr.HDVersion(tc.expVersion),
 			)
 			expAddrType := waddrmgr.WitnessPubKey
-			expProps := &waddrmgr.AccountProperties{
-				KeyScope:      tc.expScope,
-				AccountName:   "watchonly",
-				AccountPubKey: expKey,
-				IsWatchOnly:   true,
+			expInfo := &wallet.AccountInfo{
+				KeyScope:    tc.expScope,
+				AddrSchema:  waddrmgr.ScopeAddrMap[tc.expScope],
+				AccountName: "watchonly",
+				PublicKey:   []byte(expKey.String()),
+				IsImported:  true,
+				IsWatchOnly: true,
 			}
 
 			keyMatches := testifymock.MatchedBy(
@@ -1309,7 +1310,7 @@ func TestImportAccountHybridBIP49Normalization(t *testing.T) {
 			walletMock.On(
 				"ImportAccount", "watchonly", keyMatches,
 				uint32(0), &expAddrType, false,
-			).Return(expProps, nil, nil, nil).Once()
+			).Return(expInfo, nil, nil, nil).Once()
 
 			server := &WalletKit{
 				cfg: &Config{
@@ -1470,17 +1471,21 @@ func TestListAddressesSortsEqualAccountNumbersByName(t *testing.T) {
 	acctPubKey, err := acctPrivKey.Neuter()
 	require.NoError(t, err)
 
-	zetaAccount := &waddrmgr.AccountProperties{
+	acctZero := wallet.AccountNumber(0)
+	bip49Schema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0049Plus]
+	zetaAccount := &wallet.AccountInfo{
 		KeyScope:      waddrmgr.KeyScopeBIP0049Plus,
-		AccountNumber: 0,
+		AddrSchema:    bip49Schema,
+		AccountNumber: &acctZero,
 		AccountName:   "zeta",
-		AccountPubKey: acctPubKey,
+		PublicKey:     []byte(acctPubKey.String()),
 	}
-	alphaAccount := &waddrmgr.AccountProperties{
+	alphaAccount := &wallet.AccountInfo{
 		KeyScope:      waddrmgr.KeyScopeBIP0049Plus,
-		AccountNumber: 0,
+		AddrSchema:    bip49Schema,
+		AccountNumber: &acctZero,
 		AccountName:   "alpha",
-		AccountPubKey: acctPubKey,
+		PublicKey:     []byte(acctPubKey.String()),
 	}
 
 	addrMap := lnwallet.AccountAddressMap{
@@ -1725,7 +1730,7 @@ func TestListAccountsBirthday(t *testing.T) {
 			defer walletMock.AssertExpectations(tt)
 
 			var nilScope *waddrmgr.KeyScope
-			var nilAccts []*waddrmgr.AccountProperties
+			var nilAccts []*wallet.AccountInfo
 			walletMock.On(
 				"ListAccounts", "", nilScope,
 			).Return(nilAccts, nil).Once()

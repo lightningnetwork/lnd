@@ -184,6 +184,15 @@ func (m *MockChain) Notifications() <-chan interface{} {
 	return args.Get(0).(<-chan interface{})
 }
 
+// SubscribeChainEvents returns the mocked chain event subscription.
+func (m *MockChain) SubscribeChainEvents(
+	ctx context.Context) chain.EventSubscription {
+
+	args := m.Called(ctx)
+
+	return args.Get(0).(chain.EventSubscription)
+}
+
 func (m *MockChain) BackEnd() string {
 	args := m.Called()
 

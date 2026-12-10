@@ -41,9 +41,11 @@ import (
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/labels"
+	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/btcwallet/testutil"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwallet/chanfunding"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -1424,13 +1426,8 @@ func testListTransactionDetailsOffset(miner *rpctest.Harness,
 func testTransactionSubscriptions(miner *rpctest.Harness,
 	alice, _ *lnwallet.LightningWallet, t *testing.T) {
 
-	// First, check to see if this wallet meets the TransactionNotifier
-	// interface, if not then we'll skip this test for this particular
-	// implementation of the WalletController.
 	txClient, err := alice.SubscribeTransactions()
-	if err != nil {
-		t.Skipf("unable to generate tx subscription: %v", err)
-	}
+	require.NoError(t, err)
 	defer txClient.Cancel()
 
 	const (
@@ -2494,6 +2491,21 @@ func testLastUnusedAddr(miner *rpctest.Harness,
 			t.Fatalf("addresses changed w/o use: %v vs %v", addr1, addr2)
 		}
 
+		// Allocating a second unpaid external address must leave
+		// LastUnusedAddress returning the oldest unused child (addr1)
+		// until addr1 receives a payment.
+		newerUnused, err := alice.NewAddress(
+			addrType, false, lnwallet.DefaultAccountName,
+		)
+		require.NoError(t, err, "unable to allocate second unused addr")
+		require.NotEqual(t, addr1.String(), newerUnused.String())
+
+		oldestUnused, err := alice.LastUnusedAddress(
+			addrType, lnwallet.DefaultAccountName,
+		)
+		require.NoError(t, err, "unable to fetch oldest unused addr")
+		require.Equal(t, addr1.String(), oldestUnused.String())
+
 		// Next, we'll have Bob pay to Alice's new address. This should
 		// trigger address rotation at the backend wallet.
 		addrScript, err := txscript.PayToAddrScript(addr1)
@@ -2507,17 +2519,15 @@ func testLastUnusedAddr(miner *rpctest.Harness,
 		}
 		sendCoins(t, miner, bob, alice, output, feeRate, true, 1)
 
-		// If we make a new address, then it should be brand new, as
-		// the prior address has been used.
+		// Once addr1 is paid, LastUnusedAddress must rotate to the
+		// next oldest unpaid external child (newerUnused).
 		addr3, err := alice.LastUnusedAddress(
 			addrType, lnwallet.DefaultAccountName,
 		)
 		if err != nil {
 			t.Fatalf("unable to get addr: %v", err)
 		}
-		if addr1.String() == addr3.String() {
-			t.Fatalf("address should have changed but didn't")
-		}
+		require.Equal(t, newerUnused.String(), addr3.String())
 	}
 }
 
@@ -3433,8 +3443,10 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 
 			// Create a btcwallet bitcoind client for both Alice and
 			// Bob.
-			aliceClient = chainConn.NewBitcoindClient()
-			bobClient = chainConn.NewBitcoindClient()
+			aliceClient, err = chainConn.NewBitcoindClient()
+			require.NoError(t, err)
+			bobClient, err = chainConn.NewBitcoindClient()
+			require.NoError(t, err)
 
 		case "bitcoind-rpc-polling":
 			// Start a bitcoind instance.
@@ -3444,38 +3456,60 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 
 			// Create a btcwallet bitcoind client for both Alice and
 			// Bob.
-			aliceClient = chainConn.NewBitcoindClient()
-			bobClient = chainConn.NewBitcoindClient()
+			aliceClient, err = chainConn.NewBitcoindClient()
+			require.NoError(t, err)
+			bobClient, err = chainConn.NewBitcoindClient()
+			require.NoError(t, err)
 
 		default:
 			t.Fatalf("unknown chain driver: %v", backEnd)
 		}
+
+		aliceMgrCfg, _ := lncfg.ResolveBoltWalletConfig(
+			tempTestDirAlice, nil,
+		)
+		aliceMgrCfg.ChainParams = *netParams
+		aliceMgrCfg.ChainSource = aliceClient
+		aliceMgrCfg.RecoveryWindow = 2
+
+		bobMgrCfg, _ := lncfg.ResolveBoltWalletConfig(
+			tempTestDirBob, nil,
+		)
+		bobMgrCfg.ChainParams = *netParams
+		bobMgrCfg.ChainSource = bobClient
 
 		aliceSeed := sha256.New()
 		aliceSeed.Write([]byte(backEnd))
 		aliceSeed.Write(aliceHDSeed[:])
 		aliceSeedBytes := aliceSeed.Sum(nil)
 
+		alicePrivPass := []byte("alice-pass")
+		aliceW, aliceCleanup, err :=
+			testutil.OpenOrCreateManagedWallet(
+				t.Context(), testutil.ManagedWalletConfig{
+					PrivatePass: alicePrivPass,
+					HdSeed:      aliceSeedBytes,
+				}, aliceMgrCfg,
+			)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, aliceCleanup())
+		})
+
 		aliceWalletConfig := &btcwallet.Config{
-			PrivatePass: []byte("alice-pass"),
-			HdSeed:      aliceSeedBytes,
-			NetParams:   netParams,
-			ChainSource: aliceClient,
-			CoinType:    keychain.CoinTypeTestnet,
-			// wallet starts in recovery mode
+			PrivatePass:    alicePrivPass,
+			NetParams:      netParams,
+			ChainSource:    aliceClient,
+			CoinType:       keychain.CoinTypeTestnet,
+			Wallet:         aliceW,
+			Backend:        aliceMgrCfg.Backend,
 			RecoveryWindow: 2,
-			LoaderOptions: []btcwallet.LoaderOption{
-				btcwallet.LoaderWithLocalWalletDB(
-					tempTestDirAlice, false, time.Minute,
-				),
-			},
 		}
+
 		aliceWalletController, err = walletDriver.New(
 			aliceWalletConfig, blockCache,
 		)
-		if err != nil {
-			t.Fatalf("unable to create btcwallet: %v", err)
-		}
+		require.NoError(t, err, "unable to create btcwallet")
 		aliceWallet, ok := aliceWalletController.(*btcwallet.BtcWallet)
 		require.True(t, ok)
 		aliceSigner = aliceWallet
@@ -3489,26 +3523,33 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 		bobSeed.Write(bobHDSeed[:])
 		bobSeedBytes := bobSeed.Sum(nil)
 
+		bobPrivPass := []byte("bob-pass")
+		bobW, bobCleanup, err :=
+			testutil.OpenOrCreateManagedWallet(
+				t.Context(), testutil.ManagedWalletConfig{
+					PrivatePass: bobPrivPass,
+					HdSeed:      bobSeedBytes,
+				}, bobMgrCfg,
+			)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, bobCleanup())
+		})
+
 		bobWalletConfig := &btcwallet.Config{
-			PrivatePass: []byte("bob-pass"),
-			HdSeed:      bobSeedBytes,
-			NetParams:   netParams,
-			ChainSource: bobClient,
-			CoinType:    keychain.CoinTypeTestnet,
-			// wallet starts without recovery mode
+			PrivatePass:    bobPrivPass,
+			NetParams:      netParams,
+			ChainSource:    bobClient,
+			CoinType:       keychain.CoinTypeTestnet,
+			Wallet:         bobW,
+			Backend:        bobMgrCfg.Backend,
 			RecoveryWindow: 0,
-			LoaderOptions: []btcwallet.LoaderOption{
-				btcwallet.LoaderWithLocalWalletDB(
-					tempTestDirBob, false, time.Minute,
-				),
-			},
 		}
+
 		bobWalletController, err = walletDriver.New(
 			bobWalletConfig, blockCache,
 		)
-		if err != nil {
-			t.Fatalf("unable to create btcwallet: %v", err)
-		}
+		require.NoError(t, err, "unable to create btcwallet")
 		bobWallet, ok := bobWalletController.(*btcwallet.BtcWallet)
 		require.True(t, ok)
 		bobSigner = bobWallet

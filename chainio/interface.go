@@ -1,6 +1,9 @@
 package chainio
 
-import "github.com/btcsuite/btclog/v2"
+import (
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btclog/v2"
+)
 
 // Blockbeat defines an interface that can be used by subsystems to retrieve
 // block data. It is sent by the BlockbeatDispatcher to all the registered
@@ -18,6 +21,9 @@ type Blockbeat interface {
 
 	// Height returns the current block height.
 	Height() int32
+
+	// Hash returns the current block hash.
+	Hash() chainhash.Hash
 }
 
 // blockbeat defines a set of private methods used in this package to make

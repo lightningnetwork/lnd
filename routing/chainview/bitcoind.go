@@ -67,9 +67,18 @@ var _ FilteredChainView = (*BitcoindFilteredChainView)(nil)
 // from RPC credentials and a ZMQ socket address for a bitcoind instance.
 func NewBitcoindFilteredChainView(
 	chainConn *chain.BitcoindConn,
-	blockCache *blockcache.BlockCache) *BitcoindFilteredChainView {
+	blockCache *blockcache.BlockCache) (*BitcoindFilteredChainView, error) {
+
+	// Create the bitcoind client first so any batch RPC setup error is
+	// surfaced directly to the caller.
+	chainClient, err := chainConn.NewBitcoindClient()
+	if err != nil {
+		return nil, fmt.Errorf("create bitcoind client: %w", err)
+	}
 
 	chainView := &BitcoindFilteredChainView{
+		chainClient:     chainClient,
+		blockQueue:      newBlockEventQueue(),
 		chainFilter:     make(map[wire.OutPoint]struct{}),
 		filterUpdates:   make(chan filterUpdate),
 		filterBlockReqs: make(chan *filterBlockReq),
@@ -77,10 +86,7 @@ func NewBitcoindFilteredChainView(
 		quit:            make(chan struct{}),
 	}
 
-	chainView.chainClient = chainConn.NewBitcoindClient()
-	chainView.blockQueue = newBlockEventQueue()
-
-	return chainView
+	return chainView, nil
 }
 
 // Start starts all goroutines necessary for normal operation.

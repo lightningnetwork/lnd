@@ -26,6 +26,7 @@ type commitQueue struct {
 	queue     *list.List
 	queueMx   sync.Mutex
 	queueCond *sync.Cond
+	stopped   bool
 
 	shutdown chan struct{}
 }
@@ -54,12 +55,15 @@ func NewCommitQueue(ctx context.Context) *commitQueue {
 	return q
 }
 
-// Stop signals the queue to stop after the queue context has been canceled and
-// waits until the has stopped.
+// Stop signals the queue to stop and waits until mainLoop exits.
 func (c *commitQueue) Stop() {
-	// Signal the queue's condition variable to ensure the mainLoop reliably
-	// unblocks to check for the exit condition.
+	// Mark stopped under the condition mutex so mainLoop cannot miss this
+	// wakeup between checking the exit condition and entering Wait.
+	c.queueCond.L.Lock()
+	c.stopped = true
 	c.queueCond.Signal()
+	c.queueCond.L.Unlock()
+
 	<-c.shutdown
 }
 
@@ -101,11 +105,10 @@ func (c *commitQueue) Add(commitLoop func(), rset []string, wset []string) {
 		rset:       rset,
 		wset:       wset,
 	})
+	c.queueCond.Signal()
 	c.queueCond.L.Unlock()
 
 	c.mx.Unlock()
-
-	c.queueCond.Signal()
 }
 
 // done decreases lock counts of the keys in the read/write sets.
@@ -140,15 +143,13 @@ func (c *commitQueue) mainLoop() {
 		// transaction in our queue.
 		c.queueCond.L.Lock()
 		for c.queue.Front() == nil {
-			c.queueCond.Wait()
-
-			// Check the exit condition before looping again.
-			select {
-			case <-c.ctx.Done():
+			if c.stopped || c.ctx.Err() != nil {
 				c.queueCond.L.Unlock()
+
 				return
-			default:
 			}
+
+			c.queueCond.Wait()
 		}
 
 		// Now collect all txns until we find the next blocking one.

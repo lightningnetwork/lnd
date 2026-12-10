@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/lightningnetwork/lnd"
 	"github.com/lightningnetwork/lnd/chanbackup"
@@ -98,6 +99,11 @@ type BackendConfig interface {
 	// ConnectMiner is called to establish a connection to the test miner.
 	ConnectMiner() error
 
+	// WaitForMinerTip blocks until the chain backend has synced the
+	// prepared harness chain up to tip so initial block history does not
+	// overflow live event buffers when lnd nodes start.
+	WaitForMinerTip(tip chainhash.Hash) error
+
 	// DisconnectMiner is called to disconnect the miner.
 	DisconnectMiner() error
 
@@ -145,9 +151,10 @@ type BaseNodeConfig struct {
 
 	FeeURL string
 
-	DBBackend   DatabaseBackend
-	PostgresDsn string
-	NativeSQL   bool
+	DBBackend       DatabaseBackend
+	PostgresDsn     string
+	NativeSQL       bool
+	NativeSQLWallet bool
 
 	// NodeID is a unique ID used to identify the node.
 	NodeID uint32
@@ -355,6 +362,12 @@ func (cfg *BaseNodeConfig) GenArgs() []string {
 		if cfg.NativeSQL {
 			args = append(args, "--db.use-native-sql")
 		}
+	}
+
+	isSQLBackend := cfg.DBBackend == BackendPostgres ||
+		cfg.DBBackend == BackendSqlite
+	if cfg.NativeSQLWallet && isSQLBackend {
+		args = append(args, "--db.use-native-sql-wallet")
 	}
 
 	if cfg.FeeURL != "" {

@@ -16,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -65,10 +66,19 @@ const (
 	nestedP2WKH                 testInputType = 2
 	singleKeyP2WSH              testInputType = 3
 	singleKeyDoubleTweakedP2WSH testInputType = 4
+	hardenedP2WKH               testInputType = 5
 )
 
 func (i testInputType) keyPath() []uint32 {
 	switch i {
+	case hardenedP2WKH:
+		return []uint32{
+			hardenedKey(waddrmgr.KeyScopeBIP0084.Purpose),
+			hardenedKey(0),
+			hardenedKey(0),
+			0, hardenedKey(1),
+		}
+
 	case nestedP2WKH:
 		return []uint32{
 			hardenedKey(waddrmgr.KeyScopeBIP0049Plus.Purpose),
@@ -112,7 +122,7 @@ func (i testInputType) output(t *testing.T,
 		err           error
 	)
 	switch i {
-	case plainP2WKH:
+	case plainP2WKH, hardenedP2WKH:
 		h := address.Hash160(privKey.PubKey().SerializeCompressed())
 		addr, err = address.NewAddressWitnessPubKeyHash(h, netParams)
 		require.NoError(t, err)
@@ -174,7 +184,7 @@ func (i testInputType) output(t *testing.T,
 		require.NoError(t, err)
 
 	default:
-		t.Fatalf("invalid input type")
+		require.FailNow(t, "invalid input type")
 	}
 
 	pkScript, err := txscript.PayToAddrScript(addr)
@@ -266,27 +276,39 @@ func TestSignPsbt(t *testing.T) {
 	testCases := []struct {
 		name      string
 		inputType testInputType
-	}{{
-		name:      "plain P2WKH",
-		inputType: plainP2WKH,
-	}, {
-		name:      "tweaked P2WKH",
-		inputType: tweakedP2WKH,
-	}, {
-		name:      "nested P2WKH",
-		inputType: nestedP2WKH,
-	}, {
-		name:      "single key P2WSH",
-		inputType: singleKeyP2WSH,
-	}, {
-		name:      "single key double tweaked P2WSH",
-		inputType: singleKeyDoubleTweakedP2WSH,
-	}}
+	}{
+		{
+			name:      "plain P2WKH",
+			inputType: plainP2WKH,
+		},
+		{
+			name:      "tweaked P2WKH",
+			inputType: tweakedP2WKH,
+		},
+		{
+			name:      "nested P2WKH",
+			inputType: nestedP2WKH,
+		},
+		{
+			name:      "single key P2WSH",
+			inputType: singleKeyP2WSH,
+		},
+		{
+			name:      "single key double tweaked P2WSH",
+			inputType: singleKeyDoubleTweakedP2WSH,
+		},
+		{
+			name:      "hardened P2WKH",
+			inputType: hardenedP2WKH,
+		},
+	}
 
 	for _, tc := range testCases {
 
 		// This is the private key we're going to sign with.
-		privKey, err := w.deriveKeyByBIP32Path(tc.inputType.keyPath())
+		privKey, err := derivePrivKeyByBIP32PathForTest(
+			w, tc.inputType.keyPath(),
+		)
 		require.NoError(t, err)
 
 		txOut, witnessScript := tc.inputType.output(t, privKey)
@@ -621,10 +643,8 @@ func TestBip32DerivationFromAddress(t *testing.T) {
 
 		addrInfo, err := w.AddressInfo(addr)
 		require.NoError(t, err)
-		managedAddr, ok := addrInfo.(waddrmgr.ManagedPubKeyAddress)
-		require.True(t, ok)
 
-		d, trD, path, err := Bip32DerivationFromAddress(managedAddr)
+		d, trD, path, err := Bip32DerivationFromAddress(addrInfo)
 		require.NoError(t, err)
 
 		require.Equal(t, tc.expectedPath, path)
@@ -719,7 +739,9 @@ func new2of2MultisigFixture(t *testing.T, w *BtcWallet,
 		hardenedKey(uint32(keychain.KeyFamilyMultiSig)),
 		0, 0,
 	}
-	walletPrivKey, err := w.deriveKeyByBIP32Path(walletKeyPath)
+	walletPrivKey, err := derivePrivKeyByBIP32PathForTest(
+		w, walletKeyPath,
+	)
 	require.NoError(t, err)
 	walletPub := walletPrivKey.PubKey()
 
@@ -1039,7 +1061,7 @@ func TestSignAndFinalizePsbtIdempotency(t *testing.T) {
 
 	t.Run("P2WPKH with omitted SighashType", func(t *testing.T) {
 		keyPath := plainP2WKH.keyPath()
-		privKey, err := w.deriveKeyByBIP32Path(keyPath)
+		privKey, err := derivePrivKeyByBIP32PathForTest(w, keyPath)
 		require.NoError(t, err)
 
 		txOut, _ := plainP2WKH.output(t, privKey)
@@ -1054,7 +1076,7 @@ func TestSignAndFinalizePsbtIdempotency(t *testing.T) {
 
 	t.Run("NP2WPKH", func(t *testing.T) {
 		keyPath := nestedP2WKH.keyPath()
-		privKey, err := w.deriveKeyByBIP32Path(keyPath)
+		privKey, err := derivePrivKeyByBIP32PathForTest(w, keyPath)
 		require.NoError(t, err)
 
 		txOut, _ := nestedP2WKH.output(t, privKey)
@@ -1076,7 +1098,7 @@ func TestSignAndFinalizePsbtIdempotency(t *testing.T) {
 			hardenedKey(0),
 			0, 0,
 		}
-		privKey, err := w.deriveKeyByBIP32Path(keyPath)
+		privKey, err := derivePrivKeyByBIP32PathForTest(w, keyPath)
 		require.NoError(t, err)
 
 		taprootKey := txscript.ComputeTaprootKeyNoScript(
@@ -1110,7 +1132,7 @@ func TestSignAndFinalizePsbtIdempotency(t *testing.T) {
 			hardenedKey(uint32(keychain.KeyFamilyMultiSig)),
 			0, 1,
 		}
-		privKey, err := w.deriveKeyByBIP32Path(keyPath)
+		privKey, err := derivePrivKeyByBIP32PathForTest(w, keyPath)
 		require.NoError(t, err)
 
 		xOnlyPub := schnorr.SerializePubKey(privKey.PubKey())
@@ -1371,7 +1393,7 @@ func TestFinalizePsbtSurfacesSigningError(t *testing.T) {
 		hardenedKey(0),
 		0, 0,
 	}
-	p2trPrivKey, err := w.deriveKeyByBIP32Path(p2trPath)
+	p2trPrivKey, err := derivePrivKeyByBIP32PathForTest(w, p2trPath)
 	require.NoError(t, err)
 	p2trOutKey := txscript.ComputeTaprootKeyNoScript(p2trPrivKey.PubKey())
 	p2trPkScript, err := txscript.PayToTaprootScript(p2trOutKey)
@@ -1384,7 +1406,9 @@ func TestFinalizePsbtSurfacesSigningError(t *testing.T) {
 		hardenedKey(uint32(keychain.KeyFamilyMultiSig)),
 		0, 0,
 	}
-	multisigPrivKey, err := w.deriveKeyByBIP32Path(multisigPath)
+	multisigPrivKey, err := derivePrivKeyByBIP32PathForTest(
+		w, multisigPath,
+	)
 	require.NoError(t, err)
 	externalPrivKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
@@ -1473,12 +1497,287 @@ func TestFinalizePsbtSurfacesSigningError(t *testing.T) {
 
 	err = w.FinalizePsbt(packet, lnwallet.DefaultAccountName)
 	require.Error(t, err)
-	require.Contains(
-		t, err.Error(),
-		"cannot sign for taproot input without taproot BIP0032 "+
-			"derivation info",
-	)
+	require.ErrorIs(t, err, wallet.ErrSigningKeyMismatch)
+	require.Contains(t, err.Error(), "prior BIP32 signing error")
 
-	// Input 1 must still have been signed despite input 0's error.
+	// FinalizePsbt operates on a working copy so the caller's packet stays
+	// untouched on failure; invoking signNonWalletInputs directly verifies
+	// that input 1 still gets signed despite input 0's error.
+	require.Len(t, packet.Inputs[1].PartialSigs, 1)
+	err = w.signNonWalletInputs(packet)
+	require.ErrorIs(t, err, wallet.ErrSigningKeyMismatch)
 	require.Len(t, packet.Inputs[1].PartialSigs, 2)
+}
+
+// TestSignPsbtMultipleLocalOriginsSuccess verifies that SignPsbt signs every
+// spendable local BIP32 derivation on a multi-origin SegWit v0 input without
+// dropping subsequent local keys, remains idempotent on repeat calls, and
+// finalizes cleanly.
+func TestSignPsbtMultipleLocalOriginsSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an unlocked wallet and a 2-of-2 P2WSH multisig input whose
+	// two cosigner keys both belong to this wallet.
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	keyPath1 := []uint32{
+		hardenedKey(keychain.BIP0043Purpose),
+		hardenedKey(netParams.HDCoinType),
+		hardenedKey(uint32(keychain.KeyFamilyMultiSig)),
+		0, 0,
+	}
+	keyPath2 := []uint32{
+		hardenedKey(keychain.BIP0043Purpose),
+		hardenedKey(netParams.HDCoinType),
+		hardenedKey(uint32(keychain.KeyFamilyMultiSig)),
+		0, 1,
+	}
+
+	privKey1, err := derivePrivKeyByBIP32PathForTest(w, keyPath1)
+	require.NoError(t, err)
+	privKey2, err := derivePrivKeyByBIP32PathForTest(w, keyPath2)
+	require.NoError(t, err)
+
+	pub1 := privKey1.PubKey().SerializeCompressed()
+	pub2 := privKey2.PubKey().SerializeCompressed()
+	addr1, err := address.NewAddressPubKey(pub1, netParams)
+	require.NoError(t, err)
+	addr2, err := address.NewAddressPubKey(pub2, netParams)
+	require.NoError(t, err)
+
+	witnessScript, err := txscript.MultiSigScript(
+		[]*address.AddressPubKey{addr1, addr2}, 2,
+	)
+	require.NoError(t, err)
+
+	wshHash := sha256.Sum256(witnessScript)
+	p2wshAddr, err := address.NewAddressWitnessScriptHash(
+		wshHash[:], netParams,
+	)
+	require.NoError(t, err)
+	pkScript, err := txscript.PayToAddrScript(p2wshAddr)
+	require.NoError(t, err)
+
+	const amount = int64(1_000_000)
+	fundingTx := wire.NewMsgTx(2)
+	fundingTx.AddTxIn(&wire.TxIn{})
+	fundingTx.AddTxOut(&wire.TxOut{
+		Value:    amount,
+		PkScript: pkScript,
+	})
+
+	outPoint := wire.OutPoint{Hash: fundingTx.TxHash(), Index: 0}
+	spendTx := wire.NewMsgTx(2)
+	spendTx.AddTxIn(&wire.TxIn{PreviousOutPoint: outPoint})
+	spendTx.AddTxOut(&wire.TxOut{
+		Value:    amount - 1_000,
+		PkScript: pkScript,
+	})
+
+	packet, err := psbt.NewFromUnsignedTx(spendTx)
+	require.NoError(t, err)
+
+	packet.Inputs[0].WitnessUtxo = fundingTx.TxOut[0]
+	packet.Inputs[0].WitnessScript = witnessScript
+	packet.Inputs[0].SighashType = txscript.SigHashAll
+	packet.Inputs[0].Bip32Derivation = []*psbt.Bip32Derivation{
+		{PubKey: pub1, Bip32Path: keyPath1},
+		{PubKey: pub2, Bip32Path: keyPath2},
+	}
+
+	prevOuts := map[wire.OutPoint]*wire.TxOut{
+		outPoint: fundingTx.TxOut[0],
+	}
+
+	// Act by signing twice to verify all local origins sign on the first
+	// call and no duplicate signatures are emitted on the second call.
+	signed, err := w.SignPsbt(packet)
+
+	// Assert both wallet keys produced partial signatures, the second call
+	// is a no-op, and finalization yields a clean verified transaction.
+	require.NoError(t, err)
+	require.Equal(t, []uint32{0}, signed)
+	require.Len(t, packet.Inputs[0].PartialSigs, 2)
+	assertPsbtRoundTrip(t, packet)
+
+	signedAgain, err := w.SignPsbt(packet)
+	require.NoError(t, err)
+	require.Empty(t, signedAgain)
+	require.Len(t, packet.Inputs[0].PartialSigs, 2)
+
+	err = w.FinalizePsbt(packet, lnwallet.DefaultAccountName)
+	require.NoError(t, err)
+	assertFinalizedPsbtCleanAndValid(t, packet, prevOuts)
+}
+
+// TestFinalizePsbtWatchOnlyAccountSuccess verifies that FinalizePsbt
+// finalizes and verifies supplied signatures on a watch-only/imported account
+// through the unlocked wallet for both WitnessUtxo and full-parent
+// NonWitnessUtxo inputs.
+func TestFinalizePsbtWatchOnlyAccountSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an external P2WPKH spend signature and both BIP-174 UTXO
+	// forms (compact WitnessUtxo and full parent NonWitnessUtxo).
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	pubBytes := privKey.PubKey().SerializeCompressed()
+	pkScript, err := txscript.NewScriptBuilder().
+		AddOp(txscript.OP_0).
+		AddData(address.Hash160(pubBytes)).
+		Script()
+	require.NoError(t, err)
+
+	prevOut := &wire.TxOut{Value: 50_000, PkScript: pkScript}
+	parentTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0x01},
+				Index: 0,
+			},
+		}},
+		TxOut: []*wire.TxOut{prevOut},
+	}
+
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  parentTx.TxHash(),
+				Index: 0,
+			},
+		}},
+		TxOut: []*wire.TxOut{{Value: 40_000, PkScript: pkScript}},
+	}
+
+	sigHashes := txscript.NewTxSigHashes(
+		tx, txscript.NewCannedPrevOutputFetcher(
+			prevOut.PkScript, prevOut.Value,
+		),
+	)
+	sig, err := txscript.RawTxInWitnessSignature(
+		tx, sigHashes, 0, prevOut.Value, prevOut.PkScript,
+		txscript.SigHashAll, privKey,
+	)
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name           string
+		witnessUtxo    *wire.TxOut
+		nonWitnessUtxo *wire.MsgTx
+	}{
+		{
+			name:        "witness utxo",
+			witnessUtxo: prevOut,
+		},
+		{
+			name:           "full parent non-witness utxo",
+			nonWitnessUtxo: parentTx,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange an unlocked spendable wallet and a fresh
+			// packet holding the supplied partial signature and
+			// configured UTXO record.
+			w, _ := newTestWallet(t, netParams, seedBytes)
+			packet, err := psbt.NewFromUnsignedTx(tx.Copy())
+			require.NoError(t, err)
+
+			packet.Inputs[0].WitnessUtxo = tc.witnessUtxo
+			packet.Inputs[0].NonWitnessUtxo = tc.nonWitnessUtxo
+			packet.Inputs[0].PartialSigs = []*psbt.PartialSig{{
+				PubKey:    pubBytes,
+				Signature: sig,
+			}}
+
+			// Act by finalizing the already-signed PSBT through
+			// the imported watch-only account path.
+			err = w.FinalizePsbt(
+				packet, waddrmgr.ImportedAddrAccountName,
+			)
+
+			// Assert finalization succeeds through btcwallet and
+			// extracts the witness without a legacy scriptSig.
+			require.NoError(t, err)
+			require.True(t, packet.IsComplete())
+
+			finalTx, err := psbt.Extract(packet)
+			require.NoError(t, err)
+			require.Empty(t, finalTx.TxIn[0].SignatureScript)
+			require.Equal(
+				t, wire.TxWitness{sig, pubBytes},
+				finalTx.TxIn[0].Witness,
+			)
+		})
+	}
+}
+
+// TestFinalizePsbtWatchOnlyAccountInvalidSigError verifies that FinalizePsbt
+// on a watch-only/imported account delegates final-script verification to
+// btcwallet, rejecting a structurally valid witness signature committed to the
+// wrong output value while leaving the original packet unfinalized.
+func TestFinalizePsbtWatchOnlyAccountInvalidSigError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an unlocked spendable wallet and a P2WPKH PSBT carrying a
+	// structurally valid signature over a mismatched input amount.
+	w, _ := newTestWallet(t, netParams, seedBytes)
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	pubBytes := privKey.PubKey().SerializeCompressed()
+	pkScript, err := txscript.NewScriptBuilder().
+		AddOp(txscript.OP_0).
+		AddData(address.Hash160(pubBytes)).
+		Script()
+	require.NoError(t, err)
+
+	prevOut := &wire.TxOut{Value: 50_000, PkScript: pkScript}
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0x02},
+				Index: 0,
+			},
+		}},
+		TxOut: []*wire.TxOut{{Value: 40_000, PkScript: pkScript}},
+	}
+
+	wrongAmount := prevOut.Value - 1_000
+	sigHashes := txscript.NewTxSigHashes(
+		tx, txscript.NewCannedPrevOutputFetcher(
+			prevOut.PkScript, wrongAmount,
+		),
+	)
+	sig, err := txscript.RawTxInWitnessSignature(
+		tx, sigHashes, 0, wrongAmount, prevOut.PkScript,
+		txscript.SigHashAll, privKey,
+	)
+	require.NoError(t, err)
+
+	packet, err := psbt.NewFromUnsignedTx(tx)
+	require.NoError(t, err)
+
+	packet.Inputs[0].WitnessUtxo = prevOut
+	packet.Inputs[0].PartialSigs = []*psbt.PartialSig{{
+		PubKey:    pubBytes,
+		Signature: sig,
+	}}
+
+	// Act by attempting to finalize the watch-only account PSBT with the
+	// mismatched signature.
+	err = w.FinalizePsbt(packet, waddrmgr.ImportedAddrAccountName)
+
+	// Assert btcwallet rejects the final script and leaves the caller's
+	// packet unfinalized.
+	require.ErrorIs(t, err, wallet.ErrInvalidFinalScript)
+	require.False(t, packet.IsComplete())
+	require.Nil(t, packet.Inputs[0].FinalScriptWitness)
 }

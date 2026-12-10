@@ -36,6 +36,10 @@ type nodeManager struct {
 	// applicable.
 	nativeSQL bool
 
+	// nativeSQLWallet enables opt-in native SQL wallet storage on sqlite
+	// and postgres backends.
+	nativeSQLWallet bool
+
 	// activeNodes is a map of all running nodes, format:
 	// {pubkey: *HarnessNode}.
 	activeNodes map[uint32]*node.HarnessNode
@@ -82,6 +86,7 @@ func (nm *nodeManager) newNode(t *testing.T, name string, extraArgs []string,
 		FeeURL:            nm.feeServiceURL,
 		DBBackend:         nm.dbBackend,
 		NativeSQL:         nm.nativeSQL,
+		NativeSQLWallet:   nm.nativeSQLWallet,
 		NodeID:            nm.nextNodeID(),
 		LndBinary:         nm.lndBinary,
 		NetParams:         miner.HarnessNetParams,

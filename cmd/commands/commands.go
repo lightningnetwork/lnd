@@ -311,7 +311,7 @@ var newAddressCommand = cli.Command{
 		},
 		cli.BoolFlag{
 			Name: "unused",
-			Usage: "(optional) return the last unused address " +
+			Usage: "(optional) return the oldest unused address " +
 				"instead of generating a new one",
 		},
 	},

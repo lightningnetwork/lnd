@@ -1,6 +1,7 @@
 package chainio
 
 import (
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btclog/v2"
 	"github.com/stretchr/testify/mock"
 )
@@ -40,6 +41,14 @@ func (m *MockBlockbeat) Height() int32 {
 	args := m.Called()
 
 	return args.Get(0).(int32)
+}
+
+// Hash returns the current block hash.
+func (m *MockBlockbeat) Hash() chainhash.Hash {
+	args := m.Called()
+	hash, _ := args.Get(0).(chainhash.Hash)
+
+	return hash
 }
 
 // logger returns the logger for the blockbeat.

@@ -3,8 +3,8 @@ package btcwallet
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"math"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,15 +15,19 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/input"
+	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/btcwallet/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,133 +80,182 @@ var (
 	)
 
 	testCases = []struct {
-		name string
-		path []uint32
-		err  string
-		wif  string
-	}{{
-		name: "m/84'/0'/0'/0/0",
-		path: []uint32{
-			hardenedKey(84), hardenedKey(0), hardenedKey(0), 0, 0,
+		name      string
+		path      []uint32
+		err       string
+		targetErr error
+		wif       string
+	}{
+		{
+			name: "m/84'/0'/0'/0/0",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(0), hardenedKey(0),
+				0, 0,
+			},
+			wif: "cPp3XUewCBQVg3pgwVWbtpzDwhWTQp" +
+				"Hhu8saN3SdGRTkiLpu1R6h",
 		},
-		wif: "cPp3XUewCBQVg3pgwVWbtpzDwhWTQpHhu8saN3SdGRTkiLpu1R6h",
-	}, {
-		name: "m/84'/0'/0'/1/0",
-		path: []uint32{
-			hardenedKey(84), hardenedKey(0), hardenedKey(0), 1, 0,
+		{
+			name: "m/84'/0'/0'/1/0",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(0), hardenedKey(0),
+				1, 0,
+			},
+			wif: "cPUR1nFAeYAtSWSkKoWB6WbzRTbDSG" +
+				"drGRmv1kVLRPyo7QXph2gt",
 		},
-		wif: "cPUR1nFAeYAtSWSkKoWB6WbzRTbDSGdrGRmv1kVLRPyo7QXph2gt",
-	}, {
-		name: "m/84'/0'/0'/0/12345",
-		path: []uint32{
-			hardenedKey(84), hardenedKey(0), hardenedKey(0), 0,
-			12345,
+		{
+			name: "m/84'/0'/0'/0/12345",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(0), hardenedKey(0),
+				0, 12345,
+			},
+			wif: "cQCdGxqKeGZKiC2uRYMAGenJHkDvaj" +
+				"iPieT4Yg7k1BKawjKkywvz",
 		},
-		wif: "cQCdGxqKeGZKiC2uRYMAGenJHkDvajiPieT4Yg7k1BKawjKkywvz",
-	}, {
-		name: "m/49'/0'/0'/0/0",
-		path: []uint32{
-			hardenedKey(49), hardenedKey(0), hardenedKey(0), 0, 0,
+		{
+			name: "m/49'/0'/0'/0/0",
+			path: []uint32{
+				hardenedKey(49), hardenedKey(0), hardenedKey(0),
+				0, 0,
+			},
+			wif: "cMwVK2bcTzivPZfcCH585rBGghqsJA" +
+				"P9MdVy8inRti1wZvLn5DvY",
 		},
-		wif: "cMwVK2bcTzivPZfcCH585rBGghqsJAP9MdVy8inRti1wZvLn5DvY",
-	}, {
-		name: "m/49'/0'/0'/1/0",
-		path: []uint32{
-			hardenedKey(49), hardenedKey(0), hardenedKey(0), 1, 0,
+		{
+			name: "m/49'/0'/0'/1/0",
+			path: []uint32{
+				hardenedKey(49), hardenedKey(0), hardenedKey(0),
+				1, 0,
+			},
+			wif: "cNPW9bMtdc2YGBzWzSCXFN4excjrT3" +
+				"4nZzGYtfkzkazUrt3dXuv7",
 		},
-		wif: "cNPW9bMtdc2YGBzWzSCXFN4excjrT34nZzGYtfkzkazUrt3dXuv7",
-	}, {
-		name: "m/49'/0'/0'/1/12345",
-		path: []uint32{
-			hardenedKey(49), hardenedKey(0), hardenedKey(0), 1,
-			12345,
+		{
+			name: "m/49'/0'/0'/1/12345",
+			path: []uint32{
+				hardenedKey(49), hardenedKey(0), hardenedKey(0),
+				1, 12345,
+			},
+			wif: "cNdJt2fSNUJYVSb8JFjhosPcQgNvJ9" +
+				"2SjNeNpsf1gUwDVDv2KVRa",
 		},
-		wif: "cNdJt2fSNUJYVSb8JFjhosPcQgNvJ92SjNeNpsf1gUwDVDv2KVRa",
-	}, {
-		name: "m/1017'/1'/0'/0/0",
-		path: []uint32{
-			hardenedKey(1017), hardenedKey(1), hardenedKey(0), 0, 0,
+		{
+			name: "m/1017'/1'/0'/0/0",
+			path: []uint32{
+				hardenedKey(1017), hardenedKey(1),
+				hardenedKey(0), 0, 0,
+			},
+			wif: "cPsCmbWQENgptj3eTiyd85QSAD1xqY" +
+				"KPM9jUkfvm7vgN3SoVPWSP",
 		},
-		wif: "cPsCmbWQENgptj3eTiyd85QSAD1xqYKPM9jUkfvm7vgN3SoVPWSP",
-	}, {
-		name: "m/1017'/1'/6'/0/0",
-		path: []uint32{
-			hardenedKey(1017), hardenedKey(1), hardenedKey(6), 0, 0,
+		{
+			name: "m/1017'/1'/6'/0/0",
+			path: []uint32{
+				hardenedKey(1017), hardenedKey(1),
+				hardenedKey(6), 0, 0,
+			},
+			wif: "cPeQdpcGJmLqpdmvokh3DK9ZtjYAXx" +
+				"iw4p4ELNUWkWt6bMRqArEV",
 		},
-		wif: "cPeQdpcGJmLqpdmvokh3DK9ZtjYAXxiw4p4ELNUWkWt6bMRqArEV",
-	}, {
-		name: "m/1017'/1'/7'/0/123",
-		path: []uint32{
-			hardenedKey(1017), hardenedKey(1), hardenedKey(7), 0,
-			123,
+		{
+			name: "m/1017'/1'/7'/0/123",
+			path: []uint32{
+				hardenedKey(1017), hardenedKey(1),
+				hardenedKey(7), 0, 123,
+			},
+			wif: "cPcWZMqY4YErkcwjtFJaYoXkzd7bKx" +
+				"rfxAVzhDgy3n5BGH8CU8sn",
 		},
-		wif: "cPcWZMqY4YErkcwjtFJaYoXkzd7bKxrfxAVzhDgy3n5BGH8CU8sn",
-	}, {
-		name: "m/84'/1'/0'/0/0",
-		path: []uint32{
-			hardenedKey(84), hardenedKey(1), hardenedKey(0), 0, 0,
+		{
+			name: "m/84'/1'/0'/0/0",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(1), hardenedKey(0),
+				0, 0,
+			},
+			err: "coin type must be 0 for BIP49/84 btcwallet keys",
 		},
-		err: "coin type must be 0 for BIP49/84 btcwallet keys",
-	}, {
-		name: "m/1017'/0'/0'/0/0",
-		path: []uint32{
-			hardenedKey(1017), hardenedKey(0), hardenedKey(0), 0, 0,
+		{
+			name: "m/1017'/0'/0'/0/0",
+			path: []uint32{
+				hardenedKey(1017), hardenedKey(0),
+				hardenedKey(0), 0, 0,
+			},
+			err: "expected coin type 1, instead was 0",
 		},
-		err: "expected coin type 1, instead was 0",
-	}, {
-		name: "m/84'/0'/1'/0/0",
-		path: []uint32{
-			hardenedKey(84), hardenedKey(0), hardenedKey(1), 0, 0,
+		{
+			name: "m/84'/0'/1'/0/0",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(0), hardenedKey(1),
+				0, 0,
+			},
+			targetErr: base.ErrAccountNotInStore,
 		},
-		err: "account 1 not found",
-	}, {
-		name: "m/49'/0'/1'/0/0",
-		path: []uint32{
-			hardenedKey(49), hardenedKey(0), hardenedKey(1), 0, 0,
+		{
+			name: "m/49'/0'/1'/0/0",
+			path: []uint32{
+				hardenedKey(49), hardenedKey(0), hardenedKey(1),
+				0, 0,
+			},
+			targetErr: base.ErrAccountNotInStore,
 		},
-		err: "account 1 not found",
-	}, {
-		name: "non-hardened purpose m/84/0/0/0/0",
-		path: []uint32{84, 0, 0, 0, 0},
-		err:  "element at index 0 is not hardened",
-	}, {
-		name: "non-hardened account m/84'/0'/0/0/0",
-		path: []uint32{hardenedKey(84), hardenedKey(0), 0, 0, 0},
-		err:  "element at index 2 is not hardened",
-	}}
+		{
+			name: "non-hardened purpose m/84/0/0/0/0",
+			path: []uint32{84, 0, 0, 0, 0},
+			err:  "element at index 0 is not hardened",
+		},
+		{
+			name: "non-hardened account m/84'/0'/0/0/0",
+			path: []uint32{
+				hardenedKey(84), hardenedKey(0), 0, 0, 0,
+			},
+			err: "element at index 2 is not hardened",
+		},
+	}
 )
 
 // TestBip32KeyDerivation makes sure that private keys can be derived from a
 // BIP32 key path correctly.
 func TestBip32KeyDerivation(t *testing.T) {
+	// Initialize a native SQLite regtest wallet from seedBytes and verify
+	// its first BIP-0084 address matches firstAddress before exercising
+	// positive and negative BIP-0032 path cases.
 	netParams := &chaincfg.RegressionNetParams
 	w, _ := newTestWallet(t, netParams, seedBytes)
 
-	// This is just a sanity check that the wallet was initialized
-	// correctly. We make sure the first derived address is the expected
-	// one.
 	firstDerivedAddr, err := w.NewAddress(
 		lnwallet.WitnessPubKey, false, lnwallet.DefaultAccountName,
 	)
 	require.NoError(t, err)
 	require.Equal(t, firstAddress, firstDerivedAddr.String())
 
-	// Let's go through the test cases now that we know our wallet is ready.
 	for _, tc := range testCases {
-
 		t.Run(tc.name, func(t *testing.T) {
-			privKey, err := w.deriveKeyByBIP32Path(tc.path)
+			// Resolve the 5-element BIP-0032 path against the
+			// wallet's configured scopes and derive the private key
+			// via the managed wallet API.
+			privKey, err := derivePrivKeyByBIP32PathForTest(
+				w, tc.path,
+			)
 
-			if tc.err == "" {
+			// Verify unallocated accounts by sentinel error
+			// identity, malformed paths by validation message
+			// substring, and valid paths by exact compressed WIF
+			// bytes.
+			switch {
+			case tc.targetErr != nil:
+				require.ErrorIs(t, err, tc.targetErr)
+
+			case tc.err != "":
+				require.ErrorContains(t, err, tc.err)
+
+			default:
 				require.NoError(t, err)
 				wif, err := btcutil.NewWIF(
 					privKey, netParams, true,
 				)
 				require.NoError(t, err)
 				require.Equal(t, tc.wif, wif.String())
-			} else {
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.err)
 			}
 		})
 	}
@@ -220,10 +273,6 @@ func TestScriptImport(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, firstAddressTaproot, firstDerivedAddr.String())
-
-	scope := waddrmgr.KeyScopeBIP0086
-	_, err = w.InternalWallet().AddrManager().FetchScopedKeyManager(scope)
-	require.NoError(t, err)
 
 	// Let's create a taproot script output now. This is a hash lock with a
 	// simple preimage of "foobar".
@@ -254,13 +303,20 @@ func TestScriptImport(t *testing.T) {
 		taprootKey1.SerializeCompressed(),
 	)
 
-	addr1, err := w.ImportTaprootScript(scope, tapscript1)
+	addr1, err := w.ImportTaprootScript(tapscript1)
 	require.NoError(t, err)
 
-	require.Equal(t, testTapscriptAddr, addr1.Address().String())
-	pkScript, err := txscript.PayToAddrScript(addr1.Address())
+	require.Equal(t, testTapscriptAddr, addr1.Addr.String())
+	pkScript, err := txscript.PayToAddrScript(addr1.Addr)
 	require.NoError(t, err)
 	require.Equal(t, testTapscriptPkScript, pkScript)
+
+	// Wait for initial block catch-up to reach the regtest tip so the
+	// wallet's live mempool watches are active before broadcasting.
+	require.Eventually(t, func() bool {
+		synced, _, syncErr := w.IsSynced()
+		return syncErr == nil && synced
+	}, time.Minute, 50*time.Millisecond)
 
 	// Send some coins to the taproot address now and wait until they are
 	// seen as unconfirmed.
@@ -279,19 +335,48 @@ func TestScriptImport(t *testing.T) {
 	}, time.Minute, 50*time.Millisecond)
 	require.Equal(t, testTapscriptPkScript, utxos[0].PkScript)
 
-	// Now, as a last test, make sure that when we try adding an address
-	// with partial script reveal, we get an error that the address already
-	// exists.
+	// Re-importing the same Taproot output script with a partial reveal
+	// retains the canonical stored address metadata idempotently on SQL.
 	inclusionProof := leaf2.TapHash()
 	tapscript2 := input.TapscriptPartialReveal(
 		testPubKey, leaf1, inclusionProof[:],
 	)
-	_, err = w.ImportTaprootScript(scope, tapscript2)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), fmt.Sprintf(
-		"address for script hash/key %x already exists",
-		schnorr.SerializePubKey(testTaprootKey),
-	))
+	addr2, err := w.ImportTaprootScript(tapscript2)
+	require.NoError(t, err)
+	require.Equal(t, testTapscriptAddr, addr2.Addr.String())
+
+	// Arrange a distinct hash-lock Taproot leaf paired with a sibling
+	// inclusion proof to construct an unstored partial-reveal script
+	// whose derived P2TR address differs from testTapscriptAddr.
+	builder = txscript.NewScriptBuilder()
+	builder.AddOp(txscript.OP_DUP)
+	builder.AddOp(txscript.OP_HASH160)
+	builder.AddData(address.Hash160([]byte("barbaz")))
+	builder.AddOp(txscript.OP_EQUALVERIFY)
+	script3, err := builder.Script()
+	require.NoError(t, err)
+	leaf3 := txscript.NewBaseTapLeaf(script3)
+
+	siblingProof := leaf1.TapHash()
+	tapscript3 := input.TapscriptPartialReveal(
+		testPubKey, leaf3, siblingProof[:],
+	)
+	taprootKey3, err := tapscript3.TaprootKey()
+	require.NoError(t, err)
+	expectedAddr3, err := address.NewAddressTaproot(
+		schnorr.SerializePubKey(taprootKey3), netParams,
+	)
+	require.NoError(t, err)
+	require.NotEqual(t, testTapscriptAddr, expectedAddr3.String())
+
+	// Act by importing the fresh partial-reveal Taproot script into the
+	// wallet.
+	addr3, err := w.ImportTaprootScript(tapscript3)
+
+	// Assert the import succeeds and derives the exact P2TR address
+	// committed to the revealed leaf and sibling proof.
+	require.NoError(t, err)
+	require.Equal(t, expectedAddr3.String(), addr3.Addr.String())
 }
 
 func newTestWallet(t *testing.T, netParams *chaincfg.Params,
@@ -299,33 +384,44 @@ func newTestWallet(t *testing.T, netParams *chaincfg.Params,
 
 	chainBackend, miner := getChainBackend(t, netParams)
 
-	loaderOpt := LoaderWithLocalWalletDB(t.TempDir(), false, time.Minute)
-	config := Config{
-		PrivatePass: []byte("some-pass"),
-		HdSeed:      seedBytes,
-		NetParams:   netParams,
-		CoinType:    netParams.HDCoinType,
-		ChainSource: chainBackend,
-		// wallet starts in recovery mode
+	mgrCfg := base.ManagerConfig{
+		Backend:        base.DBBackendSQLite,
+		DataSource:     filepath.Join(t.TempDir(), "wallet.sqlite"),
+		ChainParams:    *netParams,
+		ChainSource:    chainBackend,
 		RecoveryWindow: 2,
-		LoaderOptions:  []LoaderOption{loaderOpt},
 	}
+	privatePass := []byte("some-pass")
+	managedWallet, cleanup, err := testutil.OpenOrCreateManagedWallet(
+		t.Context(), testutil.ManagedWalletConfig{
+			PrivatePass: privatePass,
+			HdSeed:      seedBytes,
+		}, mgrCfg,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, cleanup())
+	})
+
+	config := Config{
+		PrivatePass:    privatePass,
+		NetParams:      netParams,
+		CoinType:       netParams.HDCoinType,
+		ChainSource:    chainBackend,
+		Wallet:         managedWallet,
+		Backend:        mgrCfg.Backend,
+		RecoveryWindow: 2,
+	}
+
 	blockCache := blockcache.NewBlockCache(10000)
 	w, err := New(config, blockCache)
-	if err != nil {
-		t.Fatalf("creating wallet failed: %v", err)
-	}
-
-	err = w.Start()
-	if err != nil {
-		t.Fatalf("starting wallet failed: %v", err)
-	}
-
-	// Ensure the started wallet and its background goroutines are stopped
-	// cleanly before the test miner tears down.
+	require.NoError(t, err, "creating wallet failed")
 	t.Cleanup(func() {
 		require.NoError(t, w.Stop())
 	})
+
+	err = w.Start()
+	require.NoError(t, err, "starting wallet failed")
 
 	return w, miner
 }
@@ -359,11 +455,14 @@ func hardenedKey(part uint32) uint32 {
 	return part + hdkeychain.HardenedKeyStart
 }
 
-// TestMaybeTweakPrivKey tests the maybeTweakPrivKey function to ensure it
-// correctly applies single tweaks, double tweaks, both tweaks combined, and
-// handles the case where no tweaks are applied.
-func TestMaybeTweakPrivKey(t *testing.T) {
-	// Create a test private key.
+// TestBuildKeyTweakSuccess verifies that buildKeyTweak constructs declarative
+// wallet.KeyTweak values matching single tweaks, revocation double tweaks, both
+// tweaks combined, and untweaked identity keys.
+func TestBuildKeyTweakSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Pre-compute deterministic base and expected tweaked keys for
+	// each tweak combination.
 	privKeyBytes, err := hex.DecodeString(
 		"e68abc8e2a7a5b9f0e4a3c7d8b9e6f5" +
 			"a4b3c2d1e0f9e8d7c6b5a4938271605",
@@ -371,7 +470,6 @@ func TestMaybeTweakPrivKey(t *testing.T) {
 	require.NoError(t, err)
 	privKey, pubKey := btcec.PrivKeyFromBytes(privKeyBytes)
 
-	// Create test tweak values.
 	singleTweakBytes, err := hex.DecodeString(
 		"1234567890abcdef1234567890abcdef" +
 			"1234567890abcdef1234567890abcdef",
@@ -385,154 +483,85 @@ func TestMaybeTweakPrivKey(t *testing.T) {
 	require.NoError(t, err)
 	doubleTweak, _ := btcec.PrivKeyFromBytes(doubleTweakBytes)
 
+	singleExpected := input.TweakPrivKey(privKey, singleTweakBytes)
+	doubleExpected := input.DeriveRevocationPrivKey(privKey, doubleTweak)
+	combinedExpected := input.TweakPrivKey(doubleExpected, singleTweakBytes)
+
+	msgHash := sha256.Sum256([]byte("test message for signing"))
+
 	testCases := []struct {
-		name        string
-		singleTweak []byte
-		doubleTweak *btcec.PrivateKey
-		validate    func(*testing.T, *btcec.PrivateKey,
-			*btcec.PublicKey)
+		name              string
+		singleTweak       []byte
+		doubleTweak       *btcec.PrivateKey
+		expectedPrivBytes []byte
+		expectedPubBytes  []byte
 	}{
 		{
-			name:        "no tweaks applied",
-			singleTweak: nil,
-			doubleTweak: nil,
-			validate: func(t *testing.T, result *btcec.PrivateKey,
-				_ *btcec.PublicKey) {
-
-				// Should return the original private key
-				// unchanged.
-				require.Equal(
-					t, privKey.Serialize(),
-					result.Serialize(),
-					"expected private key to be unchanged",
-				)
-			},
+			name:              "no tweaks applied",
+			singleTweak:       nil,
+			doubleTweak:       nil,
+			expectedPrivBytes: privKey.Serialize(),
+			expectedPubBytes:  pubKey.SerializeCompressed(),
 		},
 		{
-			name:        "single tweak only",
-			singleTweak: singleTweakBytes,
-			doubleTweak: nil,
-			validate: func(t *testing.T, result *btcec.PrivateKey,
-				_ *btcec.PublicKey) {
-
-				// Manually apply single tweak to verify.
-				expected := input.TweakPrivKey(
-					privKey, singleTweakBytes,
-				)
-				require.Equal(
-					t, expected.Serialize(),
-					result.Serialize(),
-					"single tweak not applied correctly",
-				)
-				// Ensure it's different from the original.
-				require.NotEqual(
-					t, privKey.Serialize(),
-					result.Serialize(),
-					"tweaked key should differ from "+
-						"original",
-				)
-			},
+			name:              "single tweak only",
+			singleTweak:       singleTweakBytes,
+			doubleTweak:       nil,
+			expectedPrivBytes: singleExpected.Serialize(),
+			expectedPubBytes: singleExpected.PubKey().
+				SerializeCompressed(),
 		},
 		{
-			name:        "double tweak only",
-			singleTweak: nil,
-			doubleTweak: doubleTweak,
-			validate: func(t *testing.T, result *btcec.PrivateKey,
-				_ *btcec.PublicKey) {
-
-				// Manually apply double tweak to verify.
-				expected := input.DeriveRevocationPrivKey(
-					privKey, doubleTweak,
-				)
-				require.Equal(
-					t, expected.Serialize(),
-					result.Serialize(),
-					"double tweak not applied correctly",
-				)
-				// Ensure it's different from the original.
-				require.NotEqual(
-					t, privKey.Serialize(),
-					result.Serialize(),
-					"tweaked key should differ from "+
-						"original",
-				)
-			},
+			name:              "double tweak only",
+			singleTweak:       nil,
+			doubleTweak:       doubleTweak,
+			expectedPrivBytes: doubleExpected.Serialize(),
+			expectedPubBytes: doubleExpected.PubKey().
+				SerializeCompressed(),
 		},
 		{
-			name:        "both tweaks combined",
-			singleTweak: singleTweakBytes,
-			doubleTweak: doubleTweak,
-			validate: func(t *testing.T, result *btcec.PrivateKey,
-				origPubKey *btcec.PublicKey) {
-
-				// Manually apply both tweaks in order: double
-				// first, then single.
-				afterDouble := input.DeriveRevocationPrivKey(
-					privKey, doubleTweak,
-				)
-				expected := input.TweakPrivKey(
-					afterDouble, singleTweakBytes,
-				)
-				require.Equal(
-					t, expected.Serialize(),
-					result.Serialize(),
-					"combined tweaks not applied correctly",
-				)
-				// Ensure it's different from single tweak only.
-				singleOnly := input.TweakPrivKey(
-					privKey, singleTweakBytes,
-				)
-				require.NotEqual(
-					t, singleOnly.Serialize(),
-					result.Serialize(),
-					"combined tweak should differ from "+
-						"single tweak only",
-				)
-
-				// Calculate the expected tweaked public key by
-				// applying the same tweaks to the original
-				// public key.
-				doubleTweakPub := doubleTweak.PubKey()
-				afterDoublePub := input.DeriveRevocationPubkey(
-					origPubKey, doubleTweakPub,
-				)
-				finalPK := input.TweakPubKeyWithTweak(
-					afterDoublePub, singleTweakBytes,
-				)
-
-				// Verify that the tweaked private key can sign
-				// for the expected tweaked public key.
-				testMsg := []byte("test message for signing")
-				msgHash := sha256.Sum256(testMsg)
-				signature := ecdsa.Sign(result, msgHash[:])
-
-				// Verify the signature with the tweaked public
-				// key.
-				require.True(
-					t,
-					signature.Verify(msgHash[:], finalPK),
-					"signature verification failed for "+
-						"combined tweaked key",
-				)
-			},
+			name:              "both tweaks combined",
+			singleTweak:       singleTweakBytes,
+			doubleTweak:       doubleTweak,
+			expectedPrivBytes: combinedExpected.Serialize(),
+			expectedPubBytes: combinedExpected.PubKey().
+				SerializeCompressed(),
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Create a sign descriptor with the test tweaks.
-			signDesc := &input.SignDescriptor{
-				SingleTweak: tc.singleTweak,
-				DoubleTweak: tc.doubleTweak,
-			}
+			t.Parallel()
 
-			// Call the function under test.
-			result, err := maybeTweakPrivKey(signDesc, privKey)
+			// Arrange: Copy the base private key so Apply mutates
+			// an isolated instance per case.
+			privCopy, _ := btcec.PrivKeyFromBytes(
+				privKey.Serialize(),
+			)
+
+			// Act: Build the declarative KeyTweak, apply it to the
+			// private and public keys, and sign msgHash.
+			tweak, err := buildKeyTweak(
+				pubKey, tc.singleTweak, tc.doubleTweak,
+			)
 			require.NoError(t, err)
-			require.NotNil(t, result)
+			require.NoError(t, tweak.Apply(privCopy))
 
-			// Validate the result.
-			tc.validate(t, result, pubKey)
+			derivedPub, err := tweak.PubKey(pubKey)
+			require.NoError(t, err)
+
+			sig := ecdsa.Sign(privCopy, msgHash[:])
+
+			// Assert: Verify derived private key, derived public
+			// key, and ECDSA signature validity.
+			require.Equal(
+				t, tc.expectedPrivBytes, privCopy.Serialize(),
+			)
+			require.Equal(
+				t, tc.expectedPubBytes,
+				derivedPub.SerializeCompressed(),
+			)
+			require.True(t, sig.Verify(msgHash[:], derivedPub))
 		})
 	}
 }
@@ -575,8 +604,7 @@ func TestSignCompactWithAddrSuccess(t *testing.T) {
 
 // TestSignCompactWithAddrError verifies that SignCompactWithAddr enforces
 // public-boundary validation for nil addresses and non-32-byte digests and
-// wraps waddrmgr.ErrAddressNotFound when given an address not owned by the
-// wallet.
+// wraps base.ErrAddressNotFound when given an address not owned by the wallet.
 func TestSignCompactWithAddrError(t *testing.T) {
 	// Arrange: Initialize a test regtest wallet, derive one owned address
 	// for digest-length checks, and prepare a valid 32-byte digest shared
@@ -641,11 +669,256 @@ func TestSignCompactWithAddrError(t *testing.T) {
 		)
 
 		// Assert: Confirm nil signature bytes and that the returned
-		// error wraps waddrmgr.ManagerError with ErrAddressNotFound.
+		// error wraps base.ErrAddressNotFound.
 		require.Nil(t, sigBytes)
-
-		var mgrErr waddrmgr.ManagerError
-		require.ErrorAs(t, signErr, &mgrErr)
-		require.Equal(t, waddrmgr.ErrAddressNotFound, mgrErr.ErrorCode)
+		require.ErrorIs(t, signErr, base.ErrAddressNotFound)
 	})
+}
+
+// TestImportedXPubSignerError verifies that a spendable wallet importing an
+// external watch-only account xpub colliding with local account 0 rejects
+// SignCompactWithAddr, SignOutputRaw, and tweaked ComputeInputScript instead of
+// signing with the local wallet's account-0 private key.
+func TestImportedXPubSignerError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a spendable wallet, derive a foreign m/84'/0'/0'
+	// xpub from an independent seed, import it as "hw-acct", and obtain its
+	// first external BIP-0084 address metadata.
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	foreignSeed := make([]byte, 32)
+	for i := range foreignSeed {
+		foreignSeed[i] = 0x42
+	}
+	foreignMaster, err := hdkeychain.NewMaster(foreignSeed, netParams)
+	require.NoError(t, err)
+	purposeKey, err := foreignMaster.Derive(hardenedKey(84))
+	require.NoError(t, err)
+	coinKey, err := purposeKey.Derive(hardenedKey(0))
+	require.NoError(t, err)
+	acctKey, err := coinKey.Derive(hardenedKey(0))
+	require.NoError(t, err)
+	acctXPub, err := acctKey.Neuter()
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	fp := base.MasterFingerprint(0x01020304)
+	_, err = w.wallet.ImportAccount(ctx, base.ImportAccountParams{
+		XPub:                 acctXPub,
+		MasterKeyFingerprint: &fp,
+		Name:                 "hw-acct",
+		AddrType:             waddrmgr.WitnessPubKey,
+	}, false)
+	require.NoError(t, err)
+
+	importedAddrInfo, err := w.wallet.NewAddress(
+		ctx, base.NewAccountSelectorByName(
+			waddrmgr.KeyScopeBIP0084, "hw-acct",
+		), false,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, importedAddrInfo.PubKey)
+	require.NotNil(t, importedAddrInfo.Derivation)
+	require.Zero(t, importedAddrInfo.Derivation.Account)
+	require.NotEqual(
+		t, firstAddressPubKey,
+		hex.EncodeToString(importedAddrInfo.PubKey.SerializeCompressed()),
+	)
+
+	pkScript, err := txscript.PayToAddrScript(importedAddrInfo.Addr)
+	require.NoError(t, err)
+
+	prevOut := &wire.TxOut{
+		Value:    100_000,
+		PkScript: pkScript,
+	}
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0xaa},
+				Index: 0,
+			},
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    90_000,
+			PkScript: pkScript,
+		}},
+	}
+	sigHashes := txscript.NewTxSigHashes(
+		tx, txscript.NewCannedPrevOutputFetcher(
+			prevOut.PkScript, prevOut.Value,
+		),
+	)
+	digest := sha256.Sum256([]byte("watch-only collision test"))
+	singleTweak := make([]byte, 32)
+	singleTweak[0] = 0x07
+
+	// Act: Call SignCompactWithAddr on the imported watch-only address.
+	compactSig, err := w.SignCompactWithAddr(
+		importedAddrInfo.Addr, digest[:],
+	)
+
+	// Assert: Signing must reject the watch-only imported address with
+	// ErrNoAssocPrivateKey rather than using colliding local account 0.
+	require.Nil(t, compactSig)
+	require.ErrorIs(t, err, base.ErrNoAssocPrivateKey)
+
+	// Act: Call SignOutputRaw with an empty KeyLocator and the imported
+	// public key.
+	rawSig, err := w.SignOutputRaw(tx, &input.SignDescriptor{
+		KeyDesc: keychain.KeyDescriptor{
+			PubKey: importedAddrInfo.PubKey,
+		},
+		Output:        prevOut,
+		WitnessScript: pkScript,
+		SigHashes:     sigHashes,
+		HashType:      txscript.SigHashAll,
+		SignMethod:    input.WitnessV0SignMethod,
+		InputIndex:    0,
+	})
+
+	// Assert: Raw output signing must reject the imported public key with
+	// ErrNoAssocPrivateKey.
+	require.Nil(t, rawSig)
+	require.ErrorIs(t, err, base.ErrNoAssocPrivateKey)
+
+	// Act: Call ComputeInputScript with a single tweak on the imported
+	// watch-only output.
+	scriptSig, err := w.ComputeInputScript(tx, &input.SignDescriptor{
+		SingleTweak: singleTweak,
+		Output:      prevOut,
+		SigHashes:   sigHashes,
+		HashType:    txscript.SigHashAll,
+		SignMethod:  input.WitnessV0SignMethod,
+		InputIndex:  0,
+	})
+
+	// Assert: Tweaked input script computation must reject the imported
+	// output with ErrNoAssocPrivateKey.
+	require.Nil(t, scriptSig)
+	require.ErrorIs(t, err, base.ErrNoAssocPrivateKey)
+}
+
+// TestComputeInputScriptTaprootMissingSigHashesError verifies that
+// ComputeInputScript rejects a tweaked multi-input Taproot spend when neither
+// PrevOutputFetcher nor SigHashes is provided.
+func TestComputeInputScriptTaprootMissingSigHashesError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a spendable wallet, a wallet-owned P2TR output, and a tweaked
+	// two-input tx with both PrevOutputFetcher and SigHashes absent.
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	addr, err := w.NewAddress(
+		lnwallet.TaprootPubkey, false, lnwallet.DefaultAccountName,
+	)
+	require.NoError(t, err)
+
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0x01},
+				Index: 0,
+			}},
+			{PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{0x02},
+				Index: 0,
+			}},
+		},
+		TxOut: []*wire.TxOut{{
+			Value:    50_000,
+			PkScript: pkScript,
+		}},
+	}
+	singleTweak := make([]byte, 32)
+	singleTweak[0] = 1
+	signDesc := &input.SignDescriptor{
+		Output: &wire.TxOut{
+			Value:    60_000,
+			PkScript: pkScript,
+		},
+		SingleTweak: singleTweak,
+		HashType:    txscript.SigHashDefault,
+		InputIndex:  0,
+	}
+
+	// Act by computing the tweaked Taproot input script through the public
+	// signing entry point without multi-input sighash context.
+	script, err := w.ComputeInputScript(tx, signDesc)
+
+	// Assert an explicit error is returned instead of building a
+	// single-input canned fetcher.
+	require.Nil(t, script)
+	require.ErrorContains(t, err, "multi-input taproot spend")
+}
+
+// TestSignOutputRawTaprootSigHashesSuccess verifies that SignOutputRaw rebuilds
+// Taproot sighashes from PrevOutputFetcher even when a caller supplies a
+// v0-only TxSigHashes cache.
+func TestSignOutputRawTaprootSigHashesSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a spendable wallet and a two-input tx spending a Taproot
+	// key-path output where SigHashes is v0-only while PrevOutputFetcher
+	// has all input prevouts.
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	keyRing := keychain.NewBtcWalletKeyRing(
+		w.InternalWallet(), netParams.HDCoinType,
+	)
+	keyDesc, err := keyRing.DeriveNextKey(keychain.KeyFamilyMultiSig)
+	require.NoError(t, err)
+
+	tapKey := txscript.ComputeTaprootKeyNoScript(keyDesc.PubKey)
+	pkScript, err := txscript.PayToTaprootScript(tapKey)
+	require.NoError(t, err)
+
+	op0 := wire.OutPoint{Hash: chainhash.Hash{0x01}, Index: 0}
+	op1 := wire.OutPoint{Hash: chainhash.Hash{0x02}, Index: 0}
+	out0 := &wire.TxOut{Value: 80_000, PkScript: pkScript}
+	out1 := &wire.TxOut{Value: 40_000, PkScript: pkScript}
+	tx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{
+			{PreviousOutPoint: op0},
+			{PreviousOutPoint: op1},
+		},
+		TxOut: []*wire.TxOut{{Value: 100_000, PkScript: pkScript}},
+	}
+	fetcher := txscript.NewMultiPrevOutFetcher(
+		map[wire.OutPoint]*wire.TxOut{op0: out0, op1: out1},
+	)
+	signDesc := &input.SignDescriptor{
+		KeyDesc:           keyDesc,
+		Output:            out0,
+		SigHashes:         input.NewTxSigHashesV0Only(tx),
+		PrevOutputFetcher: fetcher,
+		HashType:          txscript.SigHashDefault,
+		SignMethod:        input.TaprootKeySpendBIP0086SignMethod,
+		InputIndex:        0,
+	}
+
+	// Act by generating a raw Taproot key-path signature.
+	sig, err := w.SignOutputRaw(tx, signDesc)
+	require.NoError(t, err)
+
+	// Assert the resulting witness signature executes cleanly against the
+	// full multi-input Taproot sighash cache.
+	tx.TxIn[0].Witness = wire.TxWitness{sig.Serialize()}
+	fullHashes := txscript.NewTxSigHashes(tx, fetcher)
+	vm, err := txscript.NewEngine(
+		out0.PkScript, tx, 0, txscript.StandardVerifyFlags, nil,
+		fullHashes, out0.Value, fetcher,
+	)
+	require.NoError(t, err)
+	require.NoError(t, vm.Execute())
 }

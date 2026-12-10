@@ -456,6 +456,45 @@ func TestStopDaemonFailsOnRecoveryQueryError(t *testing.T) {
 	}
 }
 
+// TestStopDaemonStartupRescanPendingError verifies StopDaemon rejects shutdown
+// with FailedPrecondition while a startup birthday rewind is queued, without
+// requiring a published recovery reader.
+func TestStopDaemonStartupRescanPendingError(t *testing.T) {
+	// Arrange an rpcServer with a queued startup rescan and nil reader.
+	var interceptor signal.Interceptor
+	require.Eventually(t, func() bool {
+		var err error
+		interceptor, err = signal.Intercept()
+
+		return err == nil
+	}, time.Second, time.Millisecond)
+	t.Cleanup(func() {
+		interceptor.RequestShutdown()
+		<-interceptor.ShutdownChannel()
+	})
+
+	r := &rpcServer{
+		interceptor: interceptor,
+	}
+	r.startupRescanPending.Store(true)
+
+	// Act by requesting daemon shutdown before a recovery reader is set.
+	response, err := r.StopDaemon(t.Context(), &lnrpc.StopRequest{})
+
+	// Assert FailedPrecondition is returned and no shutdown is signaled.
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Nil(t, response)
+
+	select {
+	case <-interceptor.ShutdownChannel():
+		require.FailNow(
+			t, "rejected shutdown reached signal handler",
+		)
+
+	case <-time.After(10 * time.Millisecond):
+	}
+}
+
 // TestRemoteSignerMandatoryMiddleware proves unregistered main-chain mandatory
 // middleware cannot block authenticated registration on the dedicated server.
 func TestRemoteSignerMandatoryMiddleware(t *testing.T) {
@@ -832,10 +871,10 @@ var _ lnwallet.WalletController = (*walletBalanceMock)(nil)
 
 // ListAccounts records an account listing call on the mock wallet.
 func (m *walletBalanceMock) ListAccounts(name string,
-	keyScope *waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+	keyScope *waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
 
 	args := m.Called(name, keyScope)
-	accounts, _ := args.Get(0).([]*waddrmgr.AccountProperties)
+	accounts, _ := args.Get(0).([]*base.AccountInfo)
 
 	return accounts, args.Error(1)
 }
@@ -917,51 +956,58 @@ func TestWalletBalanceDefaultScopesSuccess(t *testing.T) {
 	bip86Scope := waddrmgr.KeyScopeBIP0086
 	bip44Scope := waddrmgr.KeyScopeBIP0044
 
+	defaultAcctNum := base.AccountNumber(waddrmgr.DefaultAccountNum)
+	importedAcctNum := base.AccountNumber(waddrmgr.ImportedAddrAccount)
+	customAcctNum := base.AccountNumber(1)
+
 	scopeErrMissing := waddrmgr.ManagerError{
 		ErrorCode: waddrmgr.ErrScopeNotFound,
 	}
-	bip49Accounts := []*waddrmgr.AccountProperties{
+	bip49Accounts := []*base.AccountInfo{
 		{
 			KeyScope:      bip49Scope,
-			AccountNumber: waddrmgr.DefaultAccountNum,
+			AccountNumber: &defaultAcctNum,
 			AccountName:   lnwallet.DefaultAccountName,
 			IsWatchOnly:   true,
 		},
 		{
 			KeyScope:         bip49Scope,
-			AccountNumber:    waddrmgr.ImportedAddrAccount,
+			AccountNumber:    &importedAcctNum,
 			AccountName:      waddrmgr.ImportedAddrAccountName,
 			ImportedKeyCount: 1,
+			IsImported:       true,
 			IsWatchOnly:      true,
 		},
 	}
-	bip84Accounts := []*waddrmgr.AccountProperties{
+	bip84Accounts := []*base.AccountInfo{
 		{
 			KeyScope:      bip84Scope,
-			AccountNumber: waddrmgr.DefaultAccountNum,
+			AccountNumber: &defaultAcctNum,
 			AccountName:   lnwallet.DefaultAccountName,
 			IsWatchOnly:   true,
 		},
 		{
 			KeyScope:         bip84Scope,
-			AccountNumber:    waddrmgr.ImportedAddrAccount,
+			AccountNumber:    &importedAcctNum,
 			AccountName:      waddrmgr.ImportedAddrAccountName,
 			ImportedKeyCount: 1,
+			IsImported:       true,
 			IsWatchOnly:      true,
 		},
 		{
 			KeyScope:      bip84Scope,
-			AccountNumber: 1,
+			AccountNumber: &customAcctNum,
 			AccountName:   "custom",
 			IsWatchOnly:   true,
 		},
 	}
-	bip86Accounts := []*waddrmgr.AccountProperties{
+	bip86Accounts := []*base.AccountInfo{
 		{
 			KeyScope:         bip86Scope,
-			AccountNumber:    waddrmgr.ImportedAddrAccount,
+			AccountNumber:    &importedAcctNum,
 			AccountName:      waddrmgr.ImportedAddrAccountName,
 			ImportedKeyCount: 0,
+			IsImported:       true,
 			IsWatchOnly:      true,
 		},
 	}
@@ -1045,10 +1091,11 @@ func TestWalletBalanceNamedFilterSuccess(t *testing.T) {
 	walletMock := &walletBalanceMock{}
 	defer walletMock.AssertExpectations(t)
 
-	customAccounts := []*waddrmgr.AccountProperties{
+	customAcctNum := base.AccountNumber(1)
+	customAccounts := []*base.AccountInfo{
 		{
 			KeyScope:      waddrmgr.KeyScopeBIP0084,
-			AccountNumber: 1,
+			AccountNumber: &customAcctNum,
 			AccountName:   "custom",
 		},
 	}

@@ -614,6 +614,10 @@ type rpcServer struct {
 
 	cfg *Config
 
+	// startupRescanPending holds wallet recovery progress at zero while an
+	// initial startup sync completes ahead of a scheduled birthday rewind.
+	startupRescanPending atomic.Bool
+
 	// subServers are a set of sub-RPC servers that use the same gRPC and
 	// listening sockets as the main RPC server, but which maintain their
 	// own independent service. This allows us to expose a set of
@@ -3590,13 +3594,28 @@ func (r *rpcServer) GetDebugInfo(_ context.Context,
 	return resp, nil
 }
 
+// walletRecoveryInfo returns the current wallet recovery mode and rescan
+// progress, holding progress at zero while a startup birthday rewind is queued.
+func (r *rpcServer) walletRecoveryInfo() (bool, float64, error) {
+	if r.startupRescanPending.Load() {
+		return true, 0, nil
+	}
+
+	reader := r.recoveryReader.Load()
+	if reader == nil {
+		return false, 0, nil
+	}
+
+	return (*reader)()
+}
+
 // GetRecoveryInfo returns a boolean indicating whether the wallet is started
 // in recovery mode, whether the recovery is finished, and the progress made
 // so far.
 func (r *rpcServer) GetRecoveryInfo(ctx context.Context,
 	in *lnrpc.GetRecoveryInfoRequest) (*lnrpc.GetRecoveryInfoResponse, error) {
 
-	isRecoveryMode, progress, err := r.server.cc.Wallet.GetRecoveryInfo()
+	isRecoveryMode, progress, err := r.walletRecoveryInfo()
 	if err != nil {
 		return nil, fmt.Errorf("unable to get wallet recovery info: %w",
 			err)
@@ -3824,7 +3843,7 @@ func (r *rpcServer) SubscribePeerEvents(req *lnrpc.PeerEventSubscription,
 // on-chain key scopes are queried because WalletBalance ignores internal
 // BIP0043 channel-key accounts.
 func (r *rpcServer) listWalletBalanceAccounts(
-	account string) ([]*waddrmgr.AccountProperties, error) {
+	account string) ([]*wallet.AccountInfo, error) {
 
 	// Preserve direct name-filtered lookup without constraining the key
 	// scope when the caller requests a specific account.
@@ -3834,7 +3853,7 @@ func (r *rpcServer) listWalletBalanceAccounts(
 
 	// Enumerate only the default on-chain scopes so internal BIP0043
 	// channel-key scopes are never loaded during balance queries.
-	var accounts []*waddrmgr.AccountProperties
+	var accounts []*wallet.AccountInfo
 	for _, scope := range waddrmgr.DefaultKeyScopes {
 		scopeAccounts, err := r.server.cc.Wallet.ListAccounts(
 			"", &scope,
@@ -6915,27 +6934,23 @@ func (r *rpcServer) setRecoveryReader(reader func() (bool, float64, error)) {
 func (r *rpcServer) StopDaemon(_ context.Context,
 	_ *lnrpc.StopRequest) (*lnrpc.StopResponse, error) {
 
-	// Read only the safely published dependency, not r.server while addDeps
-	// can still be populating it. Query live progress rather than a
-	// snapshot.
-	reader := r.recoveryReader.Load()
-	if reader != nil {
-		recovering, progress, err := (*reader)()
-		if err != nil {
-			return nil, fmt.Errorf("unable to get wallet recovery "+
-				"info: %w", err)
-		}
+	// Query only the safely published recovery reader (holding progress at
+	// zero while a startup birthday rewind is queued), not r.server while
+	// addDeps can still be populating it.
+	recovering, progress, err := r.walletRecoveryInfo()
+	if err != nil {
+		return nil, fmt.Errorf("unable to get wallet recovery info: %w",
+			err)
+	}
 
-		// Let callers identify recovery refusals without parsing an
-		// operator-facing message.
-		if recovering && progress < 1 {
-			return nil, status.Error(
-				codes.FailedPrecondition,
-				"wallet recovery in progress, cannot "+
-					"shut down, please wait until rescan "+
-					"finishes",
-			)
-		}
+	// Let callers identify recovery refusals without parsing an
+	// operator-facing message.
+	if recovering && progress < 1 {
+		return nil, status.Error(
+			codes.FailedPrecondition,
+			"wallet recovery in progress, cannot shut down, "+
+				"please wait until rescan finishes",
+		)
 	}
 
 	r.interceptor.RequestShutdown()

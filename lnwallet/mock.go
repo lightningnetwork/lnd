@@ -69,13 +69,13 @@ func (w *mockWalletController) FetchOutpointInfo(
 	return utxo, nil
 }
 
-// ScriptForOutput returns the address, witness program and redeem script for a
-// given UTXO. An error is returned if the UTXO does not belong to our wallet or
-// it is not a managed pubKey address.
-func (w *mockWalletController) ScriptForOutput(*wire.TxOut) (
-	waddrmgr.ManagedPubKeyAddress, []byte, []byte, error) {
+// ScriptForOutput returns the wallet metadata and spending scripts for a given
+// UTXO. An error is returned if the UTXO does not belong to our wallet or it
+// is not a managed pubKey address.
+func (w *mockWalletController) ScriptForOutput(
+	*wire.TxOut) (*base.OutputScriptInfo, error) {
 
-	return nil, nil, nil, nil
+	return nil, nil
 }
 
 // ConfirmedBalance currently returns dummy values.
@@ -111,14 +111,14 @@ func (w *mockWalletController) IsOurAddress(address.Address) bool {
 
 // AddressInfo currently returns a dummy value.
 func (w *mockWalletController) AddressInfo(
-	address.Address) (waddrmgr.ManagedAddress, error) {
+	address.Address) (*base.AddressInfo, error) {
 
 	return nil, nil
 }
 
 // ListAccounts currently returns a dummy value.
 func (w *mockWalletController) ListAccounts(string,
-	*waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+	*waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
 
 	return nil, nil
 }
@@ -137,14 +137,14 @@ func (w *mockWalletController) ListAddresses(string,
 
 // CreateAccount currently returns a dummy value.
 func (w *mockWalletController) CreateAccount(waddrmgr.KeyScope,
-	string) (*waddrmgr.AccountProperties, error) {
+	string) (*base.AccountInfo, error) {
 
 	return nil, nil
 }
 
 // ImportAccount currently returns a dummy value.
 func (w *mockWalletController) ImportAccount(string, *hdkeychain.ExtendedKey,
-	uint32, *waddrmgr.AddressType, bool) (*waddrmgr.AccountProperties,
+	uint32, *waddrmgr.AddressType, bool) (*base.AccountInfo,
 	[]address.Address, []address.Address, error) {
 
 	return nil, nil, nil, nil
@@ -158,8 +158,8 @@ func (w *mockWalletController) ImportPublicKey(*btcec.PublicKey,
 }
 
 // ImportTaprootScript currently returns a dummy value.
-func (w *mockWalletController) ImportTaprootScript(waddrmgr.KeyScope,
-	*waddrmgr.Tapscript) (waddrmgr.ManagedAddress, error) {
+func (w *mockWalletController) ImportTaprootScript(
+	*waddrmgr.Tapscript) (*base.AddressInfo, error) {
 
 	return nil, nil
 }
@@ -237,8 +237,7 @@ func (w *mockWalletController) ListLeasedOutputs() (
 // FundPsbt currently does nothing.
 func (w *mockWalletController) FundPsbt(*psbt.Packet, int32,
 	chainfee.SatPerKWeight, string, *waddrmgr.KeyScope,
-	base.CoinSelectionStrategy, func(utxo wtxmgr.Credit) bool) (int32,
-	error) {
+	base.CoinSelectionStrategy, func(utxo base.Utxo) bool) (int32, error) {
 
 	return 0, nil
 }
@@ -303,6 +302,18 @@ func (w *mockWalletController) SubscribeTransactions() (TransactionSubscription,
 // IsSynced currently returns dummy values.
 func (w *mockWalletController) IsSynced() (bool, int64, error) {
 	return true, int64(0), nil
+}
+
+// WaitForSync lets the already-synced fixture honor startup cancellation.
+func (w *mockWalletController) WaitForSync(ctx context.Context) error {
+	return ctx.Err()
+}
+
+// WaitForBlock implements lnwallet.WalletController by checking ctx.Err().
+func (w *mockWalletController) WaitForBlock(ctx context.Context, _ int32,
+	_ chainhash.Hash) error {
+
+	return ctx.Err()
 }
 
 // GetRecoveryInfo currently returns dummy values.

@@ -240,7 +240,7 @@ func (r *RPCKeyRing) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 //
 // NOTE: This is a part of the WalletController interface.
 func (r *RPCKeyRing) CreateAccount(waddrmgr.KeyScope,
-	string) (*waddrmgr.AccountProperties, error) {
+	string) (*basewallet.AccountInfo, error) {
 
 	return nil, ErrRemoteSigningAccountCreation
 }
@@ -281,7 +281,10 @@ func (r *RPCKeyRing) FinalizePsbt(packet *psbt.Packet, _ string) error {
 	// ones to sign. If there is any input without witness data that we
 	// cannot sign because it's not our UTXO, this will be a hard failure.
 	tx := packet.UnsignedTx
-	prevOutFetcher := basewallet.PsbtPrevOutputFetcher(packet)
+	prevOutFetcher, err := basewallet.PsbtPrevOutputFetcher(packet)
+	if err != nil {
+		return err
+	}
 	sigHashes := txscript.NewTxSigHashes(tx, prevOutFetcher)
 	for idx, txIn := range tx.TxIn {
 		in := packet.Inputs[idx]
@@ -660,17 +663,17 @@ func (r *RPCKeyRing) SignOutputRaw(tx *wire.MsgTx,
 func (r *RPCKeyRing) ComputeInputScript(tx *wire.MsgTx,
 	signDesc *input.SignDescriptor) (*input.Script, error) {
 
-	addr, witnessProgram, sigScript, err := r.WalletController.ScriptForOutput(
+	scriptInfo, err := r.WalletController.ScriptForOutput(
 		signDesc.Output,
 	)
 	if err != nil {
 		return nil, err
 	}
-	signDesc.WitnessScript = witnessProgram
+	signDesc.WitnessScript = scriptInfo.WitnessProgram
 
 	// If this is a p2tr address, then it must be a BIP0086 key spend if we
 	// are coming through this path (instead of SignOutputRaw).
-	switch addr.AddrType() {
+	switch scriptInfo.AddrType {
 	case waddrmgr.TaprootPubKey:
 		signDesc.SignMethod = input.TaprootKeySpendBIP0086SignMethod
 		signDesc.WitnessScript = nil
@@ -699,7 +702,7 @@ func (r *RPCKeyRing) ComputeInputScript(tx *wire.MsgTx,
 
 	// Let's give the TX to the remote instance now, so it can sign the
 	// input.
-	sig, err := r.remoteSign(tx, signDesc, witnessProgram)
+	sig, err := r.remoteSign(tx, signDesc, scriptInfo.WitnessProgram)
 	if err != nil {
 		return nil, fmt.Errorf("error signing with remote instance: %w",
 			err)
@@ -711,9 +714,9 @@ func (r *RPCKeyRing) ComputeInputScript(tx *wire.MsgTx,
 	return &input.Script{
 		Witness: wire.TxWitness{
 			append(sig.Serialize(), byte(signDesc.HashType)),
-			addr.PubKey().SerializeCompressed(),
+			scriptInfo.PubKey.SerializeCompressed(),
 		},
-		SigScript: sigScript,
+		SigScript: scriptInfo.SigScript,
 	}, nil
 }
 
@@ -1072,20 +1075,44 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 				"public key %x: %w", pubKeyBytes, err)
 		}
 
-		managedAddr, err := r.AddressInfo(addr)
+		addrInfo, err := r.AddressInfo(addr)
 		if err != nil {
+			// A key at (KeyFamilyMultiSig=0, Index=0) has an empty
+			// locator (IsEmpty() == true) and therefore enters
+			// Case 1. When derived via non-allocating DeriveKey
+			// instead of DeriveNextKey, no address record is
+			// persisted in the watch-only wallet, so AddressInfo
+			// returns ErrAddressNotFound. Verify the pubkey
+			// directly against watchOnlyKeyRing while leaving the
+			// already-zero KeyLocator intact.
+			if errors.Is(err, basewallet.ErrAddressNotFound) {
+				zeroLoc := keychain.KeyLocator{
+					Family: keychain.KeyFamilyMultiSig,
+					Index:  0,
+				}
+				desc, dErr := r.watchOnlyKeyRing.DeriveKey(
+					zeroLoc,
+				)
+				if dErr == nil && desc.PubKey.IsEqual(
+					signDesc.KeyDesc.PubKey,
+				) {
+
+					break
+				}
+			}
+
 			return nil, fmt.Errorf("error fetching address info "+
 				"for public key %x: %w", pubKeyBytes, err)
 		}
 
-		pubKeyAddr, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
-		if !ok {
+		if addrInfo.PubKey == nil || addrInfo.Derivation == nil {
 			return nil, fmt.Errorf("address derived for public "+
 				"key %x is not a p2wkh address", pubKeyBytes)
 		}
 
-		scope, path, _ := pubKeyAddr.DerivationInfo()
-		if scope.Purpose != keychain.BIP0043Purpose {
+		if addrInfo.Derivation.KeyScope.Purpose !=
+			keychain.BIP0043Purpose {
+
 			return nil, fmt.Errorf("address derived for public "+
 				"key %x is not in custom key scope %d'",
 				pubKeyBytes, keychain.BIP0043Purpose)
@@ -1094,8 +1121,8 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 		// We now have all the information we need to complete our key
 		// locator information.
 		signDesc.KeyDesc.KeyLocator = keychain.KeyLocator{
-			Family: keychain.KeyFamily(path.InternalAccount),
-			Index:  path.Index,
+			Family: keychain.KeyFamily(addrInfo.Derivation.Account),
+			Index:  addrInfo.Derivation.Index,
 		}
 
 	// Case 2: Family and index only. This case is easy, we can just go

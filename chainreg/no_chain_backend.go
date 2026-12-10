@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
@@ -269,6 +270,53 @@ func (n *NoChainSource) Notifications() <-chan interface{} {
 	defer n.mu.Unlock()
 
 	return n.notifChan
+}
+
+// noChainEventSub is a no-op chain.EventSubscription for NoChainSource.
+type noChainEventSub struct{}
+
+// Compile-time check that noChainEventSub satisfies chain.EventSubscription.
+var _ chain.EventSubscription = noChainEventSub{}
+
+// BlockEvents returns nil because NoChainSource never emits live block events.
+func (noChainEventSub) BlockEvents() <-chan chain.Event {
+	return nil
+}
+
+// MempoolTxns returns nil because NoChainSource never emits live mempool txns.
+func (noChainEventSub) MempoolTxns() <-chan *wtxmgr.TxRecord {
+	return nil
+}
+
+// Done returns nil because NoChainSource never closes a live event stream.
+func (noChainEventSub) Done() <-chan struct{} {
+	return nil
+}
+
+// Err returns nil because NoChainSource never terminates a live event stream.
+func (noChainEventSub) Err() error {
+	return nil
+}
+
+// Cancel is a no-op because NoChainSource has no live event stream.
+func (noChainEventSub) Cancel() {}
+
+// WatchAddrs is a no-op address watch registration for NoChainSource.
+func (noChainEventSub) WatchAddrs(context.Context, []address.Address) error {
+	return nil
+}
+
+// WatchOutputs is a no-op outpoint watch registration for NoChainSource.
+func (noChainEventSub) WatchOutputs(context.Context, []*wire.OutPoint) error {
+	return nil
+}
+
+// SubscribeChainEvents returns a no-op subscription because NoChainSource
+// produces no live chain events.
+func (n *NoChainSource) SubscribeChainEvents(
+	context.Context) chain.EventSubscription {
+
+	return noChainEventSub{}
 }
 
 func (n *NoChainSource) BackEnd() string {

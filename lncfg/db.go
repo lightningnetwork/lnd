@@ -2,20 +2,27 @@ package lncfg
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btclog/v2"
+	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/kvdb/etcd"
 	"github.com/lightningnetwork/lnd/kvdb/postgres"
 	"github.com/lightningnetwork/lnd/kvdb/sqlbase"
 	"github.com/lightningnetwork/lnd/kvdb/sqlite"
 	"github.com/lightningnetwork/lnd/lnrpc"
-	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
 	"github.com/lightningnetwork/lnd/sqldb"
 )
 
@@ -30,6 +37,7 @@ const (
 
 	SqliteChannelDBName  = "channel.sqlite"
 	SqliteChainDBName    = "chain.sqlite"
+	SqliteWalletDBName   = "wallet.sqlite"
 	SqliteNeutrinoDBName = "neutrino.sqlite"
 	SqliteTowerDBName    = "watchtower.sqlite"
 	SqliteNativeDBName   = "lnd.sqlite"
@@ -86,6 +94,8 @@ type DB struct {
 
 	UseNativeSQL bool `long:"use-native-sql" description:"If set to true, native SQL will be used instead of KV emulation for tables that support it. Subsystems which support native SQL tables: Invoices, Graph."`
 
+	UseNativeSQLWallet bool `long:"use-native-sql-wallet" description:"If set to true, native SQL wallet storage will be used for newly created wallets when using SQLite or Postgres backends. Automatic migration from existing KVDB wallets is not supported."`
+
 	SkipNativeSQLMigration bool `long:"skip-native-sql-migration" description:"If set to true, the KV to native SQL migration will be skipped. Note that this option is intended for users who experience non-resolvable migration errors. Enabling after there is a non-resolvable migration error that resulted in an incomplete migration will cause that partial migration to be abandoned and ignored and an empty database will be used instead. Since invoices are currently the only native SQL database used, our channels will still work but the invoice history will be forgotten. This option has no effect if native SQL is not in use (db.use-native-sql=false)."`
 
 	NoGraphCache bool `long:"no-graph-cache" description:"Don't use the in-memory graph cache for path finding. Much slower but uses less RAM. Can only be used with a bolt database backend."`
@@ -131,6 +141,7 @@ func DefaultDB() *DB {
 			QueryConfig:    *sqldb.DefaultSQLiteConfig(),
 		},
 		UseNativeSQL:           false,
+		UseNativeSQLWallet:     false,
 		SkipNativeSQLMigration: false,
 	}
 }
@@ -142,6 +153,10 @@ func (db *DB) Validate() error {
 		if db.UseNativeSQL {
 			return fmt.Errorf("cannot use native SQL with bolt " +
 				"backend")
+		}
+		if db.UseNativeSQLWallet {
+			return fmt.Errorf("cannot use native SQL wallet " +
+				"with bolt backend")
 		}
 
 	case SqliteBackend:
@@ -157,6 +172,10 @@ func (db *DB) Validate() error {
 		if db.UseNativeSQL {
 			return fmt.Errorf("cannot use native SQL with etcd " +
 				"backend")
+		}
+		if db.UseNativeSQLWallet {
+			return fmt.Errorf("cannot use native SQL wallet " +
+				"with etcd backend")
 		}
 
 		if !db.Etcd.Embedded && db.Etcd.Host == "" {
@@ -246,9 +265,18 @@ type DatabaseBackends struct {
 	// server data. This might be nil if the watchtower server is disabled.
 	TowerServerDB kvdb.Backend
 
-	// WalletDB is an option that instructs the wallet loader where to load
-	// the underlying wallet database from.
-	WalletDB btcwallet.LoaderOption
+	// WalletDBCfg configures the managed wallet's database backend.
+	WalletDBCfg wallet.ManagerConfig
+
+	// WalletDBProbe opens an existing legacy KVDB wallet database without
+	// creating a new bbolt file. Separate from WalletDBCfg.OpenKVDB (which
+	// creates wallet.db via kvdb.GetBoltBackend when absent), this probe
+	// lets pre-unlock discovery check existence and must be closed by the
+	// caller. Nil when native SQL wallet storage is selected.
+	//
+	// TODO(yy): remove it once kvdb is deprecated so NewManager + Start
+	// handles wallet discovery directly.
+	WalletDBProbe func(context.Context) (walletdb.DB, error)
 
 	// NativeSQLStore holds a reference to the native SQL store that can
 	// be used for native SQL queries for tables that already support it.
@@ -289,6 +317,24 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 	walletDBPath, towerServerDBPath string, towerClientEnabled,
 	towerServerEnabled bool, logger btclog.Logger) (*DatabaseBackends,
 	error) {
+
+	// Native SQL opt-in must not hide a local legacy wallet on either
+	// SQL database backend.
+	//
+	// TODO(yy): remove it once kvdb is deprecated.
+	if db.UseNativeSQLWallet &&
+		(db.Backend == PostgresBackend || db.Backend == SqliteBackend) {
+
+		boltWalletPath := filepath.Join(walletDBPath, WalletDBName)
+		if lnrpc.FileExists(boltWalletPath) {
+			return nil, fmt.Errorf("cannot enable "+
+				"--db.use-native-sql-wallet: legacy bbolt "+
+				"wallet database %q exists; automatic "+
+				"migration is not supported, remove "+
+				"--db.use-native-sql-wallet to open the "+
+				"existing wallet", boltWalletPath)
+		}
+	}
 
 	// We keep track of all the kvdb backends we actually open and return a
 	// reference to their close function so they can be cleaned up properly
@@ -368,17 +414,22 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		}
 		closeFuncs[NSTowerServerDB] = etcdTowerServerBackend.Close
 
-		etcdWalletBackend, err := kvdb.Open(
-			kvdb.EtcdBackendName, ctx,
-			db.Etcd.
-				CloneWithSubNamespace(NSWalletDB).
-				CloneWithSingleWriter(),
+		// Configure a lazy KVDB opener using the daemon lifetime
+		// context because kvdb/etcd retains the context passed to Open
+		// across the lifetime of the opened walletdb.DB handle.
+		//
+		// TODO(yy): remove it once kvdb is deprecated.
+		etcdWalletCfg := db.Etcd.
+			CloneWithSubNamespace(NSWalletDB).
+			CloneWithSingleWriter()
+		walletDBCfg := newKVDBManagerConfig(
+			func() (walletdb.DB, error) {
+				return kvdb.Open(
+					kvdb.EtcdBackendName, ctx,
+					etcdWalletCfg,
+				)
+			},
 		)
-		if err != nil {
-			return nil, fmt.Errorf("error opening etcd macaroon "+
-				"DB: %v", err)
-		}
-		closeFuncs[NSWalletDB] = etcdWalletBackend.Close
 
 		returnEarly = false
 
@@ -390,16 +441,10 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 			DecayedLogDB:  etcdDecayedLogBackend,
 			TowerClientDB: etcdTowerClientBackend,
 			TowerServerDB: etcdTowerServerBackend,
-			// The wallet loader will attempt to use/create the
-			// wallet in the replicated remote DB if we're running
-			// in a clustered environment. This will ensure that all
-			// members of the cluster have access to the same wallet
-			// state.
-			WalletDB: btcwallet.LoaderWithExternalWalletDB(
-				etcdWalletBackend,
-			),
-			Remote:     true,
-			CloseFuncs: closeFuncs,
+			WalletDBCfg:   walletDBCfg,
+			WalletDBProbe: walletDBCfg.OpenKVDB,
+			Remote:        true,
+			CloseFuncs:    closeFuncs,
 		}, nil
 
 	case PostgresBackend:
@@ -464,21 +509,12 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		}
 		closeFuncs[NSTowerServerDB] = postgresTowerServerBackend.Close
 
-		// Create a separate config for wallet with the global lock
-		// setting if configured.
-		postgresConfigWalletDB := GetPostgresConfigKVDB(db.Postgres)
-		postgresConfigWalletDB.WithGlobalLock = db.Postgres.
-			WalletDBWithGlobalLock
-
-		postgresWalletBackend, err := kvdb.Open(
-			kvdb.PostgresBackendName, ctx,
-			postgresConfigWalletDB, NSWalletDB,
+		walletDBCfg, err := resolvePostgresWalletConfig(
+			ctx, db.Postgres, db.UseNativeSQLWallet,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("error opening postgres wallet "+
-				"DB: %v", err)
+			return nil, err
 		}
-		closeFuncs[NSWalletDB] = postgresWalletBackend.Close
 
 		var nativeSQLStore sqldb.DB
 		if db.UseNativeSQL {
@@ -506,21 +542,15 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		returnEarly = false
 
 		return &DatabaseBackends{
-			GraphDB:       postgresBackend,
-			ChanStateDB:   postgresBackend,
-			HeightHintDB:  postgresBackend,
-			MacaroonDB:    postgresMacaroonBackend,
-			DecayedLogDB:  postgresDecayedLogBackend,
-			TowerClientDB: postgresTowerClientBackend,
-			TowerServerDB: postgresTowerServerBackend,
-			// The wallet loader will attempt to use/create the
-			// wallet in the replicated remote DB if we're running
-			// in a clustered environment. This will ensure that all
-			// members of the cluster have access to the same wallet
-			// state.
-			WalletDB: btcwallet.LoaderWithExternalWalletDB(
-				postgresWalletBackend,
-			),
+			GraphDB:        postgresBackend,
+			ChanStateDB:    postgresBackend,
+			HeightHintDB:   postgresBackend,
+			MacaroonDB:     postgresMacaroonBackend,
+			DecayedLogDB:   postgresDecayedLogBackend,
+			TowerClientDB:  postgresTowerClientBackend,
+			TowerServerDB:  postgresTowerServerBackend,
+			WalletDBCfg:    walletDBCfg,
+			WalletDBProbe:  walletDBCfg.OpenKVDB,
 			NativeSQLStore: nativeSQLStore,
 			Remote:         true,
 			CloseFuncs:     closeFuncs,
@@ -592,15 +622,12 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		}
 		closeFuncs[NSTowerServerDB] = sqliteTowerServerBackend.Close
 
-		sqliteWalletBackend, err := kvdb.Open(
-			kvdb.SqliteBackendName, ctx, sqliteConfig, walletDBPath,
-			SqliteChainDBName, NSWalletDB,
+		walletDBCfg, err := resolveSqliteWalletConfig(
+			ctx, sqliteConfig, walletDBPath, db.UseNativeSQLWallet,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("error opening sqlite macaroon "+
-				"DB: %v", err)
+			return nil, err
 		}
-		closeFuncs[NSWalletDB] = sqliteWalletBackend.Close
 
 		var nativeSQLStore sqldb.DB
 		if db.UseNativeSQL {
@@ -629,21 +656,15 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		returnEarly = false
 
 		return &DatabaseBackends{
-			GraphDB:       sqliteBackend,
-			ChanStateDB:   sqliteBackend,
-			HeightHintDB:  sqliteBackend,
-			MacaroonDB:    sqliteMacaroonBackend,
-			DecayedLogDB:  sqliteDecayedLogBackend,
-			TowerClientDB: sqliteTowerClientBackend,
-			TowerServerDB: sqliteTowerServerBackend,
-			// The wallet loader will attempt to use/create the
-			// wallet in the replicated remote DB if we're running
-			// in a clustered environment. This will ensure that all
-			// members of the cluster have access to the same wallet
-			// state.
-			WalletDB: btcwallet.LoaderWithExternalWalletDB(
-				sqliteWalletBackend,
-			),
+			GraphDB:        sqliteBackend,
+			ChanStateDB:    sqliteBackend,
+			HeightHintDB:   sqliteBackend,
+			MacaroonDB:     sqliteMacaroonBackend,
+			DecayedLogDB:   sqliteDecayedLogBackend,
+			TowerClientDB:  sqliteTowerClientBackend,
+			TowerServerDB:  sqliteTowerServerBackend,
+			WalletDBCfg:    walletDBCfg,
+			WalletDBProbe:  walletDBCfg.OpenKVDB,
 			NativeSQLStore: nativeSQLStore,
 			CloseFuncs:     closeFuncs,
 		}, nil
@@ -731,6 +752,13 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		closeFuncs[NSTowerServerDB] = towerServerBackend.Close
 	}
 
+	walletDBCfg, probe, err := resolveLocalWalletConfig(
+		ctx, walletDBPath, db.Bolt,
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	returnEarly = false
 
 	return &DatabaseBackends{
@@ -741,16 +769,370 @@ func (db *DB) GetBackends(ctx context.Context, chanDBPath,
 		DecayedLogDB:  decayedLogBackend,
 		TowerClientDB: towerClientBackend,
 		TowerServerDB: towerServerBackend,
-		// When "running locally", LND will use the bbolt wallet.db to
-		// store the wallet located in the chain data dir, parametrized
-		// by the active network. The wallet loader has its own cleanup
-		// method so we don't need to add anything to our map (in fact
-		// nothing is opened just yet).
-		WalletDB: btcwallet.LoaderWithLocalWalletDB(
-			walletDBPath, db.Bolt.NoFreelistSync, db.Bolt.DBTimeout,
-		),
-		CloseFuncs: closeFuncs,
+		WalletDBCfg:   walletDBCfg,
+		WalletDBProbe: probe,
+		CloseFuncs:    closeFuncs,
 	}, nil
+}
+
+// newKVDBManagerConfig wraps openDB in a context-aware wallet.ManagerConfig
+// opener for a KVDB-backed wallet store.
+//
+// TODO(yy): remove it once kvdb is deprecated.
+func newKVDBManagerConfig(
+	openDB func() (walletdb.DB, error)) wallet.ManagerConfig {
+
+	return wallet.ManagerConfig{
+		Backend: wallet.DBBackendKVDB,
+		OpenKVDB: func(openCtx context.Context) (walletdb.DB, error) {
+			if err := openCtx.Err(); err != nil {
+				return nil, err
+			}
+
+			return openDB()
+		},
+	}
+}
+
+// NewBoltWalletProbe returns a non-creating Bolt opener for pre-unlock wallet
+// discovery at dataSource. Unlike Manager's OpenKVDB opener (which calls
+// kvdb.GetBoltBackend and creates wallet.db when absent), this probe opens an
+// existing Bolt file without creating or compacting it and must be closed by
+// the caller.
+//
+// TODO(yy): temporary KVDB coexistence guard; remove once KVDB is deprecated so
+// NewManager + Start handles wallet discovery directly.
+func NewBoltWalletProbe(dataSource string, noFreelistSync bool,
+	dbTimeout time.Duration) func(context.Context) (walletdb.DB, error) {
+
+	if dbTimeout == 0 {
+		dbTimeout = kvdb.DefaultDBTimeout
+	}
+
+	return func(ctx context.Context) (walletdb.DB, error) {
+		// Check cancellation before acquiring Bolt's file lock.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		return kvdb.Open(
+			kvdb.BoltBackendName, dataSource, noFreelistSync,
+			dbTimeout, true,
+		)
+	}
+}
+
+// probeNativeWalletRow checks whether a native SQL wallet table exists and
+// contains at least one wallet row without creating schemas or tables.
+func probeNativeWalletRow(ctx context.Context, db *sql.DB,
+	tableQuery, walletQuery string) (bool, error) {
+
+	var exists bool
+	err := db.QueryRowContext(ctx, tableQuery).Scan(&exists)
+	if err != nil || !exists {
+		return false, err
+	}
+
+	err = db.QueryRowContext(ctx, walletQuery).Scan(&exists)
+
+	return exists, err
+}
+
+// hasNativeSQLiteWallet reports whether a native SQLite wallet database at
+// sqlitePath exists on disk and contains at least one wallet row, without
+// creating or modifying database files.
+//
+// TODO(yy): temporary KVDB coexistence guard; remove once KVDB is deprecated so
+// NewManager + Start handles wallet discovery directly.
+func hasNativeSQLiteWallet(ctx context.Context,
+	sqlitePath string) (bool, error) {
+
+	_, err := os.Stat(sqlitePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	absPath, err := filepath.Abs(sqlitePath)
+	if err != nil {
+		return false, err
+	}
+
+	uriPath := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     uriPath,
+		RawQuery: "mode=ro",
+	}).String()
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	return probeNativeWalletRow(
+		ctx, db,
+		"SELECT EXISTS (SELECT 1 FROM sqlite_schema "+
+			"WHERE type = 'table' AND name = 'wallets')",
+		"SELECT EXISTS (SELECT 1 FROM wallets)",
+	)
+}
+
+// hasNativePostgresWalletDSN reports whether a native PostgreSQL wallet
+// database exists on the target DSN with at least one wallet row, without
+// creating schemas or tables.
+//
+// TODO(yy): temporary KVDB coexistence and pre-unlock discovery guard; remove
+// once KVDB is deprecated so NewManager + Start handles wallet discovery
+// directly.
+func hasNativePostgresWalletDSN(ctx context.Context,
+	dsn string) (bool, error) {
+
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	return probeNativeWalletRow(
+		ctx, db,
+		"SELECT to_regclass('btcwallet.wallets') IS NOT NULL",
+		"SELECT EXISTS (SELECT 1 FROM btcwallet.wallets)",
+	)
+}
+
+// hasNativePostgresWallet reports whether a native PostgreSQL wallet database
+// exists on the configured DSN with at least one wallet row, bounded by
+// pgCfg.Timeout and without creating schemas or tables.
+//
+// TODO(yy): temporary KVDB coexistence guard; remove once KVDB is deprecated so
+// NewManager + Start handles wallet discovery directly.
+func hasNativePostgresWallet(ctx context.Context,
+	pgCfg *sqldb.PostgresConfig) (bool, error) {
+
+	probeCtx := ctx
+	if pgCfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		probeCtx, cancel = context.WithTimeout(ctx, pgCfg.Timeout)
+		defer cancel()
+	}
+
+	return hasNativePostgresWalletDSN(probeCtx, pgCfg.Dsn)
+}
+
+// HasNativeSQLWallet reports whether a native SQL wallet exists on backend and
+// dataSource with at least one wallet row, without creating database files or
+// schemas.
+//
+// TODO(yy): temporary KVDB coexistence and pre-unlock discovery guard; remove
+// once KVDB is deprecated so NewManager + Start handles wallet discovery
+// directly.
+func HasNativeSQLWallet(ctx context.Context, backend wallet.DBBackend,
+	dataSource string) (bool, error) {
+
+	switch backend {
+	case wallet.DBBackendSQLite:
+		return hasNativeSQLiteWallet(ctx, dataSource)
+
+	case wallet.DBBackendPostgres:
+		return hasNativePostgresWalletDSN(ctx, dataSource)
+
+	default:
+		return false, fmt.Errorf("unknown wallet backend %v", backend)
+	}
+}
+
+// resolvePostgresWalletConfig selects either opt-in native PostgreSQL wallet
+// storage or the default PostgreSQL KVDB adapter after checking for existing
+// legacy KV or native PostgreSQL wallets.
+func resolvePostgresWalletConfig(ctx context.Context,
+	pgCfg *sqldb.PostgresConfig, useNativeSQLWallet bool) (
+	wallet.ManagerConfig, error) {
+
+	// TODO(yy): remove it once kvdb is deprecated.
+	postgresConfigWalletDB := GetPostgresConfigKVDB(pgCfg)
+	postgresConfigWalletDB.WithGlobalLock = pgCfg.WalletDBWithGlobalLock
+
+	kvWalletCfg := newKVDBManagerConfig(func() (walletdb.DB, error) {
+		return kvdb.Open(
+			kvdb.PostgresBackendName, ctx,
+			postgresConfigWalletDB, NSWalletDB,
+		)
+	})
+
+	// TODO(yy): remove it once kvdb is deprecated.
+	if !useNativeSQLWallet {
+		hasNativeWallet, err := hasNativePostgresWallet(ctx, pgCfg)
+		if err != nil {
+			return wallet.ManagerConfig{}, fmt.Errorf("error "+
+				"probing native postgres wallet DB: %w", err)
+		}
+		if hasNativeWallet {
+			return wallet.ManagerConfig{}, fmt.Errorf("found " +
+				"existing native postgres wallet database; " +
+				"enable --db.use-native-sql-wallet to open it")
+		}
+
+		return kvWalletCfg, nil
+	}
+
+	// TODO(yy): remove it once kvdb is deprecated.
+	hasKVWallet, err := kvdb.HasPostgresRootBucket(
+		ctx, postgresConfigWalletDB, NSWalletDB, waddrmgr.NamespaceKey,
+	)
+	if err != nil {
+		return wallet.ManagerConfig{}, fmt.Errorf("error probing "+
+			"postgres wallet DB: %w", err)
+	}
+	if hasKVWallet {
+		return wallet.ManagerConfig{}, fmt.Errorf("cannot enable " +
+			"--db.use-native-sql-wallet: legacy postgres KV " +
+			"wallet already exists; automatic migration is not " +
+			"supported, remove --db.use-native-sql-wallet to " +
+			"open the existing wallet")
+	}
+
+	return wallet.ManagerConfig{
+		Backend:        wallet.DBBackendPostgres,
+		DataSource:     pgCfg.Dsn,
+		MaxConnections: pgCfg.MaxConnections,
+	}, nil
+}
+
+// resolveSqliteWalletConfig selects either opt-in native SQLite wallet storage
+// or the default SQLite KVDB adapter while rejecting conflicting legacy KV or
+// existing native SQLite wallet files.
+func resolveSqliteWalletConfig(ctx context.Context, sqliteConfig *sqlite.Config,
+	walletDBPath string, useNativeSQLWallet bool) (
+	wallet.ManagerConfig, error) {
+
+	nativeWalletPath := filepath.Join(walletDBPath, SqliteWalletDBName)
+
+	// TODO(yy): remove it once kvdb is deprecated.
+	if !useNativeSQLWallet {
+		hasNativeWallet, err := hasNativeSQLiteWallet(
+			ctx, nativeWalletPath,
+		)
+		if err != nil {
+			return wallet.ManagerConfig{}, fmt.Errorf("error "+
+				"probing native sqlite wallet DB: %w", err)
+		}
+		if hasNativeWallet {
+			return wallet.ManagerConfig{}, fmt.Errorf("found "+
+				"existing native SQLite wallet database %q; "+
+				"enable --db.use-native-sql-wallet to open it",
+				nativeWalletPath)
+		}
+
+		return newKVDBManagerConfig(func() (walletdb.DB, error) {
+			return kvdb.Open(
+				kvdb.SqliteBackendName, ctx,
+				sqliteConfig, walletDBPath,
+				SqliteChainDBName, NSWalletDB,
+			)
+		}), nil
+	}
+
+	// TODO(yy): remove it once kvdb is deprecated.
+	hasKVWallet, err := kvdb.HasSqliteRootBucket(
+		ctx, sqliteConfig, walletDBPath, SqliteChainDBName,
+		NSWalletDB, waddrmgr.NamespaceKey,
+	)
+	if err != nil {
+		return wallet.ManagerConfig{}, fmt.Errorf("error probing "+
+			"sqlite wallet DB: %w", err)
+	}
+	if hasKVWallet {
+		return wallet.ManagerConfig{}, fmt.Errorf("cannot enable "+
+			"--db.use-native-sql-wallet: legacy sqlite KV wallet "+
+			"already exists in %s; automatic migration is not "+
+			"supported, remove --db.use-native-sql-wallet to "+
+			"open the existing wallet", SqliteChainDBName)
+	}
+
+	return wallet.ManagerConfig{
+		Backend:    wallet.DBBackendSQLite,
+		DataSource: nativeWalletPath,
+	}, nil
+}
+
+// resolveLocalWalletConfig resolves a local bbolt wallet directory, failing
+// fast when a native SQLite wallet database already exists in walletDBPath.
+//
+// TODO(yy): remove it once kvdb is deprecated.
+func resolveLocalWalletConfig(ctx context.Context, walletDBPath string,
+	boltCfg *kvdb.BoltConfig) (wallet.ManagerConfig,
+	func(context.Context) (walletdb.DB, error), error) {
+
+	nativeWalletPath := filepath.Join(walletDBPath, SqliteWalletDBName)
+	hasNativeWallet, err := hasNativeSQLiteWallet(ctx, nativeWalletPath)
+	if err != nil {
+		return wallet.ManagerConfig{}, nil, fmt.Errorf("error probing "+
+			"native sqlite wallet DB: %w", err)
+	}
+	if hasNativeWallet {
+		return wallet.ManagerConfig{}, nil, fmt.Errorf("found "+
+			"existing native SQLite wallet database %q; run with "+
+			"--db.backend=sqlite --db.use-native-sql-wallet",
+			nativeWalletPath)
+	}
+
+	mgrCfg, openExisting := ResolveBoltWalletConfig(walletDBPath, boltCfg)
+
+	return mgrCfg, openExisting, nil
+}
+
+// ResolveBoltWalletConfig configures wallet storage for a local bbolt
+// directory and its non-creating discovery opener.
+//
+// TODO(yy): remove it once kvdb is deprecated.
+func ResolveBoltWalletConfig(walletDBPath string,
+	boltCfg *kvdb.BoltConfig) (wallet.ManagerConfig,
+	func(context.Context) (walletdb.DB, error)) {
+
+	var (
+		dbTimeout         = kvdb.DefaultDBTimeout
+		noFreelistSync    bool
+		autoCompact       bool
+		autoCompactMinAge time.Duration
+	)
+	if boltCfg != nil {
+		if boltCfg.DBTimeout != 0 {
+			dbTimeout = boltCfg.DBTimeout
+		}
+		noFreelistSync = boltCfg.NoFreelistSync
+		autoCompact = boltCfg.AutoCompact
+		autoCompactMinAge = boltCfg.AutoCompactMinAge
+	}
+
+	boltWalletCfg := &kvdb.BoltBackendConfig{
+		DBPath:            walletDBPath,
+		DBFileName:        WalletDBName,
+		DBTimeout:         dbTimeout,
+		NoFreelistSync:    noFreelistSync,
+		AutoCompact:       autoCompact,
+		AutoCompactMinAge: autoCompactMinAge,
+	}
+
+	probe := NewBoltWalletProbe(
+		filepath.Join(walletDBPath, WalletDBName), noFreelistSync,
+		dbTimeout,
+	)
+	mgrCfg := newKVDBManagerConfig(func() (walletdb.DB, error) {
+		return kvdb.GetBoltBackend(boltWalletCfg)
+	})
+
+	return mgrCfg, probe
 }
 
 // SignetChallengeDigest computes the 32-byte Signet challenge digest

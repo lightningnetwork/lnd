@@ -54,10 +54,6 @@ import (
 	"gopkg.in/macaroon-bakery.v2/bakery"
 )
 
-// noExpiryLeaseDepth reuses the wallet's no-timeout lifetime with cleanup at
-// the first confirmed spend, without adding another persisted lease policy.
-const noExpiryLeaseDepth uint32 = 1
-
 var (
 	// errLeaseSpendConfsUnsupported prevents retired request parameters
 	// from silently choosing timed leases after their fields were removed.
@@ -562,7 +558,7 @@ func (w *WalletKit) LeaseOutput(ctx context.Context,
 		if req.ExpirationSeconds != 0 {
 			return nil, errLeaseLifetimeConflict
 		}
-		releaseAfterSpendConfs = noExpiryLeaseDepth
+		releaseAfterSpendConfs = btcwallet.NoExpiryLeaseConfs
 	}
 
 	// Acquire the global coin selection lock to ensure there aren't any
@@ -612,7 +608,7 @@ func (w *WalletKit) LeaseOutput(ctx context.Context,
 	return &LeaseOutputResponse{
 		Expiration: uint64(expiration.Unix()),
 		NoExpiry: releaseAfterSpendConfs ==
-			noExpiryLeaseDepth,
+			btcwallet.NoExpiryLeaseConfs,
 	}, nil
 }
 
@@ -1783,7 +1779,7 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 		if req.LockExpirationSeconds != 0 {
 			return nil, errLeaseLifetimeConflict
 		}
-		releaseAfterSpendConfs = noExpiryLeaseDepth
+		releaseAfterSpendConfs = btcwallet.NoExpiryLeaseConfs
 	}
 
 	var customLockID *wtxmgr.LockID
@@ -2116,21 +2112,11 @@ func (w *WalletKit) fundPsbtInternalWallet(account string,
 			}
 		}
 
-		// currentHeight is needed to determine whether the internal
-		// wallet utxo is still unconfirmed.
-		_, currentHeight, err := w.cfg.Chain.GetBestBlock()
-		if err != nil {
-			return fmt.Errorf("unable to retrieve current "+
-				"height: %v", err)
-		}
-
 		// restrictUnstableUtxos is a filter function which disallows
 		// the usage of unconfirmed outputs published (still in use) by
 		// the sweeper.
-		restrictUnstableUtxos := func(utxo wtxmgr.Credit) bool {
-			// Wallet utxos which are unmined have a height
-			// of -1.
-			if utxo.Height != -1 && utxo.Height <= currentHeight {
+		restrictUnstableUtxos := func(utxo base.Utxo) bool {
+			if utxo.Confirmations > 0 {
 				// Confirmed utxos are always allowed.
 				return true
 			}
@@ -2555,7 +2541,7 @@ func marshallLeases(locks []*base.ListLeasedOutputResult) []*UtxoLease {
 			Value:                uint64(lock.Value),
 			ConfirmedSpendHeight: lock.ConfirmedSpendHeight,
 			NoExpiry: lock.ReleaseAfterSpendConfs ==
-				noExpiryLeaseDepth,
+				btcwallet.NoExpiryLeaseConfs,
 		}
 	}
 
@@ -2717,21 +2703,14 @@ func (w *WalletKit) FinalizePsbt(_ context.Context,
 }
 
 // marshalWalletAccount converts the properties of an account into its RPC
-// representation.
+// representation and returns its sort-order BIP-0032 account index.
 func marshalWalletAccount(internalScope waddrmgr.KeyScope,
-	account *waddrmgr.AccountProperties) (*Account, error) {
+	account *base.AccountInfo) (*Account, uint32, error) {
 
 	var addrType AddressType
 	switch account.KeyScope {
 	case waddrmgr.KeyScopeBIP0049Plus:
-		// No address schema present represents the traditional BIP-0049
-		// address derivation scheme.
-		if account.AddrSchema == nil {
-			addrType = AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH
-			break
-		}
-
-		switch *account.AddrSchema {
+		switch account.AddrSchema {
 		case waddrmgr.KeyScopeBIP0049AddrSchema:
 			addrType = AddressType_NESTED_WITNESS_PUBKEY_HASH
 
@@ -2739,8 +2718,8 @@ func marshalWalletAccount(internalScope waddrmgr.KeyScope,
 			addrType = AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH
 
 		default:
-			return nil, fmt.Errorf("unsupported address schema %v",
-				*account.AddrSchema)
+			return nil, 0, fmt.Errorf("unsupported address "+
+				"schema %v", account.AddrSchema)
 		}
 
 	case waddrmgr.KeyScopeBIP0084:
@@ -2753,7 +2732,7 @@ func marshalWalletAccount(internalScope waddrmgr.KeyScope,
 		addrType = AddressType_WITNESS_PUBKEY_HASH
 
 	default:
-		return nil, fmt.Errorf("account %v has unsupported "+
+		return nil, 0, fmt.Errorf("account %v has unsupported "+
 			"key scope %v", account.AccountName, account.KeyScope)
 	}
 
@@ -2765,37 +2744,50 @@ func marshalWalletAccount(internalScope waddrmgr.KeyScope,
 		WatchOnly:        account.IsWatchOnly,
 	}
 
-	// The remaining fields can only be done on accounts other than the
-	// default imported one existing within each key scope.
-	if account.AccountName != waddrmgr.ImportedAddrAccountName {
-		nonHardenedIndex := account.AccountPubKey.ChildIndex() -
-			hdkeychain.HardenedKeyStart
-		rpcAccount.ExtendedPublicKey = account.AccountPubKey.String()
-		if account.MasterKeyFingerprint != 0 {
+	// Preserve the reserved imported-account sort slot after numbered
+	// accounts while keeping imported derivation metadata unset.
+	if account.AccountName == waddrmgr.ImportedAddrAccountName {
+		return rpcAccount, waddrmgr.ImportedAddrAccount, nil
+	}
+
+	var acctIdx uint32
+	if account.AccountNumber != nil {
+		acctIdx = uint32(*account.AccountNumber)
+	}
+
+	if len(account.PublicKey) > 0 {
+		rpcAccount.ExtendedPublicKey = string(account.PublicKey)
+		if account.MasterKeyFingerprint != nil &&
+			*account.MasterKeyFingerprint != 0 {
+
 			var mkfp [4]byte
 			binary.BigEndian.PutUint32(
-				mkfp[:], account.MasterKeyFingerprint,
+				mkfp[:], uint32(*account.MasterKeyFingerprint),
 			)
 			rpcAccount.MasterKeyFingerprint = mkfp[:]
 		}
-		rpcAccount.DerivationPath = fmt.Sprintf("%v/%v'",
-			account.KeyScope, nonHardenedIndex)
+		if account.AccountNumber != nil {
+			rpcAccount.DerivationPath = fmt.Sprintf(
+				"%v/%v'", account.KeyScope, acctIdx,
+			)
+		}
 	}
 
-	return rpcAccount, nil
+	return rpcAccount, acctIdx, nil
 }
 
-// marshalWalletAddressList converts the list of address into its RPC
-// representation.
-func marshalWalletAddressList(w *WalletKit, account *waddrmgr.AccountProperties,
-	addressList []lnwallet.AddressProperty) (*AccountWithAddresses, error) {
+// marshalWalletAddressList converts the list of addresses into its RPC
+// representation along with the resolved BIP-0032 account index for sorting.
+func marshalWalletAddressList(w *WalletKit, account *base.AccountInfo,
+	addressList []lnwallet.AddressProperty) (*AccountWithAddresses,
+	uint32, error) {
 
 	// Get the RPC representation of account.
-	rpcAccount, err := marshalWalletAccount(
+	rpcAccount, acctIdx, err := marshalWalletAccount(
 		w.internalScope(), account,
 	)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	addresses := make([]*AddressProperty, len(addressList))
@@ -2820,7 +2812,7 @@ func marshalWalletAddressList(w *WalletKit, account *waddrmgr.AccountProperties,
 		Addresses:      addresses,
 	}
 
-	return rpcAddressList, nil
+	return rpcAddressList, acctIdx, nil
 }
 
 // ListAccounts retrieves all accounts belonging to the wallet by default. A
@@ -2869,7 +2861,7 @@ func (w *WalletKit) ListAccounts(ctx context.Context,
 			continue
 		}
 
-		rpcAccount, err := marshalWalletAccount(
+		rpcAccount, _, err := marshalWalletAccount(
 			w.internalScope(), account,
 		)
 		if err != nil {
@@ -2983,7 +2975,7 @@ func (w *WalletKit) XCreateAccount(_ context.Context,
 		return nil, err
 	}
 
-	rpcAccount, err := marshalWalletAccount(w.internalScope(), account)
+	rpcAccount, _, err := marshalWalletAccount(w.internalScope(), account)
 	if err != nil {
 		return nil, err
 	}
@@ -3026,31 +3018,44 @@ func (w *WalletKit) ListAddresses(ctx context.Context,
 		return nil, err
 	}
 
-	// Create a slice of accounts from addressLists map.
-	accounts := make([]*waddrmgr.AccountProperties, 0, len(addressLists))
-	for account := range addressLists {
-		accounts = append(accounts, account)
+	type accountAddressEntry struct {
+		scope   waddrmgr.KeyScope
+		acctNum uint32
+		entry   *AccountWithAddresses
+	}
+
+	entries := make([]accountAddressEntry, 0, len(addressLists))
+	for account, addressList := range addressLists {
+		rpcAddressList, acctNum, err := marshalWalletAddressList(
+			w, account, addressList,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		entries = append(entries, accountAddressEntry{
+			scope:   account.KeyScope,
+			acctNum: acctNum,
+			entry:   rpcAddressList,
+		})
 	}
 
 	// Sort the accounts by derivation path.
-	sort.Slice(accounts, func(i, j int) bool {
-		scopeI := accounts[i].KeyScope
-		scopeJ := accounts[j].KeyScope
+	sort.Slice(entries, func(i, j int) bool {
+		scopeI := entries[i].scope
+		scopeJ := entries[j].scope
 		if scopeI.Purpose == scopeJ.Purpose {
 			if scopeI.Coin == scopeJ.Coin {
-				acntNumI := accounts[i].AccountNumber
-				acntNumJ := accounts[j].AccountNumber
-
 				// Break ties by account name so accounts that
 				// share a key scope and account number are
 				// ordered deterministically instead of
 				// depending on Go map iteration order.
-				if acntNumI == acntNumJ {
-					return accounts[i].AccountName <
-						accounts[j].AccountName
+				if entries[i].acctNum == entries[j].acctNum {
+					return entries[i].entry.Name <
+						entries[j].entry.Name
 				}
 
-				return acntNumI < acntNumJ
+				return entries[i].acctNum < entries[j].acctNum
 			}
 
 			return scopeI.Coin < scopeJ.Coin
@@ -3059,17 +3064,9 @@ func (w *WalletKit) ListAddresses(ctx context.Context,
 		return scopeI.Purpose < scopeJ.Purpose
 	})
 
-	rpcAddressLists := make([]*AccountWithAddresses, 0, len(addressLists))
-	for _, account := range accounts {
-		addressList := addressLists[account]
-		rpcAddressList, err := marshalWalletAddressList(
-			w, account, addressList,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		rpcAddressLists = append(rpcAddressLists, rpcAddressList)
+	rpcAddressLists := make([]*AccountWithAddresses, 0, len(entries))
+	for _, entry := range entries {
+		rpcAddressLists = append(rpcAddressLists, entry.entry)
 	}
 
 	return &ListAddressesResponse{
@@ -3393,7 +3390,9 @@ func (w *WalletKit) ImportAccount(_ context.Context,
 		return nil, err
 	}
 
-	rpcAccount, err := marshalWalletAccount(w.internalScope(), accountProps)
+	rpcAccount, _, err := marshalWalletAccount(
+		w.internalScope(), accountProps,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -3524,14 +3523,13 @@ func (w *WalletKit) ImportTapscript(_ context.Context,
 		return nil, fmt.Errorf("invalid script")
 	}
 
-	taprootScope := waddrmgr.KeyScopeBIP0086
-	addr, err := w.cfg.Wallet.ImportTaprootScript(taprootScope, tapscript)
+	addr, err := w.cfg.Wallet.ImportTaprootScript(tapscript)
 	if err != nil {
 		return nil, fmt.Errorf("error importing script into wallet: %w",
 			err)
 	}
 
 	return &ImportTapscriptResponse{
-		P2TrAddress: addr.Address().String(),
+		P2TrAddress: addr.Addr.String(),
 	}, nil
 }

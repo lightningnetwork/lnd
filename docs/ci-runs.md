@@ -287,6 +287,7 @@ filling the repository's shared 10 GB cache space.
 | Go module cache | OS, Go version, `go.sum` hash | Shared across all Go jobs on the same OS regardless of job prefix (`~/go/pkg/mod`). |
 | Go build cache | OS, Go version, job-family prefix (`unit-test`, `integration-test`, `static-checks`, `cross-compile-{i386,amd64,arm}`), `go.sum` hash, run id | Saved by one nightly writer per OS and prefix; all other jobs restore the newest matching snapshot without uploading. Lint and commit checks restore the `unit-test` prefix. |
 | Native custom linter | OS, Go version, hash of `tools/` module, config, and custom linters | Caches `tools/custom-gcl` so CI lint runs natively against the host `GOROOT` and restored `GOCACHE`. |
+| Embedded Postgres archive | OS, architecture, Postgres version | The archive the kvdb Postgres fixtures start (`~/.embedded-postgres-go`). Saved by the nightly `unit-module` job; every unit-test job restores it, and `scripts/fetch-embedded-postgres.sh` downloads it with retries on a miss. |
 | Linter analysis | OS, Go version, hash of the lint config, tools module and custom linters, run id | Saved after both lint steps, even if lint failed; not on cancellation. |
 
 `Cache Cleanup` deletes cache entries unused for 48 hours (preserving 24-hour

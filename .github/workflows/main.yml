@@ -86,6 +86,10 @@ env:
   # `make lint` to see where else it needs to be updated as well).
   GO_VERSION: 1.27.5
 
+  # The Postgres version the kvdb test fixtures start, which is the default
+  # (V15) of the embedded-postgres version pinned in kvdb/go.mod.
+  EMBEDDED_POSTGRES_VERSION: 15.3.0
+
 jobs:
   ########################
   # CI gate: select the tier and detect documentation-only changes
@@ -569,6 +573,31 @@ jobs:
               sleep $((attempt * 15))
             done
           done
+
+      # The kvdb Postgres fixtures (the kvdb_postgres legs and the kvdb module
+      # in unit-module) start Postgres through embedded-postgres, which
+      # downloads its archive from Maven Central when the first test binary
+      # starts and makes a single attempt. A refused download fails every
+      # Postgres test with "no version found matching 15.3.0". The archive is
+      # restored from the cache that the nightly run on master saves, and on
+      # a miss it is downloaded here with retries, so a download failure is
+      # one legible failing step.
+      - name: Embedded Postgres cache (save)
+        if: ${{ needs.ci-gate.outputs.write-caches == 'true' && matrix.unit_type == 'unit-module' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.embedded-postgres-go/*.txz
+          key: ${{ runner.os }}-${{ runner.arch }}-embedded-postgres-${{ env.EMBEDDED_POSTGRES_VERSION }}
+
+      - name: Embedded Postgres cache (restore)
+        if: ${{ !(needs.ci-gate.outputs.write-caches == 'true' && matrix.unit_type == 'unit-module') }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.embedded-postgres-go/*.txz
+          key: ${{ runner.os }}-${{ runner.arch }}-embedded-postgres-${{ env.EMBEDDED_POSTGRES_VERSION }}
+
+      - name: Fetch embedded Postgres
+        run: ./scripts/fetch-embedded-postgres.sh "$EMBEDDED_POSTGRES_VERSION"
 
       - name: Run ${{ matrix.unit_type }}
         run: |

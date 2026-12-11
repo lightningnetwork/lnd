@@ -60,8 +60,9 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # Cancel any previous workflows from the same PR or merge group. Nightly
-  # runs wait for the previous one instead of cancelling it.
+  # Keep live merge groups independent. Obsolete refs are handled by the
+  # liveness check and the merge queue cleanup workflow. Nightly runs wait
+  # for the previous one instead of cancelling it.
   group: ${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ inputs.tier != 'nightly' }}
 
@@ -107,6 +108,27 @@ jobs:
       # manual dispatches restore caches without saving branch-scoped entries.
       write-caches: ${{ steps.tier.outputs.write-caches }}
     steps:
+      - &check-merge-queue-ref
+        name: Check merge queue ref
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A successful matching-refs lookup can return an empty array.
+          # Cancel only when the exact ref is absent from that response.
+          if ! exists=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/git/matching-refs/${GITHUB_REF#refs/}" \
+            --jq 'any(.[]; .ref == env.GITHUB_REF)'); then
+            echo "::warning::Could not verify ${GITHUB_REF}, continuing CI"
+            exit 0
+          fi
+          if [[ "$exists" == false ]]; then
+            echo "::notice::Queue ref ${GITHUB_REF} is gone, cancelling CI"
+            gh api --silent -X POST \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/cancel"
+            exit 1
+          fi
+
       # The labels are read from the API rather than the event payload, so
       # that re-running the workflow after adding the full-ci label or
       # removing the ci-hold label picks it up. If the labels can't be read
@@ -242,9 +264,11 @@ jobs:
   static-checks:
     name: Static Checks
     needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
+    if: ${{ success() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
     runs-on: ubuntu-latest
     steps:
+      - *check-merge-queue-ref
+
       - name: Git checkout
         uses: actions/checkout@v5
         with:
@@ -305,13 +329,25 @@ jobs:
       - name: Check mobile specific code
         run: go build --tags="mobile" ./mobile
 
+      - &cancel-failed-merge-group
+        name: Cancel remaining merge group jobs
+        if: ${{ failure() && !cancelled() && github.event_name == 'merge_group' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Use standard cancellation so CI result still reports the failure.
+          if ! gh api --silent -X POST \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/cancel"; then
+            echo "::warning::Could not cancel remaining jobs"
+          fi
+
   ########################
   # check commits
   ########################
   check-commits:
     # Waits for the gate job only to learn whether CI is held.
     needs: ci-gate
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ci-gate.outputs.tier != 'held' }}
+    if: ${{ success() && github.event_name == 'pull_request' && needs.ci-gate.outputs.tier != 'held' }}
     name: Check commits
     runs-on: ubuntu-latest
     steps:
@@ -342,7 +378,7 @@ jobs:
   lint:
     name: Lint code
     needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
+    if: ${{ success() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
     runs-on: ubuntu-latest
     env:
       # Use the first parent of the checked-out PR/merge-group merge so
@@ -350,6 +386,8 @@ jobs:
       # Nightly retains the configured baseline.
       LINT_BASE: ${{ inputs.tier != 'nightly' && 'HEAD^1' || '' }}
     steps:
+      - *check-merge-queue-ref
+
       - name: git checkout
         uses: actions/checkout@v5
         with:
@@ -435,6 +473,8 @@ jobs:
           path: ~/.cache/golangci-lint
           key: ${{ steps.lint-cache.outputs.analysis-key }}
 
+      - *cancel-failed-merge-group
+
   ########################
   # cross compilation
   ########################
@@ -442,7 +482,7 @@ jobs:
     needs: ci-gate
     # Skipped for documentation-only changes, on draft PRs and when CI is
     # held.
-    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && github.event.pull_request.draft != true && needs.ci-gate.outputs.tier != 'held' }}
+    if: ${{ success() && needs.ci-gate.outputs.docs-only != 'true' && github.event.pull_request.draft != true && needs.ci-gate.outputs.tier != 'held' }}
     name: Cross compilation
     runs-on: ubuntu-latest
     strategy:
@@ -456,6 +496,8 @@ jobs:
           - name: amd64
             sys: darwin-amd64 freebsd-amd64 linux-amd64 netbsd-amd64 openbsd-amd64 windows-amd64
     steps: &cross-compile-steps
+      - *check-merge-queue-ref
+
       - name: Git checkout
         uses: actions/checkout@v5
 
@@ -475,6 +517,8 @@ jobs:
       - name: Build release for all architectures
         run: make cross-release-install sys="${{ matrix.sys }}" CROSS_OUT_DIR="$RUNNER_TEMP/cross-compile"
 
+      - *cancel-failed-merge-group
+
   ########################
   # cross compilation of the arm targets (merge and nightly tiers)
   ########################
@@ -482,7 +526,7 @@ jobs:
     # Uses the same name and steps as the cross-compile job so the check
     # names don't change.
     needs: ci-gate
-    if: ${{ !cancelled() && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    if: ${{ success() && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
     name: Cross compilation
     runs-on: ubuntu-latest
     strategy:
@@ -499,18 +543,21 @@ jobs:
     needs: ci-gate
     # Skipped for documentation-only changes and when CI is held. Only runs
     # the legs of the pr tier, the other legs are run by unit-test-merge.
-    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
+    if: ${{ success() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
     name: Run unit tests
     runs-on: ubuntu-latest
     strategy:
-      # Allow other tests in the matrix to continue if one fails.
-      fail-fast: false
+      # Keep collecting failures outside the merge queue.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
+        race_shard: [0]
         unit_type:
           - unit-cover
           - unit-module
 
     steps: &unit-test-steps
+      - *check-merge-queue-ref
+
       - name: Git checkout
         uses: actions/checkout@v5
         with:
@@ -602,12 +649,18 @@ jobs:
         run: ./scripts/fetch-embedded-postgres.sh "$EMBEDDED_POSTGRES_VERSION"
 
       - name: Run ${{ matrix.unit_type }}
+        env:
+          RACE_SHARD: ${{ matrix.race_shard }}
         run: |
           filter=$(bash scripts/ci-quarantine.sh)
           if [[ -n "$filter" ]]; then
             export GOFLAGS="${GOFLAGS:+$GOFLAGS }-skip=$filter"
           fi
-          make ${{ matrix.unit_type }}
+          shard_args=()
+          if [[ "$RACE_SHARD" == 1 || "$RACE_SHARD" == 2 ]]; then
+            shard_args=("race-shard=$RACE_SHARD")
+          fi
+          make ${{ matrix.unit_type }} "${shard_args[@]}"
 
       # Coverage is only reported by the nightly tier, which runs the complete
       # set of coverage collecting jobs.
@@ -625,6 +678,8 @@ jobs:
           format: 'golang'
           parallel: true
 
+      - *cancel-failed-merge-group
+
   ########################
   # run the remaining unit tests (merge and nightly tiers)
   ########################
@@ -633,22 +688,37 @@ jobs:
     # don't change. Documentation-only changes skip it when the full-ci label
     # selects the merge tier on a pull request.
     needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    if: ${{ success() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
     name: Run unit tests
     runs-on: ubuntu-latest
     strategy:
-      # Allow other tests in the matrix to continue if one fails.
-      fail-fast: false
+      # Keep collecting failures outside the merge queue.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
+        race_shard: [0]
         unit_type:
           - unit tags="kvdb_etcd"
           - unit tags="kvdb_postgres"
           - unit tags="kvdb_sqlite"
           - unit tags="test_db_sqlite"
           - unit tags="test_db_postgres"
+    steps: *unit-test-steps
+
+  unit-race-merge:
+    needs: ci-gate
+    if: ${{ success() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    name: Run unit race tests (${{ matrix.unit_type }}, shard ${{ matrix.race_shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: ${{ github.event_name == 'merge_group' }}
+      matrix:
+        unit_type:
           - unit-race
           - unit-race tags="test_db_sqlite"
           - unit-race tags="test_db_postgres"
+        # Split only queue runs. Full CI on PRs and nightly keep the same
+        # package list and runner count as before.
+        race_shard: ${{ fromJSON(github.event_name == 'merge_group' && '[1, 2]' || '[0]') }}
     steps: *unit-test-steps
 
   ########################
@@ -658,12 +728,12 @@ jobs:
     # Documentation-only changes skip it when the full-ci label selects the
     # merge tier on a pull request.
     needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    if: ${{ success() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
     name: Run basic itests
     runs-on: ubuntu-latest
     strategy:
-      # Allow other tests in the matrix to continue if one fails.
-      fail-fast: false
+      # Keep collecting failures outside the merge queue.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         include:
           - name: btcd
@@ -677,6 +747,8 @@ jobs:
           - name: neutrino
             args: backend=neutrino cover=1
     steps:
+      - *check-merge-queue-ref
+
       - name: Git checkout
         uses: actions/checkout@v5
         with:
@@ -747,6 +819,8 @@ jobs:
           path: logs-itest-${{ matrix.name }}.zip
           retention-days: 5
 
+      - *cancel-failed-merge-group
+
   ########################
   # run integration tests with SMALL_TRANCHES (merge and nightly tiers)
   ########################
@@ -755,11 +829,11 @@ jobs:
     # The remaining database variants only run in the nightly tier, see
     # integration-test-nightly.
     needs: ci-gate
-    if: ${{ !cancelled() && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
+    if: ${{ success() && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
     runs-on: ubuntu-latest
     strategy:
-      # Allow other tests in the matrix to continue if one fails.
-      fail-fast: false
+      # Keep collecting failures outside the merge queue.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         include:
           - name: bitcoind-etcd
@@ -771,6 +845,8 @@ jobs:
           - name: bitcoind-sqlite-nativesql-release
             args: backend=bitcoind dbbackend=sqlite nativesql=true DEV_TAGS=kvdb_sqlite icase=bolt12
     steps: &integration-test-steps
+      - *check-merge-queue-ref
+
       - name: Git checkout
         uses: actions/checkout@v5
         with:
@@ -824,6 +900,8 @@ jobs:
           path: logs-itest-${{ matrix.name }}.zip
           retention-days: 5
 
+      - *cancel-failed-merge-group
+
   ########################
   # run the remaining integration tests with SMALL_TRANCHES (nightly tier)
   ########################
@@ -832,7 +910,7 @@ jobs:
     # names don't change.
     name: Run itests
     needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
+    if: ${{ success() && needs.ci-gate.outputs.tier == 'nightly' }}
     runs-on: ubuntu-latest
     strategy:
       # Allow other tests in the matrix to continue if one fails.
@@ -858,7 +936,7 @@ jobs:
     name: Run windows itest
     # Only runs in the nightly tier.
     needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
+    if: ${{ success() && needs.ci-gate.outputs.tier == 'nightly' }}
     runs-on: windows-latest
     steps:
       - name: Git checkout
@@ -914,7 +992,7 @@ jobs:
     name: Run macOS itest
     # Only runs in the nightly tier.
     needs: ci-gate
-    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
+    if: ${{ success() && needs.ci-gate.outputs.tier == 'nightly' }}
     runs-on: macos-26
     steps:
       - name: Git checkout
@@ -964,10 +1042,12 @@ jobs:
   dep-pin:
     needs: ci-gate
     # Skipped for documentation-only changes and when CI is held.
-    if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
+    if: ${{ success() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
     name: Check pinned dependencies
     runs-on: ubuntu-latest
     steps:
+      - *check-merge-queue-ref
+
       - name: Git checkout
         uses: actions/checkout@v5
 
@@ -988,6 +1068,8 @@ jobs:
           done
           exit $failed
 
+      - *cancel-failed-merge-group
+
   ########################
   # check PR updates release notes
   ########################
@@ -996,7 +1078,7 @@ jobs:
     # Only meaningful for pull requests; scripts/check-release-notes.sh is a
     # no-op on merge_group refs and the nightly tier skips it.
     needs: ci-gate
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ci-gate.outputs.tier != 'held' }}
+    if: ${{ success() && github.event_name == 'pull_request' && needs.ci-gate.outputs.tier != 'held' }}
     runs-on: ubuntu-latest
     steps:
       - name: Git checkout
@@ -1026,9 +1108,11 @@ jobs:
     # Only meaningful for pull requests, the nightly tier skips it.
     # Waits for the gate job only to learn whether CI is held.
     needs: ci-gate
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.ci-gate.outputs.tier != 'held' }}
+    if: ${{ success() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.ci-gate.outputs.tier != 'held' }}
     runs-on: ubuntu-latest
     steps:
+      - *check-merge-queue-ref
+
       - name: Git checkout
         uses: actions/checkout@v5
         with:
@@ -1041,6 +1125,8 @@ jobs:
       - name: Release notes consistency check
         run: scripts/check-release-notes-consistency.sh pr
 
+      - *cancel-failed-merge-group
+
   ########################
   # Backwards Compatibility Test
   ########################
@@ -1051,7 +1137,7 @@ jobs:
     # the run. Once it has passed a few nightly runs in a row, restore the
     # merge tier condition, remove continue-on-error, and add this job back
     # to CI result's needs and to both merge_jobs and nightly_jobs.
-    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
+    if: ${{ success() && needs.ci-gate.outputs.tier == 'nightly' }}
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:
@@ -1170,6 +1256,7 @@ jobs:
       - cross-compile-arm
       - unit-test
       - unit-test-merge
+      - unit-race-merge
       - basic-integration-test
       - integration-test
       - integration-test-nightly
@@ -1193,6 +1280,7 @@ jobs:
       # and nightly runs never skip them. A held run always fails, so that a
       # PR whose CI never ran can't enter the merge queue.
       - name: Check job results
+        if: always()
         env:
           NEEDS: ${{ toJSON(needs) }}
           TIER: ${{ needs.ci-gate.outputs.tier }}
@@ -1211,14 +1299,14 @@ jobs:
           pr_jobs="ci-gate static-checks lint cross-compile unit-test dep-pin
             release-notes-consistency"
           merge_jobs="ci-gate static-checks lint cross-compile cross-compile-arm
-            unit-test unit-test-merge basic-integration-test integration-test
-            dep-pin release-notes-consistency"
+            unit-test unit-test-merge unit-race-merge basic-integration-test
+            integration-test dep-pin release-notes-consistency"
           nightly_jobs="ci-gate static-checks lint cross-compile
-            cross-compile-arm unit-test unit-test-merge basic-integration-test
-            integration-test integration-test-nightly windows-integration-test
+            cross-compile-arm unit-test unit-test-merge unit-race-merge
+            basic-integration-test integration-test integration-test-nightly windows-integration-test
             macos-integration-test dep-pin"
           docs_only_jobs="static-checks lint cross-compile unit-test
-            unit-test-merge basic-integration-test dep-pin"
+            unit-test-merge unit-race-merge basic-integration-test dep-pin"
 
           case "$TIER" in
             pr) must_succeed=$pr_jobs ;;

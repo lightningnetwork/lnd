@@ -7,7 +7,9 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	sqlite_migrate "github.com/golang-migrate/migrate/v4/database/sqlite"
@@ -38,6 +40,13 @@ var (
 
 	// Make sure SqliteStore implements the DB interface.
 	_ DB = (*SqliteStore)(nil)
+
+	// sqliteTemplateMu guards lazy creation of sqliteTemplateBytes.
+	sqliteTemplateMu sync.Mutex
+
+	// sqliteTemplateBytes caches a pre-migrated SQLite file snapshot so
+	// NewTestSqliteDB can copy bytes instead of re-running migrations.
+	sqliteTemplateBytes []byte
 )
 
 // pragmaOption holds a key-value pair for a SQLite pragma setting.
@@ -225,6 +234,51 @@ func (s *SqliteStore) SetSchemaVersion(version int, dirty bool) error {
 	return driver.SetVersion(version, dirty)
 }
 
+// ensureSqliteTemplate migrates one private SQLite DB per process and caches
+// its bytes after Close automatically checkpoints and removes the WAL file.
+func ensureSqliteTemplate() ([]byte, error) {
+	sqliteTemplateMu.Lock()
+	defer sqliteTemplateMu.Unlock()
+
+	if sqliteTemplateBytes != nil {
+		return sqliteTemplateBytes, nil
+	}
+
+	tmpDir, err := os.MkdirTemp("", "lnd-sqlite-template-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	dbFileName := filepath.Join(tmpDir, "template.db")
+	sqlDB, err := NewSqliteStore(&SqliteConfig{
+		PragmaOptions: []string{"synchronous=off"},
+	}, dbFileName)
+	if err != nil {
+		return nil, err
+	}
+
+	// Migrate using an independent background context, then close the sole
+	// pool so SQLite checkpoints and removes the WAL file automatically.
+	err = sqlDB.ApplyAllMigrations(context.Background(), GetMigrations())
+	if err != nil {
+		_ = sqlDB.DB.Close()
+		return nil, err
+	}
+	if err := sqlDB.DB.Close(); err != nil {
+		return nil, err
+	}
+
+	data, err := os.ReadFile(dbFileName)
+	if err != nil {
+		return nil, err
+	}
+
+	sqliteTemplateBytes = data
+
+	return sqliteTemplateBytes, nil
+}
+
 // NewTestSqliteDB is a helper function that creates an SQLite database for
 // testing.
 func NewTestSqliteDB(t testing.TB) *SqliteStore {
@@ -232,17 +286,20 @@ func NewTestSqliteDB(t testing.TB) *SqliteStore {
 
 	t.Logf("Creating new SQLite DB for testing")
 
-	// TODO(roasbeef): if we pass :memory: for the file name, then we get
-	// an in mem version to speed up tests
-	dbFileName := filepath.Join(t.TempDir(), "tmp.db")
-	sqlDB, err := NewSqliteStore(&SqliteConfig{
-		SkipMigrations: false,
-	}, dbFileName)
+	// Copy the pre-migrated template snapshot into this test's temp dir.
+	templateBytes, err := ensureSqliteTemplate()
 	require.NoError(t, err)
 
-	require.NoError(t, sqlDB.ApplyAllMigrations(
-		t.Context(), GetMigrations()),
-	)
+	dbFileName := filepath.Join(t.TempDir(), "tmp.db")
+	err = os.WriteFile(dbFileName, templateBytes, 0600)
+	require.NoError(t, err)
+
+	// Keep SkipMigrations false so explicit caller ApplyAllMigrations calls
+	// still run, while disabling fsyncs for ephemeral test databases.
+	sqlDB, err := NewSqliteStore(&SqliteConfig{
+		PragmaOptions: []string{"synchronous=off"},
+	}, dbFileName)
+	require.NoError(t, err)
 
 	t.Cleanup(func() {
 		require.NoError(t, sqlDB.DB.Close())
@@ -259,11 +316,11 @@ func NewTestSqliteDBWithVersion(t *testing.T, version uint) *SqliteStore {
 	t.Logf("Creating new SQLite DB for testing, migrating to version %d",
 		version)
 
-	// TODO(roasbeef): if we pass :memory: for the file name, then we get
-	// an in mem version to speed up tests
+	// Disable fsyncs for ephemeral versioned test databases.
 	dbFileName := filepath.Join(t.TempDir(), "tmp.db")
 	sqlDB, err := NewSqliteStore(&SqliteConfig{
 		SkipMigrations: true,
+		PragmaOptions:  []string{"synchronous=off"},
 	}, dbFileName)
 	require.NoError(t, err)
 

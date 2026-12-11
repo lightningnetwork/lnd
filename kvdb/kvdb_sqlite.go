@@ -32,8 +32,9 @@ func StartSqliteTestBackend(path, name, table string) (walletdb.DB, error) {
 	sqlbase.Init(testMaxConnections)
 	return sqlite.NewSqliteBackend(
 		context.Background(), &sqlite.Config{
-			Timeout:     time.Second * 30,
-			BusyTimeout: time.Second * 5,
+			Timeout:       time.Second * 30,
+			BusyTimeout:   time.Second * 5,
+			PragmaOptions: []string{"synchronous=off"},
 		}, path, name, table,
 	)
 }

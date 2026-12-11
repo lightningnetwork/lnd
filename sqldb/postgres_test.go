@@ -80,9 +80,7 @@ func TestPostgresMigrationSmallConnPool(t *testing.T) {
 		fixture.TearDown(t)
 	})
 
-	dbName := randomDBName(t)
-	_, err := fixture.db.ExecContext(t.Context(), "CREATE DATABASE "+dbName)
-	require.NoError(t, err)
+	dbName := fixture.createEmptyDB(t)
 
 	cfg := fixture.GetConfig(dbName)
 	cfg.MaxConnections = 2

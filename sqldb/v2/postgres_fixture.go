@@ -64,15 +64,25 @@ func NewTestPgFixture(t testing.TB, expiry time.Duration) *TestPgFixture {
 		},
 		Cmd: []string{
 			"postgres",
-			"-c", "log_statement=all",
 			"-c", "log_destination=stderr",
 			"-c", "max_connections=5000",
+			"-c", "fsync=off",
+			"-c", "synchronous_commit=off",
+			"-c", "full_page_writes=off",
+			"-c", "wal_level=minimal",
+			"-c", "max_wal_senders=0",
 		},
 	}, func(config *docker.HostConfig) {
 		// Set AutoRemove to true so that stopped container goes away
 		// by itself.
 		config.AutoRemove = true
 		config.RestartPolicy = docker.RestartPolicy{Name: "no"}
+
+		// Mount Postgres data on tmpfs so ephemeral test databases stay
+		// in memory instead of paying overlay filesystem disk overhead.
+		config.Tmpfs = map[string]string{
+			"/var/lib/postgresql/data": "rw,noexec,nosuid",
+		}
 	})
 	require.NoError(t, err, "Could not start resource")
 

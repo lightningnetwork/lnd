@@ -3,9 +3,11 @@ package btcwallet
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -651,6 +653,124 @@ func TestBip32DerivationFromAddress(t *testing.T) {
 		require.Equal(t, tc.expectedBip32Path, d.Bip32Path)
 		require.Equal(t, tc.expectedBip32Path, trD.Bip32Path)
 	}
+}
+
+// TestBip32DerivationFromAddressBIP174Vector checks the fingerprint the
+// returned records hand to the PSBT codec against the BIP-0174 updater test
+// vector, so the expected serialized bytes come from the specification.
+func TestBip32DerivationFromAddressBIP174Vector(t *testing.T) {
+	t.Parallel()
+
+	// BIP-0174 derives its test keys from this master key. Its updater
+	// vector records the key at m/0'/0'/0' with the value below: the master
+	// key fingerprint followed by three little-endian path elements.
+	const (
+		vectorMasterKey = "tprv8ZgxMBicQKsPd9TeAdPADNnSyH9SSUUbTVeFsz" +
+			"DE23Ki6TBB5nCefAdHkK8Fm3qMQR6sHwA56zqRmKmxnHk37JkiFz" +
+			"vncDqoKmPWubu7hDF"
+		vectorRecord = "d90c6a4f000000800000008000000080"
+	)
+	vectorPath := []uint32{hardenedKey(0), hardenedKey(0), hardenedKey(0)}
+
+	masterKey, err := hdkeychain.NewKeyFromString(vectorMasterKey)
+	require.NoError(t, err)
+	masterPub, err := masterKey.ECPubKey()
+	require.NoError(t, err)
+
+	// The wallet reports a root's fingerprint as the big-endian integer of
+	// the first four HASH160 bytes of its public key.
+	fp := wallet.MasterFingerprint(binary.BigEndian.Uint32(
+		address.Hash160(masterPub.SerializeCompressed()),
+	))
+	d, trD, _, err := Bip32DerivationFromAddress(&wallet.AddressInfo{
+		PubKey: masterPub,
+		Derivation: &wallet.AddressDerivation{
+			KeyScope:             waddrmgr.KeyScopeBIP0084,
+			MasterKeyFingerprint: &fp,
+		},
+	})
+	require.NoError(t, err)
+
+	// The BIP-0174 record must serialize to the vector's bytes.
+	record := psbt.SerializeBIP32Derivation(
+		d.MasterKeyFingerprint, vectorPath,
+	)
+	require.Equal(t, vectorRecord, hex.EncodeToString(record))
+
+	// The BIP-0371 record holds the same bytes after its leaf hash count.
+	trD.Bip32Path = vectorPath
+	trRecord, err := psbt.SerializeTaprootBip32Derivation(trD)
+	require.NoError(t, err)
+	require.Equal(t, "00"+vectorRecord, hex.EncodeToString(trRecord))
+}
+
+// TestPopulateMissingInputDerivationsFingerprintWireOrder verifies that the
+// derivation records attached to wallet-owned inputs serialize the wallet's
+// master key fingerprint in BIP-0032 byte order. The serialized packet is
+// inspected directly, since the PSBT codec undoes a reversed fingerprint when
+// it parses the packet again.
+//
+// The helper is called directly because FinalizePsbt removes the records from
+// every input it finalizes.
+func TestPopulateMissingInputDerivationsFingerprintWireOrder(t *testing.T) {
+	t.Parallel()
+
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	// BIP-0032 defines the fingerprint as the first four HASH160 bytes of
+	// the master public key.
+	masterKey, err := hdkeychain.NewMaster(seedBytes, netParams)
+	require.NoError(t, err)
+	masterPub, err := masterKey.ECPubKey()
+	require.NoError(t, err)
+	fingerprint := address.Hash160(masterPub.SerializeCompressed())[:4]
+
+	packet := &psbt.Packet{UnsignedTx: wire.NewMsgTx(2)}
+	addInput := func(addrType lnwallet.AddressType) *btcec.PublicKey {
+		addr, err := w.NewAddress(
+			addrType, false, lnwallet.DefaultAccountName,
+		)
+		require.NoError(t, err)
+		pkScript, err := txscript.PayToAddrScript(addr)
+		require.NoError(t, err)
+		addrInfo, err := w.AddressInfo(addr)
+		require.NoError(t, err)
+
+		idx := uint32(len(packet.Inputs))
+		packet.UnsignedTx.AddTxIn(&wire.TxIn{
+			PreviousOutPoint: wire.OutPoint{Index: idx},
+		})
+		packet.Inputs = append(packet.Inputs, psbt.PInput{
+			WitnessUtxo: wire.NewTxOut(testValue, pkScript),
+		})
+
+		return addrInfo.PubKey
+	}
+	p2wkhKey := addInput(lnwallet.WitnessPubKey)
+	p2trKey := addInput(lnwallet.TaprootPubkey)
+
+	w.populateMissingInputDerivations(packet)
+
+	var buf bytes.Buffer
+	require.NoError(t, packet.Serialize(&buf))
+
+	// Both records are a key holding the type and public key, followed by
+	// a value that starts with the fingerprint. The BIP-0371 value has the
+	// number of leaf hashes in front of it, zero for a key spend.
+	p2wkhRecord := slices.Concat(
+		[]byte{34, byte(psbt.Bip32DerivationInputType)},
+		p2wkhKey.SerializeCompressed(),
+		[]byte{24}, fingerprint,
+	)
+	p2trRecord := slices.Concat(
+		[]byte{33, byte(psbt.TaprootBip32DerivationInputType)},
+		schnorr.SerializePubKey(p2trKey),
+		[]byte{25, 0}, fingerprint,
+	)
+	require.Contains(t, hex.EncodeToString(buf.Bytes()),
+		hex.EncodeToString(p2wkhRecord))
+	require.Contains(t, hex.EncodeToString(buf.Bytes()),
+		hex.EncodeToString(p2trRecord))
 }
 
 // assertFinalizedPsbtCleanAndValid verifies that packet is complete, has no

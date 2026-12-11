@@ -356,6 +356,29 @@ func (m *mockControlTowerOld) DeleteFailedAttempts(_ context.Context,
 	return nil
 }
 
+func (m *mockControlTowerOld) DeletePayment(_ context.Context,
+	phash lntypes.Hash, _ bool) error {
+
+	m.Lock()
+	defer m.Unlock()
+
+	delete(m.payments, phash)
+
+	return nil
+}
+
+func (m *mockControlTowerOld) DeletePayments(_ context.Context, _,
+	_ bool) (int, error) {
+
+	m.Lock()
+	defer m.Unlock()
+
+	n := len(m.payments)
+	clear(m.payments)
+
+	return n, nil
+}
+
 func (m *mockControlTowerOld) RegisterAttempt(_ context.Context,
 	phash lntypes.Hash, a *paymentsdb.HTLCAttemptInfo) error {
 
@@ -749,6 +772,20 @@ func (m *mockControlTower) DeleteFailedAttempts(_ context.Context,
 
 	args := m.Called(phash)
 	return args.Error(0)
+}
+
+func (m *mockControlTower) DeletePayment(_ context.Context,
+	phash lntypes.Hash, failedHtlcsOnly bool) error {
+
+	args := m.Called(phash, failedHtlcsOnly)
+	return args.Error(0)
+}
+
+func (m *mockControlTower) DeletePayments(_ context.Context, failedOnly,
+	failedHtlcsOnly bool) (int, error) {
+
+	args := m.Called(failedOnly, failedHtlcsOnly)
+	return args.Int(0), args.Error(1)
 }
 
 func (m *mockControlTower) RegisterAttempt(_ context.Context,

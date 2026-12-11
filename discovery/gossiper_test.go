@@ -5322,3 +5322,46 @@ func TestProcessRemoteAnnouncementGossiperQuit(t *testing.T) {
 	err := mustProcess(t, f)
 	require.ErrorIs(t, err, ErrGossiperShuttingDown)
 }
+
+// TestLocalChanUpdateWithoutEdge asserts that a local channel update for an
+// edge that isn't in the graph is answered with an error, instead of being
+// parked until an announcement arrives that will never come. The caller of a
+// local update waits on the result, so parking it would block that caller
+// forever.
+func TestLocalChanUpdateWithoutEdge(t *testing.T) {
+	t.Parallel()
+
+	tCtx, err := createTestCtx(t, proofMatureDelta, false)
+	require.NoError(t, err, "can't create context")
+
+	batch, err := tCtx.createLocalAnnouncements(0)
+	require.NoError(t, err, "can't generate announcements")
+
+	// We add our channel, then remove its edge from the graph again, as
+	// the funding manager does with the alias edge of a zero-conf channel
+	// once it confirms.
+	err = mustProcess(t, tCtx.gossiper.ProcessLocalAnnouncement(
+		batch.chanAnn,
+	))
+	require.NoError(t, err, "unable to process channel announcement")
+
+	scid := batch.chanAnn.ShortChannelID.ToUint64()
+	tCtx.router.mu.Lock()
+	delete(tCtx.router.infos, scid)
+	delete(tCtx.router.edges, scid)
+	tCtx.router.mu.Unlock()
+
+	// A local update built from the removed edge now reaches the
+	// gossiper.
+	err = mustProcess(t, tCtx.gossiper.ProcessLocalAnnouncement(
+		batch.chanUpdAnn1,
+	))
+	require.ErrorIs(t, err, graphdb.ErrEdgeNotFound)
+
+	// The update must not be broadcast.
+	select {
+	case msg := <-tCtx.broadcastedMessage:
+		t.Fatalf("unexpected broadcast: %v", msg)
+	case <-time.After(2 * trickleDelay):
+	}
+}

@@ -3328,6 +3328,24 @@ func (d *AuthenticatedGossiper) handleChanUpdate(ctx context.Context,
 	case errors.Is(err, graphdb.ErrGraphNoEdgesFound):
 		fallthrough
 	case errors.Is(err, graphdb.ErrEdgeNotFound):
+		// A local update is only built for an edge we already added to
+		// the graph, and our own announcement is always processed
+		// before our update. So if the edge is missing, it was removed
+		// in the meantime (the alias edge of a zero-conf channel that
+		// was just replaced by its confirmed edge, for example), and
+		// nothing would ever reprocess the update. We fail the caller
+		// instead of parking it, as the caller is waiting on the
+		// result.
+		if !nMsg.isRemote {
+			err := fmt.Errorf("unable to apply local channel "+
+				"update for short_chan_id=%v: %w", shortChanID,
+				graphdb.ErrEdgeNotFound)
+			log.Debug(err)
+			completeGossipResult(nMsg.errPromise, err)
+
+			return nil, false
+		}
+
 		// If the edge corresponding to this ChannelUpdate was not
 		// found in the graph, this might be a channel in the process
 		// of being opened, and we haven't processed our own

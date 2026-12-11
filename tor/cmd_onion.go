@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"strconv"
+	"strings"
 )
 
 var (
@@ -248,14 +251,21 @@ func (c *Controller) prepareAddOnion(cfg AddOnionConfig) (string, string,
 	var portParam string
 
 	// Helper function which appends the correct Port param depending on
-	// whether the user chose to use a custom target IP address or not.
+	// whether the user chose to use a custom target IP address or not. An
+	// IPv6 target must be written in brackets, so we strip any brackets the
+	// user gave and let net.JoinHostPort add them where needed.
+	targetHost := strings.TrimSuffix(
+		strings.TrimPrefix(c.targetIPAddress, "["), "]",
+	)
 	pushPortParam := func(targetPort int) {
-		if c.targetIPAddress == "" {
+		if targetHost == "" {
 			portParam += fmt.Sprintf("Port=%d,%d ", cfg.VirtualPort,
 				targetPort)
 		} else {
-			portParam += fmt.Sprintf("Port=%d,%s:%d ",
-				cfg.VirtualPort, c.targetIPAddress, targetPort)
+			portParam += fmt.Sprintf("Port=%d,%s ", cfg.VirtualPort,
+				net.JoinHostPort(
+					targetHost, strconv.Itoa(targetPort),
+				))
 		}
 	}
 

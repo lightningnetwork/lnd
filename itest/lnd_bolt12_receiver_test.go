@@ -100,18 +100,9 @@ func testBolt12ReceiveMultiHop(ht *lntest.HarnessTest) {
 	ht.AssertInvoiceSettled(alice, inv.PaymentAddr)
 	inv = alice.RPC.LookupInvoice(hash[:])
 
-	// Alice also keeps the fee of the dummy hop, as for BOLT 11 paths.
-	// Bob takes his part of the path fee, so the exact amount depends on
-	// his policy. The path fee of the pay info bounds it from above.
-	payInfo := invoice.InvoiceBlindedPay.ValOpt().UnwrapOr(
-		bolt12.BlindedPayInfos{},
-	).Infos[viaBob]
-	// Round the proportional part of the fee up to whole msat.
-	pathFee := uint64(payInfo.FeeBaseMsat) +
-		(amtMsat*uint64(payInfo.FeeProportionalMillionths)+
-			999_999)/1_000_000
-	require.Greater(ht, inv.AmtPaidMsat, int64(amtMsat))
-	require.LessOrEqual(ht, inv.AmtPaidMsat, int64(amtMsat+pathFee))
+	// Dummy hops have zero fees, so the path fee of the pay info is
+	// Bob's fee only. Bob takes it, and Alice gets exactly the amount.
+	require.Equal(ht, int64(amtMsat), inv.AmtPaidMsat)
 
 	require.NotNil(ht, inv.Bolt12Detail)
 	require.Equal(ht, offerResp.OfferHash, inv.Bolt12Detail.OfferHash)
@@ -241,16 +232,8 @@ func testBolt12ReceiveBlindedOffer(ht *lntest.HarnessTest) {
 	ht.AssertInvoiceSettled(alice, inv.PaymentAddr)
 	inv = alice.RPC.LookupInvoice(hash[:])
 
-	// As in testBolt12ReceiveMultiHop, Alice also keeps the fee of the
-	// dummy hop, and the path fee of the pay info bounds the amount.
-	payInfo := invoice.InvoiceBlindedPay.ValOpt().UnwrapOr(
-		bolt12.BlindedPayInfos{},
-	).Infos[viaBob]
-	pathFee := uint64(payInfo.FeeBaseMsat) +
-		(amtMsat*uint64(payInfo.FeeProportionalMillionths)+
-			999_999)/1_000_000
-	require.Greater(ht, inv.AmtPaidMsat, int64(amtMsat))
-	require.LessOrEqual(ht, inv.AmtPaidMsat, int64(amtMsat+pathFee))
+	// As in testBolt12ReceiveMultiHop, Alice gets exactly the amount.
+	require.Equal(ht, int64(amtMsat), inv.AmtPaidMsat)
 	require.NotNil(ht, inv.Bolt12Detail)
 	require.Equal(ht, offerResp.OfferHash, inv.Bolt12Detail.OfferHash)
 	require.Equal(

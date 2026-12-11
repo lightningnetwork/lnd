@@ -6751,8 +6751,6 @@ func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 			// the average capacity of our own channels.
 			DefaultDummyHopPolicy: &blindedpath.BlindedHopPolicy{
 				CLTVExpiryDelta: finalCLTVDelta,
-				FeeRate:         uint32(s.cfg.Bitcoin.FeeRate),
-				BaseFee:         s.cfg.Bitcoin.BaseFee,
 				MinHTLCMsat:     s.cfg.Bitcoin.MinHTLCIn,
 				MaxHTLCMsat:     0,
 			},

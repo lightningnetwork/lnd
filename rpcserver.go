@@ -5978,11 +5978,7 @@ func (r *rpcServer) AddInvoice(ctx context.Context,
 				PolicyDecreaseMultiplier,
 			DefaultDummyHopPolicy: &blindedpath.BlindedHopPolicy{
 				CLTVExpiryDelta: uint16(defaultDelta),
-				FeeRate: uint32(
-					r.server.cfg.Bitcoin.FeeRate,
-				),
-				BaseFee:     r.server.cfg.Bitcoin.BaseFee,
-				MinHTLCMsat: r.server.cfg.Bitcoin.MinHTLCIn,
+				MinHTLCMsat:     r.server.cfg.Bitcoin.MinHTLCIn,
 
 				// MaxHTLCMsat will be calculated on the fly by
 				// using the introduction node's channel's

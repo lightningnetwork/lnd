@@ -188,10 +188,11 @@ type SQLStore struct {
 	cfg *SQLStoreConfig
 	db  BatchedSQLQueries
 
-	// cacheMu guards all caches (rejectCache and chanCache). If
-	// this mutex will be acquired at the same time as the DB mutex then
+	// cacheMu guards all caches (rejectCache and chanCache) and cacheGen.
+	// If this mutex will be acquired at the same time as the DB mutex then
 	// the cacheMu MUST be acquired first to prevent deadlock.
 	cacheMu     sync.RWMutex
+	cacheGen    uint64
 	rejectCache *rejectCache
 	chanCache   *channelCache
 
@@ -274,6 +275,17 @@ func (s *SQLStore) AddNode(ctx context.Context,
 			}
 
 			return err
+		},
+		OnCommit: func(err error) error {
+			if err != nil {
+				return err
+			}
+
+			s.cacheMu.Lock()
+			s.cacheGen++
+			s.cacheMu.Unlock()
+
+			return nil
 		},
 	}
 
@@ -637,7 +649,10 @@ func (s *SQLStore) SourceNode(ctx context.Context,
 func (s *SQLStore) SetSourceNode(ctx context.Context,
 	node *models.Node) error {
 
-	return s.db.ExecTx(ctx, sqldb.WriteTxOpt(), func(db SQLQueries) error {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+
+	err := s.db.ExecTx(ctx, sqldb.WriteTxOpt(), func(db SQLQueries) error {
 		// For the source node, we use a less strict upsert that allows
 		// updates even when the timestamp hasn't changed. This handles
 		// the race condition where multiple goroutines (e.g.,
@@ -671,6 +686,13 @@ func (s *SQLStore) SetSourceNode(ctx context.Context,
 
 		return db.AddSourceNode(ctx, id)
 	}, sqldb.NoOpReset)
+	if err != nil {
+		return err
+	}
+
+	s.cacheGen++
+
+	return nil
 }
 
 // NodeUpdatesInHorizon returns all the known lightning nodes which have
@@ -999,6 +1021,7 @@ func (s *SQLStore) AddChannelEdge(ctx context.Context,
 				s.chanCache.remove(
 					edge.Version, edge.ChannelID,
 				)
+				s.cacheGen++
 
 				return nil
 			}
@@ -1100,6 +1123,7 @@ func (s *SQLStore) UpdateEdgePolicy(ctx context.Context,
 				return ErrEdgeNotFound
 			default:
 				s.updateEdgeCache(edge, isUpdate1)
+				s.cacheGen++
 				return nil
 			}
 		},
@@ -1388,9 +1412,11 @@ func extractMaxBlockHeight(
 }
 
 // updateChanCacheBatch updates the channel cache with multiple edges at once.
-// This method acquires the cache lock only once for the entire batch.
+// This method acquires the cache lock only once for the entire batch. If a
+// graph mutation advanced cacheGen since the batch was read, the update is
+// skipped so stale or deleted edges cannot be re-inserted into the cache.
 func (s *SQLStore) updateChanCacheBatch(v lnwire.GossipVersion,
-	edgesToCache map[uint64]ChannelEdge) {
+	edgesToCache map[uint64]ChannelEdge, gen uint64) {
 
 	if len(edgesToCache) == 0 {
 		return
@@ -1398,6 +1424,10 @@ func (s *SQLStore) updateChanCacheBatch(v lnwire.GossipVersion,
 
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
+
+	if s.cacheGen != gen {
+		return
+	}
 
 	for chanID, edge := range edgesToCache {
 		s.chanCache.insert(v, chanID, edge)
@@ -1468,6 +1498,7 @@ func (s *SQLStore) chanUpdatesInHorizonV1(ctx context.Context,
 			// ensure consistent lock ordering (cacheMu -> DB) and
 			// prevent deadlock with write operations.
 			s.cacheMu.RLock()
+			cacheGen := s.cacheGen
 
 			err := s.db.ExecTx(ctx, sqldb.ReadTxOpt(),
 				func(db SQLQueries) error {
@@ -1584,7 +1615,7 @@ func (s *SQLStore) chanUpdatesInHorizonV1(ctx context.Context,
 
 			// Update cache after successful batch yield, setting
 			// the cache lock only once for the entire batch.
-			s.updateChanCacheBatch(gossipV1, edgesToCache)
+			s.updateChanCacheBatch(gossipV1, edgesToCache, cacheGen)
 			edgesToCache = make(map[uint64]ChannelEdge)
 
 			// If the batch didn't yield anything, then we're done.
@@ -1709,6 +1740,7 @@ func (s *SQLStore) chanUpdatesInHorizonV2(ctx context.Context,
 			var batch []ChannelEdge
 
 			s.cacheMu.RLock()
+			cacheGen := s.cacheGen
 
 			err := s.db.ExecTx(ctx, sqldb.ReadTxOpt(),
 				func(db SQLQueries) error {
@@ -1757,7 +1789,7 @@ func (s *SQLStore) chanUpdatesInHorizonV2(ctx context.Context,
 				}
 			}
 
-			s.updateChanCacheBatch(gossipV2, edgesToCache)
+			s.updateChanCacheBatch(gossipV2, edgesToCache, cacheGen)
 			edgesToCache = make(map[uint64]ChannelEdge)
 
 			if len(batch) == 0 {
@@ -2272,6 +2304,7 @@ func (s *SQLStore) MarkEdgeZombie(ctx context.Context, v lnwire.GossipVersion,
 
 	s.rejectCache.remove(v, chanID)
 	s.chanCache.remove(v, chanID)
+	s.cacheGen++
 
 	return nil
 }
@@ -2325,6 +2358,7 @@ func (s *SQLStore) MarkEdgeLive(ctx context.Context,
 
 	s.rejectCache.remove(v, chanID)
 	s.chanCache.remove(v, chanID)
+	s.cacheGen++
 
 	return err
 }
@@ -2525,6 +2559,7 @@ func (s *SQLStore) DeleteChannelEdges(ctx context.Context,
 		s.rejectCache.remove(v, chanID)
 		s.chanCache.remove(v, chanID)
 	}
+	s.cacheGen++
 
 	return edges, nil
 }
@@ -3596,6 +3631,8 @@ func (s *SQLStore) PruneGraphNodes(ctx context.Context) (
 		return nil, fmt.Errorf("unable to prune nodes: %w", err)
 	}
 
+	s.cacheGen++
+
 	return prunedNodes, nil
 }
 
@@ -3707,6 +3744,7 @@ func (s *SQLStore) PruneGraph(ctx context.Context,
 		s.rejectCache.remove(channel.Version, channel.ChannelID)
 		s.chanCache.remove(channel.Version, channel.ChannelID)
 	}
+	s.cacheGen++
 
 	return closedChans, prunedNodes, nil
 }
@@ -4033,6 +4071,12 @@ func (s *SQLStore) DisconnectBlockAtHeight(ctx context.Context,
 		chanIDEnd   = channelIDToBytes(endShortChanID.ToUint64())
 	)
 
+	// Acquire the cache mutex before opening the write transaction to
+	// maintain consistent lock ordering (cacheMu -> DB) and serialize with
+	// concurrent graph readers and writers.
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+
 	err := s.db.ExecTx(ctx, sqldb.WriteTxOpt(), func(db SQLQueries) error {
 		rows, err := db.GetChannelsBySCIDRange(
 			ctx, sqlc.GetChannelsBySCIDRangeParams{
@@ -4090,12 +4134,11 @@ func (s *SQLStore) DisconnectBlockAtHeight(ctx context.Context,
 			"height: %w", err)
 	}
 
-	s.cacheMu.Lock()
 	for _, channel := range removedChans {
 		s.rejectCache.remove(channel.Version, channel.ChannelID)
 		s.chanCache.remove(channel.Version, channel.ChannelID)
 	}
-	s.cacheMu.Unlock()
+	s.cacheGen++
 
 	return removedChans, nil
 }
@@ -4114,6 +4157,9 @@ func (s *SQLStore) AddEdgeProof(ctx context.Context,
 	var (
 		scidBytes = channelIDToBytes(scid.ToUint64())
 	)
+
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
 
 	err := s.db.ExecTx(ctx, sqldb.WriteTxOpt(), func(db SQLQueries) error {
 		var (
@@ -4167,6 +4213,9 @@ func (s *SQLStore) AddEdgeProof(ctx context.Context,
 	if err != nil {
 		return fmt.Errorf("unable to add edge proof: %w", err)
 	}
+
+	s.chanCache.remove(proof.Version, scid.ToUint64())
+	s.cacheGen++
 
 	return nil
 }

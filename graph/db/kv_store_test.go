@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
@@ -66,4 +67,95 @@ func TestPruneGraphNodesTakesCacheMutex(t *testing.T) {
 	case <-time.After(time.Minute):
 		t.Fatal("PruneGraphNodes did not complete")
 	}
+}
+
+// TestUpdateChanCacheBatchSkipsStaleGen asserts that ChanUpdatesInHorizon does
+// not re-insert a deleted edge into chanCache when a mutator advances cacheGen
+// between reading the batch and updating the cache.
+func TestUpdateChanCacheBatchSkipsStaleGen(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	backend, backendCleanup, err := kvdb.GetTestBackend(t.TempDir(), "cgr")
+	require.NoError(t, err)
+	t.Cleanup(backendCleanup)
+
+	store, err := NewKVStore(backend)
+	require.NoError(t, err)
+
+	node1 := createTestVertex(t, lnwire.GossipVersion1)
+	node2 := createTestVertex(t, lnwire.GossipVersion1)
+	require.NoError(t, store.AddNode(ctx, node1))
+	require.NoError(t, store.AddNode(ctx, node2))
+
+	edgeInfo, edge1, edge2 := createChannelEdge(
+		node1, node2, lnwire.GossipVersion1,
+	)
+	require.NoError(t, store.AddChannelEdge(ctx, edgeInfo))
+	_, _, err = store.UpdateEdgePolicy(ctx, edge1)
+	require.NoError(t, err)
+	_, _, err = store.UpdateEdgePolicy(ctx, edge2)
+	require.NoError(t, err)
+
+	// Delete the edge while ChanUpdatesInHorizon is yielding the batch,
+	// right between releasing cacheMu.RLock and calling
+	// updateChanCacheBatch.
+	updateRange := ChanUpdateRange{
+		StartTime: fn.Some(time.Unix(0, 0)),
+		EndTime:   fn.Some(edge2.LastUpdate.Add(time.Hour)),
+	}
+	var seen int
+	for _, err := range store.ChanUpdatesInHorizon(
+		ctx, lnwire.GossipVersion1, updateRange,
+	) {
+		require.NoError(t, err)
+		seen++
+
+		_, err = store.DeleteChannelEdges(
+			ctx, lnwire.GossipVersion1, false, false,
+			edgeInfo.ChannelID,
+		)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 1, seen)
+
+	// Because DeleteChannelEdges advanced cacheGen, updateChanCacheBatch
+	// must have skipped inserting the deleted edge back into chanCache.
+	store.cacheMu.RLock()
+	_, inChanCache := store.chanCache.get(
+		lnwire.GossipVersion1, edgeInfo.ChannelID,
+	)
+	currentGen := store.cacheGen
+	store.cacheMu.RUnlock()
+	require.False(t, inChanCache)
+
+	// A direct call to updateChanCacheBatch with a stale generation must
+	// also be ignored, whereas a matching generation populates the cache.
+	staleEdges := map[uint64]ChannelEdge{
+		edgeInfo.ChannelID: {
+			Info:    edgeInfo,
+			Policy1: edge1,
+			Policy2: edge2,
+			Node1:   node1,
+			Node2:   node2,
+		},
+	}
+	store.updateChanCacheBatch(staleEdges, currentGen-1)
+
+	store.cacheMu.RLock()
+	_, inChanCache = store.chanCache.get(
+		lnwire.GossipVersion1, edgeInfo.ChannelID,
+	)
+	store.cacheMu.RUnlock()
+	require.False(t, inChanCache)
+
+	store.updateChanCacheBatch(staleEdges, currentGen)
+
+	store.cacheMu.RLock()
+	_, inChanCache = store.chanCache.get(
+		lnwire.GossipVersion1, edgeInfo.ChannelID,
+	)
+	store.cacheMu.RUnlock()
+	require.True(t, inChanCache)
 }

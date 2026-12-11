@@ -10,8 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  # Upload the prepared assets to a draft without publishing the release.
-  contents: write
+  contents: read
 
 defaults:
   run:
@@ -23,20 +22,17 @@ env:
   GO_VERSION: 1.27.5
 
 jobs:
-  ########################
-  # Create release
-  ########################
-  main:
-    name: Release build
+  preflight:
+    name: Check release prerequisites
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - name: git checkout
+      - name: Check out the release commit
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
-
-      - name: cleanup space
-        uses: ./.github/actions/cleanup-space
 
       - name: setup go ${{ env.GO_VERSION }}
         uses: actions/setup-go@v5
@@ -63,14 +59,74 @@ jobs:
             exit 0
           fi
 
-          # Satisfy the normal build checks locally; the human signs later.
-          git -c tag.gpgSign=false tag "$tag"
           echo "RELEASE_VERSION=$tag" >> "$GITHUB_ENV"
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
 
       # An unset version skips preparation; failures still stop later steps.
       - name: check release notes are ready
         if: env.RELEASE_VERSION != ''
         run: scripts/check-release-notes-consistency.sh release
+
+  ci:
+    name: Full release CI
+    needs: preflight
+    if: needs.preflight.outputs.version != ''
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/main.yml
+    with:
+      tier: release
+
+  ########################
+  # Create release
+  ########################
+  main:
+    name: Release build
+    needs: [preflight, ci]
+    env:
+      RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+    permissions:
+      # Upload assets to a draft without publishing the release.
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Record release commit and CI quarantines
+        id: coverage
+        run: |
+          {
+            printf 'Full maintained CI passed on `%s`.\n\n' "$(git rev-parse HEAD)"
+            printf 'Backwards compatibility is advisory; quarantined tests do not run.\n\n'
+            printf 'Active CI quarantines (scope, test, suite, tracking issue):\n\n'
+            sed -E '/^[[:space:]]*(#|$)/d; s/^/- /' .github/ci-quarantine.txt
+          } > "$RUNNER_TEMP/release-ci.md"
+          cat "$RUNNER_TEMP/release-ci.md" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo 'summary<<RELEASE_CI_SUMMARY'
+            cat "$RUNNER_TEMP/release-ci.md"
+            echo RELEASE_CI_SUMMARY
+          } >> "$GITHUB_OUTPUT"
+
+      - name: cleanup space
+        uses: ./.github/actions/cleanup-space
+
+      - name: setup go ${{ env.GO_VERSION }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: '${{ env.GO_VERSION }}'
+          cache: 'false'
+
+      - name: Create local build tag
+        run: |
+          # Refuse to overwrite a tag published while CI was running.
+          git -c tag.gpgSign=false tag "$RELEASE_VERSION"
 
       - name: build release for all architectures
         if: env.RELEASE_VERSION != ''
@@ -92,8 +148,12 @@ jobs:
           body: |
             Prepared from commit `${{ github.sha }}` by
             [this workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
-            Wait for that run to succeed, then sign and push this exact commit's
+            Wait for the full CI and release build to succeed, then sign and push this exact commit's
             tag before publishing this draft.
+
+            # CI Coverage
+
+            ${{ steps.coverage.outputs.summary }}
 
             # Database Migrations
             TODO

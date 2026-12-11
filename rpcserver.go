@@ -2947,10 +2947,14 @@ func (r *rpcServer) CloseChannel(in *lnrpc.CloseChannelRequest,
 			}
 		}
 
+		// ChanHasRbfCoopCloser waits for the peer to finish starting,
+		// which is also when its links are added to the switch, so it
+		// must stay ahead of the GetLink call below.
 		var (
 			chanInSwitch     = true
 			chanHasRbfCloser = r.server.ChanHasRbfCoopCloser(
-				channel.IdentityPub, *chanPoint,
+				updateStream.Context(), channel.IdentityPub,
+				*chanPoint,
 			)
 		)
 

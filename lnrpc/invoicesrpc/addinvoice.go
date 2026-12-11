@@ -18,6 +18,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chanstate"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -55,7 +56,8 @@ type AddInvoiceConfig struct {
 	AddInvoice func(ctx context.Context, invoice *invoices.Invoice,
 		paymentHash lntypes.Hash) (uint64, error)
 
-	// IsChannelActive is used to generate valid hop hints.
+	// IsChannelActive is used to generate valid hop hints and to find the
+	// channels with inbound for a blinded path.
 	IsChannelActive func(chanID lnwire.ChannelID) bool
 
 	// ChainParams are required to properly decode invoice payment requests
@@ -95,7 +97,9 @@ type AddInvoiceConfig struct {
 
 	// QueryBlindedRoutes can be used to generate a few routes to this node
 	// that can then be used in the construction of a blinded payment path.
-	QueryBlindedRoutes func(lnwire.MilliSatoshi) ([]*route.Route, error)
+	// A non-nil set holds the only peers that may be the last hop.
+	QueryBlindedRoutes func(lnwire.MilliSatoshi,
+		fn.Set[route.Vertex]) ([]*route.Route, error)
 }
 
 // AddInvoiceData contains the required data to create a new invoice.
@@ -534,6 +538,7 @@ func AddInvoice(ctx context.Context, cfg *AddInvoiceConfig,
 					)
 				},
 				FetchOurOpenChannels:    cfg.ChanDB.FetchAllOpenChannels,
+				IsChannelActive:         cfg.IsChannelActive,
 				PathID:                  paymentAddr[:],
 				ValueMsat:               invoice.Value,
 				BestHeight:              cfg.BestHeight,

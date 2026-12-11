@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"math/rand/v2"
 	"sort"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/chanstate"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
@@ -35,6 +37,17 @@ const (
 var errInvalidBlindedPath = errors.New("the chosen path results in an " +
 	"unusable blinded path")
 
+// ErrInsufficientInbound indicates that the active channels of this node
+// together have less usable inbound than the amount of a blinded path.
+var ErrInsufficientInbound = errors.New("not enough usable inbound for the " +
+	"amount")
+
+// ErrNoSingleChannelInbound indicates that the active channels of this node
+// together have enough usable inbound for the amount, but no single channel
+// has it. A blinded path needs a single channel for the full amount.
+var ErrNoSingleChannelInbound = errors.New("no single channel has enough " +
+	"usable inbound")
+
 // BuildBlindedPathCfg defines the various resources and configuration values
 // required to build a blinded payment path to this node.
 type BuildBlindedPathCfg struct {
@@ -43,16 +56,24 @@ type BuildBlindedPathCfg struct {
 	// nodes advertising the route blinding feature bit. They may be of
 	// various lengths and may even contain only a single hop. Any route
 	// shorter than MinNumHops will be padded with dummy hops during route
-	// construction.
-	FindRoutes func(value lnwire.MilliSatoshi) ([]*route.Route, error)
+	// construction. A non-nil lastPeers set holds the only peers that
+	// may be the last hop before us.
+	FindRoutes func(value lnwire.MilliSatoshi,
+		lastPeers fn.Set[route.Vertex]) ([]*route.Route, error)
 
 	// FetchChannelEdgesByID attempts to look up the two directed edges for
 	// the channel identified by the channel ID.
 	FetchChannelEdgesByID func(chanID uint64) (*models.ChannelEdgeInfo,
 		*models.ChannelEdgePolicy, *models.ChannelEdgePolicy, error)
 
-	// FetchOurOpenChannels fetches this node's set of open channels.
+	// FetchOurOpenChannels fetches this node's set of open channels. It is
+	// called when ValueMsat is not zero, to find the peers with usable
+	// inbound for the amount.
 	FetchOurOpenChannels func() ([]*chanstate.OpenChannel, error)
+
+	// IsChannelActive reports whether the channel has an active link. Only
+	// active channels count for the inbound check of ValueMsat.
+	IsChannelActive func(chanID lnwire.ChannelID) bool
 
 	// BestHeight can be used to fetch the best block height that this node
 	// is aware of.
@@ -81,7 +102,9 @@ type BuildBlindedPathCfg struct {
 
 	// ValueMsat is the payment amount in milli-satoshis that must be
 	// routed. This will be used for selecting appropriate routes to use for
-	// the blinded path.
+	// the blinded path. A non-zero value also limits the last peers to
+	// those with an active channel that has usable inbound for the
+	// amount. Zero skips that check.
 	ValueMsat lnwire.MilliSatoshi
 
 	// MinFinalCLTVExpiryDelta is the minimum CLTV delta that the recipient
@@ -125,9 +148,35 @@ type BuildBlindedPathCfg struct {
 func BuildBlindedPaymentPaths(cfg *BuildBlindedPathCfg) (
 	[]*zpay32.BlindedPaymentPath, error) {
 
+	// Each path carries the full amount, so only a peer with an active
+	// channel that has the full amount as usable inbound can be the last
+	// hop. An invoice without an amount skips the check.
+	var lastPeers fn.Set[route.Vertex]
+	if cfg.ValueMsat != 0 {
+		chans, err := cfg.FetchOurOpenChannels()
+		if err != nil {
+			return nil, err
+		}
+
+		var total lnwire.MilliSatoshi
+		lastPeers, total = peersWithInbound(
+			cfg.ValueMsat, chans, cfg.IsChannelActive,
+		)
+
+		switch {
+		case total < cfg.ValueMsat:
+			return nil, fmt.Errorf("%w for %v",
+				ErrInsufficientInbound, cfg.ValueMsat)
+
+		case len(lastPeers) == 0:
+			return nil, fmt.Errorf("%w for %v",
+				ErrNoSingleChannelInbound, cfg.ValueMsat)
+		}
+	}
+
 	// Find some appropriate routes for the value to be routed. This will
 	// return a set of routes made up of real nodes.
-	routes, err := cfg.FindRoutes(cfg.ValueMsat)
+	routes, err := cfg.FindRoutes(cfg.ValueMsat, lastPeers)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +224,55 @@ func BuildBlindedPaymentPaths(cfg *BuildBlindedPathCfg) (
 		return nil, fmt.Errorf("could not build any blinded paths")
 	}
 
+	// The shuffle hides the rank of the path search in the order of the
+	// paths. It changes only the order, not the selection. It needs no
+	// cryptographic strength, and the global source of math/rand/v2 has a
+	// random seed.
+	//
+	//nolint:gosec
+	rand.Shuffle(len(paths), func(i, j int) {
+		paths[i], paths[j] = paths[j], paths[i]
+	})
+
 	return paths, nil
+}
+
+// peersWithInbound returns the peers that have an active channel with usable
+// inbound of at least amt, and the summed usable inbound of all active
+// channels. Usable inbound is the remote balance minus the remote reserve.
+func peersWithInbound(amt lnwire.MilliSatoshi, chans []*chanstate.OpenChannel,
+	isActive func(lnwire.ChannelID) bool) (fn.Set[route.Vertex],
+	lnwire.MilliSatoshi) {
+
+	var (
+		peers = fn.NewSet[route.Vertex]()
+		total lnwire.MilliSatoshi
+	)
+	for _, c := range chans {
+		if !isActive(lnwire.NewChanIDFromOutPoint(c.FundingOutpoint)) {
+			continue
+		}
+
+		balance := c.LocalCommitment.RemoteBalance
+		reserve := lnwire.NewMSatFromSatoshis(
+			c.RemoteChanCfg.ChanReserve,
+		)
+		if balance <= reserve {
+			continue
+		}
+
+		inbound := balance - reserve
+		total += inbound
+
+		// A path carries the full amount in one HTLC over one channel,
+		// so a peer passes only with one channel that has the amount,
+		// not with the sum of its channels.
+		if inbound >= amt {
+			peers.Add(route.NewVertex(c.IdentityPub))
+		}
+	}
+
+	return peers, total
 }
 
 // buildBlindedPaymentPath takes a route from an introduction node to this node

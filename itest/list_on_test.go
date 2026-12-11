@@ -724,6 +724,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testBlindedRouteInvoices,
 	},
 	{
+		Name:     "blinded invoice above inbound",
+		TestFunc: testBlindedInvoiceAboveInbound,
+	},
+	{
 		Name:     "receiver blinded error",
 		TestFunc: testReceiverBlindedError,
 	},

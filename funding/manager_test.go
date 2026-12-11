@@ -675,7 +675,9 @@ func createTestFundingManager(t *testing.T, privKey *btcec.PrivateKey,
 
 			return nil
 		},
-		ReportShortChanID: func(wire.OutPoint) error {
+		ReportShortChanID: func(wire.OutPoint,
+			lnwire.ShortChannelID) error {
+
 			reportScidChan <- struct{}{}
 			return nil
 		},

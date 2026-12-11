@@ -277,11 +277,11 @@ type ChannelLink interface {
 	// ChannelPoint returns the channel outpoint for the channel link.
 	ChannelPoint() wire.OutPoint
 
-	// UpdateShortChanID updates the short channel ID for a link. This may
-	// be required in the event that a link is created before the short
-	// chan ID for it is known, or a re-org occurs, and the funding
-	// transaction changes location within the chain.
-	UpdateShortChanID() (lnwire.ShortChannelID, error)
+	// UpdateShortChanID sets the confirmed short channel ID of a
+	// zero-conf channel on the link's channel state, once the funding
+	// transaction has confirmed.
+	UpdateShortChanID(realScid lnwire.ShortChannelID) (
+		lnwire.ShortChannelID, error)
 
 	// UpdateForwardingPolicy updates the forwarding policy for the target
 	// ChannelLink. Once updated, the link will use the new forwarding

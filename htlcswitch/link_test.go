@@ -8194,3 +8194,50 @@ func TestTotalForwardingFee(t *testing.T) {
 		})
 	}
 }
+
+// TestChannelLinkUpdateShortChanIDStaleWrite asserts that the confirmed SCID of
+// a zero-conf channel survives a commitment update that the link persists
+// from its own channel state after the funding manager stored the SCID through
+// a different instance of that state. Such a write puts the link's stale zero
+// SCID back on disk, so the link must not only reload the SCID from disk.
+func TestChannelLinkUpdateShortChanIDStaleWrite(t *testing.T) {
+	t.Parallel()
+
+	const chanAmt = btcutil.SatoshiPerBitcoin * 5
+	const chanReserve = btcutil.SatoshiPerBitcoin * 1
+	harness, err := newSingleLinkTestHarness(t, chanAmt, chanReserve)
+	require.NoError(t, err)
+
+	link, ok := harness.aliceLink.(*channelLink)
+	require.True(t, ok)
+	linkState := link.channel.State()
+
+	realScid := lnwire.ShortChannelID{
+		BlockHeight: 500,
+		TxIndex:     1,
+	}
+
+	// The funding manager holds its own instance of the channel state,
+	// and stores the confirmed SCID through it.
+	fundingChan, err := harness.aliceRestore()
+	require.NoError(t, err)
+	require.NoError(t, fundingChan.State().MarkRealScid(realScid))
+
+	// Before the link is told about it, it persists a commitment update,
+	// which rewrites the channel info from its own state, where the SCID
+	// is still zero.
+	commit := linkState.LocalCommitment
+	_, err = linkState.UpdateCommitment(&commit, nil)
+	require.NoError(t, err)
+
+	_, err = link.UpdateShortChanID(realScid)
+	require.NoError(t, err)
+
+	// The link's state carries the confirmed SCID, and so does the state
+	// on disk.
+	require.Equal(t, realScid, linkState.ZeroConfRealScid())
+
+	diskChan, err := harness.aliceRestore()
+	require.NoError(t, err)
+	require.Equal(t, realScid, diskChan.State().ZeroConfRealScid())
+}

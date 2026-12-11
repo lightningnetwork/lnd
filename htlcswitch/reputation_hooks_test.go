@@ -768,7 +768,7 @@ func TestSwitchReputationZeroConfChannelID(t *testing.T) {
 	// reachable by that as well.
 	bobLink.realScid = realScid
 	bobLink.confirmedZC = true
-	require.NoError(t, s.UpdateShortChanID(chanID2))
+	require.NoError(t, s.UpdateShortChanID(chanID2, realScid))
 
 	forward(t, 1, realScid)
 

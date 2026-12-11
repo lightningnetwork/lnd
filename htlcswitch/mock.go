@@ -957,7 +957,9 @@ func (f *mockChannelLink) EligibleToForward() bool                      { return
 func (f *mockChannelLink) MayAddOutgoingHtlc(lnwire.MilliSatoshi) error { return nil }
 func (f *mockChannelLink) setLiveShortChanID(sid lnwire.ShortChannelID) { f.shortChanID = sid }
 func (f *mockChannelLink) IsUnadvertised() bool                         { return f.unadvertised }
-func (f *mockChannelLink) UpdateShortChanID() (lnwire.ShortChannelID, error) {
+func (f *mockChannelLink) UpdateShortChanID(
+	realScid lnwire.ShortChannelID) (lnwire.ShortChannelID, error) {
+
 	f.eligible = true
 	return f.shortChanID, nil
 }

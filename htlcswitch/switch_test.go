@@ -801,7 +801,7 @@ func TestSwitchUpdateScid(t *testing.T) {
 	link.realScid = realScid
 	link.confirmedZC = true
 
-	err = s.UpdateShortChanID(chanID)
+	err = s.UpdateShortChanID(chanID, realScid)
 	require.NoError(t, err)
 
 	// Assert that aliasToReal is populated and there is an entry in

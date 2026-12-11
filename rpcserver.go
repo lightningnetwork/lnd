@@ -5945,11 +5945,12 @@ func (r *rpcServer) AddInvoice(ctx context.Context,
 		},
 		GetAlias:   r.server.aliasMgr.GetPeerAlias,
 		BestHeight: r.server.cc.BestBlockTracker.BestHeight,
-		QueryBlindedRoutes: func(amt lnwire.MilliSatoshi) (
-			[]*route.Route, error) {
+		QueryBlindedRoutes: func(amt lnwire.MilliSatoshi,
+			inbound map[route.Vertex]lnwire.MilliSatoshi,
+		) ([]*route.Route, error) {
 
 			return r.server.chanRouter.FindBlindedPaths(
-				r.selfNode, amt,
+				r.selfNode, amt, inbound,
 				r.server.defaultMC.GetProbability,
 				blindingRestrictions,
 			)

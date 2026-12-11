@@ -20,6 +20,7 @@ import (
 	"github.com/lightningnetwork/lnd/lntest/node"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/record"
+	"github.com/lightningnetwork/lnd/routing/blindedpath"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1265,9 +1266,9 @@ func testBlindedRouteDummyHops(ht *lntest.HarnessTest) {
 // over a multiple blinded paths. The following network is created where Dave
 // is the recipient and Alice the sender. Dave will create an invoice containing
 // two blinded paths: one with Bob at the intro node and one with Carol as the
-// intro node. Channel liquidity will be set up in such a way that Alice will be
-// forced to send one shared via the Bob->Dave route and one over the
-// Carol->Dave route.
+// intro node. No single channel can carry the payment, so Dave must still
+// issue both paths and the payment must split across them. An invoice above
+// the usable inbound of Dave is refused.
 //
 //		   --- Bob ---
 //	          /            \
@@ -1316,12 +1317,16 @@ func testMPPToMultipleBlindedPaths(ht *lntest.HarnessTest) {
 		{
 			Local:  bob,
 			Remote: dave,
-			Param:  lntest.OpenChannelParams{Amt: paymentAmt * 2},
+			Param: lntest.OpenChannelParams{
+				Amt: paymentAmt * 2 / 3,
+			},
 		},
 		{
 			Local:  carol,
 			Remote: dave,
-			Param:  lntest.OpenChannelParams{Amt: paymentAmt * 2},
+			Param: lntest.OpenChannelParams{
+				Amt: paymentAmt * 2 / 3,
+			},
 		},
 	}
 
@@ -1413,6 +1418,24 @@ func testMPPToMultipleBlindedPaths(ht *lntest.HarnessTest) {
 		}
 	}
 	require.Equal(ht, succeeded, settled, "num of HTLCs wrong")
+
+	// Dave rounds the inbound of each channel down to a step of one eighth
+	// of its capacity. The capacity is a multiple of 8 sat, so the sat
+	// values of ListChannels give the rounded inbound exactly.
+	var inbound int64
+	for _, c := range dave.RPC.ListChannels(
+		&lnrpc.ListChannelsRequest{},
+	).Channels {
+		step := c.Capacity / 8
+		reserve := int64(c.RemoteConstraints.ChanReserveSat)
+		inbound += max(c.RemoteBalance-reserve, 0) / step * step
+	}
+
+	// An invoice one sat above the inbound of Dave is refused.
+	invoice.Value = inbound + 1
+	dave.RPC.AddInvoiceAssertErr(
+		invoice, blindedpath.ErrNotEnoughInbound.Error(),
+	)
 }
 
 // testBlindedPaymentHTLCReForward tests that an UpdateAddHTLC message is

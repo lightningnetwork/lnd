@@ -3189,7 +3189,7 @@ func TestFindBlindedPathsWithMC(t *testing.T) {
 	// All the probabilities are set to 1. So if we restrict the path length
 	// to 2 and allow a max of 3 routes, then we expect three paths here.
 	routes, err := ctx.router.FindBlindedPaths(
-		dave, 1000, probabilitySrc, &BlindedPathRestrictions{
+		dave, 1000, nil, probabilitySrc, &BlindedPathRestrictions{
 			MinDistanceFromIntroNode: 2,
 			NumHops:                  2,
 			MaxNumPaths:              3,
@@ -3234,7 +3234,7 @@ func TestFindBlindedPathsWithMC(t *testing.T) {
 	missionControl[bob][dave] = 0.5
 	missionControl[frank][dave] = 0.25
 	routes, err = ctx.router.FindBlindedPaths(
-		dave, 1000, probabilitySrc, &BlindedPathRestrictions{
+		dave, 1000, nil, probabilitySrc, &BlindedPathRestrictions{
 			MinDistanceFromIntroNode: 2,
 			NumHops:                  2,
 			MaxNumPaths:              3,
@@ -3251,7 +3251,7 @@ func TestFindBlindedPathsWithMC(t *testing.T) {
 	// the C->D link to be the weak one.
 	missionControl[charlie][dave] = 0.125
 	routes, err = ctx.router.FindBlindedPaths(
-		dave, 1000, probabilitySrc, &BlindedPathRestrictions{
+		dave, 1000, nil, probabilitySrc, &BlindedPathRestrictions{
 			MinDistanceFromIntroNode: 2,
 			NumHops:                  2,
 			MaxNumPaths:              3,
@@ -3267,7 +3267,7 @@ func TestFindBlindedPathsWithMC(t *testing.T) {
 	// Change the MaxNumPaths to 1 to assert that only the best route is
 	// returned.
 	routes, err = ctx.router.FindBlindedPaths(
-		dave, 1000, probabilitySrc, &BlindedPathRestrictions{
+		dave, 1000, nil, probabilitySrc, &BlindedPathRestrictions{
 			MinDistanceFromIntroNode: 2,
 			NumHops:                  2,
 			MaxNumPaths:              1,
@@ -3281,7 +3281,7 @@ func TestFindBlindedPathsWithMC(t *testing.T) {
 	// Test the edge case where Dave, the recipient, is also the
 	// introduction node.
 	routes, err = ctx.router.FindBlindedPaths(
-		dave, 1000, probabilitySrc, &BlindedPathRestrictions{
+		dave, 1000, nil, probabilitySrc, &BlindedPathRestrictions{
 			MinDistanceFromIntroNode: 0,
 			NumHops:                  0,
 			MaxNumPaths:              1,
@@ -3296,7 +3296,7 @@ func TestFindBlindedPathsWithMC(t *testing.T) {
 	// minimum. This means we expect that route not to be chosen.
 	missionControl[charlie][dave] = DefaultMinRouteProbability
 	routes, err = ctx.router.FindBlindedPaths(
-		dave, 1000, probabilitySrc, &BlindedPathRestrictions{
+		dave, 1000, nil, probabilitySrc, &BlindedPathRestrictions{
 			MinDistanceFromIntroNode: 2,
 			NumHops:                  2,
 			MaxNumPaths:              3,
@@ -3311,7 +3311,7 @@ func TestFindBlindedPathsWithMC(t *testing.T) {
 	// Test that if the user explicitly indicates that we should ignore
 	// the Frank node during path selection, then this is done.
 	routes, err = ctx.router.FindBlindedPaths(
-		dave, 1000, probabilitySrc, &BlindedPathRestrictions{
+		dave, 1000, nil, probabilitySrc, &BlindedPathRestrictions{
 			MinDistanceFromIntroNode: 2,
 			NumHops:                  2,
 			MaxNumPaths:              3,
@@ -3322,6 +3322,308 @@ func TestFindBlindedPathsWithMC(t *testing.T) {
 	assertPaths(routes, []string{
 		"alice,bob,dave",
 	})
+}
+
+// TestFindBlindedPathsSelectByInbound checks that FindBlindedPaths drops paths
+// whose last peer has too little inbound. It also checks that the selection
+// goes by parts when no single path can carry the amount.
+func TestFindBlindedPathsSelectByInbound(t *testing.T) {
+	t.Parallel()
+
+	rbFeatureBits := []lnwire.FeatureBit{
+		lnwire.RouteBlindingOptional,
+	}
+	policy := &testChannelPolicy{
+		Expiry:  144,
+		FeeRate: 400,
+		MinHTLC: 1,
+		MaxHTLC: lnwire.NewMSatFromSatoshis(10_000_000),
+		Features: lnwire.NewFeatureVector(
+			lnwire.NewRawFeatureVector(rbFeatureBits...),
+			lnwire.Features,
+		),
+	}
+
+	// Dave is our node. Bob and Charlie each have a 300k sat channel
+	// with us, and Eve has a 1M sat channel with us:
+	//
+	//	      bob
+	//	     /    \
+	//	alice - charlie - dave
+	//	     \    /
+	//	      eve
+	//
+	testGraph, err := createTestGraphFromChannels(
+		t, true, []*testChannel{
+			symmetricTestChannel(
+				"alice", "bob", 1_000_000, policy, 1,
+			),
+			symmetricTestChannel(
+				"alice", "charlie", 1_000_000, policy, 2,
+			),
+			symmetricTestChannel(
+				"alice", "eve", 1_000_000, policy, 3,
+			),
+			symmetricTestChannel(
+				"bob", "dave", 300_000, policy, 4,
+			),
+			symmetricTestChannel(
+				"charlie", "dave", 300_000, policy, 5,
+			),
+			symmetricTestChannel(
+				"eve", "dave", 1_000_000, policy, 6,
+			),
+		}, "dave", rbFeatureBits...,
+	)
+	require.NoError(t, err)
+
+	ctx := createTestCtxFromGraphInstance(t, 101, testGraph)
+
+	var (
+		bob     = ctx.aliases["bob"]
+		charlie = ctx.aliases["charlie"]
+		dave    = ctx.aliases["dave"]
+		eve     = ctx.aliases["eve"]
+	)
+
+	sat := lnwire.NewMSatFromSatoshis
+
+	tests := []struct {
+		name    string
+		amt     lnwire.MilliSatoshi
+		inbound map[route.Vertex]lnwire.MilliSatoshi
+		numHops uint8
+		omit    []route.Vertex
+
+		// maxPaths caps how many paths the search may return.
+		maxPaths uint8
+
+		// blocked is a node whose forwards get the minimum probability.
+		blocked route.Vertex
+
+		// lastPeers holds the last peer of each returned path.
+		lastPeers []string
+	}{
+		{
+			// No single path carries the amount, so the
+			// selection returns one path per peer.
+			name: "parts",
+			amt:  sat(400_000),
+			inbound: map[route.Vertex]lnwire.MilliSatoshi{
+				bob:     sat(300_000),
+				charlie: sat(300_000),
+			},
+			numHops:   2,
+			omit:      []route.Vertex{eve},
+			maxPaths:  3,
+			lastPeers: []string{"bob", "charlie"},
+		},
+		{
+			// Bob has no inbound, so only the paths through Eve
+			// are returned.
+			name: "inbound filter",
+			amt:  sat(200_000),
+			inbound: map[route.Vertex]lnwire.MilliSatoshi{
+				bob: 0,
+				eve: sat(1_000_000),
+			},
+			numHops:   2,
+			omit:      []route.Vertex{charlie},
+			maxPaths:  3,
+			lastPeers: []string{"eve", "eve"},
+		},
+		{
+			// Four candidates go through Eve, and the selection
+			// keeps one path per last peer.
+			name: "distinct last peers",
+			amt:  sat(600_000),
+			inbound: map[route.Vertex]lnwire.MilliSatoshi{
+				eve: sat(500_000),
+			},
+			numHops:   3,
+			maxPaths:  3,
+			lastPeers: []string{"eve"},
+		},
+		{
+			// Bob's inbound equals the amount, so the full-amount
+			// pass keeps both paths through him.
+			name: "inbound equals amount",
+			amt:  sat(300_000),
+			inbound: map[route.Vertex]lnwire.MilliSatoshi{
+				bob: sat(300_000),
+			},
+			numHops:   2,
+			omit:      []route.Vertex{charlie, eve},
+			maxPaths:  3,
+			lastPeers: []string{"bob", "bob"},
+		},
+		{
+			// The selection takes the two largest capacities.
+			// Eve has the smallest and is left out.
+			name: "largest capacities",
+			amt:  sat(400_000),
+			inbound: map[route.Vertex]lnwire.MilliSatoshi{
+				bob:     sat(300_000),
+				charlie: sat(300_000),
+				eve:     sat(100_000),
+			},
+			numHops:   1,
+			maxPaths:  2,
+			lastPeers: []string{"bob", "charlie"},
+		},
+		{
+			// The shares follow the capacities: Eve carries
+			// 750k sat and Bob 250k sat (1M * 300k / 1.2M), which
+			// fits his 300k sat channel. An equal split would not.
+			name: "shares by capacity",
+			amt:  sat(1_000_000),
+			inbound: map[route.Vertex]lnwire.MilliSatoshi{
+				bob: sat(300_000),
+				eve: sat(900_000),
+			},
+			numHops:   1,
+			omit:      []route.Vertex{charlie},
+			maxPaths:  3,
+			lastPeers: []string{"bob", "eve"},
+		},
+		{
+			// A nil map applies no inbound limit.
+			name:      "nil map",
+			amt:       sat(200_000),
+			numHops:   1,
+			maxPaths:  3,
+			lastPeers: []string{"bob", "charlie", "eve"},
+		},
+		{
+			// Bob ties for the largest capacity but fails at his
+			// share, so Eve takes his place next to Charlie.
+			name: "failed candidate replaced",
+			amt:  sat(400_000),
+			inbound: map[route.Vertex]lnwire.MilliSatoshi{
+				bob:     sat(300_000),
+				charlie: sat(300_000),
+				eve:     sat(200_000),
+			},
+			numHops:   1,
+			maxPaths:  2,
+			blocked:   bob,
+			lastPeers: []string{"charlie", "eve"},
+		},
+		{
+			// Bob fails at his share, and no candidate takes his
+			// place. Charlie alone must carry the full amount,
+			// which is above his capacity, so no path is left.
+			// His share at the sum of the first set fits, so the
+			// case fails if the selection does not score again.
+			name: "survivor scored again",
+			amt:  sat(400_000),
+			inbound: map[route.Vertex]lnwire.MilliSatoshi{
+				bob:     sat(300_000),
+				charlie: sat(300_000),
+			},
+			numHops:  1,
+			omit:     []route.Vertex{eve},
+			maxPaths: 2,
+			blocked:  bob,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// A forward succeeds if and only if the amount fits
+			// the channel and the sender is not blocked. A
+			// blocked sender has the lowest probability that the
+			// router still rejects.
+			probabilitySrc := func(from, _ route.Vertex,
+				amt lnwire.MilliSatoshi,
+				capacity btcutil.Amount) float64 {
+
+				capMsat := lnwire.NewMSatFromSatoshis(capacity)
+				if amt > capMsat {
+					return 0
+				}
+				if from == test.blocked {
+					return DefaultMinRouteProbability
+				}
+
+				return 1
+			}
+
+			routes, err := ctx.router.FindBlindedPaths(
+				dave, test.amt, test.inbound, probabilitySrc,
+				&BlindedPathRestrictions{
+					MinDistanceFromIntroNode: 1,
+					NumHops:                  test.numHops,
+					MaxNumPaths:              test.maxPaths,
+					NodeOmissionSet: fn.NewSet(
+						test.omit...,
+					),
+				},
+			)
+			require.NoError(t, err)
+
+			lastPeers := make([]string, 0, len(routes))
+			for _, r := range routes {
+				peer := lastPeerOfRoute(r)
+				alias := getAliasFromPubKey(peer, ctx.aliases)
+				lastPeers = append(lastPeers, alias)
+			}
+			require.ElementsMatch(t, test.lastPeers, lastPeers)
+		})
+	}
+}
+
+// lastPeerOfRoute returns the node before the destination on the route, or the
+// source when the route has one hop.
+func lastPeerOfRoute(r *route.Route) route.Vertex {
+	if len(r.Hops) > 1 {
+		return r.Hops[len(r.Hops)-2].PubKeyBytes
+	}
+
+	return r.SourcePubKey
+}
+
+// TestSelectBlindedPathsByPartsLargestPerPeer checks that the selection keeps
+// the path with the largest capacity when two paths share a last peer.
+func TestSelectBlindedPathsByPartsLargestPerPeer(t *testing.T) {
+	t.Parallel()
+
+	var alice, eve, dave route.Vertex
+	alice[0], eve[0], dave[0] = 1, 2, 3
+
+	// The smaller path comes first, so a selection that keeps the first
+	// path per peer returns it.
+	paths := [][]blindedHop{
+		{
+			{vertex: alice, edgeCapacity: 100_000},
+			{vertex: eve, edgeCapacity: 1_000_000},
+			{vertex: dave},
+		},
+		{
+			{vertex: eve, edgeCapacity: 1_000_000},
+			{vertex: dave},
+		},
+	}
+	routes := []*route.Route{
+		{
+			SourcePubKey: alice,
+		},
+		{
+			SourcePubKey: eve,
+		},
+	}
+
+	alwaysSucceeds := func(route.Vertex, route.Vertex,
+		lnwire.MilliSatoshi, btcutil.Amount) float64 {
+
+		return 1
+	}
+
+	selected := selectBlindedPathsByParts(
+		lnwire.NewMSatFromSatoshis(2_000_000), alwaysSucceeds, 3, paths,
+		routes, nil,
+	)
+	require.Equal(t, []*route.Route{routes[1]}, selected)
 }
 
 // TestResumePaymentsSkipsCleanStoreInExternalMode verifies that when

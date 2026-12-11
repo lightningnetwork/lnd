@@ -6667,6 +6667,23 @@ const bolt12PaymentPathLifetime = 2016
 // A compile-time check that the server builds BOLT 12 payment paths.
 var _ bolt12handler.PaymentPathBuilder = (*server)(nil)
 
+// TotalInbound returns the usable inbound of all our channels.
+//
+// NOTE: This is part of the bolt12handler.PaymentPathBuilder interface.
+func (s *server) TotalInbound() (lnwire.MilliSatoshi, error) {
+	chans, err := s.chanStateDB.FetchAllOpenChannels()
+	if err != nil {
+		return 0, err
+	}
+
+	var total lnwire.MilliSatoshi
+	for _, inbound := range blindedpath.UsableInbound(chans) {
+		total += inbound
+	}
+
+	return total, nil
+}
+
 // BuildPaymentPaths builds blinded payment paths for a BOLT 12 invoice with
 // the router's blinded path search. It runs only after Start, when the router
 // has started. The router search takes no context, so ctx ends only the
@@ -6697,8 +6714,9 @@ func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 
 	paths, err := blindedpath.BuildBlindedPaymentPaths(
 		&blindedpath.BuildBlindedPathCfg{
-			FindRoutes: func(value lnwire.MilliSatoshi) (
-				[]*route.Route, error) {
+			FindRoutes: func(value lnwire.MilliSatoshi,
+				inbound map[route.Vertex]lnwire.MilliSatoshi,
+			) ([]*route.Route, error) {
 
 				// Any peer can start this search with an
 				// invoice request. The search takes no
@@ -6708,7 +6726,7 @@ func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 				// in-flight limit of the handler bound the
 				// cost.
 				return s.chanRouter.FindBlindedPaths(
-					selfNode, value,
+					selfNode, value, inbound,
 					s.defaultMC.GetProbability,
 					restrictions,
 				)

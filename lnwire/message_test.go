@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const deliveryAddressMaxSize = 34
 const letterBytes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 var (
@@ -1083,7 +1082,7 @@ func randDeliveryAddress(t testing.TB, r *rand.Rand) lnwire.DeliveryAddress {
 	t.Helper()
 
 	// Generate a max sized address.
-	size := r.Intn(deliveryAddressMaxSize) + 1
+	size := r.Intn(lnwire.DeliveryAddressMaxSize) + 1
 	da := lnwire.DeliveryAddress(make([]byte, size))
 
 	_, err := r.Read(da)

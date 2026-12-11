@@ -11,7 +11,7 @@ func TestDeliveryAddressEncodeDecode(t *testing.T) {
 	t.Parallel()
 
 	addr := DeliveryAddress(
-		bytes.Repeat([]byte("a"), deliveryAddressMaxSize),
+		bytes.Repeat([]byte("a"), DeliveryAddressMaxSize),
 	)
 
 	var extraData ExtraOpaqueData

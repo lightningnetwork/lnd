@@ -1,0 +1,78 @@
+name: Cancel obsolete merge group CI
+
+on:
+  delete:
+  schedule:
+    # Reconcile even if a deletion doesn't trigger a workflow or the
+    # deletion-triggered run can't get a runner promptly.
+    - cron: '7,17,27,37,47,57 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cancel:
+    if: ${{ github.event_name != 'delete' || (github.event.ref_type == 'branch' && startsWith(github.event.ref, 'gh-readonly-queue/')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cancel runs whose queue refs are gone
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELETED_BRANCH: ${{ github.event.ref }}
+        shell: bash
+        run: |
+          # Limit deletion-triggered runs to that exact branch. Periodic and
+          # manual runs reconcile all active merge_group workflow runs.
+          endpoint="repos/${GITHUB_REPOSITORY}/actions/runs?event=merge_group&per_page=100"
+          if [[ "$GITHUB_EVENT_NAME" == delete ]]; then
+            branch=$(jq -rn --arg branch "$DELETED_BRANCH" '$branch | @uri')
+            endpoint+="&branch=$branch"
+          fi
+
+          # Query each active status explicitly so completed runs don't
+          # consume the API's filtered listing limit.
+          runs=$(
+            for status in queued in_progress waiting pending requested; do
+              gh api --paginate "$endpoint&status=$status" \
+                --jq '.workflow_runs[] | select(.event == "merge_group")
+                  | select((.head_branch // "") | startswith("gh-readonly-queue/"))
+                  | [.head_branch, .id] | @tsv' || exit 1
+            done | sort -u
+          )
+
+          # Several workflows can run on one queue ref. The sorted list
+          # lets us verify each ref once before cancelling its active runs.
+          previous_ref=
+          obsolete=false
+          while IFS=$'\t' read -r branch run_id; do
+            [[ -n "$branch" && "$run_id" =~ ^[0-9]+$ ]] || continue
+            if [[ "$GITHUB_EVENT_NAME" == delete && "$branch" != "$DELETED_BRANCH" ]]; then
+              continue
+            fi
+
+            ref="refs/heads/$branch"
+            if [[ "$ref" != "$previous_ref" ]]; then
+              previous_ref=$ref
+              obsolete=false
+              if ! exists=$(QUEUE_REF="$ref" gh api \
+                "repos/${GITHUB_REPOSITORY}/git/matching-refs/${ref#refs/}" \
+                --jq 'any(.[]; .ref == env.QUEUE_REF)'); then
+                echo "::warning::Could not verify ${ref}, leaving its runs alone"
+                continue
+              fi
+              if [[ "$exists" == false ]]; then
+                obsolete=true
+              fi
+            fi
+
+            if [[ "$obsolete" == true ]]; then
+              echo "Cancelling run ${run_id} for obsolete ref ${ref}"
+              if ! gh api --silent -X POST \
+                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/cancel"; then
+                echo "::warning::Could not cancel run ${run_id}, it may have finished already"
+              fi
+            fi
+          done <<< "$runs"

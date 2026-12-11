@@ -5,8 +5,7 @@ merge queue runs the full merge-blocking set, and a nightly run on master runs
 everything, including the platform itests. New pull requests start out held
 and run nothing until a maintainer releases them. This document maps which
 jobs run in which tier, how a run turns into the single required check
-`CI result`, and which caches the jobs share. It reflects the workflows at
-commit `7669a85c04`.
+`CI result`, and which caches the jobs share.
 
 For local test commands, see the [development guidelines](development_guidelines.md).
 For commit and release-note conventions, see the [contribution
@@ -57,7 +56,7 @@ read, the run stays held.
 | --- | --- | --- | --- |
 | `held` | New PRs, and PRs with `ci-hold` | Use no runners until a maintainer looks at the PR. `CI result` fails. | 2 |
 | `pr` | PR pushes, reopen, draft and ready toggles | Fast checks: static checks, lint, commits, cross-compilation, fast unit tests, release notes. | 13 (11 as draft, 6 docs-only; 1 fewer on external PRs) |
-| `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: adds the full unit matrix, Linux itests, ARM build, backwards compatibility. | 29 (31 on a member PR, 30 on an external PR) |
+| `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: adds the full unit matrix, Linux itests, ARM build, backwards compatibility. | 32 (31 on a member PR, 30 on an external PR) |
 | `nightly` | 03:00 UTC daily and manual dispatch, on master | Everything: adds the remaining DB itest variants, Windows and macOS itests, coverage. | 36 (37 scheduled, including `Report nightly result`) |
 
 Runner counts are jobs per run, including `CI gate` and `CI result` (plus
@@ -93,8 +92,8 @@ merge-group commit (the PR on top of master and the PRs ahead of it), so a
 ## What runs where
 
 Each row is one job in `main.yml`; matrix jobs list their legs. Split jobs
-share a display name, so `Run unit tests` is one check name whether two or
-ten legs run.
+share a display name where indicated. Queue-only race shards have distinct
+check names.
 
 | Check name (job) | held | pr | merge | nightly |
 | --- | :-: | :-: | :-: | :-: |
@@ -108,7 +107,8 @@ ten legs run.
 | `Cross compilation` i386, amd64 (`cross-compile`) | | ✅ not on drafts | ✅ | ✅ |
 | `Cross compilation` arm (`cross-compile-arm`) | | | ✅ | ✅ |
 | `Run unit tests` unit-cover, unit-module (`unit-test`) | | ✅ | ✅ | ✅ |
-| `Run unit tests` DB tags and race, 8 legs (`unit-test-merge`) | | | ✅ | ✅ |
+| `Run unit tests` DB tags, 5 legs (`unit-test-merge`) | | | ✅ | ✅ |
+| `Run unit race tests`, 3 variants (`unit-race-merge`) | | | ✅ 2 shards per variant in the queue | ✅ |
 | `Run basic itests`, 5 backends (`basic-integration-test`) | | | ✅ | ✅ |
 | `Run itests` etcd, sqlite, postgres (`integration-test`) | | | ✅ | ✅ |
 | `Run itests` rpcpolling, native SQL, 5 legs (`integration-test-nightly`) | | | | ✅ |
@@ -132,9 +132,9 @@ set further:
 
 Unit-test and itest jobs on PRs rebase the PR onto its current base with
 `.github/actions/rebase` before testing, and a conflict fails the job. Static
-checks, lint, and cross-compilation test the checkout as is. Itest matrices
-use `fail-fast: false`; a failed itest job uploads its zipped logs for 5 days,
-and backwards-compatibility logs are kept for 7 days.
+checks, lint, and cross-compilation test the checkout as is. A failed itest
+job uploads its zipped logs for 5 days. Backwards-compatibility logs are kept
+for 7 days.
 
 ## Quarantined tests
 
@@ -215,10 +215,28 @@ Two rules follow from this design:
    a runner. Merge-queue and nightly runs report `CI result` even when they
    are cancelled, so a cancelled queue run counts as a failure.
 
-Pushes cancel the earlier run of the same PR or merge-group entry. Nightly
-runs queue behind each other instead. `cancel-pr-ci.yml` cancels a PR's
-unfinished runs when the PR is closed, except a run created after an
-immediate reopen.
+Pushes cancel the earlier run for the same PR. Nightly runs queue behind each
+other. `cancel-pr-ci.yml` cancels a PR's unfinished runs when the PR is closed,
+except a run created after an immediate reopen.
+
+## Merge queue capacity
+
+Each live merge group has its own temporary branch and CI run. The CI gate
+and gating jobs check for the exact queue ref before doing work.
+`cancel-obsolete-merge-group-ci.yml` also reconciles active runs on branch
+deletion and every ten minutes so it can stop work already in progress.
+Both checks require a successful API response confirming the ref is gone.
+
+A gating step failure requests cancellation of the remaining jobs in that
+merge group. Itest jobs upload their failure logs before requesting
+cancellation. The required `CI result` still reports failures and
+cancellations. Use its links to find the job that triggered cancellation.
+
+Route routine changes to `master` through the merge queue. Direct changes to
+the base can invalidate work already in flight. When tuning the queue's
+**Build concurrency**, compare the time live groups wait for runners with the
+time jobs spend running. Compare the longest race shard and total unit-test
+runner-minutes before changing the shard count.
 
 ## Nightly
 
@@ -318,6 +336,7 @@ existing seeds.
 | --- | --- | --- |
 | `ci-hold.yml` | PR opened, labeled, or unlabeled (`pull_request_target`) | Adds `ci-hold` to new PRs and re-runs CI when it's removed. |
 | `cancel-pr-ci.yml` | PR closed (`pull_request_target`) | Cancels the PR's unfinished CI runs. |
+| `cancel-obsolete-merge-group-ci.yml` | Queue branch deletion, every ten minutes, or dispatch | Cancels active merge-group runs for deleted refs. |
 | `govulncheck.yml` | Relevant Go and dependency changes, merge queue, master, Mondays at 09:00 UTC, or dispatch | Builds release binaries and scans them. Findings are advisory while the existing baseline is remediated; scan errors fail the job. |
 | `release.yaml` | Push changing `build/version.go` on `v0.*-branch`, or manual dispatch | Checks release notes and builds a draft release with reproducible binaries. |
 | `verify-release.yaml` | Published release or dispatch | Verifies signatures and release binaries. |

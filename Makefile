@@ -341,7 +341,11 @@ unit-cover: $(BTCD_BIN)
 #? unit-race: Run unit tests in race detector mode
 unit-race: $(BTCD_BIN)
 	@$(call print, "Running unit race tests.")
+ifeq ($(race-shard),)
 	env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(UNIT_RACE)
+else
+	$(UNIT_RACE_SHARDED)
+endif
 
 #? unit-bench: Run benchmark tests
 unit-bench: $(BTCD_BIN)

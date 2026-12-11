@@ -143,7 +143,8 @@ ifneq ($(short),)
 TEST_FLAGS += -short
 endif
 
-GOLIST := $(GOCC) list -tags="$(DEV_TAGS)" -deps $(PKG)/... | grep '$(PKG)'| grep -v '/vendor/'
+GO_LIST_PACKAGES := $(GOCC) list -tags="$(DEV_TAGS)" -deps $(PKG)/...
+GOLIST := $(GO_LIST_PACKAGES) | grep '$(PKG)'| grep -v '/vendor/'
 
 # UNIT_TARGTED is undefined iff a specific package and/or unit test case is
 # not being targeted.
@@ -160,13 +161,30 @@ UNIT_BENCH := $(GOTEST) -tags="$(DEV_TAGS) $(LOG_TAGS)" -test.bench=. -test.run=
 endif
 
 ifeq ($(UNIT_TARGETED), no)
-UNIT := $(GOLIST) | $(XARGS) env $(GOTEST) -tags="$(DEV_TAGS) $(RPC_TAGS) $(LOG_TAGS)" $(TEST_FLAGS)
+UNIT_TEST_COMMAND := $(XARGS) env $(GOTEST) -tags="$(DEV_TAGS) $(RPC_TAGS) $(LOG_TAGS)" $(TEST_FLAGS)
+UNIT := $(GOLIST) | $(UNIT_TEST_COMMAND)
 UNIT_DEBUG := $(GOLIST) | $(XARGS) env $(GOTEST) -v -tags="$(DEV_TAGS) $(RPC_TAGS) $(LOG_TAGS)" $(TEST_FLAGS)
 UNIT_RACE := $(UNIT) -race
 # NONE is a special value which selects no other tests but only executes the benchmark tests here.
 UNIT_BENCH := $(GOLIST) | $(XARGS) env $(GOTEST) -tags="$(DEV_TAGS) $(RPC_TAGS) $(LOG_TAGS)" -test.bench=. -test.run=NONE
 endif
 
+
+# Split the same package list used by unit-race. These three packages
+# accounted for roughly half the runtime in each race leg of run 48714888751.
+# Keep them together and send all other packages to the second shard.
+UNIT_RACE_SHARDED = test "$(UNIT_TARGETED)" = no && \
+	{ test "$(race-shard)" = 1 || test "$(race-shard)" = 2; } && \
+	packages=$$(CGO_ENABLED=1 $(GO_LIST_PACKAGES)) && \
+	packages=$$(printf '%s\n' "$$packages" | \
+		awk -v root="$(PKG)" -v shard="$(race-shard)" '\
+			index($$0, root) && $$0 !~ /\/vendor\// { \
+				heavy = ($$0 == root "/invoices" || \
+					$$0 == root "/lnwallet/test/bitcoind" || \
+					$$0 == root "/lnwallet/test/neutrino"); \
+				if (heavy == (shard == 1)) print; \
+			}') && \
+	test -n "$$packages" && printf '%s\n' "$$packages" | $(UNIT_TEST_COMMAND) -race
 
 # Default to btcd backend if not set.
 ifeq ($(backend),)

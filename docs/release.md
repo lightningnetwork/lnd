@@ -14,7 +14,8 @@ Release managers prepare artifacts before publishing the signed Git tag. When
 a version-bump pull request merges into a `v0.*-branch` release branch, a push
 that changes `build/version.go` automatically starts the release workflow.
 Consolidate the release-note fragments before merging the bump. The workflow
-checks those notes, builds all release architectures, and uploads the assets
+checks the version, existing tag, and notes before starting full CI, then
+builds all release architectures and uploads the assets
 to a **draft** release. It creates an unsigned tag only inside its runner so
 the normal tag and binary-version checks run; it never pushes that tag.
 
@@ -25,7 +26,12 @@ skipped. Later pushes of signed tags do not rerun the build or replace assets.
 For each release candidate, final release, or patch release:
 
 1. Merge the version bump and wait for the automatic release workflow to
-   succeed. The draft records its exact build commit and links to that run.
+   succeed. The workflow requires the full CI matrix to pass on the release
+   commit before building and staging the draft. The draft records that exact
+   commit, links to the run, and lists active CI quarantines.
+   The gate excludes quarantined tests; backwards compatibility is currently
+   quarantined (#11665) and remains advisory when enabled. Review these
+   coverage gaps before signing.
    Confirm that the linked run succeeded and all expected assets are present;
    a draft left by a failed upload is not ready for signing or publication.
 2. Update your release-branch checkout to that exact commit. Compare
@@ -51,7 +57,15 @@ For each release candidate, final release, or patch release:
 
 ### Retrying Preparation
 
-Notes or build failures leave the real tag unpublished. Correct the problem
+CI, notes, or build failures leave the real tag unpublished. For an identified
+transient CI failure, use **Re-run failed jobs** on the same workflow run and
+commit before any assets have been staged. There is no release-CI bypass,
+including for urgent patches. If a known flake needs quarantine, review and
+commit the scoped quarantine with a tracking issue on the release branch,
+then run preparation on that new commit. Do not treat an unexplained failure
+as a flake.
+
+For failures requiring a code or notes change, correct the problem
 on the release branch and use the workflow's **Run workflow** action to prepare
 the current branch head again. Manual dispatch also requires the workflow to
 exist on the repository's default branch. It reads the version from the

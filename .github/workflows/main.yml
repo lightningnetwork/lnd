@@ -207,7 +207,7 @@ jobs:
 
       - name: Test CI selection and release workflow
         run: |
-          python3 scripts/ci-select-tests_test.py
+          python3 -B scripts/ci-select-tests_test.py
           bash scripts/release-workflow_test.sh
 
       ########################

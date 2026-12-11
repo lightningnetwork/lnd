@@ -1109,7 +1109,13 @@ func (s *serverHarness) waitForUpdates(hints []blob.BreachHint,
 	require.Truef(s.t, timeout.Seconds() > 1, "timeout must be set to "+
 		"greater than 1 second")
 
+	// When updates are expected, the timeout bounds the time without
+	// progress rather than the total time. The updates are written to the
+	// tower one at a time, so under load (the race detector, a busy CI
+	// runner) a large set can take longer than the timeout to arrive while
+	// the client is still working through it.
 	failTimeout := time.After(timeout)
+	lastCount := 0
 	for {
 		select {
 		case <-time.After(time.Second):
@@ -1123,6 +1129,18 @@ func (s *serverHarness) waitForUpdates(hints []blob.BreachHint,
 			if wantUpdates {
 				s.t.Logf("Received %d/%d\n", len(matches),
 					len(hints))
+
+				// Only count distinct hints as progress, since
+				// a hint backed up on several sessions matches
+				// more than once.
+				distinct := make(map[blob.BreachHint]struct{})
+				for _, match := range matches {
+					distinct[match.Hint] = struct{}{}
+				}
+				if len(distinct) > lastCount {
+					lastCount = len(distinct)
+					failTimeout = time.After(timeout)
+				}
 			}
 
 		case <-failTimeout:

@@ -7,8 +7,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"io"
-	prand "math/rand"
 	"net"
+	"sync/atomic"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -132,6 +132,12 @@ func CreateTestChannels(t *testing.T, chanType channeldb.ChannelType,
 	)
 }
 
+// testFundingIndex hands out a distinct funding output index to every test
+// channel. All test channels share the testHdSeed hash and a channel ID only
+// covers the low 16 bits of the index, so random indexes can collide when
+// several test channels are stored in one database.
+var testFundingIndex atomic.Uint32
+
 // createTestChannels creates a pair of test channels with a configurable
 // capacity, initiator balance before fees and commitment fee rate.
 func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
@@ -147,7 +153,7 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 
 	prevOut := &wire.OutPoint{
 		Hash:  chainhash.Hash(testHdSeed),
-		Index: prand.Uint32(),
+		Index: testFundingIndex.Add(1),
 	}
 	fundingTxIn := wire.NewTxIn(prevOut, nil, nil)
 

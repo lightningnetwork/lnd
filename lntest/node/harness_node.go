@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -661,6 +662,39 @@ func (hn *HarnessNode) WaitForProcessExit() error {
 
 	case <-time.After(wait.DefaultTimeout):
 		hn.printErrf("timeout waiting for process to exit")
+
+		// The node is stuck in its shutdown. SIGQUIT makes the Go
+		// runtime write the stack of every goroutine to stderr and
+		// exit, which leaves the reason for the hang in the node's
+		// log. We then wait for the process to finish writing before
+		// the log file is closed below.
+		//
+		// If no shutdown was requested yet, lnd's signal handler
+		// catches the SIGQUIT as a shutdown request instead. So if the
+		// process still hasn't exited after that, we kill it, as a
+		// hung process would otherwise outlive the test.
+		exited := false
+		err := hn.cmd.Process.Signal(syscall.SIGQUIT)
+		if err != nil {
+			hn.printErrf("unable to send SIGQUIT: %v", err)
+		} else {
+			select {
+			case <-errChan:
+				exited = true
+
+			case <-time.After(wait.DefaultTimeout):
+				hn.printErrf("timeout waiting for goroutine " +
+					"dump")
+			}
+		}
+
+		if !exited {
+			if err := hn.cmd.Process.Kill(); err != nil {
+				hn.printErrf("unable to kill process: %v", err)
+			} else {
+				<-errChan
+			}
+		}
 	}
 
 	// If the node has an open log file handle, inspect the log file

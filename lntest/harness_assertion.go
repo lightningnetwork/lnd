@@ -362,6 +362,37 @@ func (h *HarnessTest) AssertNumEdges(hn *node.HarnessNode,
 	return edges
 }
 
+// AssertNodeAddrsInGraph waits until the channel graph of the given node holds
+// at least one announced address for each of the peers passed in. A channel
+// edge is stored before the node announcements of its two ends, so an edge
+// showing up in the graph doesn't yet mean the node knows how to reach either
+// of them.
+func (h *HarnessTest) AssertNodeAddrsInGraph(hn *node.HarnessNode,
+	peers ...*node.HarnessNode) {
+
+	err := wait.NoError(func() error {
+		resp := hn.RPC.DescribeGraph(&lnrpc.ChannelGraphRequest{})
+
+		hasAddr := make(map[string]struct{}, len(resp.Nodes))
+		for _, graphNode := range resp.Nodes {
+			if len(graphNode.Addresses) > 0 {
+				hasAddr[graphNode.PubKey] = struct{}{}
+			}
+		}
+
+		for _, peer := range peers {
+			if _, ok := hasAddr[peer.PubKeyStr]; !ok {
+				return fmt.Errorf("%s: no address for %s in "+
+					"graph", hn.Name(), peer.Name())
+			}
+		}
+
+		return nil
+	}, DefaultTimeout)
+
+	require.NoError(h, err, "timeout while checking for node addresses")
+}
+
 // ReceiveOpenChannelUpdate waits until a message is received on the stream or
 // the timeout is reached.
 func (h *HarnessTest) ReceiveOpenChannelUpdate(

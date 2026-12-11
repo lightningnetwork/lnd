@@ -567,6 +567,8 @@ func TestMigrateSingleInvoiceRapid(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
 			var pgFixture *sqldb.TestPgFixture
 			if !test.sqlite {
 				pgFixture = sqldb.NewTestPgFixture(
@@ -595,6 +597,17 @@ func TestMigrateSingleInvoiceRapid(t *testing.T) {
 				rt.Cleanup(func() {
 					require.NoError(rt, db.Close())
 				})
+
+				// Verify each cloned database starts with an
+				// empty invoices table so writes from previous
+				// iterations cannot leak across clones.
+				var invoiceCount int
+				err := db.QueryRowContext(
+					rt.Context(),
+					"SELECT COUNT(*) FROM invoices",
+				).Scan(&invoiceCount)
+				require.NoError(rt, err)
+				require.Zero(rt, invoiceCount)
 
 				executor := sqldb.NewTransactionExecutor(
 					db, func(tx *sql.Tx) SQLInvoiceQueries {

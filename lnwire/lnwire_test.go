@@ -200,50 +200,59 @@ func TestLightningWireProtocol(t *testing.T) {
 			continue
 		}
 
-		t.Run(msgType.String(), rapid.MakeCheck(func(t *rapid.T) {
-			// Create an empty message of the given type.
-			m, err := MakeEmptyMessage(msgType)
+		t.Run(msgType.String(), func(t *testing.T) {
+			t.Parallel()
 
-			// An error means this isn't a valid message type, so we
-			// skip it.
-			if err != nil {
-				return
-			}
+			rapid.Check(t, func(t *rapid.T) {
+				// Create an empty message of the given type.
+				m, err := MakeEmptyMessage(msgType)
 
-			// The message must support the message type interface.
-			testMsg, ok := m.(TestMessage)
-			require.True(
-				t, ok, "message %v doesn't support TestMessage",
-				msgType,
-			)
+				// An error means this isn't a valid message
+				// type, so we skip it.
+				if err != nil {
+					return
+				}
 
-			// Use the RandTestMessage method to create a randomized
-			// message.
-			msg := testMsg.RandTestMessage(t)
+				// The message must support the message type
+				// interface.
+				testMsg, ok := m.(TestMessage)
+				require.True(
+					t, ok,
+					"message %v doesn't support "+
+						"TestMessage", msgType,
+				)
 
-			// Serialize the message to a buffer.
-			var b bytes.Buffer
-			writtenBytes, err := WriteMessage(&b, msg, 0)
-			require.NoError(t, err, "unable to write msg")
+				// Use the RandTestMessage method to create a
+				// randomized message.
+				msg := testMsg.RandTestMessage(t)
 
-			// Check that the serialized payload is below the max
-			// payload size, accounting for the message type size.
-			payloadLen := uint32(writtenBytes) - 2
-			require.LessOrEqual(
-				t, payloadLen, uint32(MaxMsgBody),
-				"msg payload constraint violated: %v > %v",
-				payloadLen, MaxMsgBody,
-			)
+				// Serialize the message to a buffer.
+				var b bytes.Buffer
+				writtenBytes, err := WriteMessage(&b, msg, 0)
+				require.NoError(t, err, "unable to write msg")
 
-			// Deserialize the message from the buffer.
-			newMsg, err := ReadMessage(&b, 0)
-			require.NoError(t, err, "unable to read msg")
+				// Check that the serialized payload is below
+				// the max payload size, accounting for the
+				// message type size.
+				payloadLen := uint32(writtenBytes) - 2
+				require.LessOrEqual(
+					t, payloadLen, uint32(MaxMsgBody),
+					"msg payload constraint violated: "+
+						"%v > %v", payloadLen,
+					MaxMsgBody,
+				)
 
-			// Verify the deserialized message matches the original.
-			require.Equal(
-				t, msg, newMsg,
-				"message mismatch for type %s", msgType,
-			)
-		}))
+				// Deserialize the message from the buffer.
+				newMsg, err := ReadMessage(&b, 0)
+				require.NoError(t, err, "unable to read msg")
+
+				// Verify the deserialized message matches the
+				// original.
+				require.Equal(
+					t, msg, newMsg,
+					"message mismatch for type %s", msgType,
+				)
+			})
+		})
 	}
 }

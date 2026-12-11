@@ -3437,7 +3437,7 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 
 		case "bitcoind":
 			// Start a bitcoind instance.
-			chainConn := unittest.NewBitcoindBackend(
+			chainConn, _ := unittest.NewBitcoindBackend(
 				t, unittest.NetParams, miningNode, true, false,
 			)
 
@@ -3450,7 +3450,7 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 
 		case "bitcoind-rpc-polling":
 			// Start a bitcoind instance.
-			chainConn := unittest.NewBitcoindBackend(
+			chainConn, _ := unittest.NewBitcoindBackend(
 				t, unittest.NetParams, miningNode, true, true,
 			)
 

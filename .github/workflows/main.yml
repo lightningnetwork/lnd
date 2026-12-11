@@ -580,10 +580,11 @@ jobs:
         uses: ./.github/actions/setup-go
         with:
           go-version: '${{ env.GO_VERSION }}'
-          key-prefix: unit-test
-          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && matrix.unit_type == 'unit-cover' && 'yes' || 'no' }}
+          key-prefix: ${{ startsWith(matrix.unit_type, 'unit-race') && 'unit-test-race' || 'unit-test' }}
+          save-build-cache: ${{ needs.ci-gate.outputs.write-caches == 'true' && (matrix.unit_type == 'unit-cover' || matrix.unit_type == 'unit-race') && 'yes' || 'no' }}
 
       - name: Install bitcoind
+        if: matrix.unit_type != 'unit-module'
         run: ./scripts/install_bitcoind.sh $BITCOIN_VERSION
 
       # The Postgres test fixtures start their server through dockertest,
@@ -651,7 +652,32 @@ jobs:
           if [[ -n "$filter" ]]; then
             export GOFLAGS="${GOFLAGS:+$GOFLAGS }-skip=$filter"
           fi
-          make ${{ matrix.unit_type }}
+
+          # Put test temp files on RAM-backed /dev/shm when executable so
+          # SQLite and bbolt fixtures avoid disk fsyncs while keeping
+          # setup-go's GOTMPDIR on disk.
+          if [[ -d /dev/shm && -w /dev/shm ]]; then
+            tmp_shm=$(mktemp -d /dev/shm/lnd-unit-XXXXXX)
+            trap 'rm -rf "$tmp_shm"' EXIT
+            probe="$tmp_shm/.exec-probe"
+            printf '#!/bin/sh\nexit 0\n' > "$probe"
+            chmod +x "$probe"
+            if "$probe" 2>/dev/null; then
+              rm -f "$probe"
+              export TMPDIR="$tmp_shm"
+            else
+              rm -rf "$tmp_shm"
+              trap - EXIT
+            fi
+          fi
+
+          # Collect coverage only on nightly where coverage is uploaded; run
+          # plain unit tests on PR and merge tiers while keeping the check name.
+          if [[ "${{ matrix.unit_type }}" == "unit-cover" && "${{ needs.ci-gate.outputs.tier }}" != "nightly" ]]; then
+            make unit
+          else
+            make ${{ matrix.unit_type }}
+          fi
 
       # Coverage is only reported by the nightly tier, which runs the complete
       # set of coverage collecting jobs.
@@ -686,13 +712,11 @@ jobs:
       matrix:
         unit_type:
           - unit tags="kvdb_etcd"
-          - unit tags="kvdb_postgres"
-          - unit tags="kvdb_sqlite"
-          - unit tags="test_db_sqlite"
-          - unit tags="test_db_postgres"
+          - unit tags="kvdb_postgres" tag_scope=1
+          - unit tags="kvdb_sqlite" tag_scope=1
           - unit-race
-          - unit-race tags="test_db_sqlite"
-          - unit-race tags="test_db_postgres"
+          - unit-race tags="test_db_sqlite" tag_scope=1
+          - unit-race tags="test_db_postgres" tag_scope=1
     steps: *unit-test-steps
 
   ########################

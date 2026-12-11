@@ -10,6 +10,7 @@ COVER_PKG = $$($(GOCC) list -deps -tags="$(DEV_TAGS)" ./... | grep '$(PKG)')
 COVER_FLAGS = -coverprofile=coverage.txt -covermode=atomic -coverpkg=$(PKG)/...
 NUM_ITEST_TRANCHES = 4
 ITEST_PARALLELISM = $(NUM_ITEST_TRANCHES)
+UNIT_PARALLEL ?= 4
 POSTGRES_START_DELAY = 5
 SHUFFLE_SEED = 0
 
@@ -24,9 +25,11 @@ NUM_ITEST_TRANCHES = $(tranches)
 ITEST_PARALLELISM = $(NUM_ITEST_TRANCHES)
 endif
 
-# Give the ability to run the same tranche multiple times at the same time.
+# Give the ability to run the same tranche multiple times at the same time,
+# or override bounded package parallelism for unit/race targets.
 ifneq ($(parallel),)
 ITEST_PARALLELISM = $(parallel)
+UNIT_PARALLEL = $(parallel)
 endif
 
 # Set the seed for shuffling the test cases.
@@ -160,9 +163,24 @@ UNIT_BENCH := $(GOTEST) -tags="$(DEV_TAGS) $(LOG_TAGS)" -test.bench=. -test.run=
 endif
 
 ifeq ($(UNIT_TARGETED), no)
-UNIT := $(GOLIST) | $(XARGS) env $(GOTEST) -tags="$(DEV_TAGS) $(RPC_TAGS) $(LOG_TAGS)" $(TEST_FLAGS)
-UNIT_DEBUG := $(GOLIST) | $(XARGS) env $(GOTEST) -v -tags="$(DEV_TAGS) $(RPC_TAGS) $(LOG_TAGS)" $(TEST_FLAGS)
-UNIT_RACE := $(UNIT) -race
+# Include lowscrypt across full-suite unit/race/cover runs to match targeted
+# race tests without weakening production scrypt defaults.
+UNIT_TAGS := $(DEV_TAGS) $(RPC_TAGS) $(LOG_TAGS) lowscrypt
+
+# When tag_scope=1 and tags are set, restrict execution to packages
+# transitively affected by the extra build tags; otherwise run $(PKG)/... with
+# bounded Go package parallelism (-p) and one shared tmpfs Postgres container.
+ifeq ($(tag_scope)-$(if $(tags),1,0),1-1)
+UNIT_BASE_TAGS := $(filter-out $(tags),$(DEV_TAGS)) $(RPC_TAGS) $(LOG_TAGS) lowscrypt
+UNIT_RUN = pkgs=$$(scripts/tag_affected_pkgs.sh "$(GOCC)" "$(PKG)" "$(UNIT_BASE_TAGS)" "$(tags)") || exit $$?; test -n "$$pkgs" || { echo "tag_scope produced no packages" >&2; exit 1; }; scripts/with_test_postgres.sh $(GOTEST) -p=$(UNIT_PARALLEL)
+UNIT := $(UNIT_RUN) -tags="$(UNIT_TAGS)" $(TEST_FLAGS) $$pkgs
+UNIT_DEBUG := $(UNIT_RUN) -v -tags="$(UNIT_TAGS)" $(TEST_FLAGS) $$pkgs
+UNIT_RACE := $(UNIT_RUN) -tags="$(UNIT_TAGS)" $(TEST_FLAGS) -race $$pkgs
+else
+UNIT := scripts/with_test_postgres.sh $(GOTEST) -p=$(UNIT_PARALLEL) -tags="$(UNIT_TAGS)" $(TEST_FLAGS) $(PKG)/...
+UNIT_DEBUG := scripts/with_test_postgres.sh $(GOTEST) -p=$(UNIT_PARALLEL) -v -tags="$(UNIT_TAGS)" $(TEST_FLAGS) $(PKG)/...
+UNIT_RACE := scripts/with_test_postgres.sh $(GOTEST) -p=$(UNIT_PARALLEL) -tags="$(UNIT_TAGS)" $(TEST_FLAGS) -race $(PKG)/...
+endif
 # NONE is a special value which selects no other tests but only executes the benchmark tests here.
 UNIT_BENCH := $(GOLIST) | $(XARGS) env $(GOTEST) -tags="$(DEV_TAGS) $(RPC_TAGS) $(LOG_TAGS)" -test.bench=. -test.run=NONE
 endif
@@ -176,5 +194,10 @@ endif
 # Construct the integration test command with the added build flags.
 ITEST_TAGS := $(DEV_TAGS) $(RPC_TAGS) integration $(backend)
 
-# Construct the coverage test command with the added build flags.
+# Construct the coverage test command with the added build flags. Only apply
+# lowscrypt on non-targeted full-suite coverage runs.
+ifeq ($(UNIT_TARGETED), no)
+UNIT_COVER := $(GOTEST) $(COVER_FLAGS) -tags="$(UNIT_TAGS)" $(TEST_FLAGS) $(COVER_PKG)
+else
 UNIT_COVER := $(GOTEST) $(COVER_FLAGS) -tags="$(DEV_TAGS) $(RPC_TAGS) $(LOG_TAGS)" $(TEST_FLAGS) $(COVER_PKG)
+endif

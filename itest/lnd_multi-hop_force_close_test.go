@@ -982,6 +982,13 @@ func runMultiHopReceiverPreimageClaim(ht *lntest.HarnessTest,
 	//    uneconomical.
 	ht.AssertNumPendingSweeps(bob, 2)
 
+	// Bob learns about Carol's force close through a historical rescan
+	// at startup, so his to_local sweep may be registered after his
+	// sweeper has already handled the startup block. The sweeper only
+	// publishes such an input when a new block arrives, so we mine an
+	// empty one now that the input is registered.
+	ht.MineEmptyBlocks(1)
+
 	flakeTxNotifierNeutrino(ht)
 
 	if params.CommitmentType == leasedType {
@@ -2093,6 +2100,13 @@ func runLocalClaimIncomingHTLC(ht *lntest.HarnessTest,
 	// - the anchor output from channel Bob=>Carol.
 	ht.AssertNumPendingSweeps(bob, 3)
 
+	// Bob learns about Carol's force close through a historical rescan
+	// at startup, so his commit sweep may be registered after his sweeper
+	// has already handled the startup block. The sweeper only publishes
+	// such an input when a new block arrives, so we mine an empty one now
+	// that the input is registered.
+	ht.MineEmptyBlocks(1)
+
 	flakeTxNotifierNeutrino(ht)
 
 	// Assert txns can be found in the mempool.
@@ -2775,6 +2789,13 @@ func runLocalPreimageClaim(ht *lntest.HarnessTest,
 	// - the anchor output from channel Bob=>Carol, uneconomical.
 	// - the commit output sweep from the channel with Carol, no timelock.
 	ht.AssertNumPendingSweeps(bob, 3)
+
+	// Bob learns about Carol's force close through a historical rescan
+	// at startup, so his commit sweep may be registered after his sweeper
+	// has already handled the startup block. The sweeper only publishes
+	// such an input when a new block arrives, so we mine an empty one now
+	// that the input is registered.
+	ht.MineEmptyBlocks(1)
 
 	flakeTxNotifierNeutrino(ht)
 

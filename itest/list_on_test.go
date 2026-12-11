@@ -752,6 +752,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testMPPToMultipleBlindedPaths,
 	},
 	{
+		Name:     "blinded multi part send to route",
+		TestFunc: testBlindedMultiPartSendToRoute,
+	},
+	{
 		Name:     "route blinding dummy hops",
 		TestFunc: testBlindedRouteDummyHops,
 	},

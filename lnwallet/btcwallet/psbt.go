@@ -1148,7 +1148,9 @@ func (b *BtcWallet) populateMissingInputDerivations(packet *psbt.Packet) {
 // finalized successfully.
 //
 // This is a part of the WalletController interface.
-func (b *BtcWallet) FinalizePsbt(packet *psbt.Packet, accountName string) error {
+func (b *BtcWallet) FinalizePsbt(packet *psbt.Packet,
+	accountName string) error {
+
 	ctx := context.Background()
 
 	// A watch-only/imported account on an unlocked spendable wallet may

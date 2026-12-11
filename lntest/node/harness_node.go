@@ -679,7 +679,9 @@ func (hn *HarnessNode) WaitForProcessExit() error {
 			hn.printErrf("unable to send SIGQUIT: %v", err)
 		} else {
 			select {
-			case <-errChan:
+			case err := <-errChan:
+				hn.printErrf("process exited after SIGQUIT: %v",
+					err)
 				exited = true
 
 			case <-time.After(wait.DefaultTimeout):
@@ -692,7 +694,8 @@ func (hn *HarnessNode) WaitForProcessExit() error {
 			if err := hn.cmd.Process.Kill(); err != nil {
 				hn.printErrf("unable to kill process: %v", err)
 			} else {
-				<-errChan
+				err := <-errChan
+				hn.printErrf("process killed: %v", err)
 			}
 		}
 	}
@@ -727,6 +730,18 @@ func (hn *HarnessNode) Stop() error {
 
 	// Stop the runCtx.
 	hn.cancel()
+
+	// A test may have already waited for the process to exit on its own,
+	// e.g. after asserting a critical shutdown. There is nothing left to
+	// stop then, and a StopDaemon call could only fail, with an error text
+	// that differs per platform.
+	if hn.cmd.ProcessState != nil {
+		if hn.conn != nil {
+			return hn.CloseConn()
+		}
+
+		return nil
+	}
 
 	// If we ever reaches the state where `Watcher` is initialized, it
 	// means the node has an authed connection and all its RPC clients are

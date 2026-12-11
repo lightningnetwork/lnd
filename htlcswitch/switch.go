@@ -2804,10 +2804,12 @@ func (s *Switch) removeLink(chanID lnwire.ChannelID) ChannelLink {
 	return link
 }
 
-// UpdateShortChanID locates the link with the passed-in chanID and updates the
-// underlying channel state. This is only used in zero-conf channels to allow
-// the confirmed SCID to be updated.
-func (s *Switch) UpdateShortChanID(chanID lnwire.ChannelID) error {
+// UpdateShortChanID locates the link with the passed-in chanID and sets the
+// confirmed SCID on its underlying channel state. This is only used in
+// zero-conf channels to allow the confirmed SCID to be updated.
+func (s *Switch) UpdateShortChanID(chanID lnwire.ChannelID,
+	realScid lnwire.ShortChannelID) error {
+
 	s.indexMtx.Lock()
 	defer s.indexMtx.Unlock()
 
@@ -2820,7 +2822,7 @@ func (s *Switch) UpdateShortChanID(chanID lnwire.ChannelID) error {
 
 	// Try to update the link's underlying channel state, returning early
 	// if this update failed.
-	_, err := link.UpdateShortChanID()
+	_, err := link.UpdateShortChanID(realScid)
 	if err != nil {
 		return err
 	}

@@ -2215,19 +2215,32 @@ func (l *channelLink) ShortChanID() lnwire.ShortChannelID {
 	return l.channel.ShortChanID()
 }
 
-// UpdateShortChanID updates the short channel ID for a link. This may be
-// required in the event that a link is created before the short chan ID for it
-// is known, or a re-org occurs, and the funding transaction changes location
-// within the chain.
+// UpdateShortChanID sets the confirmed short channel ID of a zero-conf channel
+// on the link's channel state, once the funding transaction has confirmed.
 //
 // NOTE: Part of the ChannelLink interface.
-func (l *channelLink) UpdateShortChanID() (lnwire.ShortChannelID, error) {
+func (l *channelLink) UpdateShortChanID(
+	realScid lnwire.ShortChannelID) (lnwire.ShortChannelID, error) {
+
 	chanID := l.ChanID()
 
-	// Refresh the channel state's short channel ID by loading it from disk.
-	// This ensures that the channel state accurately reflects the updated
-	// short channel ID.
-	err := l.channel.State().Refresh()
+	// We write the confirmed SCID through the link's own channel state,
+	// rather than only reloading it from disk. Every commitment update the
+	// link persists rewrites the channel info from this in-memory state,
+	// so one that committed after the funding manager stored the SCID, but
+	// before we read it back, would have put a zero SCID back on disk.
+	// MarkRealScid holds the channel state's mutex, which the commitment
+	// writes hold too, so from here on they carry the confirmed SCID, and
+	// a stale write that slipped in before is repaired.
+	err := l.channel.State().MarkRealScid(realScid)
+	if err != nil {
+		l.log.Errorf("unable to set confirmed short_chan_id=%v for "+
+			"chan_id=%v: %v", realScid, chanID, err)
+		return hop.Source, err
+	}
+
+	// Refresh the rest of the channel state from disk as well.
+	err = l.channel.State().Refresh()
 	if err != nil {
 		l.log.Errorf("unable to refresh short_chan_id for chan_id=%v: "+
 			"%v", chanID, err)

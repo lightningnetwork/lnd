@@ -496,7 +496,7 @@ type Config struct {
 	// ReportShortChanID allows the funding manager to report the confirmed
 	// short channel ID of a formerly pending zero-conf channel to outside
 	// sub-systems.
-	ReportShortChanID func(wire.OutPoint) error
+	ReportShortChanID func(wire.OutPoint, lnwire.ShortChannelID) error
 
 	// ZombieSweeperInterval is the periodic time interval in which the
 	// zombie sweeper is run.
@@ -4196,14 +4196,25 @@ func (f *Manager) waitForZeroConfChannel(c *chanstate.OpenChannel) error {
 	// graph to avoid a race where other nodes learn about the confirmed
 	// SCID from gossip before our switch is ready to handle forwards using
 	// it. This is especially important for integration tests.
-	err = f.cfg.ReportShortChanID(c.FundingOutpoint)
+	err = f.cfg.ReportShortChanID(c.FundingOutpoint, confChan.shortChanID)
 	if err != nil {
 		// This should only fail if the link is not found in the
 		// Switch's linkIndex map. If this is the case, then the peer
 		// has gone offline and the next time the link is loaded, it
-		// will have a refreshed state. Just log an error here.
+		// will load the confirmed SCID from disk.
 		log.Errorf("unable to report scid for zero-conf channel "+
 			"channel: %v", err)
+
+		// The link may have written a commitment from its stale copy
+		// of the channel after we marked the SCID above and before it
+		// was removed, which puts the old SCID back on disk. The link
+		// has fully stopped once it's gone from the Switch, so we mark
+		// the SCID again.
+		err = c.MarkRealScid(confChan.shortChanID)
+		if err != nil {
+			return fmt.Errorf("unable to set confirmed SCID for "+
+				"zero conf channel: %w", err)
+		}
 	}
 
 	isPublic := c.ChannelFlags&lnwire.FFAnnounceChannel != 0

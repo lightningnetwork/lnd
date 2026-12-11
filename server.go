@@ -1915,9 +1915,11 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			// the chain arb so it can react to on-chain events.
 			return s.chainArb.WatchNewChannel(channel)
 		},
-		ReportShortChanID: func(chanPoint wire.OutPoint) error {
+		ReportShortChanID: func(chanPoint wire.OutPoint,
+			realScid lnwire.ShortChannelID) error {
+
 			cid := lnwire.NewChanIDFromOutPoint(chanPoint)
-			return s.htlcSwitch.UpdateShortChanID(cid)
+			return s.htlcSwitch.UpdateShortChanID(cid, realScid)
 		},
 		RequiredRemoteChanReserve: func(chanAmt,
 			dustLimit btcutil.Amount) btcutil.Amount {

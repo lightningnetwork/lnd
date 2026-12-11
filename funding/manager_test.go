@@ -1190,6 +1190,29 @@ func assertNumPendingReservations(t *testing.T, node *testNode,
 		expectedNum, actualNum)
 }
 
+// assertReservationsUnlocked waits until every reservation the node holds for
+// the peer has a timestamp, which is set when the handler that created the
+// reservation returns. The zombie sweeper skips reservations without one.
+func assertReservationsUnlocked(t *testing.T, node *testNode,
+	peerPubKey *btcec.PublicKey) {
+
+	t.Helper()
+
+	peerKey := newSerializedKey(peerPubKey)
+	require.Eventually(t, func() bool {
+		node.fundingMgr.resMtx.RLock()
+		defer node.fundingMgr.resMtx.RUnlock()
+
+		for _, r := range node.fundingMgr.activeReservations[peerKey] {
+			if r.isLocked() {
+				return false
+			}
+		}
+
+		return true
+	}, 5*time.Second, time.Millisecond)
+}
+
 func assertNumPendingChannelsBecomes(t *testing.T, node *testNode,
 	expectedNum int) {
 
@@ -2460,9 +2483,10 @@ func TestFundingManagerPeerTimeoutAfterInitFunding(t *testing.T) {
 	// Alice should have a new pending reservation.
 	assertNumPendingReservations(t, alice, bobPubKey, 1)
 
-	// Make sure Alice's reservation times out and then run her zombie
+	// The zombie sweeper skips a reservation until the handler that
+	// created it has returned, so wait for that before running Alice's
 	// sweeper.
-	time.Sleep(1 * time.Millisecond)
+	assertReservationsUnlocked(t, alice, bobPubKey)
 	go alice.fundingMgr.pruneZombieReservations()
 
 	// Alice should have sent an Error message to Bob.
@@ -2536,9 +2560,10 @@ func TestFundingManagerPeerTimeoutAfterFundingOpen(t *testing.T) {
 	// Bob should have a new pending reservation.
 	assertNumPendingReservations(t, bob, alicePubKey, 1)
 
-	// Make sure Bob's reservation times out and then run his zombie
+	// The zombie sweeper skips a reservation until the handler that
+	// created it has returned, so wait for that before running Bob's
 	// sweeper.
-	time.Sleep(1 * time.Millisecond)
+	assertReservationsUnlocked(t, bob, alicePubKey)
 	go bob.fundingMgr.pruneZombieReservations()
 
 	// Bob should have sent an Error message to Alice.

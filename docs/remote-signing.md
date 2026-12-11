@@ -338,6 +338,7 @@ bitcoin.mainnet=true
 # But we aren't using a "real" chain backed but a mocked one.
 bitcoin.node=nochainbackend
 
+[watchonlynode]
 # Specify that signer will make an outbound connection to the watch-only node.
 watchonlynode.enable=true
 
@@ -405,6 +406,7 @@ When starting the watch-only node, ensure the following entries are set in
 `lnd.conf`:
 
 ```text
+[remotesigner]
 # Enable the use of a remote signer.
 remotesigner.enable=true
 
@@ -429,6 +431,7 @@ connected. If the signer node is disconnected during a check, the watch-only
 node will shut down:
 
 ```text
+[healthcheck]
 # Set the interval for how often the watch-only node will check that the signer
 # node is still connected; use the documented one-minute minimum.
 healthcheck.remotesigner.interval=1m
@@ -445,6 +448,7 @@ minimize this risk, increase the `healthcheck.remotesigner.interval` value and
 also increase the remote signer health check timeout:
 
 ```text
+[healthcheck]
 healthcheck.remotesigner.timeout=5s
 ```
 Set this timeout to the maximum reconnect delay you want to tolerate before the

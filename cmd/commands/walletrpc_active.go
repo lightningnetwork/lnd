@@ -1801,43 +1801,15 @@ var releaseOutputCommand = cli.Command{
 func releaseOutput(ctx *cli.Context) error {
 	ctxc := getContext()
 
-	// Display the command's help message if we do not have the expected
-	// number of arguments/flags.
-	if ctx.NArg() != 1 && ctx.NumFlags() != 1 {
+	// Display the command's help message if neither an outpoint argument nor
+	// any flags were provided.
+	if ctx.NArg() == 0 && ctx.NumFlags() == 0 {
 		return cli.ShowCommandHelp(ctx, "releaseoutput")
 	}
 
-	var (
-		args        = ctx.Args()
-		outpointStr string
-	)
-	switch {
-	case ctx.IsSet("outpoint"):
-		outpointStr = ctx.String("outpoint")
-	case args.Present():
-		outpointStr = args.First()
-	default:
-		return fmt.Errorf("outpoint argument missing")
-	}
-
-	outpoint, err := lnd.NewProtoOutPoint(outpointStr)
+	req, err := parseReleaseOutputRequest(ctx)
 	if err != nil {
-		return fmt.Errorf("error parsing outpoint: %w", err)
-	}
-
-	lockID := chanfunding.LndInternalLockID[:]
-	lockIDStr := ctx.String("lockid")
-	if lockIDStr != "" {
-		var err error
-		lockID, err = hex.DecodeString(lockIDStr)
-		if err != nil {
-			return fmt.Errorf("error parsing lockid: %w", err)
-		}
-	}
-
-	req := &walletrpc.ReleaseOutputRequest{
-		Outpoint: outpoint,
-		Id:       lockID,
+		return err
 	}
 
 	walletClient, cleanUp := getWalletClient(ctx)
@@ -1851,6 +1823,52 @@ func releaseOutput(ctx *cli.Context) error {
 	printRespJSON(response)
 
 	return nil
+}
+
+// parseReleaseOutputRequest parses CLI arguments and flags for releaseoutput
+// into a ReleaseOutputRequest.
+func parseReleaseOutputRequest(
+	ctx *cli.Context) (*walletrpc.ReleaseOutputRequest, error) {
+
+	if ctx.NArg() > 1 {
+		return nil, fmt.Errorf("expected at most 1 positional "+
+			"argument, got %d", ctx.NArg())
+	}
+
+	args := ctx.Args()
+	if ctx.IsSet("outpoint") && ctx.NArg() > 0 {
+		return nil, errors.New("cannot specify both --outpoint flag " +
+			"and positional outpoint argument")
+	}
+
+	var outpointStr string
+	switch {
+	case ctx.IsSet("outpoint"):
+		outpointStr = ctx.String("outpoint")
+	case args.Present():
+		outpointStr = args.First()
+	default:
+		return nil, errors.New("outpoint argument missing")
+	}
+
+	outpoint, err := lnd.NewProtoOutPoint(outpointStr)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing outpoint: %w", err)
+	}
+
+	lockID := chanfunding.LndInternalLockID[:]
+	lockIDStr := ctx.String("lockid")
+	if lockIDStr != "" {
+		lockID, err = hex.DecodeString(lockIDStr)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing lockid: %w", err)
+		}
+	}
+
+	return &walletrpc.ReleaseOutputRequest{
+		Outpoint: outpoint,
+		Id:       lockID,
+	}, nil
 }
 
 var listLeasesCommand = cli.Command{

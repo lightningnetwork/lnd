@@ -88,7 +88,7 @@ ifneq ($(nativesql),)
 ITEST_FLAGS += -nativesql
 endif
 ifneq ($(nativesqlwallet),)
-ITEST_FLAGS += -nativesqlwallet
+ITEST_FLAGS += -nativesqlwallet=$(nativesqlwallet)
 endif
 DEV_TAGS += kvdb_postgres
 endif
@@ -98,7 +98,7 @@ ifneq ($(nativesql),)
 ITEST_FLAGS += -nativesql
 endif
 ifneq ($(nativesqlwallet),)
-ITEST_FLAGS += -nativesqlwallet
+ITEST_FLAGS += -nativesqlwallet=$(nativesqlwallet)
 endif
 DEV_TAGS += kvdb_sqlite
 endif

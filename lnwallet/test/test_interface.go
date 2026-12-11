@@ -3465,18 +3465,24 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 			t.Fatalf("unknown chain driver: %v", backEnd)
 		}
 
-		aliceMgrCfg, _ := lncfg.ResolveBoltWalletConfig(
-			tempTestDirAlice, nil,
-		)
-		aliceMgrCfg.ChainParams = *netParams
-		aliceMgrCfg.ChainSource = aliceClient
-		aliceMgrCfg.RecoveryWindow = 2
+		aliceMgrCfg := wallet.ManagerConfig{
+			Backend: wallet.DBBackendSQLite,
+			DataSource: filepath.Join(
+				tempTestDirAlice, lncfg.SqliteWalletDBName,
+			),
+			ChainParams:    *netParams,
+			ChainSource:    aliceClient,
+			RecoveryWindow: 2,
+		}
 
-		bobMgrCfg, _ := lncfg.ResolveBoltWalletConfig(
-			tempTestDirBob, nil,
-		)
-		bobMgrCfg.ChainParams = *netParams
-		bobMgrCfg.ChainSource = bobClient
+		bobMgrCfg := wallet.ManagerConfig{
+			Backend: wallet.DBBackendSQLite,
+			DataSource: filepath.Join(
+				tempTestDirBob, lncfg.SqliteWalletDBName,
+			),
+			ChainParams: *netParams,
+			ChainSource: bobClient,
+		}
 
 		aliceSeed := sha256.New()
 		aliceSeed.Write([]byte(backEnd))

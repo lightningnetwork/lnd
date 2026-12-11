@@ -144,11 +144,13 @@ cd itest
 ./itest.test -test.count=1 -test.v -logoutput \
     -test.run='^TestLightningNetworkDaemon$/^tranche.*/^[0-9]+-of-[0-9]+$/^bitcoind$/^wallet_startup_benchmark$' \
     -lndexec="$PWD/lnd-itest" -btcdexec="$PWD/btcd-itest" \
-    -dbbackend=sqlite -nativesqlwallet
+    -dbbackend=sqlite
 ```
 
-Use `-dbbackend` (`bbolt`, `sqlite`, or `postgres`) and `-nativesqlwallet` to
-select the target storage backend.
+Use `-dbbackend` (`bbolt`, `sqlite`, or `postgres`) to select the target storage
+backend. Native SQL wallet storage defaults to `true` on `sqlite` and
+`postgres`; pass `-nativesqlwallet=false` to measure legacy KVDB wallet storage
+on SQL backends.
 
 ## Verification
 

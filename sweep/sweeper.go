@@ -2302,15 +2302,21 @@ func (s *UtxoSweeper) handleBumpEventTxReplaced(resp *bumpResp) error {
 	oldTx := r.ReplacedTx
 	newTx := r.Tx
 
+	// An identical txid still refers to the live wallet transaction.
+	oldTxid := oldTx.TxHash()
+	newTxid := newTx.TxHash()
+	if oldTxid == newTxid {
+		return nil
+	}
+
 	// Prepare a new record for the replacement transaction.
 	tr := &TxRecord{
-		Txid:    newTx.TxHash(),
+		Txid:    newTxid,
 		FeeRate: uint64(r.FeeRate),
 		Fee:     uint64(r.Fee),
 	}
 
 	// Get the old record for logging purpose.
-	oldTxid := oldTx.TxHash()
 	record, err := s.cfg.Store.GetTx(oldTxid)
 	if err != nil {
 		log.Errorf("Fetch tx record for %v: %v", oldTxid, err)

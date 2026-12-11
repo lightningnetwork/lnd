@@ -2330,6 +2330,14 @@ func (t *TxPublisher) createAndPublishTx(
 		return t.handleReplacementTxError(r, oldTx, err)
 	}
 
+	// Fee-rate rounding can produce the same transaction when its
+	// locktime is fixed. Keep monitoring the accepted transaction.
+	if sweepCtx.tx.TxHash() == oldTx.TxHash() {
+		r.retryCandidate.Store(false)
+
+		return fn.None[BumpResult]()
+	}
+
 	// Publish from a temporary record. The monitored record must continue
 	// to describe the last accepted transaction until this candidate has
 	// actually been published.

@@ -2332,6 +2332,12 @@ func TestHandleBumpEventTxReplaced(t *testing.T) {
 		set:    set,
 	}
 
+	// An identical txid must leave the live sweep alone.
+	br.Tx = tx.Copy()
+	require.NoError(t, s.handleBumpEventTxReplaced(resp))
+	require.Equal(t, PendingPublish, s.inputs[op].state)
+	br.Tx = replacementTx
+
 	// Mock the store to return an error.
 	dummyErr := errors.New("dummy error")
 	store.On("GetTx", tx.TxHash()).Return(nil, dummyErr).Once()

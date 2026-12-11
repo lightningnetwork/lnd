@@ -3897,6 +3897,42 @@ func TestCreateAndPublishFail(t *testing.T) {
 	require.True(t, resultOpt.IsNone())
 }
 
+// TestCreateAndPublishSameTx verifies that fee rounding on an input with a
+// fixed locktime cannot cause a live transaction to replace itself.
+func TestCreateAndPublishSameTx(t *testing.T) {
+	t.Parallel()
+
+	tp, m := createTestPublisherNoAux(t)
+	const locktime = 10
+	req := createTestBumpRequest()
+	req.Inputs = []input.Input{createTestInputWithLocktime(
+		1_000, input.WitnessKeyHash, locktime,
+	)}
+
+	m.signer.On(
+		"ComputeInputScript", mock.Anything, mock.Anything,
+	).Return(&input.Script{}, nil)
+
+	tp.currentHeight.Store(locktime)
+	accepted, err := tp.createSweepTx(
+		req.Inputs, req.DeliveryAddress, 1_000,
+	)
+	require.NoError(t, err)
+
+	tp.currentHeight.Store(locktime + 1)
+	m.feeFunc.On("FeeRate").Return(chainfee.SatPerKWeight(1_001))
+	m.wallet.On("CheckMempoolAcceptance", mock.MatchedBy(
+		func(tx *wire.MsgTx) bool {
+			return tx.TxHash() == accepted.tx.TxHash()
+		},
+	)).Return(chain.ErrTxAlreadyInMempool).Once()
+
+	record := &monitorRecord{req: req, feeFunction: m.feeFunc}
+	tp.updateRecord(record, accepted)
+	require.True(t, tp.createAndPublishTx(record).IsNone())
+	require.Same(t, accepted.tx, record.tx)
+}
+
 // TestCreateAndPublishSuccess checks the expected result is returned from the
 // method createAndPublishTx.
 func TestCreateAndPublishSuccess(t *testing.T) {
@@ -3990,6 +4026,9 @@ func TestCreateAndPublishSuccess(t *testing.T) {
 	// Check the record is stored.
 	_, found = tp.records.Load(requestID)
 	require.True(t, found)
+
+	// Advance the height so the next candidate has a different txid.
+	tp.currentHeight.Add(1)
 
 	// Arrange a failing sweeper store so pre-publish persistence fails
 	// during replacement creation while capturing the accepted tx state.

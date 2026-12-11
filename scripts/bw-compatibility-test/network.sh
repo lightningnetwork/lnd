@@ -102,6 +102,7 @@ function setup_network() {
 
   do_for fund_node alice bob charlie dave
   mine 6
+  do_for wait_for_chain_sync alice bob charlie dave
 
   connect_nodes alice bob
   connect_nodes bob charlie
@@ -149,6 +150,21 @@ sync_channel_policies() {
 
   echo "❌ Error: channel policies did not reach every node" >&2
   return 1
+}
+
+# wait_for_chain_sync waits until the node's wallet has caught up with the
+# chain, as a channel can't be opened before that.
+wait_for_chain_sync() {
+  local node="$1"
+  local deadline=$((SECONDS + TIMEOUT))
+
+  until "$node" getinfo 2>/dev/null | jq -e '.synced_to_chain' > /dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "❌ Error: $node did not sync to chain within ${TIMEOUT}s" >&2
+      return 1
+    fi
+    sleep 1
+  done
 }
 
 # fund_node funds the specified node with 5 BTC.

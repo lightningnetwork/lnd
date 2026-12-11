@@ -4856,12 +4856,17 @@ func (h *persistentLinkHarness) assertNumPendingNumOpenCircuits(
 func (h *persistentLinkHarness) trySignNextCommitment() {
 	select {
 	case h.batchTicker <- time.Now():
-		// Give the link enough time to process the request.
-		time.Sleep(time.Millisecond * 500)
-
 	case <-time.After(15 * time.Second):
 		h.t.Fatalf("did not initiate state transition")
 	}
+
+	// The tick is handed to the link's event loop over an unbuffered
+	// channel, and the loop takes its next event only after the tick has
+	// been handled in full. Registering a no-op commit hook is such an
+	// event, so once the call returns the commitment update attempt is
+	// complete.
+	err := h.coreLink.OnCommitOnce(h.t.Context(), Outgoing, func() {})
+	require.NoError(h.t, err)
 }
 
 // restartLink creates a new channel link from the given channel state, and adds

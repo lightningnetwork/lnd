@@ -955,6 +955,190 @@ func loadFwdPkgs(t *testing.T, db kvdb.Backend,
 	return fwdPkgs
 }
 
+// TestSwitchPackagerLoadChannelFwdPkgsSet verifies that the batched fwd pkg
+// load returns the same fwd pkgs as the per-channel call, that channels with
+// no fwd pkgs are silently skipped, and that pkgs from distinct channels are
+// not mixed up.
+func TestSwitchPackagerLoadChannelFwdPkgsSet(t *testing.T) {
+	t.Parallel()
+
+	db := makeFwdPkgDB(t, "")
+
+	// Channel 1: two pkgs (heights 0 and 1).
+	ch1 := lnwire.NewShortChanIDFromInt(1)
+	ch1Packager := chanstate.NewChannelPackager(ch1)
+
+	// Channel 2: one pkg (height 7), distinct height to test multi-height
+	// ordering.
+	ch2 := lnwire.NewShortChanIDFromInt(2)
+	ch2Packager := chanstate.NewChannelPackager(ch2)
+
+	// Channel 3: deliberately has no fwd pkgs on disk. It must be silently
+	// dropped from the result, not surface as an error.
+	ch3 := lnwire.NewShortChanIDFromInt(3)
+
+	err := kvdb.Update(db, func(tx kvdb.RwTx) error {
+		ch1Pkg0 := chanstate.NewFwdPkg(
+			ch1, 0, testAdds(), testSettleFails(),
+		)
+		if err := ch1Packager.AddFwdPkg(tx, ch1Pkg0); err != nil {
+			return err
+		}
+
+		ch1Pkg1 := chanstate.NewFwdPkg(
+			ch1, 1, testAdds(), testSettleFails(),
+		)
+		if err := ch1Packager.AddFwdPkg(tx, ch1Pkg1); err != nil {
+			return err
+		}
+
+		ch2Pkg := chanstate.NewFwdPkg(
+			ch2, 7, testAdds(), testSettleFails(),
+		)
+
+		return ch2Packager.AddFwdPkg(tx, ch2Pkg)
+	}, func() {})
+	require.NoError(t, err)
+
+	// Validate against the per-channel call. Construct the expected
+	// concatenation in the same order LoadChannelFwdPkgsSet processes its
+	// inputs.
+	switchPkgr := chanstate.NewSwitchPackager()
+	var perChannel []*chanstate.FwdPkg
+	err = kvdb.View(db, func(tx kvdb.RTx) error {
+		for _, source := range []lnwire.ShortChannelID{ch1, ch3, ch2} {
+			pkgs, err := switchPkgr.LoadChannelFwdPkgs(tx, source)
+			if err != nil {
+				return err
+			}
+			perChannel = append(perChannel, pkgs...)
+		}
+
+		return nil
+	}, func() { perChannel = nil })
+	require.NoError(t, err)
+
+	var batched []*chanstate.FwdPkg
+	err = kvdb.View(db, func(tx kvdb.RTx) error {
+		var err error
+		batched, err = switchPkgr.LoadChannelFwdPkgsSet(
+			tx, []lnwire.ShortChannelID{ch1, ch3, ch2},
+		)
+
+		return err
+	}, func() { batched = nil })
+	require.NoError(t, err)
+
+	require.Len(t, batched, 3, "expected 3 fwd pkgs across the channel set")
+	require.Equal(t, perChannel, batched,
+		"batched load must match per-channel concatenation")
+
+	// Sources should track which channel each pkg belongs to.
+	require.Equal(t, ch1, batched[0].Source)
+	require.Equal(t, ch1, batched[1].Source)
+	require.Equal(t, ch2, batched[2].Source)
+
+	// Empty input should yield no work and no error.
+	var empty []*chanstate.FwdPkg
+	err = kvdb.View(db, func(tx kvdb.RTx) error {
+		var err error
+		empty, err = switchPkgr.LoadChannelFwdPkgsSet(tx, nil)
+
+		return err
+	}, func() { empty = nil })
+	require.NoError(t, err)
+	require.Empty(t, empty)
+}
+
+// TestSwitchPackagerLoadChannelFwdPkgsSetErrors verifies that
+// LoadChannelFwdPkgsSet handles an absent root bucket gracefully and surfaces
+// ErrCorruptedFwdPkg with channel context when on-disk data is malformed.
+func TestSwitchPackagerLoadChannelFwdPkgsSetErrors(t *testing.T) {
+	t.Parallel()
+
+	db := makeFwdPkgDB(t, "")
+	switchPkgr := chanstate.NewSwitchPackager()
+	ch1 := lnwire.NewShortChanIDFromInt(1)
+	ch2 := lnwire.NewShortChanIDFromInt(2)
+
+	// Querying non-empty sources before the root fwd-packages bucket exists
+	// should return an empty slice and no error.
+	var pkgs []*chanstate.FwdPkg
+	err := kvdb.View(db, func(tx kvdb.RTx) error {
+		var err error
+		pkgs, err = switchPkgr.LoadChannelFwdPkgsSet(
+			tx, []lnwire.ShortChannelID{ch1, ch2},
+		)
+
+		return err
+	}, func() { pkgs = nil })
+	require.NoError(t, err)
+	require.Empty(t, pkgs)
+
+	// Populate ch1 cleanly, then corrupt ch2's source bucket with a
+	// non-8-byte key so ForEach returns ErrCorruptedFwdPkg wrapped with
+	// ch2's SCID.
+	ch1Packager := chanstate.NewChannelPackager(ch1)
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		pkg := chanstate.NewFwdPkg(
+			ch1, 1, testAdds(), testSettleFails(),
+		)
+		if err := ch1Packager.AddFwdPkg(tx, pkg); err != nil {
+			return err
+		}
+
+		root := tx.ReadWriteBucket(chanstate.FwdPackagesBucketKey())
+		var sourceKey [8]byte
+		binary.BigEndian.PutUint64(sourceKey[:], ch2.ToUint64())
+		sourceBkt, err := root.CreateBucketIfNotExists(sourceKey[:])
+		if err != nil {
+			return err
+		}
+
+		return sourceBkt.Put([]byte("bad"), []byte{1})
+	}, func() {})
+	require.NoError(t, err)
+
+	err = kvdb.View(db, func(tx kvdb.RTx) error {
+		_, err := switchPkgr.LoadChannelFwdPkgsSet(
+			tx, []lnwire.ShortChannelID{ch1, ch2},
+		)
+
+		return err
+	}, func() {})
+	require.ErrorIs(t, err, chanstate.ErrCorruptedFwdPkg)
+	require.ErrorContains(t, err, ch2.String())
+
+	// Replace ch2's bad key with an 8-byte leaf key instead of a height
+	// bucket so loadFwdPkg returns ErrCorruptedFwdPkg wrapped with ch2's
+	// SCID.
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		root := tx.ReadWriteBucket(chanstate.FwdPackagesBucketKey())
+		var sourceKey [8]byte
+		binary.BigEndian.PutUint64(sourceKey[:], ch2.ToUint64())
+		sourceBkt := root.NestedReadWriteBucket(sourceKey[:])
+		if err := sourceBkt.Delete([]byte("bad")); err != nil {
+			return err
+		}
+
+		var heightKey [8]byte
+		binary.BigEndian.PutUint64(heightKey[:], 5)
+
+		return sourceBkt.Put(heightKey[:], []byte{1})
+	}, func() {})
+	require.NoError(t, err)
+
+	err = kvdb.View(db, func(tx kvdb.RTx) error {
+		_, err := switchPkgr.LoadChannelFwdPkgsSet(
+			tx, []lnwire.ShortChannelID{ch1, ch2},
+		)
+
+		return err
+	}, func() {})
+	require.ErrorIs(t, err, chanstate.ErrCorruptedFwdPkg)
+	require.ErrorContains(t, err, ch2.String())
+}
+
 // makeFwdPkgDB initializes a test database for forwarding packages. If the
 // provided path is an empty, it will create a temp dir/file to use.
 func makeFwdPkgDB(t *testing.T, path string) kvdb.Backend { // nolint:unparam

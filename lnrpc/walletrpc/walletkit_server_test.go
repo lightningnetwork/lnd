@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1116,6 +1118,114 @@ func TestFundPsbtCoinSelect(t *testing.T) {
 			}
 		})
 	}
+}
+
+// taprootChangeWallet is a wallet mock whose change address is a BIP-0086
+// address with a known derivation.
+type taprootChangeWallet struct {
+	*mock.WalletController
+
+	addrInfo *wallet.AddressInfo
+}
+
+// NewAddress returns the wallet's only address.
+func (w *taprootChangeWallet) NewAddress(lnwallet.AddressType, bool,
+	string) (address.Address, error) {
+
+	return w.addrInfo.Addr, nil
+}
+
+// AddressInfo returns the metadata of the wallet's only address.
+func (w *taprootChangeWallet) AddressInfo(
+	address.Address) (*wallet.AddressInfo, error) {
+
+	return w.addrInfo, nil
+}
+
+// TestFundPsbtTaprootChangeFingerprintWireOrder verifies that the derivation
+// records of a new Taproot change output serialize the wallet's master key
+// fingerprint in BIP-0032 byte order. The funded PSBT bytes are inspected
+// directly, since the PSBT codec undoes a reversed fingerprint when it parses
+// the packet again.
+func TestFundPsbtTaprootChangeFingerprintWireOrder(t *testing.T) {
+	t.Parallel()
+
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	internalKey := privKey.PubKey()
+	changeAddr, err := address.NewAddressTaproot(
+		schnorr.SerializePubKey(
+			txscript.ComputeTaprootKeyNoScript(internalKey),
+		), &chaincfg.RegressionNetParams,
+	)
+	require.NoError(t, err)
+
+	// The wallet reports the fingerprint bytes d90c6a4f, those of the
+	// BIP-0174 test vector master key, as a big-endian integer.
+	fingerprint := []byte{0xd9, 0x0c, 0x6a, 0x4f}
+	fp := wallet.MasterFingerprint(binary.BigEndian.Uint32(fingerprint))
+	derivation := &wallet.AddressDerivation{
+		KeyScope:             waddrmgr.KeyScopeBIP0086,
+		Branch:               1,
+		MasterKeyFingerprint: &fp,
+	}
+
+	p2wkhScript, err := input.WitnessPubKeyHash([]byte{})
+	require.NoError(t, err)
+	rpcServer, _, err := New(&Config{
+		Wallet: &taprootChangeWallet{
+			WalletController: &mock.WalletController{
+				RootKey: privKey,
+				Utxos: []*lnwallet.Utxo{{
+					Value:    100_000,
+					PkScript: p2wkhScript,
+				}},
+			},
+			addrInfo: &wallet.AddressInfo{
+				Addr:       changeAddr,
+				PubKey:     internalKey,
+				Derivation: derivation,
+			},
+		},
+		CoinSelectionLocker:   &mockCoinSelectionLocker{},
+		CoinSelectionStrategy: wallet.CoinSelectionLargest,
+	})
+	require.NoError(t, err)
+
+	packet := &psbt.Packet{
+		UnsignedTx: &wire.MsgTx{
+			TxOut: []*wire.TxOut{{
+				Value:    50_000,
+				PkScript: p2wkhScript,
+			}},
+		},
+		Outputs: []psbt.POutput{{}},
+	}
+	resp, err := rpcServer.fundPsbtCoinSelect(
+		"", -1, packet, 0, chanfunding.P2TRChangeAddress,
+		chainfee.FeePerKwFloor, rpcServer.cfg.CoinSelectionStrategy,
+		chanfunding.DefaultMaxFeeRatio, nil, 0, 0,
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, resp.ChangeOutputIndex)
+
+	// Both records are a key holding the type and public key, followed by
+	// a value that starts with the fingerprint. The BIP-0371 value has the
+	// number of leaf hashes in front of it, zero for a key spend.
+	bip32Record := slices.Concat(
+		[]byte{34, byte(psbt.Bip32DerivationOutputType)},
+		internalKey.SerializeCompressed(),
+		[]byte{24}, fingerprint,
+	)
+	taprootRecord := slices.Concat(
+		[]byte{33, byte(psbt.TaprootBip32DerivationOutputType)},
+		schnorr.SerializePubKey(internalKey),
+		[]byte{25, 0}, fingerprint,
+	)
+	require.Contains(t, hex.EncodeToString(resp.FundedPsbt),
+		hex.EncodeToString(bip32Record))
+	require.Contains(t, hex.EncodeToString(resp.FundedPsbt),
+		hex.EncodeToString(taprootRecord))
 }
 
 // walletAccountMock mocks account import and address listing calls on

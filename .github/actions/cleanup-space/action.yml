@@ -4,7 +4,11 @@ description: "Removes large, non-essential toolsets to free up disk space on the
 runs:
   using: "composite"
   steps:
+    # Only the GitHub-hosted image carries these preinstalled toolsets.
+    # Self-hosted VM runners have larger disks and keep Go under
+    # /opt/hostedtoolcache, which this cleanup would remove.
     - name: Free up disk space
+      if: runner.environment == 'github-hosted'
       shell: bash
       run: |
         # Standard Ubuntu runners already provide ~87 GB of free root disk

@@ -30,10 +30,16 @@ name: CI
 # the check names stay the same. In exchange, every gating job must be listed
 # in the needs of the CI result job and in its lists of the tiers it is part
 # of: a job missing from the needs is not checked at all.
+#
+# LINUX_RUNNER optionally selects a Linux runner for trusted CI. Leave it
+# unset in public repositories that accept fork PRs.
+# Release dispatchers can set inputs.ref to test a branch, tag, or SHA whose
+# local actions and Make targets are compatible with this workflow. Coverage
+# uploads are skipped because Coveralls uses the caller's ref and SHA.
 on:
   pull_request:
     branches:
-      - "*"
+      - "**"
     # ready_for_review and converted_to_draft are added so that changing the
     # draft state of a PR triggers a new run: draft PRs skip the cross
     # compilation, so the run has to be replaced whenever the state changes.
@@ -42,13 +48,22 @@ on:
   merge_group:
     branches:
       - "master"
-  # Used by nightly.yml to run the nightly tier.
+  # Used by nightly.yml (and release CI dispatchers) to run the nightly tier.
   workflow_call:
     inputs:
       tier:
         description: "The tier to run, only nightly is supported"
         type: string
         required: true
+      ref:
+        description: "Optional branch, tag, or SHA with CI files compatible with this workflow"
+        type: string
+        required: false
+        default: ""
+    outputs:
+      sha:
+        description: "Resolved commit SHA when inputs.ref is provided"
+        value: ${{ jobs.ci-gate.outputs.sha }}
 
 permissions:
   # Required to manage and delete caches.
@@ -62,7 +77,7 @@ permissions:
 concurrency:
   # Cancel any previous workflows from the same PR or merge group. Nightly
   # runs wait for the previous one instead of cancelling it.
-  group: ${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.event.pull_request.number || inputs.ref || github.ref }}
   cancel-in-progress: ${{ inputs.tier != 'nightly' }}
 
 defaults:
@@ -96,7 +111,7 @@ jobs:
   ########################
   ci-gate:
     name: CI gate
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     outputs:
       # One of held, pr, merge or nightly, see the top of this file.
       tier: ${{ steps.tier.outputs.tier }}
@@ -106,7 +121,28 @@ jobs:
       # True only for nightly runs on the default branch so feature-branch
       # manual dispatches restore caches without saving branch-scoped entries.
       write-caches: ${{ steps.tier.outputs.write-caches }}
+      # Resolved commit SHA when inputs.ref is set; empty otherwise so normal
+      # PR and merge-group checkouts keep using github.sha.
+      sha: ${{ steps.ref.outputs.sha }}
     steps:
+      - name: Resolve target ref
+        id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          if [[ -z "$INPUT_REF" ]]; then
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${INPUT_REF}" --jq '.sha')
+          if [[ -z "$sha" ]]; then
+            echo "::error::Could not resolve ref '${INPUT_REF}'"
+            exit 1
+          fi
+          echo "Resolved ${INPUT_REF} -> ${sha}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
       # The labels are read from the API rather than the event payload, so
       # that re-running the workflow after adding the full-ci label or
       # removing the ci-hold label picks it up. If the labels can't be read
@@ -130,6 +166,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
           INPUT_TIER: ${{ inputs.tier }}
+          INPUT_REF: ${{ inputs.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HOLD_LABEL: ci-hold
@@ -177,10 +214,11 @@ jobs:
           fi
 
           # Only nightly runs on the default branch publish shared snapshots;
-          # manually dispatched nightly runs on feature branches stay
-          # restore-only so branch-scoped caches do not churn shared storage.
+          # manually dispatched nightly runs on feature branches or explicit
+          # target refs stay restore-only so branch-scoped caches do not churn
+          # shared storage.
           write_caches=false
-          if [[ "$tier" == "nightly" && \
+          if [[ "$tier" == "nightly" && -z "$INPUT_REF" && \
             "$GITHUB_REF" == "refs/heads/${DEFAULT_BRANCH:-master}" ]]; then
             write_caches=true
           fi
@@ -243,11 +281,12 @@ jobs:
     name: Static Checks
     needs: ci-gate
     if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Git checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
           # Needed for some checks.
           fetch-depth: 0
 
@@ -313,11 +352,12 @@ jobs:
     needs: ci-gate
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ci-gate.outputs.tier != 'held' }}
     name: Check commits
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: git checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
           fetch-depth: 0
 
       - name: Clean up runner space
@@ -343,7 +383,7 @@ jobs:
     name: Lint code
     needs: ci-gate
     if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     env:
       # Use the first parent of the checked-out PR/merge-group merge so
       # unrelated changes since the legacy lint baseline are not reported.
@@ -353,6 +393,7 @@ jobs:
       - name: git checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
           fetch-depth: 0
 
       - name: Clean up runner space
@@ -444,7 +485,7 @@ jobs:
     # held.
     if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && github.event.pull_request.draft != true && needs.ci-gate.outputs.tier != 'held' }}
     name: Cross compilation
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: true
       matrix:
@@ -458,6 +499,8 @@ jobs:
     steps: &cross-compile-steps
       - name: Git checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
 
       - name: Clean up runner space
         uses: ./.github/actions/cleanup-space
@@ -484,7 +527,7 @@ jobs:
     needs: ci-gate
     if: ${{ !cancelled() && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
     name: Cross compilation
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     strategy:
       matrix:
         include:
@@ -501,7 +544,7 @@ jobs:
     # the legs of the pr tier, the other legs are run by unit-test-merge.
     if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
     name: Run unit tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     strategy:
       # Allow other tests in the matrix to continue if one fails.
       fail-fast: false
@@ -514,6 +557,7 @@ jobs:
       - name: Git checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
           fetch-depth: 0
 
       - name: Clean up runner space
@@ -617,7 +661,7 @@ jobs:
 
       - name: Send coverage
         uses: coverallsapp/github-action@v2
-        if: matrix.unit_type == 'unit-cover' && needs.ci-gate.outputs.tier == 'nightly'
+        if: matrix.unit_type == 'unit-cover' && needs.ci-gate.outputs.tier == 'nightly' && !inputs.ref && github.repository == 'lightningnetwork/lnd'
         continue-on-error: true
         with:
           file: coverage-norpc.txt
@@ -635,7 +679,7 @@ jobs:
     needs: ci-gate
     if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
     name: Run unit tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     strategy:
       # Allow other tests in the matrix to continue if one fails.
       fail-fast: false
@@ -660,7 +704,7 @@ jobs:
     needs: ci-gate
     if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
     name: Run basic itests
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     strategy:
       # Allow other tests in the matrix to continue if one fails.
       fail-fast: false
@@ -680,6 +724,7 @@ jobs:
       - name: Git checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
           fetch-depth: 0
 
       - name: Check for no-itest label
@@ -725,7 +770,7 @@ jobs:
         if: ${{ contains(matrix.args, 'cover=1') && steps.check-label.outputs.skip != 'true' && needs.ci-gate.outputs.tier == 'nightly' }}
 
       - name: Send coverage
-        if: ${{ contains(matrix.args, 'cover=1') && steps.check-label.outputs.skip != 'true' && needs.ci-gate.outputs.tier == 'nightly' }}
+        if: ${{ contains(matrix.args, 'cover=1') && steps.check-label.outputs.skip != 'true' && needs.ci-gate.outputs.tier == 'nightly' && !inputs.ref && github.repository == 'lightningnetwork/lnd' }}
         continue-on-error: true
         uses: coverallsapp/github-action@v2
         with:
@@ -737,7 +782,16 @@ jobs:
       - name: Zip log files on failure
         if: ${{ failure() && steps.check-label.outputs.skip != 'true' }}
         timeout-minutes: 5 # timeout after 5 minute
-        run: 7z a logs-itest-${{ matrix.name }}.zip itest/**/*.log itest/postgres.log
+        run: |
+          if command -v 7z >/dev/null 2>&1; then
+            7z a logs-itest-${{ matrix.name }}.zip itest/**/*.log itest/postgres.log
+          else
+            shopt -s globstar nullglob
+            files=(itest/**/*.log itest/postgres.log)
+            if (( ${#files[@]} > 0 )); then
+              zip logs-itest-${{ matrix.name }}.zip "${files[@]}"
+            fi
+          fi
 
       - name: Upload log files on failure
         uses: actions/upload-artifact@v4
@@ -756,7 +810,7 @@ jobs:
     # integration-test-nightly.
     needs: ci-gate
     if: ${{ !cancelled() && (needs.ci-gate.outputs.tier == 'merge' || needs.ci-gate.outputs.tier == 'nightly') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     strategy:
       # Allow other tests in the matrix to continue if one fails.
       fail-fast: false
@@ -774,6 +828,7 @@ jobs:
       - name: Git checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
           fetch-depth: 0
 
       - name: Check for no-itest label
@@ -814,7 +869,16 @@ jobs:
       - name: Zip log files on failure
         if: ${{ failure() && steps.check-label.outputs.skip != 'true' }}
         timeout-minutes: 5 # timeout after 5 minute
-        run: 7z a logs-itest-${{ matrix.name }}.zip itest/**/*.log
+        run: |
+          if command -v 7z >/dev/null 2>&1; then
+            7z a logs-itest-${{ matrix.name }}.zip itest/**/*.log
+          else
+            shopt -s globstar nullglob
+            files=(itest/**/*.log)
+            if (( ${#files[@]} > 0 )); then
+              zip logs-itest-${{ matrix.name }}.zip "${files[@]}"
+            fi
+          fi
 
       - name: Upload log files on failure
         uses: actions/upload-artifact@v4
@@ -833,7 +897,7 @@ jobs:
     name: Run itests
     needs: ci-gate
     if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     strategy:
       # Allow other tests in the matrix to continue if one fails.
       fail-fast: false
@@ -864,6 +928,7 @@ jobs:
       - name: Git checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
           fetch-depth: 0
 
       - name: Check for no-itest label
@@ -920,6 +985,7 @@ jobs:
       - name: Git checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
           fetch-depth: 0
 
       - name: Check for no-itest label
@@ -966,10 +1032,12 @@ jobs:
     # Skipped for documentation-only changes and when CI is held.
     if: ${{ !cancelled() && needs.ci-gate.outputs.docs-only != 'true' && needs.ci-gate.outputs.tier != 'held' }}
     name: Check pinned dependencies
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Git checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
 
       - name: Ensure dependencies at correct version
         run: |
@@ -997,11 +1065,12 @@ jobs:
     # no-op on merge_group refs and the nightly tier skips it.
     needs: ci-gate
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.ci-gate.outputs.tier != 'held' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Git checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
           # The check compares the PR's merge commit against its first
           # parent, the base branch, to find the release note fragments
           # added by the PR.
@@ -1027,11 +1096,12 @@ jobs:
     # Waits for the gate job only to learn whether CI is held.
     needs: ci-gate
     if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.ci-gate.outputs.tier != 'held' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Git checkout
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
           # The check compares the PR's merge commit against its first
           # parent, the base branch, to detect version bumps.
           fetch-depth: 2
@@ -1053,10 +1123,12 @@ jobs:
     # to CI result's needs and to both merge_jobs and nightly_jobs.
     if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
     continue-on-error: true
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Git checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.ci-gate.outputs.sha }}
 
       - name: Check compatibility test quarantine
         id: quarantine
@@ -1088,12 +1160,13 @@ jobs:
   #########################################
   auto-cleanup-cache:
     name: Cache Cleanup
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
 
     # This condition checks for pull requests from authors with write access.
     # Held pull requests don't use any runners.
     needs: ci-gate
     if: >-
+      github.event_name == 'pull_request' &&
       contains('OWNER, MEMBER, COLLABORATOR', github.event.pull_request.author_association) &&
       needs.ci-gate.outputs.tier != 'held'
 
@@ -1136,9 +1209,9 @@ jobs:
   # only reported by the nightly tier.
   finish:
     name: Send coverage report
-    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
+    if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' && !inputs.ref && github.repository == 'lightningnetwork/lnd' }}
     needs: [ci-gate, unit-test, basic-integration-test]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Send coverage
@@ -1180,7 +1253,7 @@ jobs:
       - release-notes-consistency
     permissions:
       actions: read
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       # Every job must have succeeded or have been skipped. Skipping is only

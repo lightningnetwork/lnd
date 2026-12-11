@@ -440,6 +440,7 @@ type testHarness struct {
 	capacity     lnwire.MilliSatoshi
 	clientMgr    *wtclient.Manager
 	clientDB     *wtdb.ClientDB
+	hookedDB     *hookedClientDB
 	clientCfg    *wtclient.Config
 	clientPolicy wtpolicy.Policy
 	server       *serverHarness
@@ -483,6 +484,57 @@ func newClientDB(t *testing.T) *wtdb.ClientDB {
 	return clientDB
 }
 
+// hookedClientDB wraps the client DB so that a test can pause the session
+// negotiator at the point where it reserves a session key index. The negotiator
+// has selected a tower by then but has not yet locked the tower's address.
+type hookedClientDB struct {
+	*wtdb.ClientDB
+
+	mu   sync.Mutex
+	hook func()
+}
+
+// NextSessionKeyIndex runs the pending hook, if any, and then calls through to
+// the wrapped DB.
+func (d *hookedClientDB) NextSessionKeyIndex(towerID wtdb.TowerID,
+	blobType blob.Type, forceNext bool) (uint32, error) {
+
+	d.mu.Lock()
+	hook := d.hook
+	d.hook = nil
+	d.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
+	return d.ClientDB.NextSessionKeyIndex(towerID, blobType, forceNext)
+}
+
+// pauseNextKeyIndex blocks the next call to NextSessionKeyIndex. The
+// returned channel is closed once that call has been made, and the call
+// proceeds once the returned function has been called.
+func (d *hookedClientDB) pauseNextKeyIndex() (<-chan struct{}, func()) {
+	var (
+		entered = make(chan struct{})
+		release = make(chan struct{})
+		once    sync.Once
+	)
+
+	d.mu.Lock()
+	d.hook = func() {
+		close(entered)
+		<-release
+	}
+	d.mu.Unlock()
+
+	return entered, func() {
+		once.Do(func() {
+			close(release)
+		})
+	}
+}
+
 func newHarness(t *testing.T, cfg harnessCfg) *testHarness {
 	signer := wtmock.NewMockSigner()
 	mockNet := newMockNet()
@@ -500,6 +552,7 @@ func newHarness(t *testing.T, cfg harnessCfg) *testHarness {
 		signer:         signer,
 		capacity:       cfg.localBalance + cfg.remoteBalance,
 		clientDB:       clientDB,
+		hookedDB:       &hookedClientDB{ClientDB: clientDB},
 		server:         server,
 		net:            mockNet,
 		blockEvents:    newMockBlockSub(t),
@@ -535,7 +588,7 @@ func newHarness(t *testing.T, cfg harnessCfg) *testHarness {
 		FetchClosedChannel: fetchChannel,
 		ChainNotifier:      h.blockEvents,
 		Dial:               mockNet.Dial,
-		DB:                 clientDB,
+		DB:                 h.hookedDB,
 		AuthDial:           mockNet.AuthDial,
 		SecretKeyRing:      wtmock.NewSecretKeyRing(),
 		NewAddress: func() ([]byte, error) {
@@ -1056,7 +1109,13 @@ func (s *serverHarness) waitForUpdates(hints []blob.BreachHint,
 	require.Truef(s.t, timeout.Seconds() > 1, "timeout must be set to "+
 		"greater than 1 second")
 
+	// When updates are expected, the timeout bounds the time without
+	// progress rather than the total time. The updates are written to the
+	// tower one at a time, so under load (the race detector, a busy CI
+	// runner) a large set can take longer than the timeout to arrive while
+	// the client is still working through it.
 	failTimeout := time.After(timeout)
+	lastCount := 0
 	for {
 		select {
 		case <-time.After(time.Second):
@@ -1070,6 +1129,18 @@ func (s *serverHarness) waitForUpdates(hints []blob.BreachHint,
 			if wantUpdates {
 				s.t.Logf("Received %d/%d\n", len(matches),
 					len(hints))
+
+				// Only count distinct hints as progress, since
+				// a hint backed up on several sessions matches
+				// more than once.
+				distinct := make(map[blob.BreachHint]struct{})
+				for _, match := range matches {
+					distinct[match.Hint] = struct{}{}
+				}
+				if len(distinct) > lastCount {
+					lastCount = len(distinct)
+					failTimeout = time.After(timeout)
+				}
 			}
 
 		case <-failTimeout:
@@ -2394,6 +2465,113 @@ var clientTests = []clientTest{
 			// Now we assert that the backups are backed up to the
 			// new tower.
 			server2.waitForUpdates(hints[numUpdates/2:], waitTime)
+		},
+	},
+	{
+		// Assert that a session is not used if its tower was removed
+		// while the session was being negotiated. The negotiator
+		// selects a tower some time before it locks the tower's
+		// address, and the tower can be removed in between.
+		name: "tower removed during session negotiation",
+		cfg: harnessCfg{
+			localBalance:  localBalance,
+			remoteBalance: remoteBalance,
+			policy: wtpolicy.Policy{
+				TxPolicy:   defaultTxPolicy,
+				MaxUpdates: 5,
+			},
+		},
+		fn: func(h *testHarness) {
+			const (
+				maxUpdates = 5
+				numUpdates = 7
+				chanID     = 0
+			)
+
+			hints := h.advanceChannelN(chanID, numUpdates)
+
+			// Back up all but one of the states that fit in the
+			// first session. Once the tower has them, we know that
+			// the negotiation of the first session is complete.
+			h.backupStates(chanID, 0, maxUpdates-1, nil)
+			h.server.waitForUpdates(hints[:maxUpdates-1], waitTime)
+
+			// Pause the next negotiation after it has selected the
+			// tower and before it locks the tower's address.
+			entered, release := h.hookedDB.pauseNextKeyIndex()
+			h.t.Cleanup(release)
+
+			// Exhaust the first session. The client then starts to
+			// negotiate a second session with the same tower.
+			h.backupStates(chanID, maxUpdates-1, maxUpdates, nil)
+			h.server.waitForUpdates(hints[:maxUpdates], waitTime)
+
+			select {
+			case <-entered:
+			case <-time.After(waitTime):
+				require.Fail(h.t, "negotiation did not start")
+			}
+
+			tower, err := h.clientDB.LoadTower(
+				h.server.addr.IdentityKey,
+			)
+			require.NoError(h.t, err)
+
+			// Wait until the client has persisted the tower's ACKs,
+			// since a tower with un-acked updates can't be removed.
+			err = wait.Predicate(func() bool {
+				var numCommittedUpdates int
+				countUpdates := func(_ *wtdb.ClientSession,
+					_ *wtdb.CommittedUpdate) {
+
+					numCommittedUpdates++
+				}
+
+				_, err := h.clientDB.ListClientSessions(
+					&tower.ID, wtdb.WithPerCommittedUpdate(
+						countUpdates,
+					),
+				)
+				require.NoError(h.t, err)
+
+				return numCommittedUpdates == 0
+			}, waitTime)
+			require.NoError(h.t, err)
+
+			// Remove the tower while the negotiation is paused. We
+			// use wait.Predicate here because the address may still
+			// be locked by the first session.
+			err = wait.Predicate(func() bool {
+				err := h.clientMgr.RemoveTower(
+					h.server.addr.IdentityKey, nil,
+				)
+				if err != nil {
+					require.ErrorIs(
+						h.t, err, wtclient.ErrAddrInUse,
+					)
+
+					return false
+				}
+
+				return true
+			}, waitTime)
+			require.NoError(h.t, err)
+
+			// Let the negotiation complete. It creates a session
+			// with the tower that was just removed.
+			release()
+
+			// Add a new tower.
+			server2 := newServerHarness(
+				h.t, h.net, towerAddr2Str, nil,
+			)
+			server2.start()
+			h.addTower(server2.addr)
+
+			// The remaining states must be backed up to the new
+			// tower and not to the one that was removed.
+			h.backupStates(chanID, maxUpdates, numUpdates, nil)
+			server2.waitForUpdates(hints[maxUpdates:], waitTime)
 		},
 	},
 	{

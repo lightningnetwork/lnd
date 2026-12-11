@@ -530,6 +530,20 @@ func (c *client) nextSessionQueue() (*sessionQueue, error) {
 			continue
 		}
 
+		// Skip any session whose tower is no longer a candidate. The
+		// negotiator selects a tower before it locks the tower's
+		// address, so a tower can be removed or deactivated while a
+		// session with it is still being negotiated. Tower removal and
+		// this method both run in the backupDispatcher, so the check
+		// cannot race with a removal.
+		if !c.candidateTowers.IsActive(sessionInfo.TowerID) {
+			c.log.Infof("Ignoring session %s of inactive tower %x",
+				id, sessionInfo.Tower.IdentityKey.
+					SerializeCompressed())
+
+			continue
+		}
+
 		candidateSession = sessionInfo
 		break
 	}

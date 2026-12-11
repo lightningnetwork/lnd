@@ -2207,9 +2207,7 @@ func (t *TxPublisher) dispatchPendingRecord(r *monitorRecord) {
 	default:
 	}
 
-	if _, ok := t.records.Load(r.requestID); !ok {
-		return
-	}
+	// Terminal results hold bumpRunning before removing the record.
 	if !r.bumpRunning.CompareAndSwap(false, true) {
 		return
 	}

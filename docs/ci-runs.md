@@ -1,9 +1,12 @@
 # CI Runs
 
-Pull requests and ordinary merge-queue runs share fast checks, default unit
-tests, and one Linux `btcd` integration leg. Changes to database code add the
-complete maintained Linux suite for the affected backend. Nightly and release
-preparation run the full maintained matrix, including Windows and macOS.
+Pull requests run fast checks, default unit tests, and one Linux `btcd`
+integration leg. Changes to database code add the complete maintained Linux
+suite for the affected backend. The merge queue always runs the full
+merge-tier set (every unit and race leg, all five chain-backend itests, the
+gating database itests and the ARM build), whatever the change touches.
+Nightly and release preparation add the remaining database variants and the
+Windows and macOS itests.
 New pull requests remain held until a maintainer releases them. `CI result`
 is the single required status check.
 
@@ -56,7 +59,7 @@ read, the run stays held.
 | --- | --- | --- | --- |
 | `held` | New PRs, and PRs with `ci-hold` | Use no runners until a maintainer looks at the PR. `CI result` fails. | 2 |
 | `pr` | PR pushes, reopen, draft and ready toggles | Fast checks, default unit tests, one btcd itest leg, and affected database suites. | Varies by selected jobs |
-| `merge` | Merge-queue entries, and PRs with `full-ci` | Same baseline and database selection as PRs. `full-ci` expands to all Linux matrices and ARM builds. | Varies by selected jobs |
+| `merge` | Merge-queue entries, and PRs with `full-ci` | The gate for landing: every unit and race leg, all five basic itests, the gating database itests, ARM build. Independent of the change. | Fixed set |
 | `nightly` | 03:00 UTC daily, manual nightly dispatch, and release preparation | Full matrix, including remaining DB variants and Windows and macOS itests. Nightly also reports coverage. | Varies by trigger |
 
 Runner counts are jobs per run, including `CI gate` and `CI result` (plus
@@ -65,10 +68,12 @@ Runner counts are jobs per run, including `CI gate` and `CI result` (plus
 
 ### Selecting database coverage
 
-[`ci-select-tests.py`](../scripts/ci-select-tests.py) is the shared selector.
-PRs compare the event's base and head commits. Queue runs compare the event's
-base and combined queue head, so changes from preceding PRs are included.
-Renames check both paths. The run summary records the selected matrices.
+[`ci-select-tests.py`](../scripts/ci-select-tests.py) selects the matrices.
+Only the `pr` tier depends on the change: it compares the PR's base and head
+commits, and renames check both paths. The merge queue and the nightly select
+by tier alone, so a narrow selection on a PR can delay a failure until the
+queue, but can't let an untested change reach master. The run summary records
+the selected matrices.
 
 - SQLite adapters and fixtures select SQLite unit, race, KV itest, native-SQL
   itest, and experimental native-SQL itest legs. Postgres follows the same rule.
@@ -78,19 +83,18 @@ Renames check both paths. The run summary records the selected matrices.
 - Shared SQL interfaces and migrations select both SQLite and Postgres.
   Shared KV interfaces, database consumers (including `discovery`), fixtures,
   build infrastructure, dependency manifests, and CI changes select all DBs.
-- `full-ci` selects all Linux matrices and ARM builds. For queue runs, a label
-  on any currently queued PR conservatively expands coverage.
-- Failed or malformed API responses, incomplete queue/label listings, and
-  empty or potentially truncated comparisons select all Linux matrices and
-  ARM builds. They never qualify as documentation-only changes.
+- `full-ci` selects the merge-queue set on the PR.
+- Failed or malformed API responses, an incomplete label listing, and empty
+  or potentially truncated comparisons select the merge-queue set. They never
+  qualify as documentation-only changes.
 
 The ordinary baseline uses `btcd`, the lowest median job duration across four
 sampled nightly runs (December 6, 7, 9, and 10, 2026). This is one complete
 integration matrix leg, with its existing tranches and quarantines, rather
 than a single test case. Revisit the choice as timings change.
 
-`full-ci` does not add Windows/macOS or backwards compatibility to PR/queue
-runs; those remain nightly/release coverage. Quarantines apply in every tier.
+`full-ci` does not add Windows/macOS or backwards compatibility to PR or
+queue runs; those remain nightly/release coverage. Quarantines apply in every tier.
 
 ## A pull request from open to merge
 
@@ -133,11 +137,11 @@ ten legs run.
 | `Check release notes updated` (`milestone-check`) | | ✅ | PR only | |
 | `Check release notes consistency` (`release-notes-consistency`) | | ✅ | ✅ | |
 | `Cross compilation` i386, amd64 (`cross-compile`) | | ✅ not on drafts | ✅ | ✅ |
-| `Cross compilation` arm (`cross-compile-arm`) | | Expanded | Expanded | ✅ |
+| `Cross compilation` arm (`cross-compile-arm`) | | `full-ci` | ✅ | ✅ |
 | `Run unit tests` unit-cover, unit-module (`unit-test`) | | ✅ | ✅ | ✅ |
-| `Run unit tests` backend and race, up to 8 legs (`unit-test-merge`) | | Selected DBs | Selected DBs | All |
-| `Run basic itests` (`basic-integration-test`) | | btcd; all 5 for bbolt/expanded | Same as PR | All 5 |
-| `Run itests` DB variants and rpcpolling (`integration-test`) | | Selected DBs | Selected DBs | All 8 |
+| `Run unit tests` backend and race, 8 legs (`unit-test-merge`) | | Selected DBs | All | All |
+| `Run basic itests` (`basic-integration-test`) | | btcd; all 5 for bbolt or `full-ci` | All 5 | All 5 |
+| `Run itests` DB variants and rpcpolling (`integration-test`) | | Selected DBs | Gating 6 | All 11 |
 | `Run windows itest`, `Run macOS itest` | | | | ✅ |
 | `Backwards compatibility test` (advisory, currently quarantined) | | | | ✅ |
 | `Send coverage report` (`finish`) | | | | ✅ |
@@ -332,7 +336,7 @@ existing seeds.
 | `CI result` names a skipped job | A job that the tier expects was skipped. | Look at that job's `if` condition, and at the tier lists in `ci-result`. |
 | Check is "Expected, waiting for status" | The PR's last run predates a workflow change. | Push a commit; a re-run reuses the old workflow. |
 | `Check commits` fails with "disk quota exceeded" | Go wrote its build directory to the `/tmp` tmpfs. | Confirm the job uses `.github/actions/setup-go`, which sets `GOTMPDIR`. |
-| The merge queue removed a PR that passed on the PR | The combined commit changed the result or selected additional DB coverage. | Compare the PR and queue selection summaries and inspect `CI result`; use `full-ci` to request all Linux coverage on the PR. |
+| The merge queue removed a PR that passed on the PR | The queue runs the full merge-tier set, the PR run only the selected part, or the combined commit changed the result. | Open the queue run's `CI result`; add `full-ci` to reproduce the queue set on the PR. |
 | An issue labeled `nightly-failure` is open | The last scheduled nightly failed. | Follow the job links in the issue; the next passing nightly closes it. |
 
 ## Other workflows

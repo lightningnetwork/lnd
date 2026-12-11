@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select shared PR/merge-queue matrices; uncertainty selects all Linux tests."""
+"""Select CI matrices: PRs by changed paths, the queue and nightly by tier."""
 
 import json
 import os
@@ -45,47 +45,79 @@ def classify(paths):
                 selected.update(SQL)
             else:
                 selected.update(BACKENDS)
-        elif (path.startswith((".github/", "build/", "channeldb/", "discovery/",
-                               "graph/", "invoices/", "itest/", "lntest/",
-                               "lnwallet/", "scripts/", "sweep/", "watchtower/"))
-              or path == "Makefile"
+        elif (path.startswith((".github/", "batch/", "build/", "chainparams/",
+                               "channeldb/", "chanstate/", "cluster/",
+                               "discovery/", "graph/", "invoices/", "itest/",
+                               "lncfg/", "lntest/", "lnwallet/", "make/",
+                               "offers/", "payments/", "scripts/", "sweep/",
+                               "watchtower/"))
+              or path in ("Makefile", "Dockerfile", ".golangci.yml")
               or re.search(r"(^|/)go\.(mod|sum|work)(\.sum)?$", path)
               or ("/" not in path and path.endswith(".go"))):
             selected.update(BACKENDS)
     return selected
 
 
-def matrices(backends, expanded=False, docs_only=False):
+# Database integration legs. The last field is true for the legs that gate
+# the merge queue today; the others only run in the nightly, or on a PR whose
+# changes select their backend.
+ITESTS = [
+    ("bitcoind-etcd", "backend=bitcoind dbbackend=etcd", "etcd", True),
+    ("bitcoind-sqlite", "backend=bitcoind dbbackend=sqlite", "sqlite", True),
+    ("bitcoind-sqlite-sqlwallet",
+     "backend=bitcoind dbbackend=sqlite nativesqlwallet=true", "sqlite", True),
+    ("bitcoind-postgres", "backend=bitcoind dbbackend=postgres", "postgres",
+     True),
+    ("bitcoind-postgres-sqlwallet",
+     "backend=bitcoind dbbackend=postgres nativesqlwallet=true", "postgres",
+     True),
+    ("bitcoind-sqlite-nativesql-release",
+     "backend=bitcoind dbbackend=sqlite nativesql=true DEV_TAGS=kvdb_sqlite "
+     "icase=bolt12", "sqlite", True),
+    ("bitcoind-rpcpolling", 'backend="bitcoind rpcpolling"', "bbolt", False),
+    ("bitcoind-sqlite-nativesql",
+     "backend=bitcoind dbbackend=sqlite nativesql=true", "sqlite", False),
+    # Preserve the existing SQLite check name.
+    ("bitcoind-sqlite=nativesql-experiment",
+     "backend=bitcoind dbbackend=sqlite nativesql=true tags=test_native_sql",
+     "sqlite", False),
+    ("bitcoind-postgres-nativesql",
+     "backend=bitcoind dbbackend=postgres nativesql=true", "postgres", False),
+    ("bitcoind-postgres-nativesql-experiment",
+     "backend=bitcoind dbbackend=postgres nativesql=true tags=test_native_sql",
+     "postgres", False),
+]
+
+
+def matrices(backends, expanded=False, docs_only=False, nightly=False):
+    """Build the job matrices.
+
+    expanded selects the whole merge-queue set (every unit leg, all basic
+    itests, the merge-tier database itests and ARM). nightly adds the
+    nightly-only database itests on top. Otherwise the legs of the given
+    backends are selected, which is what a PR without full-ci runs.
+    """
+    if expanded or nightly:
+        backends = BACKENDS
     units = [unit for backend in UNITS if backend in backends
              for unit in UNITS[backend]]
-    integration = []
-    for backend in ("etcd", "sqlite", "postgres"):
-        if backend not in backends:
-            continue
-        args = "backend=bitcoind dbbackend=" + backend
-        integration.append({"name": "bitcoind-" + backend, "args": args})
-        if backend in SQL:
-            integration.extend([
-                {"name": "bitcoind-" + backend + "-nativesql",
-                 "args": args + " nativesql=true"},
-                # Preserve the existing SQLite check name.
-                {"name": "bitcoind-" + backend +
-                 ("=" if backend == "sqlite" else "-") + "nativesql-experiment",
-                 "args": args + " nativesql=true tags=test_native_sql"},
-            ])
-    if expanded or "bbolt" in backends:
-        integration.append({"name": "bitcoind-rpcpolling",
-                            "args": 'backend="bitcoind rpcpolling"'})
+    if expanded or nightly:
+        integration = [{"name": n, "args": a}
+                       for n, a, _, merge in ITESTS if merge or nightly]
+    else:
+        integration = [{"name": n, "args": a}
+                       for n, a, b, _ in ITESTS if b in backends]
+    full_basic = expanded or nightly or "bbolt" in backends
     return {
-        "expanded": expanded,
+        "expanded": expanded or nightly,
         "docs-only": docs_only,
         "backends": sorted(backends),
         "backend-units": bool(units) and not docs_only,
         "backend-itests": bool(integration) and not docs_only,
         # Empty matrices get an inert placeholder. The job-level condition
         # skips them before expansion; no placeholder is ever executed.
-        "unit-matrix": {"unit_type": units or ["unit-race"]},
-        "basic-matrix": {"include": BASIC if expanded or "bbolt" in backends else BASIC[:1]},
+        "unit-matrix": {"unit_type": units or ["unused"]},
+        "basic-matrix": {"include": BASIC if full_basic else BASIC[:1]},
         "integration-matrix": {"include": integration or [
             {"name": "unused", "args": ""}]},
     }
@@ -104,58 +136,23 @@ def labels_request_full(labels):
     return any(label["name"] == "full-ci" for label in labels)
 
 
-def queue_requests_full(event, repo, read_api):
-    group = event["merge_group"]
-    match = re.search(r"/pr-([0-9]+)-", group["head_ref"])
-    if not match or not group["base_ref"].startswith("refs/heads/"):
-        return True
-    owner, name = repo.split("/")
-    response = read_api(
-        "graphql", "-f", "owner=" + owner, "-f", "repo=" + name,
-        "-f", "branch=" + group["base_ref"][len("refs/heads/"):],
-        "-f", "query=" + '''query($owner:String!, $repo:String!, $branch:String!) {
-          repository(owner:$owner, name:$repo) {
-            mergeQueue(branch:$branch) {
-              entries(first:100) {
-                pageInfo { hasNextPage }
-                nodes { pullRequest {
-                  number
-                  labels(first:100) {
-                    pageInfo { hasNextPage }
-                    nodes { name }
-                  }
-                } }
-              }
-            }
-          }
-        }''')
-    if response.get("errors"):
-        return True
-    entries = response["data"]["repository"]["mergeQueue"]["entries"]
-    if entries["pageInfo"]["hasNextPage"] is not False:
-        return True
-    prs = [entry["pullRequest"] for entry in entries["nodes"]]
-    if not any(pr["number"] == int(match[1]) for pr in prs):
-        return True
-    return any(pr["labels"]["pageInfo"]["hasNextPage"] is not False
-               or labels_request_full(pr["labels"]["nodes"]) for pr in prs)
-
-
 def select(event, event_name, tier, repo, read_api=api):
+    # The nightly and the merge queue never depend on what changed: the
+    # nightly runs everything and the queue runs the full merge-tier set,
+    # so a change can't reach master without the race detector, every chain
+    # backend and every gating database leg having run on it.
     if tier == "nightly":
+        return matrices(BACKENDS, nightly=True)
+    if event_name == "merge_group" or tier == "merge":
         return matrices(BACKENDS, expanded=True)
     try:
-        if event_name == "pull_request":
-            pr = event["pull_request"]
-            base, head = pr["base"]["sha"], pr["head"]["sha"]
-            full = tier == "merge" or labels_request_full(read_api(
-                f"repos/{repo}/issues/{pr['number']}/labels?per_page=100"))
-        elif event_name == "merge_group":
-            group = event["merge_group"]
-            base, head = group["base_sha"], group["head_sha"]
-            full = queue_requests_full(event, repo, read_api)
-        else:
+        if event_name != "pull_request":
             raise ValueError("unsupported event")
+        pr = event["pull_request"]
+        base, head = pr["base"]["sha"], pr["head"]["sha"]
+        if labels_request_full(read_api(
+                f"repos/{repo}/issues/{pr['number']}/labels?per_page=100")):
+            return matrices(BACKENDS, expanded=True)
         if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head)):
             raise ValueError("invalid comparison commits")
         comparison = read_api(f"repos/{repo}/compare/{base}...{head}")
@@ -164,24 +161,22 @@ def select(event, event_name, tier, repo, read_api=api):
             raise ValueError("empty or potentially truncated comparison")
         if comparison["status"] not in ("ahead", "diverged"):
             raise ValueError("unexpected comparison status")
-        if event_name == "merge_group" and (
-                comparison["status"] != "ahead"
-                or comparison["merge_base_commit"]["sha"] != base):
-            raise ValueError("comparison is not the combined queue diff")
         paths = []
         for file in files:
             paths.append(file["filename"])
-            if file.get("status") == "renamed":
+            if "previous_filename" in file:
                 paths.append(file["previous_filename"])
-            elif "previous_filename" in file:
-                paths.append(file["previous_filename"])
+            elif file.get("status") == "renamed":
+                raise ValueError("renamed file without previous name")
         if not all(isinstance(path, str) and path for path in paths):
             raise ValueError("invalid changed path")
-        docs_only = event_name == "pull_request" and all(
+        docs_only = all(
             path.startswith("docs/") or path.endswith(".md") for path in paths)
-        return matrices(BACKENDS if full else classify(paths), full, docs_only)
-    except (KeyError, TypeError, ValueError, subprocess.SubprocessError, OSError) as err:
-        print(f"::warning::Cannot verify CI selection ({err}); running all Linux tests")
+        return matrices(classify(paths), docs_only=docs_only)
+    except (KeyError, TypeError, ValueError, subprocess.SubprocessError,
+            OSError) as err:
+        print(f"::warning::Cannot verify CI selection ({err}); "
+              "running the merge-queue set")
         return matrices(BACKENDS, expanded=True)
 
 

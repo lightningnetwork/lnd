@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Selection and required-result regression tests; no GitHub credentials needed."""
 
-import copy
 import importlib.util
 import json
 import os
@@ -21,19 +20,26 @@ QUEUE = {"merge_group": {"base_sha": BASE, "head_sha": HEAD,
                          "base_ref": "refs/heads/master"}}
 
 
+MERGE_ITESTS = ["bitcoind-etcd", "bitcoind-sqlite", "bitcoind-sqlite-sqlwallet",
+                "bitcoind-postgres", "bitcoind-postgres-sqlwallet",
+                "bitcoind-sqlite-nativesql-release"]
+NIGHTLY_ITESTS = MERGE_ITESTS + [
+    "bitcoind-rpcpolling", "bitcoind-sqlite-nativesql",
+    "bitcoind-sqlite=nativesql-experiment", "bitcoind-postgres-nativesql",
+    "bitcoind-postgres-nativesql-experiment"]
+
+
+def names(result):
+    return [leg["name"] for leg in result["integration-matrix"]["include"]]
+
+
 class Selection(unittest.TestCase):
     def setUp(self):
         self.comparison = {"status": "ahead", "merge_base_commit": {"sha": BASE},
                            "files": [{"filename": "htlcswitch/link.go"}]}
         self.labels = []
-        self.entries = {"pageInfo": {"hasNextPage": False}, "nodes": [
-            {"pullRequest": {"number": number, "labels": {
-                "pageInfo": {"hasNextPage": False}, "nodes": []}}}
-            for number in (41, 42)]}
 
     def api(self, endpoint, *args):
-        if endpoint == "graphql":
-            return {"data": {"repository": {"mergeQueue": {"entries": self.entries}}}}
         if "/labels?" in endpoint:
             return self.labels
         self.assertEqual(endpoint, f"repos/owner/repo/compare/{BASE}...{HEAD}")
@@ -43,11 +49,37 @@ class Selection(unittest.TestCase):
         return ci.select(QUEUE if queue else PR, "merge_group" if queue else "pull_request",
                          tier or ("merge" if queue else "pr"), "owner/repo", self.api)
 
-    def test_pr_and_queue_share_baseline(self):
-        self.assertEqual(self.select(), self.select(queue=True))
-        self.assertEqual(self.select()["basic-matrix"]["include"], ci.BASIC[:1])
-        self.assertFalse(self.select()["backend-units"])
-        self.assertFalse(self.select()["backend-itests"])
+    def test_queue_runs_merge_tier_regardless_of_changes(self):
+        def unused(*args):
+            raise AssertionError("the queue must not depend on the API")
+        for path in ("htlcswitch/link.go", "docs/x.md", "kvdb/etcd/db.go"):
+            self.comparison["files"] = [{"filename": path}]
+            result = ci.select(QUEUE, "merge_group", "merge", "owner/repo", unused)
+            self.assertEqual(result, ci.matrices(ci.BACKENDS, expanded=True))
+            self.assertIn("unit-race", result["unit-matrix"]["unit_type"])
+            self.assertEqual(result["basic-matrix"]["include"], ci.BASIC)
+            self.assertEqual(names(result), MERGE_ITESTS)
+            self.assertTrue(result["expanded"])
+            self.assertFalse(result["docs-only"])
+
+    def test_merge_tier_matches_static_matrix(self):
+        result = ci.matrices(ci.BACKENDS, expanded=True)
+        self.assertEqual(len(result["unit-matrix"]["unit_type"]), 8)
+        self.assertEqual(len(result["basic-matrix"]["include"]), 5)
+        self.assertEqual(names(result), MERGE_ITESTS)
+
+    def test_nightly_runs_every_leg(self):
+        result = ci.select({}, "workflow_call", "nightly", "owner/repo", None)
+        self.assertEqual(names(result), NIGHTLY_ITESTS)
+        self.assertEqual(len(result["unit-matrix"]["unit_type"]), 8)
+        self.assertTrue(result["expanded"])
+
+    def test_ordinary_pr_runs_baseline(self):
+        result = self.select()
+        self.assertEqual(result["basic-matrix"]["include"], ci.BASIC[:1])
+        self.assertFalse(result["backend-units"])
+        self.assertFalse(result["backend-itests"])
+        self.assertFalse(result["expanded"])
 
     def test_backend_paths(self):
         cases = {
@@ -62,6 +94,11 @@ class Selection(unittest.TestCase):
             "discovery/gossiper_test.go": ci.BACKENDS,
             "channeldb/migration42/migration.go": ci.BACKENDS,
             "invoices/sql_store.go": ci.BACKENDS,
+            "payments/db/sql_store.go": ci.BACKENDS,
+            "offers/store.go": ci.BACKENDS,
+            "chanstate/store.go": ci.BACKENDS,
+            "lncfg/db.go": ci.BACKENDS,
+            "make/testing_flags.mk": ci.BACKENDS,
             "itest/lnd_test.go": ci.BACKENDS,
             ".github/workflows/main.yml": ci.BACKENDS,
             "go.mod": ci.BACKENDS,
@@ -72,42 +109,40 @@ class Selection(unittest.TestCase):
         for path, expected in cases.items():
             with self.subTest(path=path):
                 self.assertEqual(ci.classify([path]), expected)
-                self.comparison["files"] = [{"filename": path}]
-                self.assertEqual(self.select(), self.select(queue=True))
 
-    def test_sql_backend_includes_native_variants_and_race(self):
+    def test_sql_backend_selects_all_of_its_legs(self):
         for backend in ci.SQL:
             result = ci.matrices({backend})
-            self.assertEqual(len(result["integration-matrix"]["include"]), 3)
-            self.assertEqual(len(result["unit-matrix"]["unit_type"]), 3)
-            self.assertTrue(any("unit-race" in unit for unit in result["unit-matrix"]["unit_type"]))
+            self.assertTrue(names(result))
             self.assertTrue(all("dbbackend=" + backend in leg["args"]
                                 for leg in result["integration-matrix"]["include"]))
+            self.assertTrue(any("unit-race" in unit for unit in result["unit-matrix"]["unit_type"]))
+        self.assertIn("bitcoind-sqlite-nativesql-release", names(ci.matrices({"sqlite"})))
+        self.assertIn("bitcoind-postgres-sqlwallet", names(ci.matrices({"postgres"})))
 
     def test_bbolt_keeps_all_default_database_itests(self):
         result = ci.matrices({"bbolt"})
         self.assertEqual(result["basic-matrix"]["include"], ci.BASIC)
         self.assertEqual(result["unit-matrix"]["unit_type"], ["unit-race"])
-        self.assertEqual(result["integration-matrix"]["include"][0]["name"], "bitcoind-rpcpolling")
+        self.assertEqual(names(result), ["bitcoind-rpcpolling"])
 
-    def test_combined_changes_and_renames(self):
+    def test_renames_check_both_names(self):
         self.comparison["files"] = [
             {"filename": "docs/removed.md", "status": "renamed",
              "previous_filename": "kvdb/etcd/db.go"},
             {"filename": "sqldb/sqlite.go"}]
-        self.assertEqual(self.select(queue=True)["backends"], ["etcd", "sqlite"])
+        self.assertEqual(self.select()["backends"], ["etcd", "sqlite"])
         self.assertFalse(self.select()["docs-only"])
 
     def test_docs_only(self):
         self.comparison["files"] = [{"filename": "docs/ci.md"}]
         self.assertTrue(self.select()["docs-only"])
-        self.assertFalse(self.select(queue=True)["docs-only"])
 
-    def test_full_ci_on_pr_and_earlier_queue_entry(self):
+    def test_full_ci_selects_merge_tier(self):
         self.labels = [{"name": "full-ci"}]
-        self.entries["nodes"][0]["pullRequest"]["labels"]["nodes"] = self.labels
-        self.assertEqual(self.select(), ci.matrices(ci.BACKENDS, True))
-        self.assertEqual(self.select(queue=True), self.select())
+        self.assertEqual(self.select(), ci.matrices(ci.BACKENDS, expanded=True))
+        self.labels = []
+        self.assertEqual(self.select(tier="merge"), ci.matrices(ci.BACKENDS, expanded=True))
 
     def test_incomplete_comparisons_expand(self):
         for files in ([], [{"filename": "routing/x.go"}] * 300,
@@ -116,41 +151,14 @@ class Selection(unittest.TestCase):
             self.comparison["files"] = files
             self.assertTrue(self.select()["expanded"])
             self.assertFalse(self.select()["docs-only"])
-        self.comparison["files"] = [{"filename": "routing/x.go"}]
-        self.comparison["merge_base_commit"]["sha"] = "c" * 40
-        self.assertTrue(self.select(queue=True)["expanded"])
 
-    def test_incomplete_queue_expands(self):
-        original = copy.deepcopy(self.entries)
-        self.entries["pageInfo"]["hasNextPage"] = True
-        self.assertTrue(self.select(queue=True)["expanded"])
-        self.entries = copy.deepcopy(original)
-        self.entries["nodes"][0]["pullRequest"]["labels"]["pageInfo"]["hasNextPage"] = True
-        self.assertTrue(self.select(queue=True)["expanded"])
-        self.entries = copy.deepcopy(original)
-        self.entries["nodes"].pop()
-        self.assertTrue(self.select(queue=True)["expanded"])
-
-    def test_api_failure_expands_and_nightly_needs_no_api(self):
-        def unavailable(*args):
-            raise subprocess.CalledProcessError(1, "gh")
-        for event, name, tier in ((PR, "pull_request", "pr"), (QUEUE, "merge_group", "merge")):
-            self.assertTrue(ci.select(event, name, tier, "owner/repo", unavailable)["expanded"])
-        self.assertEqual(ci.select({}, "push", "nightly", "owner/repo", unavailable),
-                         ci.matrices(ci.BACKENDS, True))
-
-    def test_label_caps_and_invalid_queue_ref_expand(self):
+    def test_label_cap_and_api_failure_expand(self):
         self.labels = [{"name": "unrelated"}] * 100
         self.assertTrue(self.select()["expanded"])
-        event = copy.deepcopy(QUEUE)
-        event["merge_group"]["head_ref"] = "unknown-format"
-        self.assertTrue(ci.select(event, "merge_group", "merge", "owner/repo", self.api)["expanded"])
 
-    def test_full_matrix_retains_all_maintained_legs(self):
-        result = ci.matrices(ci.BACKENDS, True)
-        self.assertEqual(len(result["basic-matrix"]["include"]), 5)
-        self.assertEqual(len(result["unit-matrix"]["unit_type"]), 8)
-        self.assertEqual(len(result["integration-matrix"]["include"]), 8)
+        def unavailable(*args):
+            raise subprocess.CalledProcessError(1, "gh")
+        self.assertTrue(ci.select(PR, "pull_request", "pr", "owner/repo", unavailable)["expanded"])
 
 
 class WorkflowResult(unittest.TestCase):
@@ -203,7 +211,7 @@ class WorkflowResult(unittest.TestCase):
         for tier in ("pr", "merge"):
             for backends in (set(), {"etcd"}, {"sqlite"}, {"postgres"}, {"bbolt"}, ci.BACKENDS):
                 self.assertEqual(self.result(tier, ci.matrices(backends)), 0)
-        self.assertEqual(self.result("nightly", ci.matrices(ci.BACKENDS, True)), 0)
+        self.assertEqual(self.result("nightly", ci.matrices(ci.BACKENDS, nightly=True)), 0)
 
     def test_selected_jobs_cannot_skip_fail_or_cancel(self):
         for tier in ("pr", "merge", "nightly"):

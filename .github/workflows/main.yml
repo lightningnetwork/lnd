@@ -1,8 +1,9 @@
 name: CI
 
-# PRs and merge groups share fast checks plus one btcd integration leg.
-# ci-select-tests.py adds complete suites for affected database backends.
-# full-ci (or uncertain selection) adds all Linux matrices and ARM builds.
+# PRs run fast checks plus one btcd integration leg, and ci-select-tests.py
+# adds the complete suites of the database backends a change touches.
+# Merge groups always run the full merge-tier set, independent of the change,
+# and full-ci (or an uncertain selection) runs that set on a PR.
 # Nightly and release calls additionally run Windows/macOS and advisory
 # backwards compatibility. Only nightly publishes coverage and caches.
 # Held PRs run no tests and cannot pass the required CI result check.

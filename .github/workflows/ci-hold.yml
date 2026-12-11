@@ -3,7 +3,8 @@ name: CI hold
 # New pull requests are held: this workflow adds the ci-hold label when a PR is
 # opened, and the CI gate of main.yml selects the held tier while the label is
 # present, so that CI doesn't occupy any runners until a maintainer has looked
-# at the PR.
+# at the PR. A PR that already has the full-ci label when the hold job runs
+# isn't held, since a maintainer has asked for its CI.
 #
 # Removing the label re-runs the PR's latest CI run for its current head
 # commit. The CI gate reads the labels from the API, so the re-run sees that
@@ -53,6 +54,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          # This job can wait a long time for a runner. If a maintainer
+          # added the full-ci label in the meantime, CI is already wanted,
+          # and holding it now would hold the run that label starts.
+          labels=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" \
+            --jq '[.[].name]') || labels='[]'
+          if jq -e 'index("full-ci") != null' <<< "$labels" > /dev/null; then
+            echo "::notice::Not holding CI, the full-ci label is set"
+            exit 0
+          fi
+
           gh api --silent -X POST \
             "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" \
             -f "labels[]=${HOLD_LABEL}"

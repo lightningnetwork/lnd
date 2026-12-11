@@ -1051,12 +1051,9 @@ jobs:
   backwards-compatibility-test:
     name: Backwards compatibility test
     needs: ci-gate
-    # This job is quarantined in .github/ci-quarantine.txt. Once the next
-    # stable LND image is published, update LND_LATEST_VERSION in
-    # scripts/bw-compatibility-test/.env
-    # and verify the upgrade with `make backwards-compat-test`. Then restore
-    # the merge tier condition, remove the quarantine entry and
-    # continue-on-error, and add this job back
+    # This job runs only in the nightly tier and may fail without failing
+    # the run. Once it has passed a few nightly runs in a row, restore the
+    # merge tier condition, remove continue-on-error, and add this job back
     # to CI result's needs and to both merge_jobs and nightly_jobs.
     if: ${{ !cancelled() && needs.ci-gate.outputs.tier == 'nightly' }}
     continue-on-error: true

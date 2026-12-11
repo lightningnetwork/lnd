@@ -731,6 +731,18 @@ func (hn *HarnessNode) Stop() error {
 	// Stop the runCtx.
 	hn.cancel()
 
+	// A test may have already waited for the process to exit on its own,
+	// e.g. after asserting a critical shutdown. There is nothing left to
+	// stop then, and a StopDaemon call could only fail, with an error text
+	// that differs per platform.
+	if hn.cmd.ProcessState != nil {
+		if hn.conn != nil {
+			return hn.CloseConn()
+		}
+
+		return nil
+	}
+
 	// If we ever reaches the state where `Watcher` is initialized, it
 	// means the node has an authed connection and all its RPC clients are
 	// ready for use. Thus we will try to stop it via the RPC.

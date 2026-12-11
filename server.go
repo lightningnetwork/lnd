@@ -6363,8 +6363,8 @@ func (s *server) getStartingBeat() (*chainio.Beat, error) {
 
 // ChanHasRbfCoopCloser returns true if the channel as identifier by the channel
 // point has an active RBF chan closer.
-func (s *server) ChanHasRbfCoopCloser(peerPub *btcec.PublicKey,
-	chanPoint wire.OutPoint) bool {
+func (s *server) ChanHasRbfCoopCloser(ctx context.Context,
+	peerPub *btcec.PublicKey, chanPoint wire.OutPoint) bool {
 
 	pubBytes := peerPub.SerializeCompressed()
 
@@ -6372,6 +6372,22 @@ func (s *server) ChanHasRbfCoopCloser(peerPub *btcec.PublicKey,
 	targetPeer, ok := s.peersByPub[string(pubBytes)]
 	s.mu.RUnlock()
 	if !ok {
+		return false
+	}
+
+	// A peer is added to peersByPub before it has finished starting, and
+	// only creates its RBF closers (and adds its links to the switch) while
+	// starting. So we wait for the peer to become active, as otherwise a
+	// close request that directly follows a reconnect is rejected as if the
+	// peer were offline. A peer that fails to start is disconnected, which
+	// closes its quit signal.
+	select {
+	case <-targetPeer.ActiveSignal():
+	case <-targetPeer.QuitSignal():
+		return false
+	case <-ctx.Done():
+		return false
+	case <-s.quit:
 		return false
 	}
 

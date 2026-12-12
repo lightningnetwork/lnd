@@ -9,6 +9,7 @@ import (
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
@@ -206,4 +207,70 @@ func TestHistoricalConfDetailsNoTxIndex(t *testing.T) {
 		t.Fatal("should have found the transaction by manually " +
 			"scanning the chain, but did not")
 	}
+}
+
+// TestHistoricalConfDetailsScriptAscendingOrder verifies that btcd manual
+// confirmation scans for script-only requests scan ascending and return the
+// earliest confirmation while concrete txid scans still check descending.
+func TestHistoricalConfDetailsScriptAscendingOrder(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start a btcd miner without txindex and mine two payments
+	// to testScript in consecutive heights h1 < h2.
+	harness := unittest.NewMiner(t, unittest.NetParams, nil, true, 25)
+	notifier := setUpNotifier(t, harness)
+
+	txid1, err := harness.SendOutputs(
+		[]*wire.TxOut{{
+			Value:    1e8,
+			PkScript: testScript,
+		}}, 10,
+	)
+	require.NoError(t, err)
+	require.NoError(t, chainntnfs.WaitForMempoolTx(harness, txid1))
+	_, err = harness.Client.Generate(1)
+	require.NoError(t, err)
+	_, h1, err := harness.Client.GetBestBlock()
+	require.NoError(t, err)
+
+	txid2, err := harness.SendOutputs(
+		[]*wire.TxOut{{
+			Value:    2e8,
+			PkScript: testScript,
+		}}, 10,
+	)
+	require.NoError(t, err)
+	require.NoError(t, chainntnfs.WaitForMempoolTx(harness, txid2))
+	_, err = harness.Client.Generate(1)
+	require.NoError(t, err)
+	_, h2, err := harness.Client.GetBestBlock()
+	require.NoError(t, err)
+
+	scriptReq, err := chainntnfs.NewConfRequest(nil, testScript)
+	require.NoError(t, err)
+	tx2Req, err := chainntnfs.NewConfRequest(txid2, testScript)
+	require.NoError(t, err)
+
+	// Act: Scan blocks h1..h2 first by script and then by txid2.
+	scriptConf, status, err := notifier.confDetailsManually(
+		scriptReq, uint32(h1), uint32(h2),
+	)
+	require.NoError(t, err)
+	require.Equal(t, chainntnfs.TxFoundManually, status)
+
+	tx2Conf, status, err := notifier.confDetailsManually(
+		tx2Req, uint32(h1), uint32(h2),
+	)
+	require.NoError(t, err)
+	require.Equal(t, chainntnfs.TxFoundManually, status)
+
+	// Assert: Script-only lookup returns the earlier height h1 (txid1),
+	// whereas concrete txid lookup finds txid2 at h2.
+	require.NotNil(t, scriptConf)
+	require.Equal(t, uint32(h1), scriptConf.BlockHeight)
+	require.Equal(t, *txid1, scriptConf.Tx.TxHash())
+
+	require.NotNil(t, tx2Conf)
+	require.Equal(t, uint32(h2), tx2Conf.BlockHeight)
+	require.Equal(t, *txid2, tx2Conf.Tx.TxHash())
 }

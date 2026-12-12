@@ -1005,14 +1005,15 @@ func (n *TxNotifier) UpdateConfDetails(confRequest ConfRequest,
 	}
 
 	// Keep the active confirmation. If this scan found an older payment
-	// to the same script, exclude that block from the verified range so
-	// a restart can find it if the active payment disconnects.
+	// to the same script, an ascending scan stops at that earliest match
+	// and leaves blocks up to active.BlockHeight unscanned, so raise
+	// coverageStart to keep that range scannable on restart.
 	if active := confSet.details; active != nil {
 		if confRequest.TxID == ZeroHash && details != nil &&
 			details.BlockHeight < active.BlockHeight {
 
 			confSet.coverageStart = max(
-				confSet.coverageStart, details.BlockHeight+1,
+				confSet.coverageStart, active.BlockHeight,
 			)
 		}
 

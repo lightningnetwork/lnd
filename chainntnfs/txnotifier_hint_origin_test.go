@@ -857,3 +857,57 @@ func TestTxNotifierScriptSpendPrefixCompletesBeforeReorg(t *testing.T) {
 		t, restarted.HistoricalDispatch.EndHeight, uint32(75),
 	)
 }
+
+// TestTxNotifierScriptPrefixMultipleMatchesBeforeReorg checks that returning an
+// earliest match from an ascending prefix scan while a higher confirmation is
+// active preserves coverage for intermediate surviving payments on restart.
+func TestTxNotifierScriptPrefixMultipleMatchesBeforeReorg(t *testing.T) {
+	// Arrange: Register overlapping script subscriptions at hints 90 and
+	// 50 across three payments to the same script at 60, 75, and 100.
+	cache := newMockHintCache()
+	n := chainntnfs.NewTxNotifier(
+		100, chainntnfs.ReorgSafetyLimit, cache, cache,
+	)
+	script, earliest := staleHintTx("multi-prefix-payments")
+	middle := earliest.Copy()
+	middle.TxOut[0].Value++
+	latest := middle.Copy()
+	latest.TxOut[0].Value++
+
+	_, err := n.RegisterConf(nil, script, 1, 90)
+	require.NoError(t, err)
+	early, err := n.RegisterConf(nil, script, 1, 50)
+	require.NoError(t, err)
+	require.NotNil(t, early.HistoricalDispatch)
+	request := early.HistoricalDispatch.ConfRequest
+
+	// Act: Report the active match at 100, then report the earliest prefix
+	// match at 60 (as an ascending scanner does without visiting 75),
+	// disconnect block 100, and tear down while keeping the hint cache.
+	err = n.UpdateConfDetails(request, &chainntnfs.TxConfirmation{
+		Tx:          latest,
+		BlockHeight: 100,
+	})
+	require.NoError(t, err)
+	err = n.UpdateConfDetails(request, &chainntnfs.TxConfirmation{
+		Tx:          earliest,
+		BlockHeight: 60,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n.DisconnectTip(100))
+	n.TearDown()
+
+	// Assert: A restarted subscriber with hint 65 (above 60, below 75)
+	// still scans from 65 through 75 so the middle payment is not skipped.
+	n = chainntnfs.NewTxNotifier(
+		99, chainntnfs.ReorgSafetyLimit, cache, cache,
+	)
+	t.Cleanup(n.TearDown)
+	restarted, err := n.RegisterConf(nil, script, 1, 65)
+	require.NoError(t, err)
+	require.NotNil(t, restarted.HistoricalDispatch)
+	require.EqualValues(t, 65, restarted.HistoricalDispatch.StartHeight)
+	require.GreaterOrEqual(
+		t, restarted.HistoricalDispatch.EndHeight, uint32(75),
+	)
+}

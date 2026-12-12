@@ -572,13 +572,27 @@ func (n *NeutrinoNotifier) notificationDispatcher() {
 
 // historicalConfDetails looks up whether a confirmation request (txid/output
 // script) has already been included in a block in the active chain and, if so,
-// returns details about said block.
+// returns details about said block. Script-only requests scan ascending so the
+// earliest confirmation is returned first, whereas concrete txid requests scan
+// descending from endHeight.
 func (n *NeutrinoNotifier) historicalConfDetails(confRequest chainntnfs.ConfRequest,
 	startHeight, endHeight uint32) (*chainntnfs.TxConfirmation, error) {
 
-	// Starting from the height hint, we'll walk forwards in the chain to
-	// see if this transaction/output script has already been confirmed.
-	for scanHeight := endHeight; scanHeight >= startHeight && scanHeight > 0; scanHeight-- {
+	// Clamp the lower bound at height 1 and choose scan direction and
+	// filter batching order. Using int64 avoids uint32 underflow when
+	// descending to height 1.
+	start := int64(max(startHeight, 1))
+	end := int64(endHeight)
+	ascending := confRequest.TxID == chainntnfs.ZeroHash
+	scanH, step := end, int64(-1)
+	if ascending {
+		scanH, step = start, 1
+	}
+
+	// Scan across the configured range in the chosen direction.
+	for ; scanH >= start && scanH <= end; scanH += step {
+		scanHeight := uint32(scanH)
+
 		// Ensure we haven't been requested to shut down before
 		// processing the next height.
 		select {
@@ -595,18 +609,18 @@ func (n *NeutrinoNotifier) historicalConfDetails(confRequest chainntnfs.ConfRequ
 				"height=%v: %w", scanHeight, err)
 		}
 
-		// With the hash computed, we can now fetch the basic filter for this
-		// height. Since the range of required items is known we avoid
-		// roundtrips by requesting a batched response and save bandwidth by
-		// limiting the max number of items per batch. Since neutrino populates
-		// its underline filters cache with the batch response, the next call
-		// will execute a network query only once per batch and not on every
-		// iteration.
+		// Fetch the basic filter for this height with forward or
+		// reverse batching aligned to the scan direction.
+		batchOpt := neutrino.OptimisticReverseBatch()
+		batchSize := scanH - start + 1
+		if ascending {
+			batchOpt = neutrino.OptimisticBatch()
+			batchSize = end - scanH + 1
+		}
 		regFilter, err := n.p2pNode.GetCFilter(
 			*blockHash, wire.GCSFilterRegular,
-			neutrino.NumRetries(5),
-			neutrino.OptimisticReverseBatch(),
-			neutrino.MaxBatchSize(int64(scanHeight-startHeight+1)),
+			neutrino.NumRetries(5), batchOpt,
+			neutrino.MaxBatchSize(batchSize),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("unable to retrieve regular "+

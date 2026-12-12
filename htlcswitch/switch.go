@@ -684,6 +684,12 @@ func (s *Switch) DisableRemoteRouter() error {
 	return s.attemptStore.DisableRemoteRouter()
 }
 
+// ClaimEmbeddedDispatch atomically checks that external dispatch is inactive
+// and acquires an in-flight guard until the returned release closure runs.
+func (s *Switch) ClaimEmbeddedDispatch() (func(), error) {
+	return s.attemptStore.ClaimEmbeddedDispatch()
+}
+
 // SendHTLC is used by other subsystems which aren't belong to htlc switch
 // package in order to send the htlc update. The attemptID used MUST be unique
 // for this HTLC, and MUST be used only once, otherwise the switch might reject

@@ -373,6 +373,12 @@ func (s *Server) SendPaymentV2(req *SendPaymentRequest,
 			payment.Identifier(), err)
 
 		// Transform user errors to grpc code.
+		if errors.Is(err, routing.ErrExternalPaymentLifecycleActive) {
+			return status.Error(
+				codes.FailedPrecondition, err.Error(),
+			)
+		}
+
 		if errors.Is(err, paymentsdb.ErrPaymentExists) ||
 			errors.Is(err, paymentsdb.ErrPaymentInFlight) ||
 			errors.Is(err, paymentsdb.ErrAlreadyPaid) {
@@ -1141,6 +1147,11 @@ func (s *Server) SendToRouteV2(ctx context.Context,
 
 	// Transform user errors to grpc code.
 	switch {
+	case errors.Is(err, routing.ErrExternalPaymentLifecycleActive):
+		return nil, status.Error(
+			codes.FailedPrecondition, err.Error(),
+		)
+
 	case errors.Is(err, paymentsdb.ErrPaymentExists):
 		fallthrough
 

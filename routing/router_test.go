@@ -3,6 +3,7 @@ package routing
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image/color"
 	"math"
@@ -3339,8 +3340,9 @@ func TestResumePaymentsSkipsCleanStoreInExternalMode(t *testing.T) {
 	// goroutines are launched.
 	mockControl.On("FetchInFlightPayments").Return(
 		[]*paymentsdb.MPPayment{}, nil,
-	)
+	).Once()
 
+	claimCalled := false
 	rt := &ChannelRouter{
 		cfg: &Config{
 			Control: mockControl,
@@ -3348,12 +3350,17 @@ func TestResumePaymentsSkipsCleanStoreInExternalMode(t *testing.T) {
 
 			// This is the key: external mode is active.
 			ExternalPaymentLifecycle: true,
+			ClaimEmbeddedDispatch: func() (func(), error) {
+				claimCalled = true
+				return func() {}, nil
+			},
 		},
 		quit: make(chan struct{}),
 	}
 
 	err := rt.resumePayments()
 	require.NoError(t, err)
+	require.False(t, claimCalled)
 
 	// CleanStore should NOT have been called.
 	mockPayer.AssertNotCalled(t, "CleanStore", mock.Anything)
@@ -3646,4 +3653,164 @@ func TestFindBlindedMessagePaths(t *testing.T) {
 		require.True(t, prevNodes["bob"], "no path via bob")
 		require.True(t, prevNodes["charlie"], "no path via charlie")
 	})
+}
+
+// TestPreparePaymentExternalLifecycleRejected verifies that embedded payment
+// preparation and SendPayment are rejected when ClaimEmbeddedDispatch reports
+// active external dispatch, preventing attempt ID collisions in the shared
+// result store.
+func TestPreparePaymentExternalLifecycleRejected(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: construct a router whose ClaimEmbeddedDispatch callback
+	// returns htlcswitch.ErrExternalDispatchActive, with strict mocks so
+	// any downstream call fails the test.
+	mockControl := &mockControlTower{}
+	mockPayer := &mockPaymentAttemptDispatcher{}
+	t.Cleanup(func() {
+		mockControl.AssertExpectations(t)
+		mockPayer.AssertExpectations(t)
+	})
+
+	rt := &ChannelRouter{
+		cfg: &Config{
+			Control:                  mockControl,
+			Payer:                    mockPayer,
+			ExternalPaymentLifecycle: true,
+			ClaimEmbeddedDispatch: func() (func(), error) {
+				return nil, htlcswitch.ErrExternalDispatchActive
+			},
+		},
+		quit: make(chan struct{}),
+	}
+	payment := &LightningPayment{
+		Amount: 1000,
+	}
+
+	// Act: attempt both PreparePayment and SendPayment against the
+	// externally-managed router.
+	session, tracker, prepErr := rt.PreparePayment(payment)
+	preimage, paidRoute, sendErr := rt.SendPayment(t.Context(), payment)
+
+	// Assert: both entrypoints return ErrExternalPaymentLifecycleActive
+	// without initializing payment state or dispatching HTLCs.
+	require.ErrorIs(t, prepErr, ErrExternalPaymentLifecycleActive)
+	require.Nil(t, session)
+	require.Nil(t, tracker)
+	require.ErrorIs(t, sendErr, ErrExternalPaymentLifecycleActive)
+	require.Zero(t, preimage)
+	require.Nil(t, paidRoute)
+}
+
+// TestSendToRouteExternalLifecycleRejected verifies that SendToRoute and
+// SendToRouteSkipTempErr reject embedded route dispatches when external
+// dispatch owns the store and propagate claim errors cleanly.
+func TestSendToRouteExternalLifecycleRejected(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: construct a router whose ClaimEmbeddedDispatch returns
+	// ErrExternalDispatchActive, and a second router whose claim returns a
+	// storage error.
+	mockControl := &mockControlTower{}
+	mockPayer := &mockPaymentAttemptDispatcher{}
+	t.Cleanup(func() {
+		mockControl.AssertExpectations(t)
+		mockPayer.AssertExpectations(t)
+	})
+
+	rtActive := &ChannelRouter{
+		cfg: &Config{
+			Control:                  mockControl,
+			Payer:                    mockPayer,
+			ExternalPaymentLifecycle: true,
+			ClaimEmbeddedDispatch: func() (func(), error) {
+				return nil, htlcswitch.ErrExternalDispatchActive
+			},
+		},
+		quit: make(chan struct{}),
+	}
+
+	checkErr := errors.New("db unavailable")
+	rtErr := &ChannelRouter{
+		cfg: &Config{
+			Control:                  mockControl,
+			Payer:                    mockPayer,
+			ExternalPaymentLifecycle: true,
+			ClaimEmbeddedDispatch: func() (func(), error) {
+				return nil, checkErr
+			},
+		},
+		quit: make(chan struct{}),
+	}
+
+	payHash := lntypes.Hash{1}
+	dummyRoute := &route.Route{}
+
+	// Act: call both SendToRoute variants under active external dispatch
+	// and when claiming embedded dispatch fails.
+	attempt, err := rtActive.SendToRoute(
+		t.Context(), payHash, dummyRoute, nil,
+	)
+	attemptSkip, errSkip := rtActive.SendToRouteSkipTempErr(
+		t.Context(), payHash, dummyRoute, nil,
+	)
+	_, errProp := rtErr.SendToRoute(t.Context(), payHash, dummyRoute, nil)
+
+	// Assert: active mode returns ErrExternalPaymentLifecycleActive and
+	// claim errors are propagated without touching ControlTower or Payer.
+	require.ErrorIs(t, err, ErrExternalPaymentLifecycleActive)
+	require.Nil(t, attempt)
+	require.ErrorIs(t, errSkip, ErrExternalPaymentLifecycleActive)
+	require.Nil(t, attemptSkip)
+	require.ErrorIs(t, errProp, checkErr)
+}
+
+// TestResumePaymentsRejectsExternalConflict verifies that resumePayments
+// rejects in-flight embedded payment recovery with
+// ErrExternalPaymentLifecycleActive when external dispatch owns the store.
+func TestResumePaymentsRejectsExternalConflict(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure an external-lifecycle router with an in-flight
+	// embedded payment while external dispatch owns the store.
+	mockControl := &mockControlTower{}
+	mockPayer := &mockPaymentAttemptDispatcher{}
+	t.Cleanup(func() {
+		mockControl.AssertExpectations(t)
+		mockPayer.AssertExpectations(t)
+	})
+
+	inflight := []*paymentsdb.MPPayment{
+		{
+			Info: &paymentsdb.PaymentCreationInfo{
+				PaymentIdentifier: lntypes.Hash{1},
+			},
+		},
+	}
+	mockControl.On("FetchInFlightPayments").Return(
+		inflight, nil,
+	).Once()
+
+	extErr := htlcswitch.ErrExternalDispatchActive
+	claimCalled := false
+	rt := &ChannelRouter{
+		cfg: &Config{
+			Control:                  mockControl,
+			Payer:                    mockPayer,
+			ExternalPaymentLifecycle: true,
+			ClaimEmbeddedDispatch: func() (func(), error) {
+				claimCalled = true
+				return nil, extErr
+			},
+		},
+		quit: make(chan struct{}),
+	}
+
+	// Act: run startup payment recovery against an externally owned store.
+	err := rt.resumePayments()
+
+	// Assert: recovery invokes ClaimEmbeddedDispatch and returns
+	// ErrExternalPaymentLifecycleActive.
+	require.True(t, claimCalled)
+	require.ErrorIs(t, err, ErrExternalPaymentLifecycleActive)
 }

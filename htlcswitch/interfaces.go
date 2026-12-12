@@ -708,4 +708,10 @@ type AttemptStore interface {
 	// for cleaning results from the store (e.g. via DeleteAttempts)
 	// before calling this method.
 	DisableRemoteRouter() error
+
+	// ClaimEmbeddedDispatch atomically verifies that external switchrpc
+	// dispatch is not active and acquires an in-flight guard blocking
+	// concurrent external initialization until the returned release
+	// callback is invoked once the embedded HTLC is committed or aborted.
+	ClaimEmbeddedDispatch() (func(), error)
 }

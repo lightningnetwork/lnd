@@ -6633,3 +6633,61 @@ func TestOnChainResolutionFailure(t *testing.T) {
 		})
 	}
 }
+
+// TestInitAttemptRejectsPendingEmbeddedCircuit verifies that InitAttempt
+// rejects external admission with ErrEmbeddedAttemptsExist when an in-flight
+// embedded HTLC has committed a local source circuit whose attempt ID has no
+// network result entry yet.
+func TestInitAttemptRejectsPendingEmbeddedCircuit(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: initialize a switch with ExternalPaymentLifecycle enabled
+	// and dispatch an embedded HTLC directly via SendHTLC (without calling
+	// InitAttempt), leaving an active local source circuit with an empty
+	// result store.
+	cdb := channeldb.OpenForTesting(t, t.TempDir())
+	s, err := initSwitchWithDB(testStartingHeight, cdb)
+	require.NoError(t, err)
+
+	s.cfg.ExternalPaymentLifecycle = true
+	s.attemptStore, err = newNetworkResultStore(cdb, true)
+	require.NoError(t, err)
+
+	require.NoError(t, s.Start())
+	defer s.Stop()
+
+	peer, err := newMockServer(
+		t, "alice", testStartingHeight, nil, testDefaultDelta,
+	)
+	require.NoError(t, err)
+
+	id, scid := genID()
+	link := newMockChannelLink(
+		s, id, scid, emptyScid, peer, true, false, false, false,
+	)
+	require.NoError(t, s.AddLink(link))
+
+	err = s.SendHTLC(scid, 1, &lnwire.UpdateAddHTLC{
+		PaymentHash: lntypes.Hash{1},
+		Amount:      1000,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, s.circuits.LookupCircuit(CircuitKey{
+		ChanID: hop.Source,
+		HtlcID: 1,
+	}))
+
+	// Act: attempt external InitAttempt for the in-flight ID 1 and an
+	// unused ID 2 while the embedded circuit is still active.
+	errSameID := s.attemptStore.InitAttempt(1)
+	errOtherID := s.attemptStore.InitAttempt(2)
+
+	// Assert: both fail with ErrEmbeddedAttemptsExist without claiming
+	// external ownership, and ClaimEmbeddedDispatch succeeds.
+	require.ErrorIs(t, errSameID, ErrEmbeddedAttemptsExist)
+	require.ErrorIs(t, errOtherID, ErrEmbeddedAttemptsExist)
+
+	release, err := s.ClaimEmbeddedDispatch()
+	require.NoError(t, err)
+	release()
+}

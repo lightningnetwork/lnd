@@ -719,6 +719,18 @@ func (p *paymentLifecycle) sendAttempt(ctx context.Context,
 
 	htlcAdd.OnionBlob = onionBlob
 
+	// Hold the embedded dispatch guard across SendHTLC so external
+	// InitAttempt cannot race into the window before the switch commits
+	// its local circuit, and fail cleanly if external dispatch is active.
+	release, err := p.router.claimEmbeddedDispatch()
+	if err != nil {
+		reason := paymentsdb.FailureReasonError
+		return p.failPaymentAndAttempt(
+			ctx, attempt.AttemptID, &reason, err,
+		)
+	}
+	defer release()
+
 	// Send it to the Switch. When this method returns we assume
 	// the Switch successfully has persisted the payment attempt,
 	// such that we can resume waiting for the result after a

@@ -123,14 +123,23 @@ func TestNetworkResultStore(t *testing.T) {
 	}
 
 	// Subscribe to 2 of them.
-	var subs []<-chan *networkResult
+	var (
+		subs   []<-chan *networkResult
+		unsubs []func()
+	)
 	for i := uint64(0); i < 2; i++ {
-		sub, err := store.SubscribeResult(i)
-		if err != nil {
-			t.Fatalf("unable to subscribe: %v", err)
-		}
+		sub, unsub, err := store.SubscribeResult(
+			i, func() bool { return true },
+		)
+		require.NoError(t, err, "unable to subscribe")
 		subs = append(subs, sub)
+		unsubs = append(unsubs, unsub)
 	}
+	t.Cleanup(func() {
+		for _, unsub := range unsubs {
+			unsub()
+		}
+	})
 
 	// Store three of them.
 	for i := uint64(0); i < 3; i++ {
@@ -151,8 +160,9 @@ func TestNetworkResultStore(t *testing.T) {
 
 	// Let the third one subscribe now. THe result should be received
 	// immediately.
-	sub, err := store.SubscribeResult(2)
+	sub, unsub, err := store.SubscribeResult(2, nil)
 	require.NoError(t, err, "unable to subscribe")
+	defer unsub()
 	select {
 	case <-sub:
 	case <-time.After(1 * time.Second):
@@ -176,10 +186,9 @@ func TestNetworkResultStore(t *testing.T) {
 	// Since we don't delete results from the store (yet), make sure we
 	// will get subscriptions for all of them.
 	for i := uint64(0); i < numResults; i++ {
-		sub, err := store.SubscribeResult(i)
-		if err != nil {
-			t.Fatalf("unable to subscribe: %v", err)
-		}
+		sub, unsub, err := store.SubscribeResult(i, nil)
+		require.NoError(t, err, "unable to subscribe")
+		defer unsub()
 
 		select {
 		case <-sub:
@@ -212,8 +221,9 @@ func TestNetworkResultStore(t *testing.T) {
 		// Subscribe for the result following the initialization. No
 		// result should be received immediately as StoreResult has not
 		// yet updated the initialized attempt into a finalized attempt.
-		sub, err := store.SubscribeResult(id)
+		sub, unsub, err := store.SubscribeResult(id, nil)
 		require.NoError(t, err, "unable to subscribe")
+		defer unsub()
 		select {
 		case <-sub:
 			t.Fatalf("unexpected non-final result notification " +
@@ -1267,4 +1277,96 @@ func TestMarkerCollision(t *testing.T) {
 	require.Contains(t, err.Error(),
 		"marked for external lifecycle management",
 	)
+}
+
+// TestSubscribeResultNotFoundWhenInactive verifies that SubscribeResult rejects
+// unknown attempt IDs when no persisted record exists and isActive is nil or
+// returns false.
+func TestSubscribeResultNotFoundWhenInactive(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: open a fresh network result store with no attempt records.
+	db := channeldb.OpenForTesting(t, t.TempDir())
+	store, err := newNetworkResultStore(db, false)
+	require.NoError(t, err)
+
+	// Act: attempt to subscribe to an unknown ID with nil isActive and with
+	// an isActive predicate returning false.
+	subNil, unsubNil, errNil := store.SubscribeResult(42, nil)
+	subFalse, unsubFalse, errFalse := store.SubscribeResult(
+		42, func() bool { return false },
+	)
+
+	// Assert: both calls return ErrPaymentIDNotFound without registering
+	// any subscriber channel in the store.
+	require.ErrorIs(t, errNil, ErrPaymentIDNotFound)
+	require.Nil(t, subNil)
+	require.Nil(t, unsubNil)
+	require.ErrorIs(t, errFalse, ErrPaymentIDNotFound)
+	require.Nil(t, subFalse)
+	require.Nil(t, unsubFalse)
+
+	store.resultsMtx.Lock()
+	require.Empty(t, store.results)
+	store.resultsMtx.Unlock()
+}
+
+// TestSubscribeResultUnsubscribe verifies that invoking the returned cleanup
+// callback removes the subscriber channel so abandoned waiters do not leak.
+func TestSubscribeResultUnsubscribe(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: initialize a pending attempt and register a subscriber.
+	db := channeldb.OpenForTesting(t, t.TempDir())
+	store, err := newNetworkResultStore(db, true)
+	require.NoError(t, err)
+	require.NoError(t, store.InitAttempt(77))
+
+	sub, unsub, err := store.SubscribeResult(77, nil)
+	require.NoError(t, err)
+
+	store.resultsMtx.Lock()
+	require.Len(t, store.results[77], 1)
+	store.resultsMtx.Unlock()
+
+	// Act: invoke the unsubscribe callback and verify idempotency.
+	unsub()
+	unsub()
+
+	// Assert: the subscriber entry is removed from store.results and
+	// storing the final result leaves nothing queued on the unsubscribed
+	// channel.
+	store.resultsMtx.Lock()
+	_, exists := store.results[77]
+	store.resultsMtx.Unlock()
+	require.False(t, exists)
+
+	require.NoError(t, store.StoreResult(77, &networkResult{
+		msg:          &lnwire.UpdateFulfillHTLC{},
+		unencrypted:  true,
+		isResolution: true,
+	}))
+	require.Empty(t, sub)
+}
+
+// TestInitAttemptAfterDisableRemoteRouter verifies that InitAttempt rejects
+// new attempts with ErrRemoteRouterDisabled once DisableRemoteRouter removes
+// the external lifecycle marker.
+func TestInitAttemptAfterDisableRemoteRouter(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: create an external-lifecycle store and disable the remote
+	// router while the store is empty.
+	db := channeldb.OpenForTesting(t, t.TempDir())
+	store, err := newNetworkResultStore(db, true)
+	require.NoError(t, err)
+	require.NoError(t, store.DisableRemoteRouter())
+
+	// Act: attempt to initialize a new payment attempt after disable.
+	err = store.InitAttempt(99)
+
+	// Assert: InitAttempt returns ErrRemoteRouterDisabled rather than
+	// succeeding or wrapping in ErrAmbiguousAttemptInit.
+	require.ErrorIs(t, err, ErrRemoteRouterDisabled)
+	require.NotErrorIs(t, err, ErrAmbiguousAttemptInit)
 }

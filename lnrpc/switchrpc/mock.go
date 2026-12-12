@@ -4,6 +4,8 @@
 package switchrpc
 
 import (
+	"context"
+
 	"github.com/lightningnetwork/lnd/htlcswitch"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -11,13 +13,15 @@ import (
 	"github.com/lightningnetwork/lnd/routing/route"
 )
 
-// mockPayer is a mock implementation of the htlcswitch.Payer interface.
+// mockPayer is a mock implementation of the HtlcDispatcher interface.
 type mockPayer struct {
 	sendErr         error
 	getResultResult *htlcswitch.PaymentResult
 	getResultErr    error
 	resultChan      chan *htlcswitch.PaymentResult
 }
+
+var _ HtlcDispatcher = (*mockPayer)(nil)
 
 // SendHTLC is a mock implementation of the SendHTLC method.
 func (m *mockPayer) SendHTLC(firstHop lnwire.ShortChannelID,
@@ -26,9 +30,10 @@ func (m *mockPayer) SendHTLC(firstHop lnwire.ShortChannelID,
 	return m.sendErr
 }
 
-// GetAttemptResult is a mock implementation of the GetAttemptResult method.
-func (m *mockPayer) GetAttemptResult(attemptID uint64,
-	paymentHash lntypes.Hash,
+// GetAttemptResultCtx is a mock implementation of the GetAttemptResultCtx
+// method.
+func (m *mockPayer) GetAttemptResultCtx(ctx context.Context,
+	attemptID uint64, paymentHash lntypes.Hash,
 	errorDecryptor htlcswitch.ErrorDecrypter) (
 	<-chan *htlcswitch.PaymentResult, error) {
 
@@ -47,16 +52,6 @@ func (m *mockPayer) GetAttemptResult(attemptID uint64,
 	}
 
 	return resultChan, nil
-}
-
-// GetAttemptResult is a mock implementation of the GetAttemptResult method.
-func (m *mockPayer) HasAttemptResult(attemptID uint64) (bool, error) {
-	return true, nil
-}
-
-// CleanStore is a mock implementation of the CleanStore method.
-func (m *mockPayer) CleanStore(keepPids map[uint64]struct{}) error {
-	return nil
 }
 
 // mockRouteProcessor is a mock implementation of the routing.RouteProcessor

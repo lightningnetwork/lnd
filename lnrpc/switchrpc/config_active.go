@@ -4,10 +4,13 @@
 package switchrpc
 
 import (
+	"context"
+
 	"github.com/lightningnetwork/lnd/htlcswitch"
 	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lntypes"
+	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/macaroons"
-	"github.com/lightningnetwork/lnd/routing"
 	"github.com/lightningnetwork/lnd/routing/route"
 )
 
@@ -33,8 +36,8 @@ type Config struct {
 	MacService *macaroons.Service
 
 	// HtlcDispatcher provides the means by which payment attempts can
-	// be dispatched.
-	HtlcDispatcher routing.PaymentAttemptDispatcher
+	// be dispatched and tracked with context cancellation.
+	HtlcDispatcher HtlcDispatcher
 
 	// AttemptStore provides the means by which the RPC server can manage
 	// the state of an HTLC attempt, including initializing and failing it.
@@ -52,6 +55,22 @@ type Config struct {
 	// RemoteRouterController provides the ability to manage the remote router
 	// state.
 	RemoteRouterController RemoteRouterController
+}
+
+// HtlcDispatcher defines the subset of switch methods required by the Switch
+// RPC server to dispatch and track onion payment attempts.
+type HtlcDispatcher interface {
+	// SendHTLC directs a link-layer switch to forward an HTLC onto the
+	// specified outgoing channel.
+	SendHTLC(firstHop lnwire.ShortChannelID, attemptID uint64,
+		htlcAdd *lnwire.UpdateAddHTLC) error
+
+	// GetAttemptResultCtx returns a channel delivering the attempt result
+	// and unsubscribes from the store if ctx is canceled before completion.
+	GetAttemptResultCtx(ctx context.Context, attemptID uint64,
+		paymentHash lntypes.Hash,
+		deobfuscator htlcswitch.ErrorDecrypter) (
+		<-chan *htlcswitch.PaymentResult, error)
 }
 
 // RemoteRouterController defines a restricted interface for managing the remote

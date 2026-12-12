@@ -51,6 +51,11 @@ var (
 		"attempt entries exist in store",
 	)
 
+	// ErrRemoteRouterDisabled is returned when InitAttempt is called on an
+	// external-lifecycle store after DisableRemoteRouter removed the
+	// external lifecycle marker.
+	ErrRemoteRouterDisabled = errors.New("remote router has been disabled")
+
 	// externalLifecycleMarkerBucket is a top-level bucket whose
 	// existence indicates that the payment lifecycle is managed
 	// externally. It prevents a local-mode binary from cleaning the
@@ -159,6 +164,10 @@ type networkResultStore struct {
 	// its read-then-write sequence from concurrent calls, and it maintains
 	// consistency between the database state and result subscribers.
 	attemptIDMtx *multimutex.Mutex[uint64]
+
+	// externalLifecycle records whether the store operates under an
+	// external router lifecycle (switchrpc).
+	externalLifecycle bool
 }
 
 func newNetworkResultStore(db kvdb.Backend,
@@ -212,9 +221,10 @@ func newNetworkResultStore(db kvdb.Backend,
 	}
 
 	return &networkResultStore{
-		backend:      db,
-		results:      make(map[uint64][]chan *networkResult),
-		attemptIDMtx: multimutex.NewMutex[uint64](),
+		backend:           db,
+		results:           make(map[uint64][]chan *networkResult),
+		attemptIDMtx:      multimutex.NewMutex[uint64](),
+		externalLifecycle: externalLifecycle,
 	}, nil
 }
 
@@ -240,6 +250,15 @@ func (store *networkResultStore) InitAttempt(attemptID uint64) error {
 	defer store.attemptIDMtx.Unlock(attemptID)
 
 	err := kvdb.Update(store.backend, func(tx kvdb.RwTx) error {
+		// Reject new external attempts once DisableRemoteRouter has
+		// cleared the marker so restarting under a local binary cannot
+		// discard un-tracked attempts.
+		if store.externalLifecycle &&
+			tx.ReadBucket(externalLifecycleMarkerBucket) == nil {
+
+			return ErrRemoteRouterDisabled
+		}
+
 		// Check if any attempt by this ID is already initialized or
 		// whether a result for the attempt exists in the store.
 		existingResult, err := fetchResult(tx, attemptID)
@@ -304,6 +323,9 @@ func (store *networkResultStore) InitAttempt(attemptID uint64) error {
 	if err != nil {
 		if errors.Is(err, ErrPaymentIDAlreadyExists) {
 			return ErrPaymentIDAlreadyExists
+		}
+		if errors.Is(err, ErrRemoteRouterDisabled) {
+			return ErrRemoteRouterDisabled
 		}
 
 		// If any unexpected internal error occurs (such as a database
@@ -381,9 +403,13 @@ func (store *networkResultStore) notifySubscribers(attemptID uint64,
 }
 
 // SubscribeResult is used to get the HTLC attempt result for the given attempt
-// ID.  It returns a channel on which the result will be delivered when ready.
-func (store *networkResultStore) SubscribeResult(attemptID uint64) (
-	<-chan *networkResult, error) {
+// ID. It returns a channel on which the result will be delivered when ready and
+// a cleanup callback that removes the subscription if the caller stops waiting.
+// When no record exists in the store, isActive is consulted under attemptIDMtx
+// so callers do not subscribe to attempts that neither exist in the store nor
+// remain active in the switch.
+func (store *networkResultStore) SubscribeResult(attemptID uint64,
+	isActive func() bool) (<-chan *networkResult, func(), error) {
 
 	// We get a mutex for this payment ID. This is needed to ensure
 	// consistency between the database state and the subscribers in case
@@ -403,8 +429,8 @@ func (store *networkResultStore) SubscribeResult(attemptID uint64) (
 		result, err = fetchResult(tx, attemptID)
 		switch {
 
-		// Result not yet available, we will notify once a result is
-		// available.
+		// Result not yet available in DB; leave result nil so we check
+		// isActive under the attempt lock below.
 		case err == ErrPaymentIDNotFound:
 			return nil
 
@@ -419,7 +445,14 @@ func (store *networkResultStore) SubscribeResult(attemptID uint64) (
 		result = nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+
+	// If no persisted record exists (not even pending), only subscribe when
+	// the caller confirms an active circuit still exists; otherwise the
+	// attempt was deleted or never existed and no producer will notify it.
+	if result == nil && (isActive == nil || !isActive()) {
+		return nil, nil, ErrPaymentIDNotFound
 	}
 
 	// If a result is back from the network, we can send it on the result
@@ -432,7 +465,7 @@ func (store *networkResultStore) SubscribeResult(attemptID uint64) (
 
 			resultChan <- result
 
-			return resultChan, nil
+			return resultChan, func() {}, nil
 		}
 
 		log.Debugf("Awaiting result (settle/fail) for attemptID=%v",
@@ -447,7 +480,31 @@ func (store *networkResultStore) SubscribeResult(attemptID uint64) (
 	)
 	store.resultsMtx.Unlock()
 
-	return resultChan, nil
+	// unsub removes resultChan from the subscriber slice if notification
+	// has not already drained and deleted the slice.
+	unsub := func() {
+		store.resultsMtx.Lock()
+		defer store.resultsMtx.Unlock()
+
+		subs, ok := store.results[attemptID]
+		if !ok {
+			return
+		}
+
+		subs = slices.DeleteFunc(subs,
+			func(ch chan *networkResult) bool {
+				return ch == resultChan
+			},
+		)
+		if len(subs) == 0 {
+			delete(store.results, attemptID)
+			return
+		}
+
+		store.results[attemptID] = subs
+	}
+
+	return resultChan, unsub, nil
 }
 
 // GetResult attempts to immediately fetch the *final* network result for the

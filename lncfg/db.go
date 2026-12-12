@@ -76,6 +76,11 @@ const (
 	NSNeutrinoDB = "neutrinodb"
 )
 
+// ErrDirtyNativeSQLWallet is returned when a native SQL wallet database has an
+// interrupted dirty schema migration on startup.
+var ErrDirtyNativeSQLWallet = errors.New("native SQL wallet database has " +
+	"a dirty schema migration")
+
 // DB holds database configuration for LND.
 //
 //nolint:ll
@@ -822,25 +827,137 @@ func NewBoltWalletProbe(dataSource string, noFreelistSync bool,
 	}
 }
 
-// probeNativeWalletRow checks whether a native SQL wallet table exists and
-// contains at least one wallet row without creating schemas or tables.
-func probeNativeWalletRow(ctx context.Context, db *sql.DB,
-	tableQuery, walletQuery string) (bool, error) {
+// nativeWalletProbe describes how to inspect a native SQL wallet store without
+// creating schemas or tables, and how to name it in errors.
+type nativeWalletProbe struct {
+	// location names the wallet store in errors, e.g. the SQLite file path
+	// or the PostgreSQL schema.
+	location string
+
+	// removeHint tells the operator how to remove an incomplete wallet
+	// store that holds no wallet yet.
+	removeHint string
+
+	// migrationsTableQuery reports whether the schema_migrations table of
+	// the wallet store exists.
+	migrationsTableQuery string
+
+	// migrationsQuery returns the version and dirty flag recorded in the
+	// schema_migrations table of the wallet store.
+	migrationsQuery string
+
+	// tableQuery reports whether the wallets table exists.
+	tableQuery string
+
+	// walletQuery reports whether the wallets table has at least one row.
+	walletQuery string
+}
+
+// nativeWalletSchemaDirty reports whether a native SQL wallet's
+// schema_migrations table exists and records a dirty migration state, along
+// with the recorded version. A missing or empty schema_migrations table is
+// treated as clean.
+func nativeWalletSchemaDirty(ctx context.Context, db *sql.DB,
+	probe *nativeWalletProbe) (bool, int64, error) {
+
+	var hasMigrationsTable bool
+	err := db.QueryRowContext(ctx, probe.migrationsTableQuery).Scan(
+		&hasMigrationsTable,
+	)
+	if err != nil || !hasMigrationsTable {
+		return false, 0, err
+	}
+
+	var (
+		version int64
+		dirty   bool
+	)
+	err = db.QueryRowContext(ctx, probe.migrationsQuery).Scan(
+		&version, &dirty,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+
+	return dirty, version, nil
+}
+
+// nativeWalletRowExists reports whether the wallets table exists and contains
+// at least one wallet row.
+func nativeWalletRowExists(ctx context.Context, db *sql.DB,
+	probe *nativeWalletProbe) (bool, error) {
 
 	var exists bool
-	err := db.QueryRowContext(ctx, tableQuery).Scan(&exists)
+	err := db.QueryRowContext(ctx, probe.tableQuery).Scan(&exists)
 	if err != nil || !exists {
 		return false, err
 	}
 
-	err = db.QueryRowContext(ctx, walletQuery).Scan(&exists)
+	err = db.QueryRowContext(ctx, probe.walletQuery).Scan(&exists)
 
 	return exists, err
 }
 
+// dirtyNativeWalletError builds the error returned for a dirty native SQL
+// wallet schema. Removal is only suggested when the store is known to hold no
+// wallet, because a populated store contains the wallet's keys.
+func dirtyNativeWalletError(probe *nativeWalletProbe, version int64,
+	hasWallet bool, rowErr error) error {
+
+	switch {
+	case rowErr != nil:
+		return fmt.Errorf("%w at version %d in %s; could not check "+
+			"for wallet data (%v), so do not remove it and "+
+			"repair the interrupted migration manually before "+
+			"restarting", ErrDirtyNativeSQLWallet, version,
+			probe.location, rowErr)
+
+	case hasWallet:
+		return fmt.Errorf("%w at version %d in %s; it contains "+
+			"wallet data, so do not remove it and repair the "+
+			"interrupted migration manually before restarting",
+			ErrDirtyNativeSQLWallet, version, probe.location)
+
+	default:
+		return fmt.Errorf("%w at version %d in %s; it holds no "+
+			"wallet yet because wallet creation was "+
+			"interrupted, %s before restarting to create the "+
+			"wallet again", ErrDirtyNativeSQLWallet, version,
+			probe.location, probe.removeHint)
+	}
+}
+
+// probeNativeWalletRow checks whether a native SQL wallet schema is clean and
+// whether its wallet table exists and contains at least one wallet row without
+// creating schemas or tables. It returns ErrDirtyNativeSQLWallet when the
+// schema records an interrupted migration, so that an interrupted first-time
+// creation does not report a non-existing wallet and fail again on the next
+// wallet creation attempt.
+func probeNativeWalletRow(ctx context.Context, db *sql.DB,
+	probe *nativeWalletProbe) (bool, error) {
+
+	dirty, version, err := nativeWalletSchemaDirty(ctx, db, probe)
+	if err != nil {
+		return false, err
+	}
+
+	hasWallet, err := nativeWalletRowExists(ctx, db, probe)
+	if dirty {
+		return false, dirtyNativeWalletError(
+			probe, version, hasWallet, err,
+		)
+	}
+
+	return hasWallet, err
+}
+
 // hasNativeSQLiteWallet reports whether a native SQLite wallet database at
 // sqlitePath exists on disk and contains at least one wallet row, without
-// creating or modifying database files.
+// creating or modifying database files. It returns ErrDirtyNativeSQLWallet if
+// the database records an interrupted schema migration.
 //
 // TODO(yy): temporary KVDB coexistence guard; remove once KVDB is deprecated so
 // NewManager + Start handles wallet discovery directly.
@@ -878,17 +995,25 @@ func hasNativeSQLiteWallet(ctx context.Context,
 		_ = db.Close()
 	}()
 
-	return probeNativeWalletRow(
-		ctx, db,
-		"SELECT EXISTS (SELECT 1 FROM sqlite_schema "+
+	return probeNativeWalletRow(ctx, db, &nativeWalletProbe{
+		location: fmt.Sprintf("native SQLite wallet database %q",
+			sqlitePath),
+		removeHint: "delete that file",
+		migrationsTableQuery: "SELECT EXISTS (SELECT 1 FROM " +
+			"sqlite_schema WHERE type = 'table' AND " +
+			"name = 'schema_migrations')",
+		migrationsQuery: "SELECT version, dirty FROM " +
+			"schema_migrations LIMIT 1",
+		tableQuery: "SELECT EXISTS (SELECT 1 FROM sqlite_schema " +
 			"WHERE type = 'table' AND name = 'wallets')",
-		"SELECT EXISTS (SELECT 1 FROM wallets)",
-	)
+		walletQuery: "SELECT EXISTS (SELECT 1 FROM wallets)",
+	})
 }
 
 // hasNativePostgresWalletDSN reports whether a native PostgreSQL wallet
 // database exists on the target DSN with at least one wallet row, without
-// creating schemas or tables.
+// creating schemas or tables. It returns ErrDirtyNativeSQLWallet if the wallet
+// schema records an interrupted schema migration.
 //
 // TODO(yy): temporary KVDB coexistence and pre-unlock discovery guard; remove
 // once KVDB is deprecated so NewManager + Start handles wallet discovery
@@ -904,11 +1029,20 @@ func hasNativePostgresWalletDSN(ctx context.Context,
 		_ = db.Close()
 	}()
 
-	return probeNativeWalletRow(
-		ctx, db,
-		"SELECT to_regclass('btcwallet.wallets') IS NOT NULL",
-		"SELECT EXISTS (SELECT 1 FROM btcwallet.wallets)",
-	)
+	return probeNativeWalletRow(ctx, db, &nativeWalletProbe{
+		location: "native PostgreSQL wallet schema \"btcwallet\"",
+		removeHint: "drop only that schema (DROP SCHEMA btcwallet " +
+			"CASCADE), never the whole database, which also " +
+			"holds lnd's channel state,",
+		migrationsTableQuery: "SELECT " +
+			"to_regclass('btcwallet.schema_migrations') " +
+			"IS NOT NULL",
+		migrationsQuery: "SELECT version, dirty FROM " +
+			"btcwallet.schema_migrations LIMIT 1",
+		tableQuery: "SELECT to_regclass('btcwallet.wallets') " +
+			"IS NOT NULL",
+		walletQuery: "SELECT EXISTS (SELECT 1 FROM btcwallet.wallets)",
+	})
 }
 
 // hasNativePostgresWallet reports whether a native PostgreSQL wallet database
@@ -932,7 +1066,9 @@ func hasNativePostgresWallet(ctx context.Context,
 
 // HasNativeSQLWallet reports whether a native SQL wallet exists on backend and
 // dataSource with at least one wallet row, without creating database files or
-// schemas.
+// schemas. It returns ErrDirtyNativeSQLWallet if the wallet store records an
+// interrupted schema migration, because such a store can neither be opened nor
+// used to create a new wallet until it is repaired or removed.
 //
 // TODO(yy): temporary KVDB coexistence and pre-unlock discovery guard; remove
 // once KVDB is deprecated so NewManager + Start handles wallet discovery

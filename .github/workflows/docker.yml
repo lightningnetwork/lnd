@@ -35,9 +35,18 @@ jobs:
         run: scripts/check-pgp-expiry.sh
 
   ########################
-  # Build and push the daily docker image
+  # Build and push the daily or tagged docker image
   ########################
   main:
+    # Skip tags pushed by the actor that publishes prebuilt images. Set
+    # RELEASE_PUBLISHER_ACTOR to its full GitHub login, including [bot]
+    # for an App. The manual override skips all tag builds. Daily builds
+    # ignore both settings.
+    if: >-
+      github.repository == 'lightningnetwork/lnd' &&
+      (github.event_name == 'schedule' ||
+       (vars.SKIP_TAG_DOCKER_BUILD != 'true' &&
+        github.actor != vars.RELEASE_PUBLISHER_ACTOR))
     runs-on: ubuntu-latest
     steps:
       - name: Set up QEMU

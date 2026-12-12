@@ -1355,6 +1355,12 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		TrafficShaper:             implCfg.TrafficShaper,
 		KeepFailedPaymentAttempts: cfg.KeepFailedPaymentAttempts,
 		ExternalPaymentLifecycle:  build.SwitchRPC,
+		ClaimEmbeddedDispatch: func() func() (func(), error) {
+			if build.SwitchRPC {
+				return s.htlcSwitch.ClaimEmbeddedDispatch
+			}
+			return nil
+		}(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("can't create router: %w", err)

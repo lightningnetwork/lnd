@@ -98,6 +98,15 @@ var (
 	// ErrSkipTempErr is returned when a non-MPP is made yet the
 	// skipTempErr flag is set.
 	ErrSkipTempErr = errors.New("cannot skip temp error for non-MPP")
+
+	// ErrExternalPaymentLifecycleActive is returned when the embedded
+	// ChannelRouter is asked to initiate or dispatch a new payment while
+	// an external controller (e.g., switchrpc) owns the HTLC attempt
+	// lifecycle. Allowing both routers to share the switch attempt store
+	// causes attempt ID collisions.
+	ErrExternalPaymentLifecycleActive = errors.New("embedded router " +
+		"payment dispatch is disabled while external payment " +
+		"lifecycle is active")
 )
 
 // PaymentAttemptDispatcher is used by the router to send payment attempts onto
@@ -343,6 +352,11 @@ type Config struct {
 	// managed by an external entity, and the dispatcher's payment store
 	// should not be cleaned on startup.
 	ExternalPaymentLifecycle bool
+
+	// ClaimEmbeddedDispatch, when non-nil, verifies that external
+	// switchrpc dispatch is inactive and acquires an in-flight guard held
+	// across SendHTLC until the returned release callback runs.
+	ClaimEmbeddedDispatch func() (func(), error)
 }
 
 // EdgeLocator is a struct used to identify a specific edge.
@@ -1127,6 +1141,14 @@ func spewPayment(payment *LightningPayment) lnutils.LogClosure {
 func (r *ChannelRouter) PreparePayment(payment *LightningPayment) (
 	PaymentSession, shards.ShardTracker, error) {
 
+	// Fail fast if external switchrpc dispatch already owns the store
+	// before creating payment state; do not hold the guard across routing.
+	release, err := r.claimEmbeddedDispatch()
+	if err != nil {
+		return nil, nil, err
+	}
+	release()
+
 	ctx := context.TODO()
 
 	// Assemble any custom data we want to send to the first hop only.
@@ -1196,6 +1218,25 @@ func (r *ChannelRouter) PreparePayment(payment *LightningPayment) (
 	return paySession, shardTracker, nil
 }
 
+// claimEmbeddedDispatch checks that external switchrpc dispatch is inactive
+// and returns the guard release callback, mapping external-ownership conflicts
+// to ErrExternalPaymentLifecycleActive.
+func (r *ChannelRouter) claimEmbeddedDispatch() (func(), error) {
+	if r.cfg.ClaimEmbeddedDispatch == nil {
+		return func() {}, nil
+	}
+
+	release, err := r.cfg.ClaimEmbeddedDispatch()
+	if errors.Is(err, htlcswitch.ErrExternalDispatchActive) {
+		return nil, ErrExternalPaymentLifecycleActive
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return release, nil
+}
+
 // SendToRoute sends a payment using the provided route and fails the payment
 // when an error is returned from the attempt.
 func (r *ChannelRouter) SendToRoute(_ context.Context, htlcHash lntypes.Hash,
@@ -1226,6 +1267,14 @@ func (r *ChannelRouter) sendToRoute(htlcHash lntypes.Hash, rt *route.Route,
 	skipTempErr bool,
 	firstHopCustomRecords lnwire.CustomRecords) (*paymentsdb.HTLCAttempt,
 	error) {
+
+	// Fail fast if external switchrpc dispatch already owns the store
+	// before registering an attempt.
+	release, claimErr := r.claimEmbeddedDispatch()
+	if claimErr != nil {
+		return nil, claimErr
+	}
+	release()
 
 	// TODO(ziggie): We cannot easily thread the context from the caller
 	// of this method because the payment lifecycle depends on the context
@@ -1634,6 +1683,16 @@ func (r *ChannelRouter) resumePayments() error {
 	} else {
 		log.Infof("Dispatcher attempt store cleanup disabled. " +
 			"Attempt information must be cleaned remotely.")
+	}
+
+	// When resuming in-flight embedded payments, verify external dispatch
+	// has not claimed the shared store before launching recovery.
+	if len(payments) > 0 {
+		release, err := r.claimEmbeddedDispatch()
+		if err != nil {
+			return err
+		}
+		release()
 	}
 
 	// launchPayment is a helper closure that handles resuming the payment.

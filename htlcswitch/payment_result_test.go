@@ -1268,3 +1268,285 @@ func TestMarkerCollision(t *testing.T) {
 		"marked for external lifecycle management",
 	)
 }
+
+// TestExternalDispatchActiveLifecycle verifies that InitAttempt activates
+// external dispatch exclusion, DisableRemoteRouter releases it after attempts
+// are deleted, and subsequent embedded claims do not block external InitAttempt
+// once the store is idle.
+func TestExternalDispatchActiveLifecycle(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: open a fresh external-lifecycle store and initialize an
+	// external payment attempt.
+	db := channeldb.OpenForTesting(t, t.TempDir())
+	store, err := newNetworkResultStore(db, true)
+	require.NoError(t, err)
+	require.NoError(t, store.InitAttempt(1))
+
+	// Act: attempt an embedded claim while external dispatch is active,
+	// then settle, delete attempt 1, disable remote routing, run a released
+	// embedded claim, and re-admit an external attempt on the idle store.
+	_, claimWhileExternal := store.ClaimEmbeddedDispatch()
+
+	require.NoError(t, store.StoreResult(1, &networkResult{
+		msg:          &lnwire.UpdateFulfillHTLC{},
+		unencrypted:  true,
+		isResolution: true,
+	}))
+	delRes, err := store.DeleteAttempts([]uint64{1})
+	require.NoError(t, err)
+	require.Equal(t, DeletionOK, delRes[1])
+
+	require.NoError(t, store.DisableRemoteRouter())
+	release, claimAfterDisable := store.ClaimEmbeddedDispatch()
+	if release != nil {
+		release()
+	}
+
+	reopenedLocal, err := newNetworkResultStore(db, false)
+	require.NoError(t, err)
+	require.NotNil(t, reopenedLocal)
+
+	reopenedExt, err := newNetworkResultStore(db, true)
+	require.NoError(t, err)
+	initAfterEmptyRoundTrip := reopenedExt.InitAttempt(2)
+
+	// Assert: embedded claim fails while external dispatch is active,
+	// succeeds after DisableRemoteRouter, leaves local reopen working, and
+	// does not permanently latch out subsequent external attempts.
+	require.ErrorIs(t, claimWhileExternal, ErrExternalDispatchActive)
+	require.NoError(t, claimAfterDisable)
+	require.NoError(t, initAfterEmptyRoundTrip)
+}
+
+// TestInitAttemptRejectsEmbeddedEntries verifies that external InitAttempt
+// rejects requests while embedded results or in-flight embedded guards exist,
+// and succeeds once embedded state is cleared or released.
+func TestInitAttemptRejectsEmbeddedEntries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("after direct store result", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: populate an external-lifecycle store via StoreResult
+		// without calling InitAttempt.
+		db := channeldb.OpenForTesting(t, t.TempDir())
+		store, err := newNetworkResultStore(db, true)
+		require.NoError(t, err)
+		require.NoError(t, store.StoreResult(1, &networkResult{
+			msg:          &lnwire.UpdateFulfillHTLC{},
+			unencrypted:  true,
+			isResolution: true,
+		}))
+
+		// Act: reject InitAttempt while entry 1 exists, verify embedded
+		// claim succeeds, clear entry 1 via CleanStore, and retry Init.
+		errSameID := store.InitAttempt(1)
+		errNewID := store.InitAttempt(2)
+		release, claimErr := store.ClaimEmbeddedDispatch()
+		if release != nil {
+			release()
+		}
+
+		require.NoError(t, store.CleanStore(nil))
+		errAfterClean := store.InitAttempt(1)
+
+		// Assert: InitAttempt returns ErrEmbeddedAttemptsExist while
+		// results exist, embedded claim succeeds, and cleanup restores
+		// external admission.
+		require.ErrorIs(t, errSameID, ErrEmbeddedAttemptsExist)
+		require.NotErrorIs(t, errSameID, ErrAmbiguousAttemptInit)
+		require.ErrorIs(t, errNewID, ErrEmbeddedAttemptsExist)
+		require.NoError(t, claimErr)
+		require.NoError(t, errAfterClean)
+	})
+
+	t.Run("while embedded claim active", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: acquire an active in-flight embedded dispatch guard
+		// without committing any database entry.
+		db := channeldb.OpenForTesting(t, t.TempDir())
+		store, err := newNetworkResultStore(db, true)
+		require.NoError(t, err)
+		release, err := store.ClaimEmbeddedDispatch()
+		require.NoError(t, err)
+
+		// Act: attempt InitAttempt and DisableRemoteRouter while held,
+		// then release the guard and retry both.
+		initWhileHeld := store.InitAttempt(1)
+		disableWhileHeld := store.DisableRemoteRouter()
+		release()
+		release()
+
+		disableAfterRelease := store.DisableRemoteRouter()
+		reopened, err := newNetworkResultStore(db, true)
+		require.NoError(t, err)
+		initAfterRelease := reopened.InitAttempt(1)
+
+		// Assert: both InitAttempt and DisableRemoteRouter reject while
+		// the embedded guard is held, and succeed once released.
+		require.ErrorIs(t, initWhileHeld, ErrEmbeddedAttemptsExist)
+		require.NotErrorIs(
+			t, initWhileHeld, ErrAmbiguousAttemptInit,
+		)
+		require.ErrorIs(t, disableWhileHeld, ErrAttemptEntriesExist)
+		require.NoError(t, disableAfterRelease)
+		require.NoError(t, initAfterRelease)
+	})
+}
+
+// TestOwnershipAfterUpgradePreservesExternalRetry verifies that reopening a
+// pre-upgrade switchrpc DB preserves idempotent external retries when pending
+// attempts exist, while settled legacy results preserve embedded routing and
+// release external admission once cleared.
+func TestOwnershipAfterUpgradePreservesExternalRetry(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pre-upgrade pending external database", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: simulate a pre-upgrade switchrpc DB holding
+		// externalLifecycleMarkerBucket and pending attempt 1 without
+		// externalDispatchActiveBucket.
+		db := channeldb.OpenForTesting(t, t.TempDir())
+		pendingMsg, err := lnwire.NewCustom(pendingHtlcMsgType, nil)
+		require.NoError(t, err)
+
+		var buf bytes.Buffer
+		err = serializeNetworkResult(&buf, &networkResult{
+			msg:          pendingMsg,
+			unencrypted:  true,
+			isResolution: false,
+		})
+		require.NoError(t, err)
+
+		var key [8]byte
+		binary.BigEndian.PutUint64(key[:], 1)
+
+		err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+			_, err := tx.CreateTopLevelBucket(
+				externalLifecycleMarkerBucket,
+			)
+			if err != nil {
+				return err
+			}
+
+			bkt, err := tx.CreateTopLevelBucket(
+				networkResultStoreBucketKey,
+			)
+			if err != nil {
+				return err
+			}
+
+			return bkt.Put(key[:], buf.Bytes())
+		}, func() {})
+		require.NoError(t, err)
+
+		// Act: reopen the DB with external lifecycle enabled, retry
+		// attempt 1, initialize attempt 2, and try embedded claim.
+		upgraded, err := newNetworkResultStore(db, true)
+		require.NoError(t, err)
+
+		retryErr := upgraded.InitAttempt(1)
+		newErr := upgraded.InitAttempt(2)
+		_, claimErr := upgraded.ClaimEmbeddedDispatch()
+
+		// Assert: attempt 1 returns ErrPaymentIDAlreadyExists, new
+		// attempt 2 succeeds, and embedded dispatch is rejected.
+		require.ErrorIs(t, retryErr, ErrPaymentIDAlreadyExists)
+		require.NoError(t, newErr)
+		require.ErrorIs(t, claimErr, ErrExternalDispatchActive)
+	})
+
+	t.Run("pre-upgrade settled legacy database", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: simulate a pre-upgrade switchrpc-built DB whose only
+		// stored result is a settled embedded payment (marker present,
+		// no pending placeholders).
+		db := channeldb.OpenForTesting(t, t.TempDir())
+		oldStore, err := newNetworkResultStore(db, true)
+		require.NoError(t, err)
+		require.NoError(t, oldStore.StoreResult(1, &networkResult{
+			msg:          &lnwire.UpdateFulfillHTLC{},
+			unencrypted:  true,
+			isResolution: true,
+		}))
+
+		// Act: reopen with external lifecycle enabled, verify embedded
+		// claim works, verify InitAttempt rejects while settled entry 1
+		// exists, delete entry 1, and retry InitAttempt.
+		upgraded, err := newNetworkResultStore(db, true)
+		require.NoError(t, err)
+
+		release, claimErr := upgraded.ClaimEmbeddedDispatch()
+		if release != nil {
+			release()
+		}
+		initBlocked := upgraded.InitAttempt(1)
+
+		delRes, err := upgraded.DeleteAttempts([]uint64{1})
+		require.NoError(t, err)
+		require.Equal(t, DeletionOK, delRes[1])
+
+		initAfterDelete := upgraded.InitAttempt(1)
+
+		// Assert: legacy settled DB admits embedded dispatches, blocks
+		// external init until cleared, and admits external afterwards.
+		require.NoError(t, claimErr)
+		require.ErrorIs(t, initBlocked, ErrEmbeddedAttemptsExist)
+		require.NoError(t, initAfterDelete)
+	})
+}
+
+// TestOwnershipConcurrentClaimAndInitAttempt verifies that racing
+// ClaimEmbeddedDispatch and InitAttempt on an empty store never allows both
+// dispatchers to succeed concurrently.
+func TestOwnershipConcurrentClaimAndInitAttempt(t *testing.T) {
+	t.Parallel()
+
+	const iterations = 25
+	for i := 0; i < iterations; i++ {
+		// Arrange: open a fresh external-lifecycle store and
+		// synchronize goroutine start with a barrier.
+		db := channeldb.OpenForTesting(t, t.TempDir())
+		store, err := newNetworkResultStore(db, true)
+		require.NoError(t, err)
+
+		var (
+			wg       sync.WaitGroup
+			release  func()
+			claimErr error
+			initErr  error
+		)
+		start := make(chan struct{})
+		wg.Add(2)
+
+		// Act: launch ClaimEmbeddedDispatch and InitAttempt
+		// concurrently against the same store.
+		go func() {
+			defer wg.Done()
+			<-start
+			release, claimErr = store.ClaimEmbeddedDispatch()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			initErr = store.InitAttempt(1)
+		}()
+
+		close(start)
+		wg.Wait()
+
+		// Assert: while release is still held (if ClaimEmbeddedDispatch
+		// won) or if InitAttempt won first, never both succeed.
+		if claimErr == nil {
+			require.ErrorIs(t, initErr, ErrEmbeddedAttemptsExist)
+			release()
+		} else {
+			require.ErrorIs(t, claimErr, ErrExternalDispatchActive)
+			require.NoError(t, initErr)
+		}
+	}
+}

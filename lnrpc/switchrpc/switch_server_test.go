@@ -164,6 +164,22 @@ func TestSendOnion(t *testing.T) {
 			expectedErrCode: codes.AlreadyExists,
 		},
 		{
+			// If embedded-router entries already occupy the store,
+			// SendOnion rejects external initialization with
+			// FailedPrecondition rather than sharing IDs.
+			name: "embedded attempts exist in store",
+			setup: func(t *testing.T, s *Server,
+				req *SendOnionRequest) {
+
+				attemptStore := s.cfg.AttemptStore
+				store, ok := attemptStore.(*mockAttemptStore)
+				require.True(t, ok)
+				store.initErr = htlcswitch.
+					ErrEmbeddedAttemptsExist
+			},
+			expectedErrCode: codes.FailedPrecondition,
+		},
+		{
 			name: "ambiguous attempt init error",
 			setup: func(t *testing.T, s *Server,
 				req *SendOnionRequest) {

@@ -315,6 +315,13 @@ func (s *Server) SendOnion(_ context.Context,
 				attemptID)
 		}
 
+		// If the store holds prior embedded-router attempts, refuse
+		// external dispatch rather than sharing the attempt ID space.
+		if errors.Is(initErr, htlcswitch.ErrEmbeddedAttemptsExist) {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"unable to send onion: %v", initErr)
+		}
+
 		// If we receive an initialization error, we'll return the error
 		// directly to the caller so they can handle the ambiguity.
 		log.Errorf("Unable to initialize attempt id=%d: %v", attemptID,

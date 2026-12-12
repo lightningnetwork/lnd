@@ -15,10 +15,53 @@ import (
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// strictAttemptStoreMock asserts expected AttemptStore mutations around
+// stateless validation and disabled-router error paths.
+type strictAttemptStoreMock struct {
+	mock.Mock
+	htlcswitch.AttemptStore
+}
+
+// InitAttempt delegates attempt initialization to mock.Mock so tests can
+// enforce exact call expectations and return values.
+func (m *strictAttemptStoreMock) InitAttempt(attemptID uint64) error {
+	args := m.Called(attemptID)
+	return args.Error(0)
+}
+
+// FailPendingAttempt delegates pending-attempt rollback to mock.Mock so tests
+// can verify pre-initialization failures never mutate the store.
+func (m *strictAttemptStoreMock) FailPendingAttempt(attemptID uint64,
+	reason *htlcswitch.LinkError) error {
+
+	args := m.Called(attemptID, reason)
+	return args.Error(0)
+}
+
+// strictHtlcDispatcherMock asserts exact arguments and context propagation on
+// HtlcDispatcher calls.
+type strictHtlcDispatcherMock struct {
+	mock.Mock
+	HtlcDispatcher
+}
+
+// GetAttemptResultCtx delegates result subscription to mock.Mock so tests can
+// verify exact context propagation and return a controlled channel.
+func (m *strictHtlcDispatcherMock) GetAttemptResultCtx(ctx context.Context,
+	attemptID uint64, paymentHash lntypes.Hash,
+	deobfuscator htlcswitch.ErrorDecrypter) (
+	<-chan *htlcswitch.PaymentResult, error) {
+
+	args := m.Called(ctx, attemptID, paymentHash, deobfuscator)
+	resChan, _ := args.Get(0).(<-chan *htlcswitch.PaymentResult)
+	return resChan, args.Error(1)
+}
 
 // TestSendOnion is a unit test that rigorously verifies the behavior of the
 // SendOnion RPC handler in isolation. It ensures that the server correctly
@@ -104,6 +147,13 @@ func TestSendOnion(t *testing.T) {
 			setup: func(t *testing.T, s *Server,
 				req *SendOnionRequest) {
 
+				// Also assert stateless validation never calls
+				// InitAttempt or FailPendingAttempt.
+				strictStore := &strictAttemptStoreMock{}
+				t.Cleanup(func() {
+					strictStore.AssertExpectations(t)
+				})
+				s.cfg.AttemptStore = strictStore
 				req.Amount = 0
 			},
 			expectedErrCode: codes.InvalidArgument,
@@ -464,16 +514,6 @@ func TestTrackOnion(t *testing.T) {
 			expectedErrCode: codes.InvalidArgument,
 		},
 		{
-			name:  "context canceled",
-			setup: nil, // No setup needed, mock will block.
-			getCtx: func() context.Context {
-				ctx, cancel := context.WithCancel(t.Context())
-				cancel()
-				return ctx
-			},
-			expectedErrCode: codes.Canceled,
-		},
-		{
 			name: "invalid decryptor args",
 			setup: func(t *testing.T, m *mockPayer,
 				req *TrackOnionRequest) {
@@ -577,6 +617,46 @@ func TestTrackOnion(t *testing.T) {
 			tc.checkResponse(t, resp)
 		})
 	}
+
+	// Verify context propagation and closed-channel cancellation ordering
+	// using a strict mock dispatcher that returns an already-closed
+	// channel (simulating waiter teardown winning the select).
+	t.Run("context canceled", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: create a canceled context and a closed result
+		// channel expected via GetAttemptResultCtx.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		closedChan := make(chan *htlcswitch.PaymentResult)
+		close(closedChan)
+
+		req := makeValidRequest()
+		dispatcher := &strictHtlcDispatcherMock{}
+		t.Cleanup(func() {
+			dispatcher.AssertExpectations(t)
+		})
+		dispatcher.On(
+			"GetAttemptResultCtx", ctx, req.AttemptId,
+			mock.Anything, mock.Anything,
+		).Return(
+			(<-chan *htlcswitch.PaymentResult)(closedChan), nil,
+		).Once()
+
+		server, _, err := New(&Config{
+			HtlcDispatcher: dispatcher,
+		})
+		require.NoError(t, err)
+
+		// Act: invoke TrackOnion with the canceled context.
+		resp, err := server.TrackOnion(ctx, req)
+
+		// Assert: Canceled is preserved even when the result channel
+		// is closed simultaneously.
+		require.Nil(t, resp)
+		require.Equal(t, codes.Canceled, status.Code(err))
+	})
 }
 
 // TestBuildOnion is a unit test that verifies the behavior of the BuildOnion
@@ -1527,4 +1607,42 @@ func TestGetSendOnionFailureDetails(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSendOnionRemoteRouterDisabled verifies that SendOnion returns
+// FailedPrecondition when the external lifecycle marker was removed by
+// DisableRemoteRouter.
+func TestSendOnionRemoteRouterDisabled(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure the AttemptStore mock to return
+	// ErrRemoteRouterDisabled from InitAttempt.
+	strictStore := &strictAttemptStoreMock{}
+	t.Cleanup(func() {
+		strictStore.AssertExpectations(t)
+	})
+	strictStore.On("InitAttempt", uint64(55)).Return(
+		htlcswitch.ErrRemoteRouterDisabled,
+	).Once()
+
+	server, _, err := New(&Config{
+		HtlcDispatcher: &mockPayer{},
+		AttemptStore:   strictStore,
+	})
+	require.NoError(t, err)
+
+	req := &SendOnionRequest{
+		OnionBlob:      make([]byte, lnwire.OnionPacketSize),
+		PaymentHash:    make([]byte, 32),
+		AttemptId:      55,
+		Amount:         1000,
+		FirstHopChanId: 12345,
+	}
+
+	// Act: invoke SendOnion after remote router disable.
+	resp, err := server.SendOnion(t.Context(), req)
+
+	// Assert: SendOnion returns codes.FailedPrecondition.
+	require.Nil(t, resp)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 }

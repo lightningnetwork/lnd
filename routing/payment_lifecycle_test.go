@@ -2244,3 +2244,55 @@ func TestReloadInflightAttemptsSettlementDespiteSkip(t *testing.T) {
 	require.Equal(t, result, r.result)
 	require.Equal(t, a1.AttemptID, r.attempt.AttemptID)
 }
+
+// TestSendAttemptClaimEmbeddedDispatchRejected verifies that sendAttempt fails
+// both the payment and attempt without invoking Payer.SendHTLC when
+// ClaimEmbeddedDispatch reports active external dispatch.
+func TestSendAttemptClaimEmbeddedDispatchRejected(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure a payment lifecycle whose router rejects embedded
+	// dispatch claims due to active external dispatch, and assert zero
+	// Payer.SendHTLC calls via mock expectations.
+	p, m := newTestPaymentLifecycle(t)
+	p.router.cfg.ClaimEmbeddedDispatch = func() (func(), error) {
+		return nil, htlcswitch.ErrExternalDispatchActive
+	}
+
+	paymentAmt := lnwire.MilliSatoshi(10000)
+	rt := createDummyRoute(t, paymentAmt)
+	sessionKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	attemptID := uint64(42)
+	attempt, err := paymentsdb.NewHtlcAttempt(
+		attemptID, sessionKey, *rt, time.Now(), &p.identifier,
+	)
+	require.NoError(t, err)
+
+	now := time.Now()
+	m.control.On("FailPayment",
+		p.identifier, paymentsdb.FailureReasonError,
+	).Return(nil).Once()
+	m.clock.On("Now").Return(now).Once()
+	m.shardTracker.On("CancelShard", attemptID).Return(nil).Once()
+	m.control.On("FailAttempt",
+		p.identifier, attemptID, mock.Anything,
+	).Return(&paymentsdb.HTLCAttempt{
+		HTLCAttemptInfo: paymentsdb.HTLCAttemptInfo{
+			AttemptID: attemptID,
+		},
+	}, nil).Once()
+
+	// Act: attempt to send the registered attempt while external
+	// dispatch is active.
+	res, err := p.sendAttempt(t.Context(), attempt)
+
+	// Assert: sendAttempt records FailureReasonError without touching Payer
+	// and returns ErrExternalPaymentLifecycleActive in attemptResult.
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.NotNil(t, res.attempt)
+	require.Equal(t, attemptID, res.attempt.AttemptID)
+	require.ErrorIs(t, res.err, ErrExternalPaymentLifecycleActive)
+}

@@ -3,6 +3,7 @@ package routerrpc
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"maps"
 	"slices"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/lightningnetwork/lnd/htlcswitch"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnwire"
 	paymentsdb "github.com/lightningnetwork/lnd/payments/db"
@@ -21,6 +23,8 @@ import (
 	"github.com/lightningnetwork/lnd/zpay32"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type streamMock struct {
@@ -931,4 +935,79 @@ func TestMacPermissionsCoverage(t *testing.T) {
 	for method, ops := range macPermissions {
 		require.NotEmpty(t, ops, "%s requires no permissions", method)
 	}
+}
+
+// TestExternalLifecycleRejectsEmbeddedRouterRPCs verifies that SendPaymentV2
+// and SendToRouteV2 return FailedPrecondition when the router is configured for
+// external payment lifecycle management.
+func TestExternalLifecycleRejectsEmbeddedRouterRPCs(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: construct a minimal router and Server with
+	// ExternalPaymentLifecycle enabled and valid request payloads.
+	destKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	destBytes := destKey.PubKey().SerializeCompressed()
+
+	selfKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	selfVertex := route.NewVertex(selfKey.PubKey())
+
+	router, err := routing.New(routing.Config{
+		ExternalPaymentLifecycle: true,
+		ClaimEmbeddedDispatch: func() (func(), error) {
+			return nil, htlcswitch.ErrExternalDispatchActive
+		},
+	})
+	require.NoError(t, err)
+
+	server := &Server{
+		cfg: &Config{
+			Router: router,
+			RouterBackend: &RouterBackend{
+				SelfNode: selfVertex,
+				ActiveNetParams: &chaincfg.
+					RegressionNetParams,
+				MaxTotalTimelock: 2016,
+				ShouldSetExpAccountability: func() bool {
+					return false
+				},
+			},
+		},
+	}
+
+	payHash := bytes.Repeat([]byte{0x02}, 32)
+	payReq := &SendPaymentRequest{
+		PaymentHash:    payHash,
+		Dest:           destBytes,
+		Amt:            1000,
+		FeeLimitMsat:   1000,
+		FinalCltvDelta: 40,
+	}
+	routeReq := &SendToRouteRequest{
+		PaymentHash: payHash,
+		Route: &lnrpc.Route{
+			Hops: []*lnrpc.Hop{{
+				ChanId:           1,
+				PubKey:           hex.EncodeToString(destBytes),
+				AmtToForwardMsat: 1000,
+				Expiry:           100,
+			}},
+		},
+	}
+
+	// Act: invoke SendPaymentV2 and SendToRouteV2 against the externally-
+	// managed router.
+	sendErr := server.SendPaymentV2(
+		payReq, makeStreamMock(t.Context()),
+	)
+	attempt, routeErr := server.SendToRouteV2(t.Context(), routeReq)
+
+	// Assert: both RPCs map ErrExternalPaymentLifecycleActive to
+	// codes.FailedPrecondition.
+	require.Error(t, sendErr)
+	require.Equal(t, codes.FailedPrecondition, status.Code(sendErr))
+	require.Error(t, routeErr)
+	require.Nil(t, attempt)
+	require.Equal(t, codes.FailedPrecondition, status.Code(routeErr))
 }

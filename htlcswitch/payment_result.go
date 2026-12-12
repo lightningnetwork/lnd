@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/htlcswitch/hop"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/multimutex"
@@ -51,12 +52,36 @@ var (
 		"attempt entries exist in store",
 	)
 
+	// ErrRemoteRouterDisabled is returned when InitAttempt is called on an
+	// external-lifecycle store after DisableRemoteRouter removed the
+	// external lifecycle marker.
+	ErrRemoteRouterDisabled = errors.New("remote router has been disabled")
+
+	// ErrEmbeddedAttemptsExist is returned when an external router tries
+	// to initialize an attempt while embedded router state owns the
+	// shared attempt store.
+	ErrEmbeddedAttemptsExist = errors.New(
+		"embedded router attempt entries exist in store",
+	)
+
+	// ErrExternalDispatchActive is returned when the embedded router tries
+	// to claim the shared attempt store while external switchrpc dispatch
+	// owns it.
+	ErrExternalDispatchActive = errors.New(
+		"external payment lifecycle dispatch is active",
+	)
+
 	// externalLifecycleMarkerBucket is a top-level bucket whose
 	// existence indicates that the payment lifecycle is managed
 	// externally. It prevents a local-mode binary from cleaning the
 	// attempt store on startup, which would destroy state needed by
 	// the external manager.
 	externalLifecycleMarkerBucket = []byte("external-lifecycle-marker")
+
+	// externalDispatchActiveBucket records that switchrpc external attempt
+	// initialization has been activated on this database so embedded
+	// router dispatches are rejected until DisableRemoteRouter clears it.
+	externalDispatchActiveBucket = []byte("external-dispatch-active")
 )
 
 // DeletionStatus represents the outcome of deleting a single attempt from
@@ -159,6 +184,20 @@ type networkResultStore struct {
 	// its read-then-write sequence from concurrent calls, and it maintains
 	// consistency between the database state and result subscribers.
 	attemptIDMtx *multimutex.Mutex[uint64]
+
+	// dispatchMtx serializes embedded-router admission guards against
+	// external InitAttempt and DisableRemoteRouter. Lock ordering when
+	// nested is attemptIDMtx -> dispatchMtx -> kvdb.
+	dispatchMtx sync.Mutex
+
+	// activeEmbeddedDispatches counts in-flight embedded SendHTLC calls
+	// between route admission and Switch circuit commit so InitAttempt and
+	// DisableRemoteRouter cannot race into the gap.
+	activeEmbeddedDispatches int
+
+	// externalLifecycle records whether the store runs in a build with
+	// external payment lifecycle support enabled.
+	externalLifecycle bool
 }
 
 func newNetworkResultStore(db kvdb.Backend,
@@ -194,16 +233,29 @@ func newNetworkResultStore(db kvdb.Backend,
 		}
 	}
 
-	// If the payment lifecycle is managed externally, write the marker.
-	// This is placed after the check above to ensure we don't write and
-	// then immediately fail in a misconfigured dev environment.
+	// If the payment lifecycle is managed externally, record the lifecycle
+	// marker and backfill externalDispatchActiveBucket when upgrading a DB
+	// that holds pending InitAttempt placeholders.
 	if externalLifecycle {
 		err := db.Update(func(tx kvdb.RwTx) error {
 			_, err := tx.CreateTopLevelBucket(
 				externalLifecycleMarkerBucket,
 			)
+			if err != nil {
+				return err
+			}
 
-			return err
+			extBkt := tx.ReadBucket(externalDispatchActiveBucket)
+			if extBkt == nil && hasPendingAttempts(tx) {
+				_, err := tx.CreateTopLevelBucket(
+					externalDispatchActiveBucket,
+				)
+				if err != nil {
+					return err
+				}
+			}
+
+			return nil
 		}, func() {})
 		if err != nil {
 			return nil, fmt.Errorf("unable to write external "+
@@ -212,9 +264,10 @@ func newNetworkResultStore(db kvdb.Backend,
 	}
 
 	return &networkResultStore{
-		backend:      db,
-		results:      make(map[uint64][]chan *networkResult),
-		attemptIDMtx: multimutex.NewMutex[uint64](),
+		backend:           db,
+		results:           make(map[uint64][]chan *networkResult),
+		attemptIDMtx:      multimutex.NewMutex[uint64](),
+		externalLifecycle: externalLifecycle,
 	}, nil
 }
 
@@ -239,7 +292,39 @@ func (store *networkResultStore) InitAttempt(attemptID uint64) error {
 	store.attemptIDMtx.Lock(attemptID)
 	defer store.attemptIDMtx.Unlock(attemptID)
 
+	if store.externalLifecycle {
+		store.dispatchMtx.Lock()
+		defer store.dispatchMtx.Unlock()
+	}
+
 	err := kvdb.Update(store.backend, func(tx kvdb.RwTx) error {
+		// Reject new external attempts once DisableRemoteRouter has
+		// cleared the marker so restarting under a local binary cannot
+		// discard un-tracked attempts.
+		if store.externalLifecycle &&
+			tx.ReadBucket(externalLifecycleMarkerBucket) == nil {
+
+			return ErrRemoteRouterDisabled
+		}
+
+		if store.externalLifecycle &&
+			store.activeEmbeddedDispatches > 0 {
+
+			return ErrEmbeddedAttemptsExist
+		}
+
+		// Before activating external dispatch mode, ensure the shared
+		// store does not already hold embedded results or live local
+		// circuits.
+		externalActive := tx.ReadBucket(
+			externalDispatchActiveBucket,
+		) != nil
+		if store.externalLifecycle && !externalActive {
+			if hasResultEntries(tx) || hasLocalSourceCircuit(tx) {
+				return ErrEmbeddedAttemptsExist
+			}
+		}
+
 		// Check if any attempt by this ID is already initialized or
 		// whether a result for the attempt exists in the store.
 		existingResult, err := fetchResult(tx, attemptID)
@@ -254,6 +339,15 @@ func (store *networkResultStore) InitAttempt(attemptID uint64) error {
 				attemptID)
 
 			return ErrPaymentIDAlreadyExists
+		}
+
+		if store.externalLifecycle && !externalActive {
+			_, err := tx.CreateTopLevelBucket(
+				externalDispatchActiveBucket,
+			)
+			if err != nil {
+				return err
+			}
 		}
 
 		// Create an empty networkResult to serve as place holder until
@@ -304,6 +398,12 @@ func (store *networkResultStore) InitAttempt(attemptID uint64) error {
 	if err != nil {
 		if errors.Is(err, ErrPaymentIDAlreadyExists) {
 			return ErrPaymentIDAlreadyExists
+		}
+		if errors.Is(err, ErrRemoteRouterDisabled) {
+			return ErrRemoteRouterDisabled
+		}
+		if errors.Is(err, ErrEmbeddedAttemptsExist) {
+			return ErrEmbeddedAttemptsExist
 		}
 
 		// If any unexpected internal error occurs (such as a database
@@ -716,43 +816,12 @@ func (store *networkResultStore) DeleteAttempts(
 func (store *networkResultStore) FetchPendingAttempts() ([]uint64, error) {
 	var pending []uint64
 	err := kvdb.View(store.backend, func(tx kvdb.RTx) error {
-		bucket := tx.ReadBucket(networkResultStoreBucketKey)
-		if bucket == nil {
-			return nil
-		}
-
-		return bucket.ForEach(func(k, v []byte) error {
-			// If the key is not 8 bytes, it's not a valid attempt
-			// ID.
-			if len(k) != 8 {
-				log.Warnf("Found invalid key of length %d in "+
-					"network result store", len(k))
-
-				return nil
-			}
-
-			// Deserialize the result to check its type.
-			r := bytes.NewReader(v)
-			result, err := deserializeNetworkResult(r)
-			if err != nil {
-				// If we can't deserialize, we'll log it and
-				// continue. The result will be removed by a
-				// call to CleanStore.
-				log.Warnf("Unable to deserialize result for "+
-					"key %x: %v", k, err)
-
-				return nil
-			}
-
-			// If the result is a pending result, add the attempt
-			// ID to our list.
-			if result.msg.MsgType() == pendingHtlcMsgType {
-				attemptID := binary.BigEndian.Uint64(k)
-				pending = append(pending, attemptID)
-			}
-
-			return nil
+		visitPendingAttempts(tx, func(attemptID uint64) bool {
+			pending = append(pending, attemptID)
+			return true
 		})
+
+		return nil
 	}, func() {
 		pending = nil
 	})
@@ -862,23 +931,157 @@ func newInternalFailureResult(linkErr *LinkError) (*networkResult, error) {
 // DisableRemoteRouter checks for attempt entries in the network result store
 // and if none are found, deletes the remote router marker from the database.
 func (store *networkResultStore) DisableRemoteRouter() error {
+	store.dispatchMtx.Lock()
+	defer store.dispatchMtx.Unlock()
+
+	if store.activeEmbeddedDispatches > 0 {
+		return ErrAttemptEntriesExist
+	}
+
 	return store.backend.Update(func(tx kvdb.RwTx) error {
-		// First, check if there are any attempt entries.
-		bucket := tx.ReadBucket(networkResultStoreBucketKey)
-		if bucket != nil {
-			cursor := bucket.ReadCursor()
-			k, _ := cursor.First()
-			if k != nil {
-				return ErrAttemptEntriesExist
-			}
+		// Refuse to disable while any result entries or in-flight local
+		// circuits remain in the database.
+		if hasResultEntries(tx) || hasLocalSourceCircuit(tx) {
+			return ErrAttemptEntriesExist
 		}
 
-		// If the attempt store is empty, we can delete the marker.
+		// If no active attempts remain, remove the external markers so
+		// embedded routing and local CleanStore may resume cleanly.
 		err := tx.DeleteTopLevelBucket(externalLifecycleMarkerBucket)
+		if err != nil && !errors.Is(err, kvdb.ErrBucketNotFound) {
+			return err
+		}
+
+		err = tx.DeleteTopLevelBucket(externalDispatchActiveBucket)
 		if err != nil && !errors.Is(err, kvdb.ErrBucketNotFound) {
 			return err
 		}
 
 		return nil
 	}, func() {})
+}
+
+// ClaimEmbeddedDispatch atomically verifies that external switchrpc dispatch
+// is not active and acquires an active embedded-dispatch guard until the
+// returned release closure is invoked.
+func (store *networkResultStore) ClaimEmbeddedDispatch() (func(), error) {
+	if !store.externalLifecycle {
+		return func() {}, nil
+	}
+
+	store.dispatchMtx.Lock()
+	defer store.dispatchMtx.Unlock()
+
+	var externalActive bool
+	err := kvdb.View(store.backend, func(tx kvdb.RTx) error {
+		externalActive = tx.ReadBucket(
+			externalDispatchActiveBucket,
+		) != nil
+
+		return nil
+	}, func() {
+		externalActive = false
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if externalActive {
+		return nil, ErrExternalDispatchActive
+	}
+
+	store.activeEmbeddedDispatches++
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			store.dispatchMtx.Lock()
+			store.activeEmbeddedDispatches--
+			store.dispatchMtx.Unlock()
+		})
+	}
+
+	return release, nil
+}
+
+// visitPendingAttempts iterates over all valid networkResultStoreBucketKey
+// entries in tx whose deserialized message has type pendingHtlcMsgType and
+// invokes visit with each attemptID until visit returns false or the scan ends.
+func visitPendingAttempts(tx kvdb.RTx, visit func(uint64) bool) {
+	bucket := tx.ReadBucket(networkResultStoreBucketKey)
+	if bucket == nil {
+		return
+	}
+
+	cursor := bucket.ReadCursor()
+	for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
+		// If the key is not 8 bytes, it's not a valid attempt ID.
+		if len(k) != 8 {
+			log.Warnf("Found invalid key of length %d in "+
+				"network result store", len(k))
+			continue
+		}
+
+		// Deserialize the result to check its type.
+		r := bytes.NewReader(v)
+		result, err := deserializeNetworkResult(r)
+		if err != nil {
+			// If we can't deserialize, we'll log it and continue.
+			// The result will be removed by a call to CleanStore.
+			log.Warnf("Unable to deserialize result for key %x: %v",
+				k, err)
+			continue
+		}
+
+		if result.msg.MsgType() != pendingHtlcMsgType {
+			continue
+		}
+
+		attemptID := binary.BigEndian.Uint64(k)
+		if !visit(attemptID) {
+			return
+		}
+	}
+}
+
+// hasPendingAttempts reports whether networkResultStoreBucketKey holds at
+// least one pending InitAttempt placeholder, identifying pre-upgrade external
+// switchrpc state without misclassifying settled legacy embedded results.
+func hasPendingAttempts(tx kvdb.RTx) bool {
+	var found bool
+	visitPendingAttempts(tx, func(uint64) bool {
+		found = true
+		return false
+	})
+
+	return found
+}
+
+// hasResultEntries reports whether the network result store currently holds at
+// least one entry.
+func hasResultEntries(tx kvdb.RTx) bool {
+	bucket := tx.ReadBucket(networkResultStoreBucketKey)
+	if bucket == nil {
+		return false
+	}
+
+	k, _ := bucket.ReadCursor().First()
+	return k != nil
+}
+
+// hasLocalSourceCircuit reports whether the switch circuit store holds any
+// originating local circuit (keyed under hop.Source). Callers must check
+// hasResultEntries(tx) first so external circuits with result entries are
+// already ruled out.
+func hasLocalSourceCircuit(tx kvdb.RTx) bool {
+	circuitBkt := tx.ReadBucket(circuitAddKey)
+	if circuitBkt == nil {
+		return false
+	}
+
+	var sourcePrefix [8]byte
+	binary.BigEndian.PutUint64(sourcePrefix[:], hop.Source.ToUint64())
+
+	k, _ := circuitBkt.ReadCursor().Seek(sourcePrefix[:])
+	return len(k) == 16 && bytes.HasPrefix(k, sourcePrefix[:])
 }

@@ -28,6 +28,18 @@ type ControlTower interface {
 	// completed, and the payment has reached a final settled state.
 	DeleteFailedAttempts(context.Context, lntypes.Hash) error
 
+	// DeletePayment deletes a payment from the DB given its payment hash.
+	// If failedHtlcsOnly is set, only failed HTLC attempts of the payment
+	// will be deleted.
+	DeletePayment(ctx context.Context, paymentHash lntypes.Hash,
+		failedHtlcsOnly bool) error
+
+	// DeletePayments deletes all completed and failed payments from the DB.
+	// If failedOnly is set, only failed payments will be deleted. If
+	// failedHtlcsOnly is set, only failed HTLC attempts will be deleted.
+	DeletePayments(ctx context.Context, failedOnly,
+		failedHtlcsOnly bool) (int, error)
+
 	// RegisterAttempt atomically records the provided HTLCAttemptInfo.
 	//
 	// NOTE: Subscribers should be notified by the new state of the payment.
@@ -145,6 +157,15 @@ type controlTower struct {
 	subscribers            map[lntypes.Hash][]*controlTowerSubscriberImpl
 	subscribersMtx         sync.Mutex
 
+	// deleteAllMtx serializes bulk payment deletions (DeletePayments)
+	// against per-payment write operations. Per-payment writes take a
+	// shared read lock before acquiring paymentsMtx, while DeletePayments
+	// takes the exclusive write lock.
+	//
+	// NOTE: The lock ordering is always deleteAllMtx -> paymentsMtx ->
+	// subscribersMtx.
+	deleteAllMtx sync.RWMutex
+
 	// paymentsMtx provides synchronization on the payment level to ensure
 	// that no race conditions occur in between updating the database and
 	// sending a notification.
@@ -170,15 +191,19 @@ func NewControlTower(db paymentsdb.DB) ControlTower {
 func (p *controlTower) InitPayment(ctx context.Context,
 	paymentHash lntypes.Hash, info *paymentsdb.PaymentCreationInfo) error {
 
+	// Take the locks before writing to the db so concurrent payment
+	// initialization and deletion serialize cleanly and subscribers cannot
+	// miss or duplicate an update.
+	p.deleteAllMtx.RLock()
+	defer p.deleteAllMtx.RUnlock()
+
+	p.paymentsMtx.Lock(paymentHash)
+	defer p.paymentsMtx.Unlock(paymentHash)
+
 	err := p.db.InitPayment(ctx, paymentHash, info)
 	if err != nil {
 		return err
 	}
-
-	// Take lock before querying the db to prevent missing or duplicating
-	// an update.
-	p.paymentsMtx.Lock(paymentHash)
-	defer p.paymentsMtx.Unlock(paymentHash)
 
 	payment, err := p.db.FetchPayment(ctx, paymentHash)
 	if err != nil {
@@ -195,13 +220,49 @@ func (p *controlTower) InitPayment(ctx context.Context,
 func (p *controlTower) DeleteFailedAttempts(ctx context.Context,
 	paymentHash lntypes.Hash) error {
 
+	p.deleteAllMtx.RLock()
+	defer p.deleteAllMtx.RUnlock()
+
+	p.paymentsMtx.Lock(paymentHash)
+	defer p.paymentsMtx.Unlock(paymentHash)
+
 	return p.db.DeleteFailedAttempts(ctx, paymentHash)
+}
+
+// DeletePayment deletes a payment from the DB given its payment hash. If
+// failedHtlcsOnly is set, only failed HTLC attempts of the payment will be
+// deleted.
+func (p *controlTower) DeletePayment(ctx context.Context,
+	paymentHash lntypes.Hash, failedHtlcsOnly bool) error {
+
+	p.deleteAllMtx.RLock()
+	defer p.deleteAllMtx.RUnlock()
+
+	p.paymentsMtx.Lock(paymentHash)
+	defer p.paymentsMtx.Unlock(paymentHash)
+
+	return p.db.DeletePayment(ctx, paymentHash, failedHtlcsOnly)
+}
+
+// DeletePayments deletes all completed and failed payments from the DB. If
+// failedOnly is set, only failed payments will be deleted. If failedHtlcsOnly
+// is set, only failed HTLC attempts will be deleted.
+func (p *controlTower) DeletePayments(ctx context.Context, failedOnly,
+	failedHtlcsOnly bool) (int, error) {
+
+	p.deleteAllMtx.Lock()
+	defer p.deleteAllMtx.Unlock()
+
+	return p.db.DeletePayments(ctx, failedOnly, failedHtlcsOnly)
 }
 
 // RegisterAttempt atomically records the provided HTLCAttemptInfo to the
 // DB.
 func (p *controlTower) RegisterAttempt(ctx context.Context,
 	paymentHash lntypes.Hash, attempt *paymentsdb.HTLCAttemptInfo) error {
+
+	p.deleteAllMtx.RLock()
+	defer p.deleteAllMtx.RUnlock()
 
 	p.paymentsMtx.Lock(paymentHash)
 	defer p.paymentsMtx.Unlock(paymentHash)
@@ -225,6 +286,9 @@ func (p *controlTower) SettleAttempt(ctx context.Context,
 	settleInfo *paymentsdb.HTLCSettleInfo) (*paymentsdb.HTLCAttempt,
 	error) {
 
+	p.deleteAllMtx.RLock()
+	defer p.deleteAllMtx.RUnlock()
+
 	p.paymentsMtx.Lock(paymentHash)
 	defer p.paymentsMtx.Unlock(paymentHash)
 
@@ -245,6 +309,9 @@ func (p *controlTower) SettleAttempt(ctx context.Context,
 func (p *controlTower) FailAttempt(ctx context.Context,
 	paymentHash lntypes.Hash, attemptID uint64,
 	failInfo *paymentsdb.HTLCFailInfo) (*paymentsdb.HTLCAttempt, error) {
+
+	p.deleteAllMtx.RLock()
+	defer p.deleteAllMtx.RUnlock()
 
 	p.paymentsMtx.Lock(paymentHash)
 	defer p.paymentsMtx.Unlock(paymentHash)
@@ -277,6 +344,9 @@ func (p *controlTower) FetchPayment(ctx context.Context,
 // failed.
 func (p *controlTower) FailPayment(ctx context.Context,
 	paymentHash lntypes.Hash, reason paymentsdb.FailureReason) error {
+
+	p.deleteAllMtx.RLock()
+	defer p.deleteAllMtx.RUnlock()
 
 	p.paymentsMtx.Lock(paymentHash)
 	defer p.paymentsMtx.Unlock(paymentHash)

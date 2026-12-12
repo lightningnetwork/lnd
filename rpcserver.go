@@ -7273,7 +7273,9 @@ func (r *rpcServer) DeletePayment(ctx context.Context,
 	rpcsLog.Infof("[DeletePayment] payment_identifier=%v, "+
 		"failed_htlcs_only=%v", hash, req.FailedHtlcsOnly)
 
-	err = r.server.paymentsDB.DeletePayment(ctx, hash, req.FailedHtlcsOnly)
+	err = r.server.controlTower.DeletePayment(
+		ctx, hash, req.FailedHtlcsOnly,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -7313,7 +7315,7 @@ func (r *rpcServer) DeleteAllPayments(ctx context.Context,
 		"failed_htlcs_only=%v", req.FailedPaymentsOnly,
 		req.FailedHtlcsOnly)
 
-	numDeletedPayments, err := r.server.paymentsDB.DeletePayments(
+	numDeletedPayments, err := r.server.controlTower.DeletePayments(
 		ctx, req.FailedPaymentsOnly, req.FailedHtlcsOnly,
 	)
 	if err != nil {

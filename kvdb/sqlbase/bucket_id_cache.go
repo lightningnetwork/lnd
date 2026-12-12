@@ -48,8 +48,9 @@ func newBucketIDKey(parentID *int64, key []byte) bucketIDKey {
 // transaction's own writes, as it reads from a single snapshot. Creating a
 // bucket adds it to the cache. Deleting a bucket cascades to an unknown set of
 // sub-buckets, and SQLite may hand out the ids of deleted buckets again, so a
-// delete clears the whole cache. Values can't replace buckets or be replaced
-// by them, so writing values never affects cached ids.
+// delete clears the whole cache. Under snapshot isolation a concurrent bucket
+// delete can allow a subsequent Put on the same key to succeed, so Put calls
+// invalidateOnValuePut to evict any stale cached bucket id for that key.
 type bucketIDCache struct {
 	// ids maps a bucket to its id. A nil id records that the bucket does
 	// not exist.
@@ -97,6 +98,28 @@ func (c *bucketIDCache) put(parentID *int64, key []byte, id *int64) {
 	}
 
 	c.ids[cacheKey] = id
+}
+
+// invalidateOnValuePut drops cached bucket ids if a Put succeeds on a key that
+// was previously cached as a bucket. Under REPEATABLE READ, that can happen
+// when another transaction deleted the bucket (cascading to all of its
+// sub-buckets) and committed after our snapshot was taken. Clearing the cache
+// evicts any cascade-deleted descendant ids, and recording nil for this key
+// ensures subsequent NestedReadBucket calls in the same transaction do not
+// return the stale deleted bucket.
+func (c *bucketIDCache) invalidateOnValuePut(parentID *int64, key []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if len(c.ids) == 0 {
+		return
+	}
+
+	cacheKey := newBucketIDKey(parentID, key)
+	if id, ok := c.ids[cacheKey]; ok && id != nil {
+		clear(c.ids)
+		c.ids[cacheKey] = nil
+	}
 }
 
 // clear drops all cached bucket ids.

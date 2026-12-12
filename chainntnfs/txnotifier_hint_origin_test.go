@@ -638,3 +638,276 @@ func TestTxNotifierScriptPrefixCompletesBeforeReorg(t *testing.T) {
 		t, restarted.HistoricalDispatch.EndHeight, uint32(75),
 	)
 }
+
+// TestTxNotifierScriptSpendMatchPendingPrefix checks restart coverage when a
+// newer spend of a watched script disconnects while an earlier scan is pending.
+func TestTxNotifierScriptSpendMatchPendingPrefix(t *testing.T) {
+	// Arrange: Set up two distinct spends of the same script where only
+	// the older spend will remain on chain after tip 100 disconnects.
+	cache := newMockHintCache()
+	n := chainntnfs.NewTxNotifier(
+		74, chainntnfs.ReorgSafetyLimit, cache, cache,
+	)
+	request, err := chainntnfs.NewSpendRequest(nil, testRawScript)
+	require.NoError(t, err)
+	require.NoError(t, cache.CommitSpendHints(chainntnfs.SpendHints{
+		request: {
+			Height: 90,
+			Origin: 50,
+		},
+	}))
+
+	older := wire.NewMsgTx(2)
+	older.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{
+			Index: 1,
+		},
+		SignatureScript: testSigScript,
+		Witness:         testWitness,
+	})
+	newer := older.Copy()
+	newer.TxIn[0].PreviousOutPoint.Index = 2
+	newerHash := newer.TxHash()
+
+	at75 := btcutil.NewBlock(&wire.MsgBlock{
+		Transactions: []*wire.MsgTx{older},
+	})
+	at100 := btcutil.NewBlock(&wire.MsgBlock{
+		Transactions: []*wire.MsgTx{newer},
+	})
+	require.NoError(t, n.ConnectTip(at75, 75))
+	require.NoError(t, n.NotifyHeight(75))
+	advanceEmptyChain(t, n, 76, 99)
+	require.NoError(t, n.ConnectTip(at100, 100))
+	require.NoError(t, n.NotifyHeight(100))
+
+	// Register by script after both spends so the newer spend falls in
+	// the initial scan and the older spend falls in the pending prefix.
+	late, err := n.RegisterSpend(nil, testRawScript, 90)
+	require.NoError(t, err)
+	require.NotNil(t, late.HistoricalDispatch)
+	early, err := n.RegisterSpend(nil, testRawScript, 50)
+	require.NoError(t, err)
+	require.NotNil(t, early.HistoricalDispatch)
+
+	// Act: Report only the later spend at 100 while the prefix scan is
+	// still pending, then disconnect block 100, connect an empty tip, and
+	// observe hint state at each step before restarting the notifier.
+	err = n.UpdateSpendDetails(request, &chainntnfs.SpendDetail{
+		SpentOutPoint:  &newer.TxIn[0].PreviousOutPoint,
+		SpenderTxHash:  &newerHash,
+		SpendingTx:     newer,
+		SpendingHeight: 100,
+	})
+	require.NoError(t, err)
+	select {
+	case details := <-early.Event.Spend:
+		require.Equal(t, newerHash, *details.SpenderTxHash)
+	default:
+		require.FailNow(t, "missing spend while prefix is pending")
+	}
+
+	_, matchErr := cache.QuerySpendHintWithOrigin(request)
+	require.NoError(t, n.DisconnectTip(100))
+	_, reorgErr := cache.QuerySpendHintWithOrigin(request)
+	advanceEmptyChain(t, n, 100, 100)
+	_, tipErr := cache.QuerySpendHintWithOrigin(request)
+	require.NoError(t, n.DisconnectTip(100))
+	n.TearDown()
+
+	// Assert: Neither the match, its disconnect, nor the empty replacement
+	// block persisted a hint, and restarting schedules a scan covering 75.
+	require.ErrorIs(t, matchErr, chainntnfs.ErrSpendHintNotFound)
+	require.ErrorIs(t, reorgErr, chainntnfs.ErrSpendHintNotFound)
+	require.ErrorIs(t, tipErr, chainntnfs.ErrSpendHintNotFound)
+
+	n = chainntnfs.NewTxNotifier(
+		99, chainntnfs.ReorgSafetyLimit, cache, cache,
+	)
+	t.Cleanup(n.TearDown)
+	restarted, err := n.RegisterSpend(nil, testRawScript, 50)
+	require.NoError(t, err)
+	require.NotNil(t, restarted.HistoricalDispatch)
+	require.EqualValues(t, 50, restarted.HistoricalDispatch.StartHeight)
+	require.GreaterOrEqual(
+		t, restarted.HistoricalDispatch.EndHeight, uint32(75),
+	)
+}
+
+// TestTxNotifierScriptSpendMatchAfterRollback checks that restarting after a
+// tip spend match can recover a spend below the previous chain's cached hint.
+func TestTxNotifierScriptSpendMatchAfterRollback(t *testing.T) {
+	// Arrange: Seed a cached spend hint verified on the old chain and two
+	// pending script spend scans before the replacement block connects.
+	cache := newMockHintCache()
+	request, err := chainntnfs.NewSpendRequest(nil, testRawScript)
+	require.NoError(t, err)
+	require.NoError(t, cache.CommitSpendHints(chainntnfs.SpendHints{
+		request: {
+			Height: 100,
+			Origin: 50,
+		},
+	}))
+
+	n := chainntnfs.NewTxNotifier(
+		100, chainntnfs.ReorgSafetyLimit, cache, cache,
+	)
+	_, err = n.RegisterSpend(nil, testRawScript, 100)
+	require.NoError(t, err)
+	early, err := n.RegisterSpend(nil, testRawScript, 50)
+	require.NoError(t, err)
+	require.NotNil(t, early.HistoricalDispatch)
+
+	spendTx := wire.NewMsgTx(2)
+	spendTx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{
+			Index: 3,
+		},
+		SignatureScript: testSigScript,
+	})
+	block := btcutil.NewBlock(&wire.MsgBlock{
+		Transactions: []*wire.MsgTx{spendTx},
+	})
+
+	// Act: Roll back two blocks, connect a replacement block carrying the
+	// spend at 99 below the cached hint, advance to 100, and restart.
+	require.NoError(t, n.DisconnectTip(100))
+	require.NoError(t, n.DisconnectTip(99))
+	require.NoError(t, n.ConnectTip(block, 99))
+	require.NoError(t, n.NotifyHeight(99))
+	advanceEmptyChain(t, n, 100, 100)
+	n.TearDown()
+
+	// Assert: Because pending script scans were outstanding when the tip
+	// spend arrived, restarting still schedules a scan covering height 99.
+	n = chainntnfs.NewTxNotifier(
+		100, chainntnfs.ReorgSafetyLimit, cache, cache,
+	)
+	t.Cleanup(n.TearDown)
+	restarted, err := n.RegisterSpend(nil, testRawScript, 50)
+	require.NoError(t, err)
+	require.NotNil(t, restarted.HistoricalDispatch)
+	require.LessOrEqual(
+		t, restarted.HistoricalDispatch.StartHeight, uint32(99),
+	)
+	require.GreaterOrEqual(
+		t, restarted.HistoricalDispatch.EndHeight, uint32(99),
+	)
+}
+
+// TestTxNotifierScriptSpendPrefixCompletesBeforeReorg checks that a prefix
+// spend reported while a newer spend is active remains discoverable on restart.
+func TestTxNotifierScriptSpendPrefixCompletesBeforeReorg(t *testing.T) {
+	// Arrange: Register overlapping script spend subscriptions at hints
+	// 90 and 50 so two historical scans cover spends at 100 and 75.
+	cache := newMockHintCache()
+	n := chainntnfs.NewTxNotifier(
+		100, chainntnfs.ReorgSafetyLimit, cache, cache,
+	)
+	_, err := n.RegisterSpend(nil, testRawScript, 90)
+	require.NoError(t, err)
+	early, err := n.RegisterSpend(nil, testRawScript, 50)
+	require.NoError(t, err)
+	require.NotNil(t, early.HistoricalDispatch)
+	request := early.HistoricalDispatch.SpendRequest
+
+	older := wire.NewMsgTx(2)
+	older.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{
+			Index: 1,
+		},
+		SignatureScript: testSigScript,
+		Witness:         testWitness,
+	})
+	newer := older.Copy()
+	newer.TxIn[0].PreviousOutPoint.Index = 2
+	olderHash := older.TxHash()
+	newerHash := newer.TxHash()
+
+	// Act: Complete both scans while tip is 100, then disconnect block
+	// 100 and tear down the notifier while retaining the hint cache.
+	err = n.UpdateSpendDetails(request, &chainntnfs.SpendDetail{
+		SpentOutPoint:  &newer.TxIn[0].PreviousOutPoint,
+		SpenderTxHash:  &newerHash,
+		SpendingTx:     newer,
+		SpendingHeight: 100,
+	})
+	require.NoError(t, err)
+	err = n.UpdateSpendDetails(request, &chainntnfs.SpendDetail{
+		SpentOutPoint:  &older.TxIn[0].PreviousOutPoint,
+		SpenderTxHash:  &olderHash,
+		SpendingTx:     older,
+		SpendingHeight: 75,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n.DisconnectTip(100))
+	n.TearDown()
+
+	// Assert: Restarting with hint 75 still schedules a historical spend
+	// scan covering height 75 for the surviving earlier spend.
+	n = chainntnfs.NewTxNotifier(
+		99, chainntnfs.ReorgSafetyLimit, cache, cache,
+	)
+	t.Cleanup(n.TearDown)
+	restarted, err := n.RegisterSpend(nil, testRawScript, 75)
+	require.NoError(t, err)
+	require.NotNil(t, restarted.HistoricalDispatch)
+	require.EqualValues(t, 75, restarted.HistoricalDispatch.StartHeight)
+	require.GreaterOrEqual(
+		t, restarted.HistoricalDispatch.EndHeight, uint32(75),
+	)
+}
+
+// TestTxNotifierScriptPrefixMultipleMatchesBeforeReorg checks that returning an
+// earliest match from an ascending prefix scan while a higher confirmation is
+// active preserves coverage for intermediate surviving payments on restart.
+func TestTxNotifierScriptPrefixMultipleMatchesBeforeReorg(t *testing.T) {
+	// Arrange: Register overlapping script subscriptions at hints 90 and
+	// 50 across three payments to the same script at 60, 75, and 100.
+	cache := newMockHintCache()
+	n := chainntnfs.NewTxNotifier(
+		100, chainntnfs.ReorgSafetyLimit, cache, cache,
+	)
+	script, earliest := staleHintTx("multi-prefix-payments")
+	middle := earliest.Copy()
+	middle.TxOut[0].Value++
+	latest := middle.Copy()
+	latest.TxOut[0].Value++
+
+	_, err := n.RegisterConf(nil, script, 1, 90)
+	require.NoError(t, err)
+	early, err := n.RegisterConf(nil, script, 1, 50)
+	require.NoError(t, err)
+	require.NotNil(t, early.HistoricalDispatch)
+	request := early.HistoricalDispatch.ConfRequest
+
+	// Act: Report the active match at 100, then report the earliest prefix
+	// match at 60 (as an ascending scanner does without visiting 75),
+	// disconnect block 100, and tear down while keeping the hint cache.
+	err = n.UpdateConfDetails(request, &chainntnfs.TxConfirmation{
+		Tx:          latest,
+		BlockHeight: 100,
+	})
+	require.NoError(t, err)
+	err = n.UpdateConfDetails(request, &chainntnfs.TxConfirmation{
+		Tx:          earliest,
+		BlockHeight: 60,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n.DisconnectTip(100))
+	n.TearDown()
+
+	// Assert: A restarted subscriber with hint 65 (above 60, below 75)
+	// still scans from 65 through 75 so the middle payment is not skipped.
+	n = chainntnfs.NewTxNotifier(
+		99, chainntnfs.ReorgSafetyLimit, cache, cache,
+	)
+	t.Cleanup(n.TearDown)
+	restarted, err := n.RegisterConf(nil, script, 1, 65)
+	require.NoError(t, err)
+	require.NotNil(t, restarted.HistoricalDispatch)
+	require.EqualValues(t, 65, restarted.HistoricalDispatch.StartHeight)
+	require.GreaterOrEqual(
+		t, restarted.HistoricalDispatch.EndHeight, uint32(75),
+	)
+}

@@ -28,6 +28,11 @@ jobs:
   ########################
   main:
     name: Release build
+    # The external publisher supplies the release binaries and draft assets.
+    # Use the same push actor as docker.yml and allow manual runs.
+    if: >-
+      github.event_name != 'push' ||
+      github.actor != vars.RELEASE_PUBLISHER_ACTOR
     runs-on: ubuntu-latest
     steps:
       - name: git checkout

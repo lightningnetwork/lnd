@@ -48,7 +48,17 @@ const (
 	SqliteBackend              = "sqlite"
 	DefaultBatchCommitInterval = 500 * time.Millisecond
 
+	// DefaultMaxConns specifies the default maximum number of database
+	// connections.
 	defaultPostgresMaxConnections = 50
+)
+
+// ErrDirtyNativeSQLWallet is returned when a native SQL wallet database has an
+// interrupted dirty schema migration on startup.
+var ErrDirtyNativeSQLWallet = errors.New("native SQL wallet database has " +
+	"a dirty schema migration")
+
+const (
 
 	// NSChannelDB is the namespace name that we use for the combined graph
 	// and channel state DB.
@@ -822,10 +832,54 @@ func NewBoltWalletProbe(dataSource string, noFreelistSync bool,
 	}
 }
 
-// probeNativeWalletRow checks whether a native SQL wallet table exists and
-// contains at least one wallet row without creating schemas or tables.
+// checkNativeWalletSchemaClean fails fast when a native SQL wallet's
+// schema_migrations table exists and records a dirty migration state so an
+// interrupted first-time creation does not report NON_EXISTING and crash on
+// subsequent InitWallet attempts.
+func checkNativeWalletSchemaClean(ctx context.Context, db *sql.DB,
+	migrationsTableQuery, migrationsQuery string) error {
+
+	var hasMigrationsTable bool
+	err := db.QueryRowContext(ctx, migrationsTableQuery).Scan(
+		&hasMigrationsTable,
+	)
+	if err != nil || !hasMigrationsTable {
+		return err
+	}
+
+	var (
+		version int64
+		dirty   bool
+	)
+	err = db.QueryRowContext(ctx, migrationsQuery).Scan(&version, &dirty)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	if dirty {
+		return fmt.Errorf("%w at version %d; repair or remove the "+
+			"incomplete wallet database before restarting",
+			ErrDirtyNativeSQLWallet, version)
+	}
+
+	return nil
+}
+
+// probeNativeWalletRow checks whether a native SQL wallet schema is clean and
+// whether its wallet table exists and contains at least one wallet row without
+// creating schemas or tables.
 func probeNativeWalletRow(ctx context.Context, db *sql.DB,
-	tableQuery, walletQuery string) (bool, error) {
+	migrationsTableQuery, migrationsQuery, tableQuery,
+	walletQuery string) (bool, error) {
+
+	if err := checkNativeWalletSchemaClean(
+		ctx, db, migrationsTableQuery, migrationsQuery,
+	); err != nil {
+		return false, err
+	}
 
 	var exists bool
 	err := db.QueryRowContext(ctx, tableQuery).Scan(&exists)
@@ -881,6 +935,9 @@ func hasNativeSQLiteWallet(ctx context.Context,
 	return probeNativeWalletRow(
 		ctx, db,
 		"SELECT EXISTS (SELECT 1 FROM sqlite_schema "+
+			"WHERE type = 'table' AND name = 'schema_migrations')",
+		"SELECT version, dirty FROM schema_migrations LIMIT 1",
+		"SELECT EXISTS (SELECT 1 FROM sqlite_schema "+
 			"WHERE type = 'table' AND name = 'wallets')",
 		"SELECT EXISTS (SELECT 1 FROM wallets)",
 	)
@@ -906,6 +963,10 @@ func hasNativePostgresWalletDSN(ctx context.Context,
 
 	return probeNativeWalletRow(
 		ctx, db,
+		"SELECT to_regclass('btcwallet.schema_migrations') "+
+			"IS NOT NULL",
+		"SELECT version, dirty FROM "+
+			"btcwallet.schema_migrations LIMIT 1",
 		"SELECT to_regclass('btcwallet.wallets') IS NOT NULL",
 		"SELECT EXISTS (SELECT 1 FROM btcwallet.wallets)",
 	)

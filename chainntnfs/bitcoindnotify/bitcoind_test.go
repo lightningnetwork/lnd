@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/chainntnfs"
@@ -365,4 +366,100 @@ func testHistoricalConfDetailsNoTxIndex(t *testing.T, rpcpolling bool) {
 		t.Fatal("should have found the transaction by manually " +
 			"scanning the chain, but did not")
 	}
+}
+
+// TestHistoricalScriptScansAscendingOrder verifies that bitcoind manual scans
+// for script-only confirmations and script-only spends scan ascending so the
+// earliest matching height is returned.
+func TestHistoricalScriptScansAscendingOrder(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start a bitcoind backend with txindex disabled and mine two
+	// payments to the same script in distinct blocks h1 < h2, then spend
+	// both outputs in distinct later blocks s1 < s2.
+	miner := unittest.NewMiner(t, unittest.NetParams, nil, true, 25)
+	bitcoindConn, netParams := unittest.NewBitcoindBackend(
+		t, unittest.NetParams, miner, false, true,
+	)
+	hintCache := initHintCache(t)
+	blockCache := blockcache.NewBlockCache(10000)
+	notifier := setUpNotifier(
+		t, bitcoindConn, netParams, hintCache, hintCache, blockCache,
+	)
+
+	op1, out1, privKey := chainntnfs.CreateSpendableOutput(t, miner)
+	_, h1, err := miner.Client.GetBestBlock()
+	require.NoError(t, err)
+
+	txid2, err := miner.SendOutputsWithoutChange(
+		[]*wire.TxOut{{
+			Value:    out1.Value,
+			PkScript: out1.PkScript,
+		}}, 10,
+	)
+	require.NoError(t, err)
+	require.NoError(t, chainntnfs.WaitForMempoolTx(miner, txid2))
+	_, err = miner.Client.Generate(1)
+	require.NoError(t, err)
+	_, h2, err := miner.Client.GetBestBlock()
+	require.NoError(t, err)
+
+	op2 := wire.NewOutPoint(txid2, 0)
+	spend1 := chainntnfs.CreateSpendTx(t, op1, out1, privKey)
+	spendHash1, err := miner.Client.SendRawTransaction(spend1, true)
+	require.NoError(t, err)
+	require.NoError(t, chainntnfs.WaitForMempoolTx(miner, spendHash1))
+	_, err = miner.Client.Generate(1)
+	require.NoError(t, err)
+	_, s1, err := miner.Client.GetBestBlock()
+	require.NoError(t, err)
+
+	spend2 := chainntnfs.CreateSpendTx(t, op2, out1, privKey)
+	spendHash2, err := miner.Client.SendRawTransaction(spend2, true)
+	require.NoError(t, err)
+	require.NoError(t, chainntnfs.WaitForMempoolTx(miner, spendHash2))
+	_, err = miner.Client.Generate(1)
+	require.NoError(t, err)
+	_, s2, err := miner.Client.GetBestBlock()
+	require.NoError(t, err)
+
+	currentHeight := syncNotifierWithMiner(t, notifier, miner)
+	scriptConfReq, err := chainntnfs.NewConfRequest(nil, out1.PkScript)
+	require.NoError(t, err)
+	tx2ConfReq, err := chainntnfs.NewConfRequest(txid2, out1.PkScript)
+	require.NoError(t, err)
+	scriptSpendReq, err := chainntnfs.NewSpendRequest(nil, out1.PkScript)
+	require.NoError(t, err)
+
+	// Act: Run manual confirmation and spend scans over the full range
+	// covering both pairs of blocks.
+	scriptConf, status, err := notifier.confDetailsManually(
+		scriptConfReq, uint32(h1), currentHeight,
+	)
+	require.NoError(t, err)
+	require.Equal(t, chainntnfs.TxFoundManually, status)
+
+	tx2Conf, status, err := notifier.confDetailsManually(
+		tx2ConfReq, uint32(h1), currentHeight,
+	)
+	require.NoError(t, err)
+	require.Equal(t, chainntnfs.TxFoundManually, status)
+
+	scriptSpend, err := notifier.historicalSpendDetails(
+		scriptSpendReq, uint32(s1), uint32(s2),
+	)
+	require.NoError(t, err)
+
+	// Assert: Script-only confirmation and spend scans return the earliest
+	// matching heights (h1 and s1), while concrete txid lookup finds h2.
+	require.NotNil(t, scriptConf)
+	require.Equal(t, uint32(h1), scriptConf.BlockHeight)
+	require.Equal(t, op1.Hash, scriptConf.Tx.TxHash())
+
+	require.NotNil(t, tx2Conf)
+	require.Equal(t, uint32(h2), tx2Conf.BlockHeight)
+
+	require.NotNil(t, scriptSpend)
+	require.Equal(t, s1, scriptSpend.SpendingHeight)
+	require.Equal(t, *spendHash1, *scriptSpend.SpenderTxHash)
 }

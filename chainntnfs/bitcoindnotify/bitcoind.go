@@ -590,15 +590,26 @@ func (b *BitcoindNotifier) historicalConfDetails(confRequest chainntnfs.ConfRequ
 
 // confDetailsManually looks up whether a transaction/output script has already
 // been included in a block in the active chain by scanning the chain's blocks
-// within the given range. If the transaction/output script is found, its
-// confirmation details are returned. Otherwise, nil is returned.
+// within the given range. Script-only requests scan ascending so the earliest
+// matching confirmation is returned first, whereas concrete txid requests scan
+// descending from the tip.
 func (b *BitcoindNotifier) confDetailsManually(confRequest chainntnfs.ConfRequest,
 	heightHint, currentHeight uint32) (*chainntnfs.TxConfirmation,
 	chainntnfs.TxConfStatus, error) {
 
-	// Begin scanning blocks at every height to determine where the
-	// transaction was included in.
-	for height := currentHeight; height >= heightHint && height > 0; height-- {
+	// Clamp the lower bound at height 1 and select scan direction. Using
+	// int64 avoids uint32 underflow when descending to height 1.
+	start := int64(max(heightHint, 1))
+	end := int64(currentHeight)
+	h, step := end, int64(-1)
+	if confRequest.TxID == chainntnfs.ZeroHash {
+		h, step = start, 1
+	}
+
+	// Scan blocks across the configured range in the chosen direction.
+	for ; h >= start && h <= end; h += step {
+		height := uint32(h)
+
 		// Ensure we haven't been requested to shut down before
 		// processing the next height.
 		select {
@@ -866,15 +877,25 @@ func (b *BitcoindNotifier) RegisterSpendNtfn(outpoint *wire.OutPoint,
 
 // historicalSpendDetails attempts to manually scan the chain within the given
 // height range for a transaction that spends the given outpoint/output script.
-// If one is found, the spend details are assembled and returned to the caller.
-// If the spend is not found, a nil spend detail will be returned.
+// Script-only requests scan ascending so the earliest spend is returned first,
+// whereas concrete outpoint requests scan descending.
 func (b *BitcoindNotifier) historicalSpendDetails(
 	spendRequest chainntnfs.SpendRequest, startHeight, endHeight uint32) (
 	*chainntnfs.SpendDetail, error) {
 
-	// Begin scanning blocks at every height to determine if the outpoint
-	// was spent.
-	for height := endHeight; height >= startHeight && height > 0; height-- {
+	// Clamp the lower bound at height 1 and select scan direction. Using
+	// int64 avoids uint32 underflow when descending to height 1.
+	start := int64(max(startHeight, 1))
+	end := int64(endHeight)
+	h, step := end, int64(-1)
+	if spendRequest.OutPoint == chainntnfs.ZeroOutPoint {
+		h, step = start, 1
+	}
+
+	// Scan blocks across the configured range in the chosen direction.
+	for ; h >= start && h <= end; h += step {
+		height := uint32(h)
+
 		// Ensure we haven't been requested to shut down before
 		// processing the next height.
 		select {

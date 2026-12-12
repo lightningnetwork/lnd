@@ -185,6 +185,16 @@ type RBFInfo struct {
 	Fee btcutil.Amount
 }
 
+const (
+	// maxMissingInputRetries bounds how many consecutive missing-input
+	// broadcast failures without a spend notification are retried before
+	// classifying the input as fatal (e.g., an orphaned commitment
+	// anchor). Retrying across a few attempts gives lagging chain backends
+	// time to deliver a confirmed spend notification without retrying true
+	// orphans indefinitely.
+	maxMissingInputRetries = 3
+)
+
 // SweeperInput is created when an input reaches the main loop for the first
 // time. It wraps the input and tracks all relevant state that is needed for
 // sweeping.
@@ -205,6 +215,10 @@ type SweeperInput struct {
 	// publishAttempts records the number of attempts that have already been
 	// made to sweep this tx.
 	publishAttempts int
+
+	// missingInputAttempts counts consecutive broadcast failures caused by
+	// ErrInputMissing without an observed spend notification.
+	missingInputAttempts int
 
 	// params contains the parameters that control the sweeping process.
 	params Params
@@ -1037,6 +1051,7 @@ func (s *UtxoSweeper) markInputsPublished(tr *TxRecord, set InputSet) error {
 
 		// Update the input's state.
 		pi.state = Published
+		pi.missingInputAttempts = 0
 
 		// Update the input's latest fee rate.
 		pi.lastFeeRate = chainfee.SatPerKWeight(tr.FeeRate)
@@ -1076,6 +1091,7 @@ func (s *UtxoSweeper) markInputsPublishFailed(set InputSet,
 
 		// Update the input's state.
 		pi.state = PublishFailed
+		pi.missingInputAttempts = 0
 
 		// An absent update preserves the rate. A present update may
 		// clear it so that the next attempt uses the estimator.
@@ -1843,6 +1859,16 @@ func (s *UtxoSweeper) handleBumpEventTxFailed(resp *bumpResp) {
 		return
 	}
 
+	// Missing inputs without an observed spend notification may reflect a
+	// lagging spend index or a genuinely orphaned input (such as a remote
+	// commitment anchor after the local commitment confirmed). Retry a
+	// bounded number of times with the spend watch intact, then mark the
+	// input fatal so true orphans are not retried forever.
+	if errors.Is(r.Err, ErrInputMissing) {
+		s.handleBumpEventMissingInputs(resp)
+		return
+	}
+
 	// NOTE: When marking the inputs as failed, we are using the input set
 	// instead of the inputs found in the tx. This is fine for current
 	// version of the sweeper because we always create a tx using ALL of
@@ -1861,6 +1887,47 @@ func (s *UtxoSweeper) handleBumpEventTxFailed(resp *bumpResp) {
 		feeRate = fn.Some(fn.None[chainfee.SatPerKWeight]())
 	}
 	s.markInputsPublishFailed(resp.set, feeRate)
+}
+
+// handleBumpEventMissingInputs retries missing-input failures up to
+// maxMissingInputRetries while preserving the spend subscription and starting
+// fee rate, then terminates persistent orphans as fatal.
+func (s *UtxoSweeper) handleBumpEventMissingInputs(resp *bumpResp) {
+	r := resp.result
+	for _, inp := range resp.set.Inputs() {
+		op := inp.OutPoint()
+		pi, ok := s.inputs[op]
+		if !ok {
+			log.Tracef("Skipped missing-input handling: %v not "+
+				"found in pending inputs", op)
+
+			continue
+		}
+
+		if pi.state != PendingPublish && pi.state != Published {
+			log.Debugf("Expect input %v to have %v or %v, "+
+				"instead it has %v", op, PendingPublish,
+				Published, pi.state)
+
+			continue
+		}
+
+		pi.missingInputAttempts++
+		if pi.missingInputAttempts >= maxMissingInputRetries {
+			log.Warnf("Marking input %v fatal after %d "+
+				"consecutive missing-input failures without "+
+				"a spend notification", op,
+				pi.missingInputAttempts)
+			s.markInputFatal(pi, r.Tx, r.Err)
+
+			continue
+		}
+
+		log.Warnf("Failed to publish input %v due to missing inputs "+
+			"(attempt %d/%d)", op, pi.missingInputAttempts,
+			maxMissingInputRetries)
+		pi.state = PublishFailed
+	}
 }
 
 // handleBumpEventBadInputs handles a failed tx after the fee bumper diagnosed a

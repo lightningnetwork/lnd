@@ -6353,6 +6353,27 @@ func TestSwitchOrphanCleanup(t *testing.T) {
 			// We expect a FailTemporaryNodeFailure.
 			_, ok = reason.(*lnwire.FailTemporaryNodeFailure)
 			require.True(t, ok, "expected temp node failure")
+
+			// Verify that any half-open circuit was also removed
+			// from the in-memory circuit map so attempt deletion
+			// and reuse work cleanly.
+			inKey := CircuitKey{
+				ChanID: hop.Source,
+				HtlcID: attemptID,
+			}
+			require.Nil(t, s2.circuits.LookupCircuit(inKey))
+
+			delRes, err := s2.attemptStore.DeleteAttempts(
+				[]uint64{attemptID},
+			)
+			require.NoError(t, err)
+			require.Equal(t, DeletionOK, delRes[attemptID])
+
+			_, getErr := s2.GetAttemptResult(
+				attemptID, lntypes.Hash{},
+				newMockDeobfuscator(),
+			)
+			require.ErrorIs(t, getErr, ErrPaymentIDNotFound)
 		})
 	}
 }
@@ -6632,4 +6653,107 @@ func TestOnChainResolutionFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestGetAttemptResultCtxCancellation verifies that canceling the caller
+// context releases the store subscription and exits the waiter goroutine even
+// when an HTLC remains unresolved.
+func TestGetAttemptResultCtxCancellation(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: start a switch with ExternalPaymentLifecycle enabled and
+	// initialize an unresolved attempt in the store.
+	tempPath := t.TempDir()
+	db := channeldb.OpenForTesting(t, tempPath)
+	s, err := initSwitchWithDB(0, db)
+	require.NoError(t, err)
+	s.cfg.ExternalPaymentLifecycle = true
+	s.attemptStore, err = newNetworkResultStore(db, true)
+	require.NoError(t, err)
+	require.NoError(t, s.Start())
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+	const attemptID = uint64(707)
+	require.NoError(t, s.attemptStore.InitAttempt(attemptID))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	resultChan, err := s.GetAttemptResultCtx(
+		ctx, attemptID, lntypes.Hash{}, nil,
+	)
+	require.NoError(t, err)
+
+	store := s.attemptStore.(*networkResultStore)
+	store.resultsMtx.Lock()
+	require.Len(t, store.results[attemptID], 1)
+	store.resultsMtx.Unlock()
+
+	// Act: cancel the caller context before any result arrives.
+	cancel()
+
+	// Assert: the result channel closes and the store subscription map is
+	// cleaned up promptly.
+	select {
+	case res, ok := <-resultChan:
+		require.False(t, ok)
+		require.Nil(t, res)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for closed result channel")
+	}
+
+	require.NoError(t, wait.NoError(func() error {
+		store.resultsMtx.Lock()
+		defer store.resultsMtx.Unlock()
+		if len(store.results[attemptID]) != 0 {
+			return fmt.Errorf("subscriber still registered")
+		}
+		return nil
+	}, time.Second))
+}
+
+// TestGetAttemptResultCtxExternalDeleteTOCTOU verifies that
+// GetAttemptResultCtx returns ErrPaymentIDNotFound rather than hanging when a
+// result has already been stored and deleted via DeleteAttempts, even if the
+// half-open or closing circuit entry is temporarily still in memory.
+func TestGetAttemptResultCtxExternalDeleteTOCTOU(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: start an external-lifecycle switch, initialize and resolve
+	// an attempt whose circuit key still exists in the circuit map, then
+	// delete the attempt record via DeleteAttempts.
+	tempPath := t.TempDir()
+	db := channeldb.OpenForTesting(t, tempPath)
+	s, err := initSwitchWithDB(0, db)
+	require.NoError(t, err)
+	s.cfg.ExternalPaymentLifecycle = true
+	s.attemptStore, err = newNetworkResultStore(db, true)
+	require.NoError(t, err)
+	require.NoError(t, s.Start())
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+	const attemptID = uint64(808)
+	s.circuits = &mockCircuitMap{
+		lookup: make(chan *PaymentCircuit, 1),
+	}
+	s.circuits.(*mockCircuitMap).lookup <- &PaymentCircuit{}
+
+	require.NoError(t, s.attemptStore.InitAttempt(attemptID))
+	require.NoError(t, s.attemptStore.StoreResult(
+		attemptID, &networkResult{
+			msg:          &lnwire.UpdateFulfillHTLC{},
+			unencrypted:  true,
+			isResolution: true,
+		},
+	))
+	delRes, err := s.attemptStore.DeleteAttempts([]uint64{attemptID})
+	require.NoError(t, err)
+	require.Equal(t, DeletionOK, delRes[attemptID])
+
+	// Act: query GetAttemptResultCtx after the attempt was deleted.
+	resChan, err := s.GetAttemptResultCtx(
+		t.Context(), attemptID, lntypes.Hash{}, newMockDeobfuscator(),
+	)
+
+	// Assert: ErrPaymentIDNotFound is returned immediately without hanging.
+	require.ErrorIs(t, err, ErrPaymentIDNotFound)
+	require.Nil(t, resChan)
 }

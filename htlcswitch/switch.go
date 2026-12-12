@@ -567,6 +567,7 @@ func (s *Switch) HasAttemptResult(attemptID uint64) (bool, error) {
 }
 
 // GetAttemptResult returns the result of the HTLC attempt with the given
+// GetAttemptResult returns the result of the HTLC attempt with the given
 // attemptID. The paymentHash should be set to the payment's overall hash, or
 // in case of AMP payments the payment's unique identifier.
 //
@@ -578,56 +579,60 @@ func (s *Switch) HasAttemptResult(attemptID uint64) (bool, error) {
 func (s *Switch) GetAttemptResult(attemptID uint64, paymentHash lntypes.Hash,
 	deobfuscator ErrorDecrypter) (<-chan *PaymentResult, error) {
 
-	var (
-		nChan <-chan *networkResult
-		err   error
-		inKey = CircuitKey{
+	inKey := CircuitKey{
+		ChanID: hop.Source,
+		HtlcID: attemptID,
+	}
+
+	return s.getAttemptResult(
+		context.Background(), attemptID, paymentHash, deobfuscator,
+		func() bool {
+			return s.circuits.LookupCircuit(inKey) != nil
+		},
+	)
+}
+
+// GetAttemptResultCtx returns the result of the HTLC attempt with the given
+// attemptID and unsubscribes and exits the internal waiter goroutine if ctx is
+// canceled before a result arrives. When ExternalPaymentLifecycle is enabled,
+// all attempts are initialized in AttemptStore prior to dispatch, so missing
+// DB records immediately return ErrPaymentIDNotFound instead of falling back to
+// an in-memory circuit lookup that can race with DeleteAttempts.
+func (s *Switch) GetAttemptResultCtx(ctx context.Context, attemptID uint64,
+	paymentHash lntypes.Hash, deobfuscator ErrorDecrypter) (
+	<-chan *PaymentResult, error) {
+
+	var isActive func() bool
+	if !s.cfg.ExternalPaymentLifecycle {
+		inKey := CircuitKey{
 			ChanID: hop.Source,
 			HtlcID: attemptID,
 		}
-	)
-
-	// If the HTLC is not found in the circuit map, check whether a result
-	// is already available.
-	// Assumption: no one will add this attempt ID other than the caller.
-	if s.circuits.LookupCircuit(inKey) == nil {
-		res, err := s.attemptStore.GetResult(attemptID)
-		switch {
-		// We have a final result, we can send it immediately.
-		case err == nil:
-			c := make(chan *networkResult, 1)
-			c <- res
-			nChan = c
-
-		// The attempt is known, but the result is not yet available,
-		// so we fall through to subscribe.
-		case errors.Is(err, ErrAttemptResultPending):
-			log.Tracef("Attempt %d known, but result not yet "+
-				"available. Subscribing for result.", attemptID)
-
-		// If the error is anything else, we return it to the caller.
-		default:
-			return nil, err
+		isActive = func() bool {
+			return s.circuits.LookupCircuit(inKey) != nil
 		}
 	}
 
-	// If nChan is still nil, it means we need to subscribe. This happens
-	// if the circuit was found, or if GetResult told us the result is not
-	// yet available.
-	if nChan == nil {
-		// The HTLC was committed to the circuits, subscribe for a
-		// result.
-		nChan, err = s.attemptStore.SubscribeResult(attemptID)
-		if err != nil {
-			return nil, err
-		}
+	return s.getAttemptResult(
+		ctx, attemptID, paymentHash, deobfuscator, isActive,
+	)
+}
+
+// getAttemptResult subscribes to AttemptStore under attemptIDMtx and forwards
+// the extracted result until ctx cancels or the switch shuts down.
+func (s *Switch) getAttemptResult(ctx context.Context, attemptID uint64,
+	paymentHash lntypes.Hash, deobfuscator ErrorDecrypter,
+	isActive func() bool) (<-chan *PaymentResult, error) {
+
+	nChan, unsub, err := s.attemptStore.SubscribeResult(attemptID, isActive)
+	if err != nil {
+		return nil, err
 	}
 
 	resultChan := make(chan *PaymentResult, 1)
 
-	// Since the attempt was known, we can start a goroutine that can
-	// extract the result when it is available, and pass it on to the
-	// caller.
+	// Start a goroutine that extracts the result when available and cleans
+	// up the store subscription if the caller cancels or the switch exits.
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -635,7 +640,13 @@ func (s *Switch) GetAttemptResult(attemptID uint64, paymentHash lntypes.Hash,
 		var n *networkResult
 		select {
 		case n = <-nChan:
+		case <-ctx.Done():
+			unsub()
+			close(resultChan)
+			return
+
 		case <-s.quit:
+			unsub()
 			// We close the result channel to signal a shutdown. We
 			// don't send any result in this case since the HTLC is
 			// still in flight.
@@ -2122,14 +2133,19 @@ func (s *Switch) cleanupOrphanedAttempts() error {
 		// If the circuit is still "half-open" (it has not been
 		// assigned a keystone by the outgoing link), then it's an
 		// orphan from a crash between CommitCircuits and the handoff
-		// to the link. We must also fail this to prevent a hang.
-		//
-		// TODO(calvin): cleanup of dangling circuits for locally
-		// initated payments as described here:
-		// https://github.com/lightningnetwork/lnd/issues/10423.
+		// to the link. Delete the un-keystoned circuit before failing
+		// the pending attempt so the caller cannot delete the failed
+		// record while the circuit remains orphaned in memory.
 		if !circuit.HasKeystone() {
 			log.Warnf("Found orphaned HTLC attempt with id %d "+
 				"(half-open circuit), failing", attemptID)
+
+			if err := s.circuits.DeleteCircuits(inKey); err != nil {
+				log.Errorf("Unable to delete half-open "+
+					"circuit for attempt %d: %v",
+					attemptID, err)
+				continue
+			}
 
 			err := s.attemptStore.FailPendingAttempt(
 				attemptID,

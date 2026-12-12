@@ -684,13 +684,19 @@ type AttemptStore interface {
 
 	// SubscribeResult subscribes to be notified when a result for a
 	// specific attempt ID becomes available. It returns a channel that will
-	// receive the result.
+	// receive the result along with an unsubscribe callback that callers
+	// MUST invoke if they abandon waiting before a result is delivered.
+	//
+	// If no entry exists in the store yet, isActive (when non-nil) is
+	// evaluated while holding the per-attempt lock; if it returns false or
+	// is nil, ErrPaymentIDNotFound is returned instead of subscribing.
 	//
 	// NOTE: For backwards compatibility, the returned channel should only
 	// receive a value for attempts that have a final result (settle/fail).
 	// Subscribers should *not* be notified of the initial pending state
 	// created by InitAttempt.
-	SubscribeResult(attemptID uint64) (<-chan *networkResult, error)
+	SubscribeResult(attemptID uint64,
+		isActive func() bool) (<-chan *networkResult, func(), error)
 
 	// CleanStore removes all attempt results from the store except for
 	// those listed in the keepPids map. This allows for a "delete all

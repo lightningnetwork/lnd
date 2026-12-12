@@ -380,6 +380,20 @@ func TestScriptImport(t *testing.T) {
 	require.Equal(t, expectedAddr3.String(), addr3.Addr.String())
 }
 
+// waitForWalletSynced blocks until the wallet reports that it is synced to the
+// chain tip. Operations that select coins, such as FundPsbt, fail with
+// wallet.ErrStateForbidden while the wallet is syncing, and a new block can
+// move it out of the synced state for a moment.
+func waitForWalletSynced(t *testing.T, w *BtcWallet) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		synced, _, err := w.IsSynced()
+
+		return err == nil && synced
+	}, time.Minute, 50*time.Millisecond)
+}
+
 func newTestWallet(t *testing.T, netParams *chaincfg.Params,
 	seedBytes []byte) (*BtcWallet, *rpctest.Harness) {
 

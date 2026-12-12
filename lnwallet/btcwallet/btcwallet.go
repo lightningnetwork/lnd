@@ -1597,9 +1597,10 @@ func (b *BtcWallet) ListLeasedOutputs() ([]*base.ListLeasedOutputResult,
 
 	results := make([]*base.ListLeasedOutputResult, 0, len(leases))
 	for _, lease := range leases {
-		// Enrich persisted leases from parent tx history rather than
-		// current unspent credits so no-expiry reservations remain
-		// visible while an unconfirmed spending tx is in the mempool.
+		// Enrich each active lease with PkScript and Value from tx
+		// history; btcwallet omits outputs already claimed by eligible
+		// confirmed or unconfirmed spends from ListLeasedOutputs while
+		// retaining the underlying lease until confirmation.
 		//
 		// TODO(yy): remove these per-lease lookups once btcwallet's
 		// ListLeasedOutputs returns PkScript/Value or accepts a query

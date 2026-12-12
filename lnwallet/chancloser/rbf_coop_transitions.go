@@ -102,11 +102,15 @@ func sendShutdownEvents(chanID lnwire.ChannelID, chanPoint wire.OutPoint,
 	}
 
 	// Before closing, we'll attempt to send a disable update for the
-	// channel.  We do so before closing the channel as otherwise the
-	// current edge policy won't be retrievable from the graph.
+	// channel. We do so before closing the channel as otherwise the
+	// current edge policy won't be retrievable from the graph. A failure
+	// here (for example when the channel's graph edge is not yet written
+	// or has already been pruned) is non-fatal, matching legacy
+	// cooperative close so shutdown proceeds cleanly without emitting a
+	// peer error.
 	if err := chanState.DisableChannel(); err != nil {
-		return nil, none, fmt.Errorf("unable to disable "+
-			"channel: %w", err)
+		chancloserLog.Warnf("Unable to disable channel %v on "+
+			"close: %v", chanPoint, err)
 	}
 
 	// If we have a post-send event, then this means that we're the

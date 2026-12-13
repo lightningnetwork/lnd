@@ -43,6 +43,13 @@ func TestConnectionBudget(t *testing.T) {
 
 	reset := func() {}
 
+	// Seed the bucket before the burst so concurrent transactions
+	// exercise the connection budget without racing to insert the
+	// same key into an empty database.
+	for _, f := range fixtures {
+		require.NoError(t, f.Db.Update(createBucket, reset))
+	}
+
 	var (
 		wg   sync.WaitGroup
 		mu   sync.Mutex

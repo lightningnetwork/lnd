@@ -987,6 +987,75 @@ func TestChannelStateTransition(t *testing.T) {
 	require.Empty(t, fwdPkgs, "no forwarding packages should exist")
 }
 
+// TestAdvanceCommitChainTailKeepsUnsignedFeeUpdate tests a channel whose node
+// has never revoked, and so has never written the unsigned acked updates key.
+// The opener of a channel is in this state when its first update is an
+// update_fee: nothing has been received from the peer, so UpdateCommitment has
+// not run. The update must be restorable after a restart, as the peer's next
+// commitment signature covers it.
+func TestAdvanceCommitChainTailKeepsUnsignedFeeUpdate(t *testing.T) {
+	t.Parallel()
+
+	fullDB, err := MakeTestDB(t)
+	require.NoError(t, err, "unable to make test database")
+
+	cdb := fullDB.ChannelStateDB()
+	channel := createTestChannel(t, cdb)
+
+	// A fresh channel has never revoked, so the key must be absent. The
+	// accessor returns nothing for an absent key.
+	acked, err := channel.UnsignedAckedUpdates()
+	require.NoError(t, err)
+	require.Empty(t, acked)
+
+	// We extend the remote commitment with a new state that covers an
+	// update_fee of ours, as SignNextCommitment does.
+	feeUpdate := LogUpdate{
+		LogIndex: 0,
+		UpdateMsg: &lnwire.UpdateFee{
+			FeePerKw:  99,
+			ExtraData: lnwire.ExtraOpaqueData{},
+		},
+	}
+	remoteCommit := channel.RemoteCommitment
+	remoteCommit.CommitHeight = 1
+	remoteCommit.RemoteLogIndex = 0
+	remoteCommit.LocalLogIndex = 1
+
+	commitDiff := &CommitDiff{
+		Commitment: remoteCommit,
+		CommitSig: &lnwire.CommitSig{
+			ChanID:    lnwire.ChannelID(key),
+			CommitSig: wireSig,
+		},
+		LogUpdates:        []LogUpdate{feeUpdate},
+		OpenedCircuitKeys: []models.CircuitKey{},
+		ClosedCircuitKeys: []models.CircuitKey{},
+	}
+	require.NoError(t, channel.AppendRemoteCommitChain(commitDiff))
+
+	// The peer revokes its old state. The update_fee is on their
+	// commitment but not yet on ours, so it is handed to
+	// AdvanceCommitChainTail to be kept until the peer signs for it.
+	nextPoint := channel.RemoteNextRevocation.UnwrapOrFail(t)
+	channel.RemoteCurrentRevocation = &nextPoint
+	newPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	channel.RemoteNextRevocation = fn.Some(*newPriv.PubKey())
+
+	fwdPkg := NewFwdPkg(channel.ShortChanID(), 0, nil, nil)
+	err = channel.AdvanceCommitChainTail(
+		fwdPkg, []LogUpdate{feeUpdate}, dummyLocalOutputIndex,
+		dummyRemoteOutIndex,
+	)
+	require.NoError(t, err)
+
+	// A restart would read the update back from disk.
+	unsigned, err := channel.RemoteUnsignedLocalUpdates()
+	require.NoError(t, err)
+	require.Equal(t, []LogUpdate{feeUpdate}, unsigned)
+}
+
 // TestOpeningChannelTxConfirmation verifies that calling MarkConfirmationHeight
 // correctly updates the confirmed state. It also ensures that calling Refresh
 // on a different OpenChannel updates its in-memory state to reflect the prior

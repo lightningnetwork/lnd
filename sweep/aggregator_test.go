@@ -675,17 +675,26 @@ func TestBudgetInputSetClusterInputs(t *testing.T) {
 	// exclusive input and one for the non-batchable input.
 	require.Len(t, result, 5)
 
-	// Check the each of rest has exactly two inputs.
+	// Check the ordinary deadline groups and the two grouping-policy
+	// singletons without relying on their position in deadline order.
 	deadlines := make(map[int32]struct{})
-	for _, set := range result[:3] {
-		// We expect two inputs in each set.
-		require.Len(t, set.Inputs(), 2)
+	separateOutpoints := make(map[wire.OutPoint]struct{})
+	for _, set := range result {
+		switch len(set.Inputs()) {
+		case 1:
+			separateOutpoints[set.Inputs()[0].OutPoint()] =
+				struct{}{}
 
-		// We expect each set to have the expected budget.
-		require.Equal(t, budgetHigh*2, set.Budget())
+		case 2:
+			require.Equal(t, budgetHigh*2, set.Budget())
+			deadlines[set.DeadlineHeight()] = struct{}{}
 
-		// Save the deadlines.
-		deadlines[set.DeadlineHeight()] = struct{}{}
+		default:
+			require.FailNowf(t, "unexpected test result",
+				"unexpected input set size: %d",
+				len(set.Inputs()),
+			)
+		}
 	}
 
 	// We expect to see all three deadlines.
@@ -693,15 +702,149 @@ func TestBudgetInputSetClusterInputs(t *testing.T) {
 	require.Contains(t, deadlines, deadline1)
 	require.Contains(t, deadlines, deadline2)
 
-	// Both grouping policies create singleton sets. Map iteration makes
-	// their order intentionally unspecified.
-	separateOutpoints := make(map[wire.OutPoint]struct{})
-	for _, set := range result[3:] {
-		require.Len(t, set.Inputs(), 1)
-		separateOutpoints[set.Inputs()[0].OutPoint()] = struct{}{}
-	}
 	require.Contains(t, separateOutpoints, opExclusive)
 	require.Contains(t, separateOutpoints, opNoBatch)
+}
+
+// TestBudgetAggregatorOrdersScarceWalletSets checks that set construction
+// origin does not override deadline, Immediate, and budget precedence when the
+// sweeper reserves wallet inputs, while isolated outgoing Stage 1 timeouts
+// yield to healthy sets.
+func TestBudgetAggregatorOrdersScarceWalletSets(t *testing.T) {
+	t.Parallel()
+
+	// Arrange healthy earlier/later deadline sets (including non-timeout
+	// NoInputBatch) alongside an urgent isolated Stage 1 timeout.
+	const (
+		minFeeRate = chainfee.SatPerKWeight(1_000)
+		witnessWU  = lntypes.WeightUnit(100)
+	)
+	deadline := testHeight + 2
+
+	estimator := &chainfee.MockEstimator{}
+	defer estimator.AssertExpectations(t)
+	estimator.On("RelayFeePerKW").Return(minFeeRate).Once()
+
+	witness := &input.MockWitnessType{}
+	defer witness.AssertExpectations(t)
+	witness.On("SizeUpperBound").Return(
+		witnessWU, true, nil,
+	).Maybe()
+	witness.On("String").Return("ordering witness").Maybe()
+
+	makeInput := func(tag byte, wt input.WitnessType,
+		requiredOutput *wire.TxOut, lockTime uint32,
+		lockTimeRequired bool) (wire.OutPoint, *input.MockInput) {
+
+		op := wire.OutPoint{Hash: chainhash.Hash{tag}}
+		inp := &input.MockInput{}
+		t.Cleanup(func() { inp.AssertExpectations(t) })
+		inp.On("OutPoint").Return(op).Maybe()
+		inp.On("WitnessType").Return(wt).Maybe()
+		inp.On("RequiredTxOut").Return(requiredOutput).Maybe()
+		inp.On("RequiredLockTime").Return(
+			lockTime, lockTimeRequired,
+		).Maybe()
+
+		return op, inp
+	}
+
+	ordinaryOp, ordinary := makeInput(1, witness, nil, 10, true)
+	successOp, success := makeInput(2, witness, &wire.TxOut{
+		Value:    400_000,
+		PkScript: bytes.Repeat([]byte{0}, input.P2WSHSize),
+	}, 0, true)
+	noBatchOp, noBatch := makeInput(
+		3, input.HtlcAcceptedSuccessSecondLevel, nil, 0, false,
+	)
+	laterHealthyOp, laterHealthy := makeInput(4, witness, nil, 20, true)
+	isolatedTimeoutOp, isolatedTimeout := makeInput(
+		5, input.HtlcOfferedRemoteTimeout, nil, 5, true,
+	)
+	batchableTimeoutOp, batchableTimeout := makeInput(
+		6, input.HtlcOfferedRemoteTimeout, nil, 15, true,
+	)
+	isolatedTaprootOp, isolatedTaproot := makeInput(
+		7, input.TaprootHtlcLocalOfferedTimeout, nil, 6, true,
+	)
+
+	inputs := InputsMap{
+		ordinaryOp: {
+			Input: ordinary,
+			params: Params{
+				Budget: 4_000,
+			},
+			DeadlineHeight: deadline,
+		},
+		successOp: {
+			Input: success,
+			params: Params{
+				Budget:         1_000,
+				Immediate:      true,
+				DeadlineHeight: fn.Some(deadline),
+			},
+			DeadlineHeight: deadline,
+		},
+		noBatchOp: {
+			Input: noBatch,
+			params: Params{
+				Budget:       2_000,
+				NoInputBatch: true,
+			},
+			DeadlineHeight: deadline,
+		},
+		batchableTimeoutOp: {
+			Input: batchableTimeout,
+			params: Params{
+				Budget: 600,
+			},
+			DeadlineHeight: testHeight + 3,
+		},
+		laterHealthyOp: {
+			Input: laterHealthy,
+			params: Params{
+				Budget: 500,
+			},
+			DeadlineHeight: testHeight + 5,
+		},
+		isolatedTimeoutOp: {
+			Input: isolatedTimeout,
+			params: Params{
+				Budget:       9_000,
+				Immediate:    true,
+				NoInputBatch: true,
+			},
+			DeadlineHeight: testHeight + 1,
+		},
+		isolatedTaprootOp: {
+			Input: isolatedTaproot,
+			params: Params{
+				Budget:       8_000,
+				Immediate:    true,
+				NoInputBatch: true,
+			},
+			DeadlineHeight: testHeight + 1,
+		},
+	}
+
+	// Act by clustering the pending inputs.
+	aggregator := NewBudgetAggregator(
+		estimator, DefaultMaxInputsPerTx, fn.None[AuxSweeper](),
+	)
+	sets := aggregator.ClusterInputs(inputs)
+
+	// Assert healthy sets preserve deadline/immediate/budget ordering,
+	// non-timeout NoInputBatch and batchable outgoing timeouts stay in
+	// the healthy tier, and isolated outgoing Stage 1 timeouts (both
+	// remote and taproot local) sort last despite earlier deadlines.
+	require.Len(t, sets, 7)
+	require.Equal(t, successOp, sets[0].Inputs()[0].OutPoint())
+	require.Equal(t, ordinaryOp, sets[1].Inputs()[0].OutPoint())
+	require.Equal(t, noBatchOp, sets[2].Inputs()[0].OutPoint())
+	require.Equal(t, batchableTimeoutOp, sets[3].Inputs()[0].OutPoint())
+	require.Equal(t, laterHealthyOp, sets[4].Inputs()[0].OutPoint())
+	require.Equal(t, isolatedTimeoutOp, sets[5].Inputs()[0].OutPoint())
+	require.Equal(t, isolatedTaprootOp, sets[6].Inputs()[0].OutPoint())
 }
 
 // TestSplitOnLocktime asserts `splitOnLocktime` works as expected.

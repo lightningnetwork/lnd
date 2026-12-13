@@ -316,13 +316,28 @@ func TestTxNotifierFutureConfDispatch(t *testing.T) {
 	ntfn2, err := n.RegisterConf(&tx2Hash, testRawScript, tx2NumConfs, 1)
 	require.NoError(t, err, "unable to register ntfn")
 
+	// Neither registration is ready to watch at tip until its historical
+	// scan has completed.
+	for i, ntfn := range []*chainntnfs.ConfRegistration{ntfn1, ntfn2} {
+		select {
+		case <-ntfn.Event.HistoricalScanDone:
+			require.FailNowf(t, "unexpected test result",
+				"request #%d completed its historical scan "+
+					"early",
+				i,
+			)
+		default:
+		}
+	}
+
 	// We should not receive any notifications from both transactions
 	// since they have not been included in a block yet.
 	select {
 	case <-ntfn1.Event.Updates:
 		t.Fatal("Received unexpected confirmation update for tx1")
 	case txConf := <-ntfn1.Event.Confirmed:
-		t.Fatalf("Received unexpected confirmation for tx1: %v", txConf)
+		require.FailNowf(t, "unexpected test result",
+			"Received unexpected confirmation for tx1: %v", txConf)
 	default:
 	}
 
@@ -330,7 +345,8 @@ func TestTxNotifierFutureConfDispatch(t *testing.T) {
 	case <-ntfn2.Event.Updates:
 		t.Fatal("Received unexpected confirmation update for tx2")
 	case txConf := <-ntfn2.Event.Confirmed:
-		t.Fatalf("Received unexpected confirmation for tx2: %v", txConf)
+		require.FailNowf(t, "unexpected test result",
+			"Received unexpected confirmation for tx2: %v", txConf)
 	default:
 	}
 
@@ -342,9 +358,7 @@ func TestTxNotifierFutureConfDispatch(t *testing.T) {
 
 	err = n.ConnectTip(block1, 11)
 	require.NoError(t, err, "Failed to connect block")
-	if err := n.NotifyHeight(11); err != nil {
-		t.Fatalf("unable to dispatch notifications: %v", err)
-	}
+	require.NoError(t, n.NotifyHeight(11))
 
 	// We should only receive one update for tx1 since it only requires
 	// one confirmation and it already met it.
@@ -371,7 +385,7 @@ func TestTxNotifierFutureConfDispatch(t *testing.T) {
 		}
 		assertConfDetails(t, txConf, &expectedConf)
 	default:
-		t.Fatalf("Expected confirmation for tx1")
+		require.FailNow(t, "Expected confirmation for tx1")
 	}
 
 	// We should only receive one update for tx2 since it only has one
@@ -391,7 +405,8 @@ func TestTxNotifierFutureConfDispatch(t *testing.T) {
 	// it requires one more confirmation.
 	select {
 	case txConf := <-ntfn2.Event.Confirmed:
-		t.Fatalf("Received unexpected confirmation for tx2: %v", txConf)
+		require.FailNowf(t, "unexpected test result",
+			"Received unexpected confirmation for tx2: %v", txConf)
 	default:
 	}
 
@@ -400,9 +415,7 @@ func TestTxNotifierFutureConfDispatch(t *testing.T) {
 	block2 := btcutil.NewBlock(&wire.MsgBlock{})
 	err = n.ConnectTip(block2, 12)
 	require.NoError(t, err, "Failed to connect block")
-	if err := n.NotifyHeight(12); err != nil {
-		t.Fatalf("unable to dispatch notifications: %v", err)
-	}
+	require.NoError(t, n.NotifyHeight(12))
 
 	// We should not receive any event notifications for tx1 since it has
 	// already been confirmed.
@@ -410,7 +423,8 @@ func TestTxNotifierFutureConfDispatch(t *testing.T) {
 	case <-ntfn1.Event.Updates:
 		t.Fatal("Received unexpected confirmation update for tx1")
 	case txConf := <-ntfn1.Event.Confirmed:
-		t.Fatalf("Received unexpected confirmation for tx1: %v", txConf)
+		require.FailNowf(t, "unexpected test result",
+			"Received unexpected confirmation for tx1: %v", txConf)
 	default:
 	}
 
@@ -439,7 +453,7 @@ func TestTxNotifierFutureConfDispatch(t *testing.T) {
 		}
 		assertConfDetails(t, txConf, &expectedConf)
 	default:
-		t.Fatalf("Expected confirmation for tx2")
+		require.FailNow(t, "Expected confirmation for tx2")
 	}
 }
 
@@ -486,6 +500,11 @@ func TestTxNotifierHistoricalConfDispatch(t *testing.T) {
 	err = n.UpdateConfDetails(ntfn1.HistoricalDispatch.ConfRequest, &txConf1)
 	require.NoError(t, err, "unable to update conf details")
 	select {
+	case <-ntfn1.Event.HistoricalScanDone:
+	default:
+		t.Fatal("expected historical scan completion for tx1")
+	}
+	select {
 	case updDetails := <-ntfn1.Event.Updates:
 		expected := chainntnfs.TxUpdateInfo{
 			NumConfsLeft: 0,
@@ -516,6 +535,11 @@ func TestTxNotifierHistoricalConfDispatch(t *testing.T) {
 	}
 	err = n.UpdateConfDetails(ntfn2.HistoricalDispatch.ConfRequest, &txConf2)
 	require.NoError(t, err, "unable to update conf details")
+	select {
+	case <-ntfn2.Event.HistoricalScanDone:
+	default:
+		t.Fatal("expected historical scan completion for tx2")
+	}
 	select {
 	case updDetails := <-ntfn2.Event.Updates:
 		expected := chainntnfs.TxUpdateInfo{
@@ -1026,9 +1050,7 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 	confNtfns := make([]*chainntnfs.ConfRegistration, numNtfns)
 	for i := uint64(0); i < numNtfns; i++ {
 		ntfn, err := n.RegisterConf(&txid, testRawScript, 1, 1)
-		if err != nil {
-			t.Fatalf("unable to register conf ntfn #%d: %v", i, err)
-		}
+		require.NoError(t, err)
 		confNtfns[i] = ntfn
 	}
 
@@ -1036,8 +1058,19 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 	for i, ntfn := range confNtfns {
 		select {
 		case <-ntfn.Event.Confirmed:
-			t.Fatalf("request #%d received unexpected confirmation "+
-				"notification", i)
+			require.FailNowf(t, "unexpected test result",
+				"request #%d received unexpected confirmation "+
+					"notification", i)
+		default:
+		}
+
+		select {
+		case <-ntfn.Event.HistoricalScanDone:
+			require.FailNowf(t, "unexpected test result",
+				"request #%d completed its historical scan "+
+					"early",
+				i,
+			)
 		default:
 		}
 	}
@@ -1058,11 +1091,20 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 	// been notified of the confirmation.
 	for i, ntfn := range confNtfns {
 		select {
+		case <-ntfn.Event.HistoricalScanDone:
+		default:
+			require.FailNowf(t, "unexpected test result",
+				"request #%d expected historical scan "+
+					"completion", i)
+		}
+
+		select {
 		case confDetails := <-ntfn.Event.Confirmed:
 			assertConfDetails(t, confDetails, expectedConfDetails)
 		default:
-			t.Fatalf("request #%d expected to received "+
-				"confirmation notification", i)
+			require.FailNowf(t, "unexpected test result",
+				"request #%d expected to received "+
+					"confirmation notification", i)
 		}
 	}
 
@@ -1074,6 +1116,11 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 	require.NoError(t, err, "unable to register conf ntfn")
 	if extraConfNtfn.HistoricalDispatch != nil {
 		t.Fatal("received unexpected historical rescan request")
+	}
+	select {
+	case <-extraConfNtfn.Event.HistoricalScanDone:
+	default:
+		t.Fatal("expected immediate historical completion notification")
 	}
 
 	select {
@@ -1088,9 +1135,7 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 	spendNtfns := make([]*chainntnfs.SpendRegistration, numNtfns)
 	for i := uint64(0); i < numNtfns; i++ {
 		ntfn, err := n.RegisterSpend(&op, testRawScript, 1)
-		if err != nil {
-			t.Fatalf("unable to register spend ntfn #%d: %v", i, err)
-		}
+		require.NoError(t, err)
 		spendNtfns[i] = ntfn
 	}
 
@@ -1098,8 +1143,9 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 	for i, ntfn := range spendNtfns {
 		select {
 		case <-ntfn.Event.Spend:
-			t.Fatalf("request #%d received unexpected spend "+
-				"notification", i)
+			require.FailNowf(t, "unexpected test result",
+				"request #%d received unexpected spend "+
+					"notification", i)
 		default:
 		}
 	}
@@ -1133,8 +1179,9 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 		case spendDetails := <-ntfn.Event.Spend:
 			assertSpendDetails(t, spendDetails, expectedSpendDetails)
 		default:
-			t.Fatalf("request #%d expected to received spend "+
-				"notification", i)
+			require.FailNowf(t, "unexpected test result",
+				"request #%d expected to received spend "+
+					"notification", i)
 		}
 	}
 
@@ -1153,6 +1200,52 @@ func TestTxNotifierMultipleHistoricalNtfns(t *testing.T) {
 		assertSpendDetails(t, spendDetails, expectedSpendDetails)
 	default:
 		t.Fatal("expected to receive spend notification")
+	}
+}
+
+// TestTxNotifierHistoricalConfMiss signals scan completion when a historical
+// scan finds no confirmation and when the height hint is already above tip.
+func TestTxNotifierHistoricalConfMiss(t *testing.T) {
+	t.Parallel()
+
+	const startingHeight = 10
+
+	hintCache := newMockHintCache()
+	n := chainntnfs.NewTxNotifier(
+		startingHeight, chainntnfs.ReorgSafetyLimit, hintCache,
+		hintCache,
+	)
+
+	var txid chainhash.Hash
+	txid[0] = 1
+	ntfn, err := n.RegisterConf(&txid, testRawScript, 1, 1)
+	require.NoError(t, err)
+	require.NotNil(t, ntfn.HistoricalDispatch)
+
+	select {
+	case <-ntfn.Event.HistoricalScanDone:
+		t.Fatal("historical scan completed before its result")
+	default:
+	}
+
+	err = n.UpdateConfDetails(ntfn.HistoricalDispatch.ConfRequest, nil)
+	require.NoError(t, err)
+	select {
+	case <-ntfn.Event.HistoricalScanDone:
+	default:
+		t.Fatal("expected historical miss completion notification")
+	}
+
+	txid[0] = 2
+	ntfn, err = n.RegisterConf(
+		&txid, testRawScript, 1, startingHeight+1,
+	)
+	require.NoError(t, err)
+	require.Nil(t, ntfn.HistoricalDispatch)
+	select {
+	case <-ntfn.Event.HistoricalScanDone:
+	default:
+		t.Fatal("expected no-scan completion notification")
 	}
 }
 

@@ -906,9 +906,16 @@ func (wt StandardWitnessType) SizeUpperBound() (lntypes.WeightUnit,
 	case NestedWitnessKeyHash:
 		return P2WKHWitnessSize, true, nil
 
-	// The revocation output on a revoked commitment transaction.
-	case CommitmentRevoke:
-		return ToLocalPenaltyWitnessSize, false, nil
+	// The revocation output on a revoked commitment transaction or a
+	// second-level HTLC output. Script-enforced lease channels reuse
+	// CommitmentRevoke and HtlcSecondLevelRevoke with a witness script
+	// carrying the extra CLTV lease check, so include the lease overhead
+	// in the upper bound.
+	case CommitmentRevoke, HtlcSecondLevelRevoke:
+		size := ToLocalPenaltyWitnessSize +
+			LeaseWitnessScriptSizeOverhead
+
+		return lntypes.WeightUnit(size), false, nil
 
 	// The revocation output on a revoked HTLC that we offered to the remote
 	// party. On the remote party's commitment this is a received HTLC, so
@@ -922,10 +929,6 @@ func (wt StandardWitnessType) SizeUpperBound() (lntypes.WeightUnit,
 	// carries the offered HTLC script.
 	case HtlcAcceptedRevoke:
 		return OfferedHtlcPenaltyWitnessSizeConfirmed, false, nil
-
-	// The revocation output of a second level output of an HTLC.
-	case HtlcSecondLevelRevoke:
-		return ToLocalPenaltyWitnessSize, false, nil
 
 	case TaprootPubKeySpend:
 		return TaprootKeyPathCustomSighashWitnessSize, false, nil

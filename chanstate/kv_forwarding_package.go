@@ -61,8 +61,8 @@ var (
 	// updates are written.
 	failSettleBucketKey = []byte("fail-settle-updates")
 
-	// fwdFilterKey is a key used to write the set of Adds that passed
-	// validation and are to be forwarded to the switch.
+	// fwdFilterKey is a key used to write the set of Adds admitted for
+	// forwarding to the switch or exit-hop processing.
 	// NOTE: The presence of this key within a forwarding package indicates
 	// that the package has reached FwdStateProcessed.
 	fwdFilterKey = []byte("fwd-filter-key")
@@ -219,10 +219,8 @@ type FwdPackager interface {
 	AddFwdPkg(tx kvdb.RwTx, fwdPkg *FwdPkg) error
 
 	// SetFwdFilter looks up the forwarding package at the remote `height`
-	// and sets the `fwdFilter`, marking the Adds for which:
-	// 1) We are not the exit node
-	// 2) Passed all validation
-	// 3) Should be forwarded to the switch immediately after a failure
+	// and sets the `fwdFilter`, marking the Adds admitted for forwarding to
+	// the switch or exit-hop processing.
 	SetFwdFilter(tx kvdb.RwTx, height uint64, fwdFilter *PkgFilter) error
 
 	// AckAddHtlcs atomically updates the add filters in this channel's
@@ -649,13 +647,11 @@ func loadHtlcs(bkt kvdb.RBucket) ([]LogUpdate, error) {
 	return htlcs, nil
 }
 
-// SetFwdFilter writes the set of indexes corresponding to Adds at the
-// `height` that are to be forwarded to the switch. Calling this method causes
-// the forwarding package at `height` to be in FwdStateProcessed. We write this
-// forwarding decision so that we always arrive at the same behavior for HTLCs
-// leaving this channel. After a restart, we skip validation of these Adds,
-// since they are assumed to have already been validated, and make the switch or
-// outgoing link responsible for handling replays.
+// SetFwdFilter writes the set of indexes corresponding to Adds at the `height`
+// that were admitted for forwarding to the switch or exit-hop processing.
+// Calling this method causes the forwarding package at `height` to be in
+// FwdStateProcessed. We write this decision so that replay retains the same
+// handling after a restart.
 func (p *ChannelPackager) SetFwdFilter(tx kvdb.RwTx, height uint64,
 	fwdFilter *PkgFilter) error {
 

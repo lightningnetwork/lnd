@@ -189,6 +189,129 @@ func TestHeightHintCacheSpends(t *testing.T) {
 	}
 }
 
+// TestHeightHintCacheSpendScriptIsolation ensures that a request for a
+// different script cannot advance or remove the hint for the same outpoint.
+func TestHeightHintCacheSpendScriptIsolation(t *testing.T) {
+	t.Parallel()
+
+	hintCache := initHintCache(t)
+	outpoint := wire.OutPoint{Index: 42}
+	script := func(tag byte) []byte {
+		return append([]byte{0x00, 0x14}, bytes.Repeat(
+			[]byte{tag}, 20,
+		)...)
+	}
+
+	realReq, err := chainntnfs.NewSpendRequest(&outpoint, script(1))
+	require.NoError(t, err)
+	mismatch, err := chainntnfs.NewSpendRequest(&outpoint, script(2))
+	require.NoError(t, err)
+
+	require.NoError(t, hintCache.CommitSpendHint(448, mismatch))
+	_, err = hintCache.QuerySpendHint(realReq)
+	require.ErrorIs(t, err, chainntnfs.ErrSpendHintNotFound)
+
+	// The real request must rescan from its own height hint.
+	notifier := chainntnfs.NewTxNotifier(448, 6, hintCache, hintCache)
+	t.Cleanup(notifier.TearDown)
+	registration, err := notifier.RegisterSpend(
+		&outpoint, script(1), 446,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, registration.HistoricalDispatch)
+	require.EqualValues(
+		t, 446, registration.HistoricalDispatch.StartHeight,
+	)
+
+	require.NoError(t, hintCache.CommitSpendHint(446, realReq))
+	hint, err := hintCache.QuerySpendHint(realReq)
+	require.NoError(t, err)
+	require.EqualValues(t, 446, hint)
+	hint, err = hintCache.QuerySpendHint(mismatch)
+	require.NoError(t, err)
+	require.EqualValues(t, 448, hint)
+
+	require.NoError(t, hintCache.PurgeSpendHint(mismatch))
+	hint, err = hintCache.QuerySpendHint(realReq)
+	require.NoError(t, err)
+	require.EqualValues(t, 446, hint)
+}
+
+// TestHeightHintCacheSpendLegacyKey ensures that an old outpoint-only hint
+// cannot be used for a newly registered script-specific spend request.
+func TestHeightHintCacheSpendLegacyKey(t *testing.T) {
+	t.Parallel()
+
+	hintCache := initHintCache(t)
+	outpoint := wire.OutPoint{Index: 42}
+
+	var key, hint bytes.Buffer
+	require.NoError(t, WriteElement(&key, outpoint))
+	require.NoError(t, WriteElement(&hint, uint32(448)))
+	err := kvdb.Batch(hintCache.db, func(tx kvdb.RwTx) error {
+		return tx.ReadWriteBucket(spendHintBucket).Put(
+			key.Bytes(), hint.Bytes(),
+		)
+	})
+	require.NoError(t, err)
+
+	scripts := [][]byte{
+		append([]byte{0x00, 0x14}, bytes.Repeat([]byte{1}, 20)...),
+		append([]byte{0x51, 0x20}, bytes.Repeat([]byte{2}, 32)...),
+	}
+	for _, script := range scripts {
+		request, err := chainntnfs.NewSpendRequest(&outpoint, script)
+		require.NoError(t, err)
+		_, err = hintCache.QuerySpendHint(request)
+		require.ErrorIs(t, err, chainntnfs.ErrSpendHintNotFound)
+
+		// An old hint must not raise the historical scan start. A
+		// completed scan then writes a hint under the new key.
+		notifier := chainntnfs.NewTxNotifier(
+			450, 6, hintCache, hintCache,
+		)
+		registration, err := notifier.RegisterSpend(
+			&outpoint, script, 446,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, registration.HistoricalDispatch)
+		require.EqualValues(
+			t, 446, registration.HistoricalDispatch.StartHeight,
+		)
+		require.NoError(t, notifier.UpdateSpendDetails(request, nil))
+		notifier.TearDown()
+
+		newHint, err := hintCache.QuerySpendHint(request)
+		require.NoError(t, err)
+		require.EqualValues(t, 450, newHint)
+	}
+}
+
+// TestHeightHintCacheSpendTaprootNormalization ensures that Taproot requests
+// with the same outpoint use the same key as their live notifier identity.
+func TestHeightHintCacheSpendTaprootNormalization(t *testing.T) {
+	t.Parallel()
+
+	hintCache := initHintCache(t)
+	outpoint := wire.OutPoint{Index: 42}
+	script := func(tag byte) []byte {
+		return append([]byte{0x51, 0x20}, bytes.Repeat(
+			[]byte{tag}, 32,
+		)...)
+	}
+
+	first, err := chainntnfs.NewSpendRequest(&outpoint, script(1))
+	require.NoError(t, err)
+	second, err := chainntnfs.NewSpendRequest(&outpoint, script(2))
+	require.NoError(t, err)
+	require.Equal(t, first.PkScript, second.PkScript)
+
+	require.NoError(t, hintCache.CommitSpendHint(447, first))
+	hint, err := hintCache.QuerySpendHint(second)
+	require.NoError(t, err)
+	require.EqualValues(t, 447, hint)
+}
+
 // TestQueryDisable asserts querying for confirmation or spend hints always
 // return height zero when QueryDisabled is set to true in the CacheConfig.
 func TestQueryDisable(t *testing.T) {

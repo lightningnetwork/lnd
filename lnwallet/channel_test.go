@@ -3034,6 +3034,74 @@ func TestUpdateFeeMultipleUpdates(t *testing.T) {
 	require.NoError(t, err, "bob unable to process alice's revocation")
 }
 
+// TestWorstCaseCommitBoundsUnrevokedChains asserts that both ends of both
+// commitment chains contribute to the fee-rate and absolute-fee bounds.
+func TestWorstCaseCommitBoundsUnrevokedChains(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name  string
+		party lntypes.ChannelParty
+		tail  bool
+	}{
+		{
+			name:  "local tail",
+			party: lntypes.Local,
+			tail:  true,
+		},
+		{
+			name:  "local tip",
+			party: lntypes.Local,
+		},
+		{
+			name:  "remote tail",
+			party: lntypes.Remote,
+			tail:  true,
+		},
+		{
+			name:  "remote tip",
+			party: lntypes.Remote,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			channel, _, err := CreateTestChannels(
+				t, channeldb.SingleFunderTweaklessBit,
+			)
+			require.NoError(t, err)
+
+			chain := channel.commitChains.GetForParty(tc.party)
+			baseRate := chain.tip().feePerKw
+			highRate := baseRate * 10
+			highFee := chain.tip().fee * 10
+
+			if tc.tail {
+				chain.tail().feePerKw = highRate
+				chain.tail().fee = highFee
+				newTip := *chain.tip()
+				newTip.feePerKw = baseRate
+				newTip.fee = highFee / 10
+				chain.addCommitment(&newTip)
+			} else {
+				newTip := *chain.tip()
+				newTip.feePerKw = highRate
+				newTip.fee = highFee
+				chain.addCommitment(&newTip)
+			}
+
+			require.Equal(
+				t, highRate, channel.WorstCaseFeeRate(),
+			)
+			require.Equal(
+				t, highFee, channel.WorstCaseCommitFee(),
+			)
+		})
+	}
+}
+
 // TestAddHTLCNegativeBalance tests that if enough HTLC's are added to the
 // state machine to drive the balance to zero, then the next HTLC attempted to
 // be added will result in an error being returned.
@@ -3267,6 +3335,132 @@ func restartChannel(channelOld *LightningChannel) (*LightningChannel, error) {
 	}
 
 	return channelNew, nil
+}
+
+// admitHistoricalCustomRecordAdd simulates an add accepted before the custom
+// record limit existed, then restores its original records in the update log.
+func admitHistoricalCustomRecordAdd(t *testing.T, channel *LightningChannel,
+	add *lnwire.UpdateAddHTLC, local bool) uint64 {
+
+	t.Helper()
+
+	records := add.CustomRecords
+	add.CustomRecords = nil
+
+	var (
+		id  uint64
+		err error
+	)
+	if local {
+		id, err = channel.AddHTLC(add, nil)
+	} else {
+		id, err = channel.ReceiveHTLC(add)
+	}
+	add.CustomRecords = records
+	require.NoError(t, err)
+
+	channel.Lock()
+	log := channel.updateLogs.Remote
+	if local {
+		log = channel.updateLogs.Local
+	}
+	pd := log.lookupHtlc(id)
+	if pd != nil {
+		pd.CustomRecords = records.Copy()
+	}
+	channel.Unlock()
+
+	require.NotNil(t, pd)
+
+	return id
+}
+
+// TestHistoricalCustomRecordsCommitRetransmissionRejected asserts that an add
+// signed before the limit existed is rejected on replay before the receiver's
+// update log mutates. This is the deliberate compatibility tradeoff for the
+// bounded release fix.
+func TestHistoricalCustomRecordsCommitRetransmissionRejected(t *testing.T) {
+	t.Parallel()
+
+	const numRecords = 257
+	aliceChannel, bobChannel, err := CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit,
+	)
+	require.NoError(t, err)
+
+	customRecords := make(lnwire.CustomRecords, numRecords)
+	for i := range numRecords {
+		customRecords[lnwire.MinCustomRecordsTlvType+uint64(i)] =
+			[]byte{byte(i)}
+	}
+
+	add := &lnwire.UpdateAddHTLC{
+		Amount:        lnwire.NewMSatFromSatoshis(20_000),
+		CustomRecords: customRecords,
+	}
+	htlcID := admitHistoricalCustomRecordAdd(
+		t, aliceChannel, add, true,
+	)
+	add.ID = htlcID
+	admitHistoricalCustomRecordAdd(t, bobChannel, add, false)
+
+	var originalAdd bytes.Buffer
+	_, err = lnwire.WriteMessage(&originalAdd, add, 0)
+	require.NoError(t, err)
+
+	_, err = aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err)
+	originalCommit, err := aliceChannel.channelState.RemoteCommitChainTip()
+	require.NoError(t, err)
+	var originalCommitWire bytes.Buffer
+	_, err = lnwire.WriteMessage(
+		&originalCommitWire, originalCommit.CommitSig, 0,
+	)
+	require.NoError(t, err)
+
+	// Neither the add nor the commitment signature reached durable state
+	// on Bob. Restarting both sides therefore requires Alice to retransmit
+	// the exact add and commitment.
+	aliceChannel, err = restartChannel(aliceChannel)
+	require.NoError(t, err)
+	bobChannel, err = restartChannel(bobChannel)
+	require.NoError(t, err)
+
+	aliceSync, err := aliceChannel.channelState.ChanSyncMsg()
+	require.NoError(t, err)
+	bobSync, err := bobChannel.channelState.ChanSyncMsg()
+	require.NoError(t, err)
+
+	bobMsgs, _, _, err := bobChannel.ProcessChanSyncMsg(ctxb, aliceSync)
+	require.NoError(t, err)
+	require.Empty(t, bobMsgs)
+
+	aliceMsgs, _, _, err := aliceChannel.ProcessChanSyncMsg(ctxb, bobSync)
+	require.NoError(t, err)
+	require.Len(t, aliceMsgs, 2)
+
+	replayedAdd, ok := aliceMsgs[0].(*lnwire.UpdateAddHTLC)
+	require.True(t, ok)
+	var replayedAddWire bytes.Buffer
+	_, err = lnwire.WriteMessage(&replayedAddWire, replayedAdd, 0)
+	require.NoError(t, err)
+	require.Equal(t, originalAdd.Bytes(), replayedAddWire.Bytes())
+	remoteBefore := customRecordState(bobChannel.updateLogs.Remote)
+	_, err = bobChannel.ReceiveHTLC(replayedAdd)
+	require.ErrorContains(t, err, "too many custom records")
+	require.Equal(
+		t, remoteBefore,
+		customRecordState(bobChannel.updateLogs.Remote),
+	)
+
+	replayedCommit, ok := aliceMsgs[1].(*lnwire.CommitSig)
+	require.True(t, ok)
+	var replayedCommitWire bytes.Buffer
+	_, err = lnwire.WriteMessage(&replayedCommitWire, replayedCommit, 0)
+	require.NoError(t, err)
+	require.Equal(
+		t, originalCommitWire.Bytes(), replayedCommitWire.Bytes(),
+	)
 }
 
 // testChanSyncOweCommitment tests that if Bob restarts (and then Alice) before
@@ -7652,6 +7846,96 @@ func TestInvalidHTLCAmt(t *testing.T) {
 	}
 }
 
+// TestHTLCExpiryIsBlockHeight verifies that the channel state machine rejects
+// timestamp-range expiries before either update log is mutated.
+func TestHTLCExpiryIsBlockHeight(t *testing.T) {
+	t.Parallel()
+
+	const threshold = uint32(txscript.LockTimeThreshold)
+	testCases := []struct {
+		name   string
+		expiry uint32
+		valid  bool
+	}{
+		{
+			name:   "largest block height",
+			expiry: threshold - 1,
+			valid:  true,
+		},
+		{
+			name:   "timestamp threshold",
+			expiry: threshold,
+		},
+		{
+			name:   "maximum timestamp",
+			expiry: ^uint32(0),
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			aliceChannel, bobChannel, err := CreateTestChannels(
+				t, channeldb.SingleFunderTweaklessBit,
+			)
+			require.NoError(t, err)
+
+			htlc, _ := createHTLC(
+				0, lnwire.NewMSatFromSatoshis(10_000),
+			)
+			htlc.Expiry = testCase.expiry
+
+			localLog := aliceChannel.updateLogs.Local
+			localLogIndex := localLog.logIndex
+			localHtlcCounter := localLog.htlcCounter
+
+			remoteLog := bobChannel.updateLogs.Remote
+			remoteLogIndex := remoteLog.logIndex
+			remoteHtlcCounter := remoteLog.htlcCounter
+
+			_, addErr := aliceChannel.AddHTLC(htlc, nil)
+			_, receiveErr := bobChannel.ReceiveHTLC(htlc)
+
+			if testCase.valid {
+				require.NoError(t, addErr)
+				require.NoError(t, receiveErr)
+				require.Equal(
+					t, localLogIndex+1, localLog.logIndex,
+				)
+				require.Equal(
+					t, localHtlcCounter+1,
+					localLog.htlcCounter,
+				)
+				require.Equal(
+					t, remoteLogIndex+1, remoteLog.logIndex,
+				)
+				require.Equal(
+					t, remoteHtlcCounter+1,
+					remoteLog.htlcCounter,
+				)
+
+				return
+			}
+
+			require.ErrorContains(
+				t, addErr, "is not a block height",
+			)
+			require.ErrorContains(
+				t, receiveErr, "is not a block height",
+			)
+			require.Equal(t, localLogIndex, localLog.logIndex)
+			require.Equal(t, localHtlcCounter, localLog.htlcCounter)
+			require.Equal(t, remoteLogIndex, remoteLog.logIndex)
+			require.Equal(
+				t, remoteHtlcCounter, remoteLog.htlcCounter,
+			)
+			require.Zero(t, localLog.Len())
+			require.Zero(t, remoteLog.Len())
+		})
+	}
+}
+
 // TestNewBreachRetributionSkipsDustHtlcs ensures that in the case of a
 // contract breach, all dust HTLCs are ignored and not reflected in the
 // produced BreachRetribution struct. We ignore these HTLCs as they aren't
@@ -9661,6 +9945,7 @@ func TestEvaluateView(t *testing.T) {
 			// processing level.
 			result, uncommitted, _, err := lc.evaluateHTLCView(
 				view, test.whoseCommitChain, nextHeight,
+				test.mutateState,
 			)
 
 			if err != nil {
@@ -12390,11 +12675,51 @@ func TestEvaluateNoOpHtlc(t *testing.T) {
 		}
 
 		aliceChan.evaluateNoOpHtlc(
-			tc.entry, tc.receiver, tc.balanceDeltas,
+			tc.entry, tc.receiver, tc.balanceDeltas, true,
 		)
 
 		require.Equal(t, tc.expectedDeltas, tc.balanceDeltas)
 	}
+}
+
+// TestEvaluateNoOpHtlcDryRunDoesNotPersist asserts that a read-only commitment
+// projection does not mark a custom-channel settle as effective.
+func TestEvaluateNoOpHtlcDryRunDoesNotPersist(t *testing.T) {
+	t.Parallel()
+
+	chanType := channeldb.SimpleTaprootFeatureBit |
+		channeldb.AnchorOutputsBit | channeldb.ZeroHtlcTxFeeBit |
+		channeldb.SingleFunderTweaklessBit |
+		channeldb.TapscriptRootBit
+	aliceChan, bobChan, err := CreateTestChannels(t, chanType)
+	require.NoError(t, err, "unable to create test channels")
+
+	htlc, preimage := createHTLC(0, 10_000)
+	noopRecord := tlv.NewPrimitiveRecord[NoOpHtlcTLVType, bool](true)
+	records, err := tlv.RecordsToMap([]tlv.Record{noopRecord.Record()})
+	require.NoError(t, err)
+	htlc.CustomRecords = records
+
+	aliceHtlcIndex, err := aliceChan.AddHTLC(htlc, nil)
+	require.NoError(t, err)
+	bobHtlcIndex, err := bobChan.ReceiveHTLC(htlc)
+	require.NoError(t, err)
+	require.NoError(t, ForceStateTransition(aliceChan, bobChan))
+
+	require.NoError(t, bobChan.SettleHTLC(
+		preimage, bobHtlcIndex, nil, nil, nil,
+	))
+	require.NoError(t, aliceChan.ReceiveHTLCSettle(
+		preimage, aliceHtlcIndex,
+	))
+
+	settleEntry := aliceChan.updateLogs.Remote.Back().Value
+	require.Equal(t, Settle, settleEntry.EntryType)
+	require.False(t, settleEntry.noOpSettle)
+
+	_, _, err = aliceChan.CommitFeeTotalAt(aliceChan.CommitFeeRate())
+	require.NoError(t, err)
+	require.False(t, settleEntry.noOpSettle)
 }
 
 // taprootOverlayChanType is the channel type of a taproot overlay channel. The
@@ -12403,6 +12728,150 @@ func TestEvaluateNoOpHtlc(t *testing.T) {
 var taprootOverlayChanType = channeldb.SingleFunderTweaklessBit |
 	channeldb.AnchorOutputsBit | channeldb.SimpleTaprootFeatureBit |
 	channeldb.TapscriptRootBit
+
+// TestRestartAfterAckedFeeUpdate tests that the opener preserves its first
+// update, an update_fee, across a restart that happens after it has processed
+// the peer's revocation and before it receives the peer's commitment signature.
+// The opener has never revoked, so nothing but the update_fee log entry stored
+// when the peer revoked lets the reloaded channel rebuild the commitment the
+// peer signed.
+func TestRestartAfterAckedFeeUpdate(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		chanType channeldb.ChannelType
+	}{
+		{
+			name:     "tweakless",
+			chanType: channeldb.SingleFunderTweaklessBit,
+		},
+		{
+			name: "anchors",
+			chanType: channeldb.SingleFunderTweaklessBit |
+				channeldb.AnchorOutputsBit,
+		},
+		{
+			name: "taproot",
+			chanType: channeldb.SingleFunderTweaklessBit |
+				channeldb.AnchorOutputsBit |
+				channeldb.SimpleTaprootFeatureBit,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			testRestartAfterAckedFeeUpdate(t, tc.chanType)
+		})
+	}
+}
+
+// testRestartAfterAckedFeeUpdate runs TestRestartAfterAckedFeeUpdate for one
+// channel type.
+func testRestartAfterAckedFeeUpdate(t *testing.T,
+	chanType channeldb.ChannelType) {
+
+	aliceChannel, bobChannel, err := CreateTestChannels(t, chanType)
+	require.NoError(t, err, "unable to create test channels")
+
+	// Alice, the opener, makes an update_fee her first update.
+	newRate := aliceChannel.CommitFeeRate() + 1000
+	require.NoError(t, aliceChannel.UpdateFee(newRate))
+	require.NoError(t, bobChannel.ReceiveUpdateFee(newRate))
+
+	// Alice signs for it, and Bob revokes and signs in turn.
+	aliceNewCommit, err := aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err)
+	require.NoError(
+		t, bobChannel.ReceiveNewCommitment(aliceNewCommit.CommitSigs),
+	)
+	bobRevocation, _, _, err := bobChannel.RevokeCurrentCommitment()
+	require.NoError(t, err)
+	bobNewCommit, err := bobChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err)
+
+	// Alice processes the revocation, which acks her fee update, but the
+	// connection drops before Bob's signature arrives.
+	_, _, err = aliceChannel.ReceiveRevocation(bobRevocation)
+	require.NoError(t, err)
+
+	aliceChannel, err = restartChannel(aliceChannel)
+	require.NoError(t, err, "unable to restart alice")
+
+	// By default Bob's signature is the one he produced before the drop.
+	bobSigs := bobNewCommit.CommitSigs
+
+	if chanType.IsTaproot() {
+		// Both sides restart, and the signature is retransmitted after
+		// the channel sync, as it would be over the wire. The link
+		// binds the verification nonces from the sync messages, which
+		// we do by hand.
+		bobChannel, err = restartChannel(bobChannel)
+		require.NoError(t, err, "unable to restart bob")
+
+		aliceSync, err := aliceChannel.channelState.ChanSyncMsg()
+		require.NoError(t, err)
+		bobSync, err := bobChannel.channelState.ChanSyncMsg()
+		require.NoError(t, err)
+
+		fundingTxid := aliceChannel.channelState.FundingOutpoint.Hash
+		aliceChannel.pendingVerificationNonce = &musig2.Nonces{
+			PubNonce: extractCommitmentNonce(
+				t, aliceSync, fundingTxid,
+			),
+		}
+		bobChannel.pendingVerificationNonce = &musig2.Nonces{
+			PubNonce: extractCommitmentNonce(
+				t, bobSync, fundingTxid,
+			),
+		}
+
+		bobMsgs, _, _, err := bobChannel.ProcessChanSyncMsg(
+			ctxb, aliceSync,
+		)
+		require.NoError(t, err)
+		require.Len(t, bobMsgs, 1)
+
+		commitSig, ok := bobMsgs[0].(*lnwire.CommitSig)
+		require.True(t, ok, "expected a commit sig, got %T", bobMsgs[0])
+
+		auxBlob, err := commitSig.CustomRecords.Serialize()
+		require.NoError(t, err)
+
+		bobSigs = &CommitSigs{
+			CommitSig:  commitSig.CommitSig,
+			HtlcSigs:   commitSig.HtlcSigs,
+			PartialSig: commitSig.PartialSig,
+			AuxSigBlob: auxBlob,
+		}
+
+		aliceMsgs, _, _, err := aliceChannel.ProcessChanSyncMsg(
+			ctxb, bobSync,
+		)
+		require.NoError(t, err)
+		require.Empty(t, aliceMsgs)
+	}
+
+	// Bob's signature covers the new fee rate, so Alice must accept it
+	// after the reload.
+	require.NoError(t, aliceChannel.ReceiveNewCommitment(bobSigs))
+
+	aliceRevocation, _, _, err := aliceChannel.RevokeCurrentCommitment()
+	require.NoError(t, err)
+	_, _, err = bobChannel.ReceiveRevocation(aliceRevocation)
+	require.NoError(t, err)
+
+	require.Equal(t, newRate, aliceChannel.CommitFeeRate())
+	require.Equal(t, newRate, bobChannel.CommitFeeRate())
+
+	// The update is now on both commitments, so nothing is left for the
+	// peer
+	// to sign.
+	unsigned, err := aliceChannel.channelState.RemoteUnsignedLocalUpdates()
+	require.NoError(t, err)
+	require.Empty(t, unsigned)
+}
 
 // auxHtlcAmt is the amount of the HTLCs added by createAuxHtlcChannels. It is
 // well above both channels' dust limit, so each such HTLC gets its own
@@ -13355,4 +13824,96 @@ func TestSigHashDefaultResolutionSweepAmount(t *testing.T) {
 	incoming := bobRes.HtlcResolutions.IncomingHTLCs[0]
 	require.NotNil(t, incoming.SignedSuccessTx)
 	assertSweepDesc(incoming.SignedSuccessTx, incoming.SweepSignDesc)
+}
+
+// TestReceiveHTLCMaxInFlightOverflow ensures that a remote peer cannot bypass
+// the max-in-flight (MaxPendingAmount) constraint by crafting a chain of two
+// HTLCs whose msat amounts overflow the uint64 accumulator in
+// validateCommitmentSanity.
+//
+// The first HTLC carries a small, legitimate amount A. The second HTLC carries
+// an amount H chosen so that A + H wraps modulo 2^64 to a tiny value that
+// passes the `amtInFlight > MaxPendingAmount` guard, even though the true
+// in-flight value is ~2^64 msat (far above the channel capacity). The same
+// near-2^64 magnitude also defeats the int64 balance-underflow guard in
+// computeView (int64(H) is a small negative number, so the receiver's balance
+// barely moves instead of underflowing).
+//
+// Before the fix, ReceiveHTLC accepts the second HTLC and corrupts channel
+// state. After the fix (overflow-checked accumulation plus a per-HTLC upper
+// bound), ReceiveHTLC must reject it with ErrMaxPendingAmount.
+func TestReceiveHTLCMaxInFlightOverflow(t *testing.T) {
+	t.Parallel()
+
+	_, bobChannel, err := CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit,
+	)
+	require.NoError(t, err, "unable to create test channels")
+
+	// A is a normal, well-formed HTLC amount.
+	const A lnwire.MilliSatoshi = 1000
+
+	// V is the value the wrapped sum should collapse to: small enough to
+	// pass the MaxPendingAmount guard, but non-zero.
+	const V lnwire.MilliSatoshi = 500
+
+	// H = 2^64 - A + V. Since MilliSatoshi is a uint64, 2^64 is
+	// expressed as (^0 + 1). Then A + H == V (mod 2^64).
+	H := ^lnwire.MilliSatoshi(0) - A + 1 + V
+
+	htlc1 := &lnwire.UpdateAddHTLC{
+		ID:          0,
+		PaymentHash: sha256.Sum256([]byte("htlc-1")),
+		Amount:      A,
+		Expiry:      uint32(5),
+	}
+	_, err = bobChannel.ReceiveHTLC(htlc1)
+	require.NoError(t, err, "bob should accept the first, normal HTLC")
+
+	htlc2 := &lnwire.UpdateAddHTLC{
+		ID:          1,
+		PaymentHash: sha256.Sum256([]byte("htlc-2")),
+		Amount:      H,
+		Expiry:      uint32(5),
+	}
+
+	// Sanity check the construction: the accumulator wraps to V, which is
+	// far below the channel's MaxPendingAmount.
+	require.Equal(t, V, A+H, "test setup: A + H must wrap to V")
+
+	// The overflow HTLC must be rejected for blowing past the
+	// max-in-flight constraint, not silently accepted.
+	_, err = bobChannel.ReceiveHTLC(htlc2)
+	require.ErrorIs(t, err, ErrMaxPendingAmount)
+}
+
+// TestHTLCMaxInFlightAboveCapacity ensures that a negotiated max-in-flight
+// ceiling above the channel capacity cannot admit an individually oversized
+// HTLC. Apart from being invalid for the channel, an amount above the signed
+// integer range would wrap the balance delta used during commitment
+// validation.
+func TestHTLCMaxInFlightAboveCapacity(t *testing.T) {
+	t.Parallel()
+
+	aliceChannel, bobChannel, err := CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit,
+	)
+	require.NoError(t, err, "unable to create test channels")
+
+	maxMsat := ^lnwire.MilliSatoshi(0)
+	aliceChannel.channelState.LocalChanCfg.MaxPendingAmount = maxMsat
+	bobChannel.channelState.RemoteChanCfg.MaxPendingAmount = maxMsat
+
+	htlc := &lnwire.UpdateAddHTLC{
+		ID:          0,
+		PaymentHash: sha256.Sum256([]byte("oversized-htlc")),
+		Amount:      maxMsat - 1000,
+		Expiry:      uint32(5),
+	}
+
+	_, err = aliceChannel.AddHTLC(htlc, nil)
+	require.ErrorIs(t, err, ErrMaxPendingAmount)
+
+	_, err = bobChannel.ReceiveHTLC(htlc)
+	require.ErrorIs(t, err, ErrMaxPendingAmount)
 }

@@ -550,6 +550,8 @@ func TestRbfAuxShutdownRecords(t *testing.T) {
 
 		closeHarness := newCloser(t, cfg)
 		defer closeHarness.stopAndAssert()
+		closeHarness.expectFinalBalances(fn.None[ShutdownBalances]())
+		closeHarness.chanObserver.On("DisableChannel").Return(nil).Once()
 
 		closeHarness.sendEventAndExpectFailure(
 			ctx, &SendShutdown{IdealFeeRate: feeRate}, errAuxCloser,
@@ -567,6 +569,8 @@ func TestRbfAuxShutdownRecords(t *testing.T) {
 
 		closeHarness := newCloser(t, cfg)
 		defer closeHarness.stopAndAssert()
+		closeHarness.expectFinalBalances(fn.None[ShutdownBalances]())
+		closeHarness.chanObserver.On("DisableChannel").Return(nil).Once()
 
 		closeHarness.sendEventAndExpectFailure(
 			ctx, &SendShutdown{IdealFeeRate: feeRate},

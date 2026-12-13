@@ -1456,28 +1456,30 @@ func (c *ChannelStateDB) AdvanceCommitChainTail(channel *OpenChannel,
 			return err
 		}
 
-		// Persist the unsigned acked updates that are not included
-		// in their new commitment. None are stored until we first
-		// revoke a commitment of our own, so a new channel has none,
-		// but we must still go on to persist the local updates below.
-		var unsignedUpdates []LogUpdate
+		// Persist the unsigned acked updates that are not included in
+		// their new commitment. The key is absent until this node first
+		// revokes, which the opener of a fresh channel has not done,
+		// and in state written by older versions. There is nothing to
+		// filter then, but we must still store the local updates the
+		// peer has yet
+		// to sign below, so an absent key is treated as an empty set.
+		var validUpdates []LogUpdate
 		updateBytes := chanBucket.Get(unsignedAckedUpdatesKey)
 		if updateBytes != nil {
 			r := bytes.NewReader(updateBytes)
-			unsignedUpdates, err = deserializeLogUpdates(r)
+			unsignedUpdates, err := deserializeLogUpdates(r)
 			if err != nil {
 				return err
 			}
-		}
 
-		var validUpdates []LogUpdate
-		for _, upd := range unsignedUpdates {
-			lIdx := upd.LogIndex
+			for _, upd := range unsignedUpdates {
+				lIdx := upd.LogIndex
 
-			// Filter for updates that are not on the remote
-			// commitment.
-			if lIdx >= newCommit.Commitment.RemoteLogIndex {
-				validUpdates = append(validUpdates, upd)
+				// Filter for updates that are not on the remote
+				// commitment.
+				if lIdx >= newCommit.Commitment.RemoteLogIndex {
+					validUpdates = append(validUpdates, upd)
+				}
 			}
 		}
 
@@ -1909,7 +1911,24 @@ func archiveClosedChannel(tx kvdb.RwTx, chanKey []byte,
 		return err
 	}
 
-	return putChannelCloseSummary(tx, chanKey, summary, chanState)
+	// The channel may have confirmed after the watcher took its snapshot.
+	// A canceled funding attempt never acquired a routing SCID.
+	archived := *summary
+	if archived.ShortChanID.IsDefault() &&
+		archived.CloseType != FundingCanceled {
+
+		archived.ShortChanID = chanState.ShortChannelID
+	}
+	err = putChannelCloseSummary(tx, chanKey, &archived, chanState)
+	if err != nil {
+		return err
+	}
+
+	// Return the enriched summary only after a successful commit. A retry
+	// must derive its fallback from the channel state it reads.
+	tx.OnCommit(func() { *summary = archived })
+
+	return nil
 }
 
 // closeChannelSync performs the historical synchronous close path: in a

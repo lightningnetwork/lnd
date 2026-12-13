@@ -1642,6 +1642,9 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 	if cfg.Watchtower.Active {
 		dbs.TowerServerDB, err = wtdb.OpenTowerDB(
 			databaseBackends.TowerServerDB,
+			wtdb.WithMaxReservedUpdates(
+				cfg.Watchtower.MaxReservedUpdates,
+			),
 		)
 		if err != nil {
 			cleanUp()

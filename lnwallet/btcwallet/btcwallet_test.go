@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -749,4 +750,87 @@ func TestWaitForBlockError(t *testing.T) {
 		// Assert the underlying store error is propagated.
 		require.ErrorIs(t, err, lookupErr)
 	})
+}
+
+// TestFetchTxSuccess verifies that FetchTx returns stored txns and maps
+// wallet.ErrTxNotFound to (nil, nil).
+func TestFetchTxSuccess(t *testing.T) {
+	t.Parallel()
+
+	foundTx := wire.NewMsgTx(2)
+	foundTx.AddTxIn(&wire.TxIn{})
+	foundTx.AddTxOut(wire.NewTxOut(1, nil))
+	var raw bytes.Buffer
+	require.NoError(t, foundTx.Serialize(&raw))
+	testCases := []struct {
+		name       string
+		txHash     chainhash.Hash
+		mockRes    *wallet.TxDetail
+		mockErr    error
+		expectedTx *wire.MsgTx
+	}{
+		{
+			name:       "found tx",
+			txHash:     chainhash.Hash{1},
+			mockRes:    &wallet.TxDetail{RawTx: raw.Bytes()},
+			expectedTx: foundTx,
+		},
+		{
+			name:       "wrapped missing tx returns nil",
+			txHash:     chainhash.Hash{3},
+			mockErr:    fmt.Errorf("missing: %w", wallet.ErrTxNotFound),
+			expectedTx: nil,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: configure a mock wallet backend expecting a
+			// single GetTx lookup for tc.txHash.
+			backend := &publishLabelWallet{}
+			defer backend.AssertExpectations(t)
+			backend.On("GetTx", mock.Anything, tc.txHash).Return(
+				tc.mockRes, tc.mockErr,
+			).Once()
+			bw := &BtcWallet{wallet: backend}
+
+			// Act: query FetchTx with tc.txHash.
+			got, err := bw.FetchTx(tc.txHash)
+
+			// Assert: no error is returned and the returned tx
+			// matches tc.expectedTx.
+			require.NoError(t, err)
+			if tc.expectedTx == nil {
+				require.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			require.Equal(t, tc.expectedTx.TxHash(), got.TxHash())
+		})
+	}
+}
+
+// TestFetchTxError verifies that FetchTx propagates unexpected database errors.
+func TestFetchTxError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure the mock wallet backend to fail with an unexpected
+	// error unrelated to ErrTxNotFound on a single GetTx lookup.
+	dbErr := errors.New("unexpected wallet db error")
+	txHash := chainhash.Hash{4}
+	backend := &publishLabelWallet{}
+	defer backend.AssertExpectations(t)
+	backend.On("GetTx", mock.Anything, txHash).Return(
+		(*wallet.TxDetail)(nil), dbErr,
+	).Once()
+	bw := &BtcWallet{wallet: backend}
+
+	// Act: query FetchTx with txHash.
+	got, err := bw.FetchTx(txHash)
+
+	// Assert: the unexpected error is propagated with a nil tx.
+	require.ErrorIs(t, err, dbErr)
+	require.Nil(t, got)
 }

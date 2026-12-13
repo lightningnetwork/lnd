@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/address/v2/bech32"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -1337,6 +1338,101 @@ func TestInvoiceChecksumMalleability(t *testing.T) {
 	}
 }
 
+// TestDecodeRejectsAmbiguousSignatureBoundary verifies that an invoice cannot
+// move an amount suffix across the HRP/data boundary while retaining the same
+// signed bytes and a second valid interpretation.
+func TestDecodeRejectsAmbiguousSignatureBoundary(t *testing.T) {
+	t.Parallel()
+
+	const amount = lnwire.MilliSatoshi(150_000)
+
+	// The first two timestamp groups encode five. After moving the
+	// five-byte
+	// amount suffix into the data, that value becomes the length of an
+	// unknown field and skips the remaining five timestamp groups.
+	timestamp := time.Unix(5<<25, 0)
+	invoice, err := NewInvoice(
+		&chaincfg.MainNetParams, testPaymentHash, timestamp,
+		Amount(amount), Description("boundary test"),
+	)
+	require.NoError(t, err)
+
+	encoded, err := invoice.encode(testMessageSigner)
+	require.NoError(t, err)
+
+	hrp, data, err := decodeBech32(encoded)
+	require.NoError(t, err)
+	require.Equal(t, "lnbc1500n", hrp)
+
+	shiftedGroups, err := bech32.ConvertBits(
+		[]byte("1500n"), 8, 5, true,
+	)
+	require.NoError(t, err)
+
+	shiftedData := make([]byte, 0, len(shiftedGroups)+len(data))
+	shiftedData = append(shiftedData, shiftedGroups...)
+	shiftedData = append(shiftedData, data...)
+	shifted, err := bech32.Encode("lnbc", shiftedData)
+	require.NoError(t, err)
+
+	// Without the boundary check, both readings have the same valid
+	// signature, payment hash, and recovered destination.
+	decoded, err := Decode(
+		shifted, &chaincfg.MainNetParams, withSkipBoundaryCheck(),
+	)
+	require.NoError(t, err)
+	require.Nil(t, decoded.MilliSat)
+	require.Equal(t, &testPaymentHash, decoded.PaymentHash)
+	require.True(t, decoded.Destination.IsEqual(testPubKey))
+
+	_, err = Decode(shifted, &chaincfg.MainNetParams)
+	require.ErrorIs(t, err, errAmbiguousSignatureBoundary)
+
+	_, err = Decode(encoded, &chaincfg.MainNetParams)
+	require.ErrorIs(t, err, errAmbiguousSignatureBoundary)
+
+	_, err = invoice.Encode(testMessageSigner)
+	require.ErrorIs(t, err, errAmbiguousSignatureBoundary)
+}
+
+// TestBase32DataRepresentations verifies that every possible group count is
+// considered and that each returned representation reproduces the exact byte
+// stream.
+func TestBase32DataRepresentations(t *testing.T) {
+	t.Parallel()
+
+	for numGroups := 1; numGroups <= 64; numGroups++ {
+		groups := make([]byte, numGroups)
+		for i := range groups {
+			groups[i] = byte((i*7 + numGroups) % 32)
+		}
+
+		data, err := bech32.ConvertBits(groups, 5, 8, true)
+		require.NoError(t, err)
+
+		representations, err := base32DataRepresentations(data)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(representations), 2)
+
+		var found bool
+		for _, representation := range representations {
+			decoded, err := bech32.ConvertBits(
+				representation, 5, 8, true,
+			)
+			require.NoError(t, err)
+			require.Equal(t, data, decoded)
+
+			if bytes.Equal(groups, representation) {
+				found = true
+			}
+		}
+
+		require.Truef(
+			t, found, "missing %d-group representation", numGroups,
+		)
+	}
+}
+
 func comparePubkeys(a, b *btcec.PublicKey) bool {
 	if a == b {
 		return true
@@ -1398,4 +1494,41 @@ func compareRouteHints(a, b []HopHint) error {
 	}
 
 	return nil
+}
+
+// TestCandidateValidAmountMatchesDecodeAmount verifies that the amount check
+// used by the signature boundary search accepts every amount that the amount
+// parse in Decode accepts. A reading that Decode would accept must be tried as
+// an alternate reading, including zero-padded amounts that lnd would not write.
+func TestCandidateValidAmountMatchesDecodeAmount(t *testing.T) {
+	t.Parallel()
+
+	accepted := []string{
+		"", "1", "0", "01500n", "0001", "12m", "12u", "12n", "10p",
+		"1500n", "21m",
+	}
+	for _, amount := range accepted {
+		require.True(t, candidateValidAmount(amount),
+			"amount %q should be a candidate", amount)
+
+		if amount == "" {
+			continue
+		}
+
+		_, err := decodeAmount(amount)
+		require.NoError(t, err, "amount %q", amount)
+	}
+
+	rejected := []string{"1x", "abc", "x", "1 x", "1.5", "12p"}
+	for _, amount := range rejected {
+		_, err := decodeAmount(amount)
+		require.Error(t, err, "amount %q", amount)
+
+		require.False(t, candidateValidAmount(amount),
+			"amount %q does not decode but is a candidate", amount)
+	}
+
+	// An amount longer than any lnd writer produces is not tried, even
+	// though the amount parse accepts it.
+	require.False(t, candidateValidAmount("0000000000000000000001"))
 }

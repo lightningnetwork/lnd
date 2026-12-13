@@ -14,6 +14,7 @@ import (
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/tlv"
 )
 
@@ -124,6 +125,13 @@ type ArbitratorLog interface {
 	// fully resolved, and the channel closure if finalized. This method
 	// will delete all on-disk state within the persistent log.
 	WipeHistory() error
+}
+
+// shortChanIDUpdater updates the resolver configuration captured by a
+// persistent arbitrator log after a channel receives its stable short channel
+// ID.
+type shortChanIDUpdater interface {
+	updateShortChanID(lnwire.ShortChannelID)
 }
 
 // ArbitratorState is an enum that details the current state of the
@@ -432,6 +440,13 @@ func newBoltArbitratorLog(db kvdb.Backend, cfg ChannelArbitratorConfig,
 // A compile time check to ensure boltArbitratorLog meets the ArbitratorLog
 // interface.
 var _ ArbitratorLog = (*boltArbitratorLog)(nil)
+
+func (b *boltArbitratorLog) updateShortChanID(
+	shortChanID lnwire.ShortChannelID,
+) {
+
+	b.cfg.ShortChanID = shortChanID
+}
 
 func fetchContractReadBucket(tx kvdb.RTx, scopeKey []byte) (kvdb.RBucket, error) {
 	scopeBucket := tx.ReadBucket(scopeKey)

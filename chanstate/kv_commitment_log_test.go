@@ -36,3 +36,33 @@ func TestSerializeLogUpdatesCountLimit(t *testing.T) {
 	require.ErrorContains(t, err, "too many log updates")
 	require.Zero(t, buf.Len())
 }
+
+// TestLogUpdateHistoricalCustomRecords asserts that a stored add with more
+// records than the fresh-admission policy remains readable after upgrade.
+func TestLogUpdateHistoricalCustomRecords(t *testing.T) {
+	const numRecords = 257
+
+	customRecords := make(lnwire.CustomRecords, numRecords)
+	for i := range numRecords {
+		customRecords[lnwire.MinCustomRecordsTlvType+uint64(i)] =
+			[]byte{byte(i)}
+	}
+
+	updates := []LogUpdate{{
+		LogIndex: 7,
+		UpdateMsg: &lnwire.UpdateAddHTLC{
+			CustomRecords: customRecords,
+		},
+	}}
+
+	var buf bytes.Buffer
+	require.NoError(t, SerializeLogUpdates(&buf, updates))
+
+	decoded, err := DeserializeLogUpdates(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	require.Len(t, decoded, 1)
+
+	add, ok := decoded[0].UpdateMsg.(*lnwire.UpdateAddHTLC)
+	require.True(t, ok)
+	require.Equal(t, customRecords, add.CustomRecords)
+}

@@ -47,6 +47,7 @@ func isAlias(scid lnwire.ShortChannelID) bool {
 type mockPreimageCache struct {
 	sync.Mutex
 	preimageMap map[lntypes.Hash]lntypes.Preimage
+	addErr      error
 }
 
 func newMockPreimageCache() *mockPreimageCache {
@@ -68,6 +69,10 @@ func (m *mockPreimageCache) LookupPreimage(
 func (m *mockPreimageCache) AddPreimages(preimages ...lntypes.Preimage) error {
 	m.Lock()
 	defer m.Unlock()
+
+	if m.addErr != nil {
+		return m.addErr
+	}
 
 	for _, preimage := range preimages {
 		m.preimageMap[preimage.Hash()] = preimage
@@ -859,10 +864,6 @@ func (f *mockChannelLink) getDustClosure() dustClosure {
 	)
 }
 
-func (f *mockChannelLink) getCommitFee(remote bool) btcutil.Amount {
-	return 0
-}
-
 func (f *mockChannelLink) HandleChannelUpdate(lnwire.Message) {
 }
 
@@ -1168,6 +1169,12 @@ func (i *mockInvoiceRegistry) LookupInvoice(ctx context.Context,
 	rHash lntypes.Hash) (invoices.Invoice, error) {
 
 	return i.registry.LookupInvoice(ctx, rHash)
+}
+
+func (i *mockInvoiceRegistry) LookupInvoiceByRef(ctx context.Context,
+	ref invoices.InvoiceRef) (invoices.Invoice, error) {
+
+	return i.registry.LookupInvoiceByRef(ctx, ref)
 }
 
 func (i *mockInvoiceRegistry) SettleHodlInvoice(

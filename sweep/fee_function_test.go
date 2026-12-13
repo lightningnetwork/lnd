@@ -46,61 +46,75 @@ func TestLinearFeeFunctionNewMaxFeeRateUsed(t *testing.T) {
 	rt.Equal(maxFeeRate, f.currentFeeRate)
 }
 
-// TestLinearFeeFunctionNewZeroFeeRateDelta tests when the fee rate delta is
-// zero, it will return an error except when the width is one.
+// TestLinearFeeFunctionNewZeroFeeRateDelta tests that when the calculated fee
+// rate delta is zero, initialization succeeds at the capped ending fee rate
+// regardless of the deadline width.
 func TestLinearFeeFunctionNewZeroFeeRateDelta(t *testing.T) {
 	t.Parallel()
 
 	rt := require.New(t)
 
-	// Create a mock fee estimator.
+	// Arrange a mock fee estimator whose expectations are verified at test
+	// teardown.
 	estimator := &chainfee.MockEstimator{}
-	defer estimator.AssertExpectations(t)
+	t.Cleanup(func() {
+		estimator.AssertExpectations(t)
+	})
 
-	// Create testing params.
 	maxFeeRate := chainfee.SatPerKWeight(10000)
-	estimatedFeeRate := chainfee.SatPerKWeight(500)
+	relayFeeRate := chainfee.SatPerKWeight(500)
 	confTarget := uint32(6)
 	noStartFeeRate := fn.None[chainfee.SatPerKWeight]()
 
-	// When the calculated fee rate delta is 0, an error should be returned
-	// when the width is not one.
-	//
-	// Mock the fee estimator to return the fee rate.
+	// When the estimated fee rate meets or exceeds maxFeeRate with width >
+	// 1, initialization should succeed at maxFeeRate with zero delta.
 	estimator.On("EstimateFeePerKW", confTarget).Return(
-		// The starting fee rate is the max fee rate.
-		maxFeeRate, nil).Once()
-	estimator.On("RelayFeePerKW").Return(estimatedFeeRate).Once()
+		maxFeeRate, nil,
+	).Once()
+	estimator.On("RelayFeePerKW").Return(relayFeeRate).Once()
 
 	f, err := NewLinearFeeFunction(
 		maxFeeRate, confTarget, estimator, noStartFeeRate,
 	)
-	rt.ErrorContains(err, "fee rate delta is zero")
-	rt.Nil(f)
+	rt.NoError(err)
+	rt.NotNil(f)
+	rt.Equal(maxFeeRate, f.startingFeeRate)
+	rt.Equal(maxFeeRate, f.endingFeeRate)
+	rt.Equal(maxFeeRate, f.currentFeeRate)
+	rt.Zero(f.deltaFeeRate)
+	rt.Equal(confTarget-1, f.width)
 
-	// When the calculated fee rate delta is 0, an error should NOT be
-	// returned when the width is one, and the starting feerate is capped
-	// at the max fee rate.
-	//
-	// Mock the fee estimator to return the fee rate.
+	// When width is one and the estimated fee rate exceeds maxFeeRate, the
+	// starting fee rate is capped at maxFeeRate with zero delta.
 	smallConf := uint32(2)
 	estimator.On("EstimateFeePerKW", smallConf).Return(
-		// The fee rate is greater than the max fee rate.
-		maxFeeRate+1, nil).Once()
-	estimator.On("RelayFeePerKW").Return(estimatedFeeRate).Once()
+		maxFeeRate+1, nil,
+	).Once()
+	estimator.On("RelayFeePerKW").Return(relayFeeRate).Once()
 
 	f, err = NewLinearFeeFunction(
 		maxFeeRate, smallConf, estimator, noStartFeeRate,
 	)
 	rt.NoError(err)
 	rt.NotNil(f)
-
-	// Assert the internal state.
 	rt.Equal(maxFeeRate, f.startingFeeRate)
 	rt.Equal(maxFeeRate, f.endingFeeRate)
 	rt.Equal(maxFeeRate, f.currentFeeRate)
 	rt.Zero(f.deltaFeeRate)
 	rt.Equal(smallConf-1, f.width)
+
+	// When an explicit starting fee rate equals maxFeeRate across width >
+	// 1, initialization succeeds without querying the estimator.
+	f, err = NewLinearFeeFunction(
+		maxFeeRate, confTarget, estimator, fn.Some(maxFeeRate),
+	)
+	rt.NoError(err)
+	rt.NotNil(f)
+	rt.Equal(maxFeeRate, f.startingFeeRate)
+	rt.Equal(maxFeeRate, f.endingFeeRate)
+	rt.Equal(maxFeeRate, f.currentFeeRate)
+	rt.Zero(f.deltaFeeRate)
+	rt.Equal(confTarget-1, f.width)
 }
 
 // TestLinearFeeFunctionNewEsimator tests the NewLinearFeeFunction function
@@ -318,6 +332,48 @@ func TestLinearFeeFunctionIncrement(t *testing.T) {
 	increased, err := f.Increment()
 	rt.ErrorIs(err, ErrMaxPosition)
 	rt.False(increased)
+
+	// When the fee function starts already capped at endingFeeRate across
+	// width > 1, Increment should jump directly to width and report
+	// ErrMaxPosition on the first call without stepping through flat
+	// positions.
+	cappedConf := uint32(6)
+	capped, err := NewLinearFeeFunction(
+		maxFeeRate, cappedConf, estimator, fn.Some(maxFeeRate),
+	)
+	rt.NoError(err)
+	rt.Zero(capped.deltaFeeRate)
+
+	increased, err = capped.Increment()
+	rt.ErrorIs(err, ErrMaxPosition)
+	rt.False(increased)
+	rt.Equal(capped.width, capped.position)
+	rt.Equal(maxFeeRate, capped.FeeRate())
+
+	// When integer rounding yields a zero delta with startingFeeRate below
+	// endingFeeRate (1000/2001 < 0.5 rounds to 0 msat/kw), Increment
+	// fast-skips intermediate flat positions to width-1 without changing
+	// the fee rate, then advances to endingFeeRate at width on the next
+	// call.
+	wideConf := uint32(2002)
+	truncated, err := NewLinearFeeFunction(
+		maxFeeRate, wideConf, estimator, fn.Some(maxFeeRate-1),
+	)
+	rt.NoError(err)
+	rt.Zero(truncated.deltaFeeRate)
+	rt.Equal(maxFeeRate-1, truncated.FeeRate())
+
+	increased, err = truncated.Increment()
+	rt.NoError(err)
+	rt.False(increased)
+	rt.Equal(truncated.width-1, truncated.position)
+	rt.Equal(maxFeeRate-1, truncated.FeeRate())
+
+	increased, err = truncated.Increment()
+	rt.NoError(err)
+	rt.True(increased)
+	rt.Equal(truncated.width, truncated.position)
+	rt.Equal(maxFeeRate, truncated.FeeRate())
 }
 
 // TestLinearFeeFunctionIncreaseFeeRate checks the internal state is updated

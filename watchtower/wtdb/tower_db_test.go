@@ -14,6 +14,7 @@ import (
 	"github.com/lightningnetwork/lnd/watchtower/wtmock"
 	"github.com/lightningnetwork/lnd/watchtower/wtpolicy"
 	"github.com/stretchr/testify/require"
+	"pgregory.net/rapid"
 )
 
 var (
@@ -208,6 +209,229 @@ func testMultipleMatches(h *towerDBHarness) {
 		_, ok := sessions[*id(i)]
 		require.Truef(h.t, ok, "match for session %v not found", *id(i))
 	}
+}
+
+// testStateUpdateRetransmission verifies that retransmission is idempotent. The
+// client may advance its acknowledgement watermark and re-encrypt the justice
+// kit, but it cannot replace the stored kit or allocate another hint at the
+// same sequence number.
+func testStateUpdateRetransmission(h *towerDBHarness) {
+	sessionID := id(0)
+	session := &wtdb.SessionInfo{
+		ID: *sessionID,
+		Policy: wtpolicy.Policy{
+			TxPolicy: wtpolicy.TxPolicy{
+				BlobType:     blob.TypeAltruistAnchorCommit,
+				SweepFeeRate: wtpolicy.DefaultSweepFeeRate,
+			},
+			MaxUpdates: 2,
+		},
+		RewardAddress: []byte{},
+	}
+	h.insertSession(session, nil)
+
+	firstUpdate := updateFromInt(sessionID, 1, 0)
+	secondUpdate := updateFromInt(sessionID, 2, 0)
+	require.Equal(h.t, uint16(1), h.insertUpdate(firstUpdate, nil))
+	require.Equal(h.t, uint16(2), h.insertUpdate(secondUpdate, nil))
+
+	// A conflicting hint must not advance the client's acknowledgement
+	// watermark or allocate another hint bucket.
+	changedHint := updateFromInt(sessionID, 2, 1)
+	changedHint.Hint[0] ^= 1
+	require.Equal(h.t, uint16(2), h.insertUpdate(
+		changedHint, wtdb.ErrSeqNumAlreadyApplied,
+	))
+	require.Empty(h.t, h.queryMatches(changedHint.Hint))
+
+	storedSession := h.getSession(sessionID, nil)
+	require.Equal(h.t, uint16(2), storedSession.LastApplied)
+	require.Equal(h.t, uint16(0), storedSession.ClientLastApplied)
+
+	// A retry may carry new ciphertext because justice kits are encrypted
+	// with a random nonce. Acknowledge it, but preserve the first stored
+	// ciphertext while advancing the client's acknowledgement watermark.
+	changedBlob := updateFromInt(sessionID, 2, 1)
+	changedBlob.EncryptedBlob[0] ^= 1
+	require.Equal(h.t, uint16(2), h.insertUpdate(changedBlob, nil))
+
+	storedSession = h.getSession(sessionID, nil)
+	require.Equal(h.t, uint16(2), storedSession.LastApplied)
+	require.Equal(h.t, uint16(1), storedSession.ClientLastApplied)
+
+	storedUpdate := h.hasUpdate(secondUpdate.Hint)
+	require.Equal(h.t, secondUpdate.EncryptedBlob,
+		storedUpdate.EncryptedBlob)
+}
+
+// TestTowerDBRetransmissionProperty checks that arbitrary ciphertext changes
+// preserve the stored update, while arbitrary hint changes are rejected.
+func TestTowerDBRetransmissionProperty(t *testing.T) {
+	t.Parallel()
+
+	rapid.Check(t, func(t *rapid.T) {
+		db := wtmock.NewTowerDB()
+		sessionID := id(0)
+		policy := wtpolicy.TxPolicy{
+			BlobType:     blob.TypeAltruistAnchorCommit,
+			SweepFeeRate: wtpolicy.DefaultSweepFeeRate,
+		}
+		session := &wtdb.SessionInfo{
+			ID: *sessionID,
+			Policy: wtpolicy.Policy{
+				TxPolicy:   policy,
+				MaxUpdates: 2,
+			},
+			RewardAddress: []byte{},
+		}
+		require.NoError(t, db.InsertSessionInfo(session))
+
+		firstUpdate := updateFromInt(sessionID, 1, 0)
+		original := updateFromInt(sessionID, 2, 0)
+		_, err := db.InsertStateUpdate(firstUpdate)
+		require.NoError(t, err)
+		_, err = db.InsertStateUpdate(original)
+		require.NoError(t, err)
+
+		replay := updateFromInt(
+			sessionID, 2,
+			uint16(rapid.IntRange(0, 1).Draw(t, "last_applied")),
+		)
+		sameHint := rapid.Bool().Draw(t, "same_hint")
+		if !sameHint {
+			idx := rapid.IntRange(
+				0, len(replay.Hint)-1,
+			).Draw(t, "hint_index")
+			replay.Hint[idx] ^= byte(rapid.IntRange(
+				1, 255,
+			).Draw(t, "hint_delta"))
+		}
+
+		sameBlob := rapid.Bool().Draw(t, "same_blob")
+		if !sameBlob {
+			idx := rapid.IntRange(
+				0, len(replay.EncryptedBlob)-1,
+			).Draw(t, "blob_index")
+			replay.EncryptedBlob[idx] ^= byte(rapid.IntRange(
+				1, 255,
+			).Draw(t, "blob_delta"))
+		}
+
+		var priorHintMatches []wtdb.Match
+		if !sameHint {
+			priorHintMatches, err = db.QueryMatches(
+				[]blob.BreachHint{
+					replay.Hint,
+				},
+			)
+			require.NoError(t, err)
+		}
+
+		lastApplied, err := db.InsertStateUpdate(replay)
+		if sameHint {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, wtdb.ErrSeqNumAlreadyApplied)
+		}
+		require.Equal(t, uint16(2), lastApplied)
+
+		matches, err := db.QueryMatches([]blob.BreachHint{
+			original.Hint,
+		})
+		require.NoError(t, err)
+		require.Len(t, matches, 1)
+		require.Equal(
+			t, original.EncryptedBlob, matches[0].EncryptedBlob,
+		)
+
+		if !sameHint {
+			matches, err = db.QueryMatches([]blob.BreachHint{
+				replay.Hint,
+			})
+			require.NoError(t, err)
+			require.Equal(t, priorHintMatches, matches)
+		}
+
+		storedSession, err := db.GetSessionInfo(sessionID)
+		require.NoError(t, err)
+		expectedClientLastApplied := uint16(0)
+		if sameHint {
+			expectedClientLastApplied = replay.LastApplied
+		}
+		require.Equal(
+			t, expectedClientLastApplied,
+			storedSession.ClientLastApplied,
+		)
+	})
+}
+
+// TestTowerDBRetransmissionAfterRestart verifies that an acknowledged retry
+// resolves against the persisted update and preserves its original ciphertext.
+func TestTowerDBRetransmissionAfterRestart(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+	dbCfg := &kvdb.BoltConfig{DBTimeout: kvdb.DefaultDBTimeout}
+	openDB := func() *wtdb.TowerDB {
+		bdb, err := wtdb.NewBoltBackendCreator(
+			true, dbPath, "watchtower.db",
+		)(dbCfg)
+		require.NoError(t, err)
+
+		db, err := wtdb.OpenTowerDB(bdb)
+		require.NoError(t, err)
+
+		return db
+	}
+
+	sessionID := id(0)
+	session := &wtdb.SessionInfo{
+		ID: *sessionID,
+		Policy: wtpolicy.Policy{
+			TxPolicy: wtpolicy.TxPolicy{
+				BlobType:     blob.TypeAltruistAnchorCommit,
+				SweepFeeRate: wtpolicy.DefaultSweepFeeRate,
+			},
+			MaxUpdates: 2,
+		},
+		RewardAddress: []byte{},
+	}
+
+	db := openDB()
+	require.NoError(t, db.InsertSessionInfo(session))
+
+	firstUpdate := updateFromInt(sessionID, 1, 0)
+	secondUpdate := updateFromInt(sessionID, 2, 0)
+	_, err := db.InsertStateUpdate(firstUpdate)
+	require.NoError(t, err)
+	_, err = db.InsertStateUpdate(secondUpdate)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	db = openDB()
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+
+	changedBlob := updateFromInt(sessionID, 2, 1)
+	changedBlob.EncryptedBlob[0] ^= 1
+	lastApplied, err := db.InsertStateUpdate(changedBlob)
+	require.NoError(t, err)
+	require.Equal(t, uint16(2), lastApplied)
+
+	matches, err := db.QueryMatches([]blob.BreachHint{secondUpdate.Hint})
+	require.NoError(t, err)
+	require.Len(t, matches, 1)
+	require.Equal(t, secondUpdate.EncryptedBlob, matches[0].EncryptedBlob)
+
+	changedHint := updateFromInt(sessionID, 2, 1)
+	changedHint.Hint[0] ^= 1
+	lastApplied, err = db.InsertStateUpdate(changedHint)
+	require.ErrorIs(t, err, wtdb.ErrSeqNumAlreadyApplied)
+	require.Equal(t, uint16(2), lastApplied)
+	matches, err = db.QueryMatches([]blob.BreachHint{changedHint.Hint})
+	require.NoError(t, err)
+	require.Empty(t, matches)
 }
 
 // testLookoutTip asserts that the database properly stores and returns the
@@ -699,6 +923,10 @@ func TestTowerDB(t *testing.T) {
 		{
 			name: "multiple breach matches",
 			run:  testMultipleMatches,
+		},
+		{
+			name: "state update retransmission",
+			run:  testStateUpdateRetransmission,
 		},
 		{
 			name: "lookout tip",

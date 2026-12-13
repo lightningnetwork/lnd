@@ -301,11 +301,9 @@ func (s *Server) SubscribeSingleInvoice(req *SubscribeSingleInvoiceRequest,
 
 			// Give the aux data parser a chance to format the
 			// custom data in the invoice HTLCs.
-			err = s.cfg.ParseAuxData(rpcInvoice)
-			if err != nil {
-				return fmt.Errorf("error parsing custom data: "+
-					"%w", err)
-			}
+			rpcInvoice = ParseAuxDataOrKeepRaw(
+				s.cfg.ParseAuxData, rpcInvoice,
+			)
 
 			if err := updateStream.Send(rpcInvoice); err != nil {
 				return err
@@ -433,7 +431,10 @@ func (s *Server) AddHoldInvoice(ctx context.Context,
 func (s *Server) LookupInvoiceV2(ctx context.Context,
 	req *LookupInvoiceMsg) (*lnrpc.Invoice, error) {
 
-	var invoiceRef invoices.InvoiceRef
+	var (
+		invoiceRef invoices.InvoiceRef
+		knownHash  lntypes.Hash
+	)
 
 	// First, we'll attempt to parse out the invoice ref from the proto
 	// oneof.  If none of the three currently supported types was
@@ -449,6 +450,7 @@ func (s *Server) LookupInvoiceV2(ctx context.Context,
 		}
 
 		invoiceRef = invoices.InvoiceRefByHash(payHash)
+		knownHash = payHash
 
 	case req.GetPaymentAddr() != nil &&
 		req.LookupModifier == LookupModifier_HTLC_SET_BLANK:
@@ -502,12 +504,15 @@ func (s *Server) LookupInvoiceV2(ctx context.Context,
 		return nil, err
 	}
 
+	// A stored payment request that no longer decodes leaves the
+	// payment hash empty. Fill it from the request when it is known.
+	if len(rpcInvoice.RHash) == 0 && knownHash != (lntypes.Hash{}) {
+		rpcInvoice.RHash = knownHash[:]
+	}
+
 	// Give the aux data parser a chance to format the custom data in the
 	// invoice HTLCs.
-	err = s.cfg.ParseAuxData(rpcInvoice)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing custom data: %w", err)
-	}
+	rpcInvoice = ParseAuxDataOrKeepRaw(s.cfg.ParseAuxData, rpcInvoice)
 
 	return rpcInvoice, nil
 }

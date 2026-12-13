@@ -1,9 +1,12 @@
 package contractcourt
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
@@ -13,6 +16,7 @@ import (
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnmock"
 	"github.com/lightningnetwork/lnd/lntest/mock"
+	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
@@ -83,7 +87,7 @@ func TestHtlcOutgoingResolverRemoteClaim(t *testing.T) {
 		TxIn: []*wire.TxIn{
 			{
 				Witness: [][]byte{
-					{0}, {1}, {2}, preimage[:],
+					{0}, {1}, {2}, preimage[:], {4},
 				},
 			},
 		},
@@ -151,6 +155,144 @@ func TestHtlcOutgoingResolverSupplementDeadline(t *testing.T) {
 	timeoutRes, ok := result.nextResolver.(*htlcTimeoutResolver)
 	require.True(t, ok, "expected htlcTimeoutResolver")
 	require.Equal(t, deadline, timeoutRes.incomingHTLCExpiryHeight)
+}
+
+// TestHtlcOutgoingResolverNonPreimageSpend verifies that when the outgoing
+// contest resolver observes a spend that does not reveal the preimage (such as
+// our own timeout transaction confirming before the resolver swaps), it hands
+// off to the inner timeout resolver instead of panicking or erroring in
+// claimCleanUp.
+func TestHtlcOutgoingResolverNonPreimageSpend(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	ctrlBlock := txscript.ControlBlock{
+		InternalKey: privKey.PubKey(),
+		LeafVersion: txscript.BaseLeafVersion,
+	}
+	ctrlBlockBytes, err := ctrlBlock.ToBytes()
+	require.NoError(t, err)
+
+	taprootPkScript := append(
+		[]byte{txscript.OP_1, 0x20},
+		bytes.Repeat([]byte{1}, lntypes.HashSize)...,
+	)
+
+	sig71 := bytes.Repeat([]byte{0x30}, 71)
+	sig64 := bytes.Repeat([]byte{0x40}, 64)
+	script := []byte{txscript.OP_TRUE}
+
+	testCases := []struct {
+		name        string
+		isTaproot   bool
+		localCommit bool
+		witness     wire.TxWitness
+	}{
+		{
+			name:        "remote non-taproot timeout spend",
+			isTaproot:   false,
+			localCommit: false,
+			witness:     wire.TxWitness{sig71, nil, script},
+		},
+		{
+			name:        "remote taproot timeout spend",
+			isTaproot:   true,
+			localCommit: false,
+			witness: wire.TxWitness{
+				sig64, script, ctrlBlockBytes,
+			},
+		},
+		{
+			name:        "local non-taproot timeout spend",
+			isTaproot:   false,
+			localCommit: true,
+			witness: wire.TxWitness{
+				nil, sig71, sig71, nil, script,
+			},
+		},
+		{
+			name:        "local taproot timeout spend",
+			isTaproot:   true,
+			localCommit: true,
+			witness: wire.TxWitness{
+				sig64, sig64, script, ctrlBlockBytes,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		for _, preSpent := range []bool{true, false} {
+			mode := "select loop"
+			if preSpent {
+				mode = "already spent"
+			}
+
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+
+				ctx := newOutgoingResolverTestContext(t)
+				if tc.isTaproot {
+					out := ctx.resolver.htlcResolution.
+						SweepSignDesc.Output
+					out.PkScript = taprootPkScript
+				}
+				if tc.localCommit {
+					var txWitness wire.TxWitness
+					if tc.isTaproot {
+						txWitness = wire.TxWitness{
+							sig64, sig64, script,
+							ctrlBlockBytes,
+						}
+					} else {
+						txWitness = wire.TxWitness{
+							nil, sig71, sig71,
+							nil, script,
+						}
+					}
+					ctx.resolver.htlcResolution.
+						SignedTimeoutTx = &wire.MsgTx{
+						TxIn: []*wire.TxIn{{
+							Witness: txWitness,
+						}},
+					}
+				}
+
+				spendTx := &wire.MsgTx{
+					TxIn: []*wire.TxIn{{
+						Witness: tc.witness,
+					}},
+				}
+				spendHash := spendTx.TxHash()
+				spendDetail := &chainntnfs.SpendDetail{
+					SpendingTx:    spendTx,
+					SpenderTxHash: &spendHash,
+				}
+
+				if preSpent {
+					ctx.notifier.SpendChan = make(
+						chan *chainntnfs.SpendDetail, 1,
+					)
+					ctx.notifier.SpendChan <- spendDetail
+
+					next, err := ctx.resolver.Resolve()
+					require.NoError(t, err)
+					expected := ctx.resolver.
+						htlcTimeoutResolver
+					require.Equal(t, expected, next)
+				} else {
+					ctx.resolve()
+					ctx.notifier.SpendChan <- spendDetail
+					ctx.waitForResult(true)
+				}
+
+				require.Empty(t, ctx.preimageDB.newPreimages)
+				require.Empty(t, ctx.resolutionChan)
+			})
+		}
+	}
 }
 
 type outgoingResolverTestContext struct {

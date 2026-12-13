@@ -176,6 +176,33 @@ func (t *testArbLog) CommitState(s ArbitratorState) error {
 	return nil
 }
 
+func (t *testArbLog) updateShortChanID(shortChanID lnwire.ShortChannelID) {
+	updater, ok := t.ArbitratorLog.(shortChanIDUpdater)
+	if ok {
+		updater.updateShortChanID(shortChanID)
+	}
+}
+
+type failStateArbLog struct {
+	ArbitratorLog
+
+	failState ArbitratorState
+	failed    chan struct{}
+	once      sync.Once
+}
+
+func (f *failStateArbLog) CommitState(state ArbitratorState) error {
+	if state != f.failState {
+		return f.ArbitratorLog.CommitState(state)
+	}
+
+	f.once.Do(func() {
+		close(f.failed)
+	})
+
+	return fmt.Errorf("intentional commit error at state %v", state)
+}
+
 type mockChainIO struct{}
 
 var _ lnwallet.BlockChainIO = (*mockChainIO)(nil)
@@ -336,6 +363,18 @@ func withMarkClosed(markClosed func(*channeldb.ChannelCloseSummary,
 func withForceCloseErr(err error) testChanArbOption {
 	return func(opts *testChanArbOpts) {
 		opts.forceCloseErr = err
+	}
+}
+
+// withPendingClose marks the channel as already closed on chain, which is how
+// the arbitrator is configured for a channel it loads from disk on restart.
+func withPendingClose(closeType channeldb.ClosureType,
+	closingHeight uint32) testChanArbOption {
+
+	return func(opts *testChanArbOpts) {
+		opts.arbCfg.IsPendingClose = true
+		opts.arbCfg.CloseType = closeType
+		opts.arbCfg.ClosingHeight = closingHeight
 	}
 }
 
@@ -922,29 +961,20 @@ func TestChannelArbitratorBreachClose(t *testing.T) {
 	// StateWaitingFullResolution.
 	chanArbCtx.AssertStateTransitions(StateWaitingFullResolution)
 
-	// One of the resolvers should be an anchor resolver and the other
-	// should be a breach resolver.
-	require.Equal(t, 2, len(chanArb.activeResolvers))
-
-	var anchorExists, breachExists bool
-	for _, resolver := range chanArb.activeResolvers {
-		switch resolver.(type) {
-		case *anchorResolver:
-			anchorExists = true
-		case *breachResolver:
-			breachExists = true
-		default:
-			t.Fatalf("did not expect resolver %T", resolver)
-		}
+	// The anchor and breach resolver launch side effects prove that both
+	// resolvers were started after the durable state transition.
+	select {
+	case swept := <-chanArbCtx.sweeper.sweptInputs:
+		require.Equal(t, anchorRes.CommitAnchor, swept.OutPoint())
+	case <-time.After(defaultTimeout):
+		t.Fatalf("anchor resolver was not launched")
 	}
-	require.True(t, anchorExists && breachExists)
 
-	// The anchor resolver is expected to re-offer the anchor input to the
-	// sweeper.
-	<-chanArbCtx.sweeper.sweptInputs
-
-	// Wait for SubscribeBreachComplete to be called.
-	<-chanArbCtx.breachSubscribed
+	select {
+	case <-chanArbCtx.breachSubscribed:
+	case <-time.After(defaultTimeout):
+		t.Fatalf("breach resolver was not launched")
+	}
 
 	// We'll now close the breach channel so that the state transitions to
 	// StateFullyResolved.
@@ -1602,6 +1632,561 @@ func TestChannelArbitratorPersistence(t *testing.T) {
 	case <-time.After(defaultTimeout):
 		t.Fatalf("contract was not resolved")
 	}
+}
+
+// TestChannelArbitratorRestartContractClosedResolvers asserts that a channel
+// which is already marked closed on disk and restarts in StateContractClosed
+// still gets a resolver for every HTLC on the confirmed commitment. The
+// arbitrator used to replay that state with a chain trigger, and
+// checkCommitChainActions drops every HTLC that is not yet within its
+// broadcast delta at the closing height, so the channel would jump straight to
+// StateFullyResolved with nothing watching the HTLC outputs.
+func TestChannelArbitratorRestartContractClosedResolvers(t *testing.T) {
+	t.Parallel()
+
+	const (
+		closingHeight  = 100
+		broadcastDelta = 5
+
+		// The outgoing HTLC expires well after the closing height, so
+		// it is nowhere near its broadcast cutoff when the channel
+		// closed and the chain trigger produces no action for it.
+		htlcExpiry = closingHeight + 500
+	)
+
+	tests := []struct {
+		name        string
+		closeType   channeldb.ClosureType
+		commitKey   HtlcSetKey
+		secondLevel bool
+	}{
+		{
+			name:      "remote force close",
+			closeType: channeldb.RemoteForceClose,
+			commitKey: RemoteHtlcSet,
+		},
+		{
+			name:        "local force close",
+			closeType:   channeldb.LocalForceClose,
+			commitKey:   LocalHtlcSet,
+			secondLevel: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			log := &mockArbitratorLog{
+				state:     StateContractClosed,
+				newStates: make(chan ArbitratorState, 5),
+			}
+
+			chanArbCtx, err := createTestChannelArbitrator(
+				t, log, withPendingClose(
+					test.closeType, closingHeight,
+				),
+			)
+			require.NoError(t, err)
+
+			chanArb := chanArbCtx.chanArb
+			shortChanID := lnwire.NewShortChanIDFromInt(99)
+			chanArb.cfg.ShortChanID = shortChanID
+			chanArb.cfg.OutgoingBroadcastDelta = broadcastDelta
+			chanArb.cfg.IncomingBroadcastDelta = broadcastDelta
+
+			closeTx := &wire.MsgTx{TxIn: []*wire.TxIn{{}}}
+			htlcOp := wire.OutPoint{
+				Hash:  closeTx.TxHash(),
+				Index: 0,
+			}
+			outgoingRes := lnwallet.OutgoingHtlcResolution{
+				Expiry:        uint32(htlcExpiry),
+				ClaimOutpoint: htlcOp,
+				SweepSignDesc: input.SignDescriptor{
+					Output: &wire.TxOut{},
+				},
+			}
+			if test.secondLevel {
+				timeoutTx := &wire.MsgTx{
+					TxIn: []*wire.TxIn{{
+						PreviousOutPoint: htlcOp,
+						Witness: wire.TxWitness{
+							[]byte{0x01},
+						},
+					}},
+					TxOut: []*wire.TxOut{{Value: 100_000}},
+				}
+				outgoingRes.SignedTimeoutTx = timeoutTx
+				outgoingRes.ClaimOutpoint = wire.OutPoint{
+					Hash: timeoutTx.TxHash(),
+				}
+			}
+
+			htlc := channeldb.HTLC{
+				Amt:           100_000,
+				HtlcIndex:     7,
+				RHash:         lntypes.Hash{1},
+				RefundTimeout: htlcExpiry,
+				OutputIndex:   0,
+			}
+
+			outgoing := []lnwallet.OutgoingHtlcResolution{
+				outgoingRes,
+			}
+			log.resolutions = &ContractResolutions{
+				CommitHash: closeTx.TxHash(),
+				HtlcResolutions: lnwallet.HtlcResolutions{
+					OutgoingHTLCs: outgoing,
+				},
+			}
+			log.resolvers = make(map[ContractResolver]struct{})
+			log.commitSet = &CommitSet{
+				ConfCommitKey: fn.Some(test.commitKey),
+				HtlcSets: map[HtlcSetKey][]channeldb.HTLC{
+					test.commitKey: {htlc},
+				},
+			}
+
+			require.NoError(t, chanArb.Start(
+				nil, newBeatFromHeight(closingHeight),
+			))
+			t.Cleanup(func() {
+				require.NoError(t, chanArb.Stop())
+			})
+
+			chanArbCtx.AssertStateTransitions(
+				StateWaitingFullResolution,
+			)
+
+			var resolvers []ContractResolver
+			err = wait.NoError(func() error {
+				chanArb.activeResolversLock.RLock()
+				defer chanArb.activeResolversLock.RUnlock()
+
+				if len(chanArb.activeResolvers) != 1 {
+					return fmt.Errorf(
+						"expected one active resolver",
+					)
+				}
+
+				resolvers = append(
+					[]ContractResolver(nil),
+					chanArb.activeResolvers...,
+				)
+
+				return nil
+			}, defaultTimeout)
+			require.NoError(t, err)
+			require.Len(t, resolvers, 1)
+
+			outgoingResolver, ok :=
+				resolvers[0].(*htlcOutgoingContestResolver)
+			require.Truef(
+				t, ok,
+				"expected outgoing contest resolver, got %T",
+				resolvers[0],
+			)
+			require.Equal(
+				t, htlc.HtlcIndex,
+				outgoingResolver.htlc.HtlcIndex,
+			)
+			require.Equal(
+				t, shortChanID, outgoingResolver.ShortChanID,
+			)
+			require.NotZero(t, outgoingResolver.report().Amount)
+
+			select {
+			case <-chanArbCtx.resolvedChan:
+				require.FailNow(
+					t,
+					"channel resolved with a contested "+
+						"HTLC",
+				)
+			default:
+			}
+		})
+	}
+}
+
+// TestChannelArbitratorSignalUpdatesLog verifies that a stable short channel
+// ID is propagated to the resolver configuration held by the persistent log.
+func TestChannelArbitratorSignalUpdatesLog(t *testing.T) {
+	t.Parallel()
+
+	ctx, err := createTestChannelArbitrator(t, nil)
+	require.NoError(t, err)
+	t.Cleanup(ctx.CleanUp)
+
+	require.NoError(t, ctx.chanArb.Start(nil, newBeatFromHeight(0)))
+	shortChanID := lnwire.NewShortChanIDFromInt(99)
+	ctx.chanArb.UpdateContractSignals(&ContractSignals{
+		ShortChanID: shortChanID,
+	})
+
+	testLog, ok := ctx.log.(*testArbLog)
+	require.True(t, ok)
+	boltLog, ok := testLog.ArbitratorLog.(*boltArbitratorLog)
+	require.True(t, ok)
+	require.Equal(t, shortChanID, boltLog.cfg.ShortChanID)
+}
+
+// TestHtlcResolverSupplementUpdatesReport verifies that deserialized direct
+// resolvers populate report amounts when their full HTLC is supplemented.
+func TestHtlcResolverSupplementUpdatesReport(t *testing.T) {
+	t.Parallel()
+
+	log := &mockArbitratorLog{
+		resolvers: make(map[ContractResolver]struct{}),
+	}
+	ctx, err := createTestChannelArbitrator(t, log)
+	require.NoError(t, err)
+	resCfg := ResolverConfig{
+		ChannelArbitratorConfig: ctx.chanArb.cfg,
+	}
+	htlc := channeldb.HTLC{Amt: 100_000}
+
+	timeout := newTimeoutResolver(
+		lnwallet.OutgoingHtlcResolution{
+			ClaimOutpoint: wire.OutPoint{Index: 1},
+			SweepSignDesc: input.SignDescriptor{
+				Output: &wire.TxOut{},
+			},
+		},
+		0, channeldb.HTLC{}, 0, resCfg,
+	)
+	require.Zero(t, timeout.report().Amount)
+	timeout.Supplement(htlc)
+	require.Equal(t, htlc.Amt.ToSatoshis(), timeout.report().Amount)
+
+	success := newSuccessResolver(
+		lnwallet.IncomingHtlcResolution{
+			ClaimOutpoint: wire.OutPoint{Index: 2},
+			SweepSignDesc: input.SignDescriptor{
+				Output: &wire.TxOut{},
+			},
+		},
+		0, channeldb.HTLC{}, 0, resCfg,
+	)
+	require.Zero(t, success.currentReport.Amount)
+	success.Supplement(htlc)
+	require.Equal(
+		t, htlc.Amt.ToSatoshis(), success.currentReport.Amount,
+	)
+
+	incomingContest := newIncomingContestResolver(
+		lnwallet.IncomingHtlcResolution{
+			ClaimOutpoint: wire.OutPoint{Index: 3},
+			SweepSignDesc: input.SignDescriptor{
+				Output: &wire.TxOut{},
+			},
+		},
+		0, channeldb.HTLC{}, 0, resCfg,
+	)
+	innerReport := &incomingContest.htlcSuccessResolver.currentReport
+	require.Zero(t, innerReport.Amount)
+	require.Zero(t, innerReport.LimboBalance)
+	incomingContest.Supplement(htlc)
+	require.Equal(t, htlc.Amt.ToSatoshis(), innerReport.Amount)
+	require.Equal(t, htlc.Amt.ToSatoshis(), innerReport.LimboBalance)
+}
+
+// TestChannelArbitratorRestartWaitingOffersAnchor verifies that a restart from
+// the waiting state re-offers a stateless anchor before the state machine can
+// mark the channel fully resolved.
+func TestChannelArbitratorRestartWaitingOffersAnchor(t *testing.T) {
+	t.Parallel()
+
+	const closingHeight = 100
+	ctx, err := createTestChannelArbitrator(
+		t, nil, withPendingClose(
+			channeldb.LocalForceClose, closingHeight,
+		),
+	)
+	require.NoError(t, err)
+	t.Cleanup(ctx.CleanUp)
+
+	require.IsType(t, (*testArbLog)(nil), ctx.log)
+	testLog, _ := ctx.log.(*testArbLog)
+	backing := testLog.ArbitratorLog
+	require.NoError(t, backing.CommitState(StateWaitingFullResolution))
+
+	commitTx := &wire.MsgTx{TxIn: []*wire.TxIn{{}}}
+	anchor := wire.OutPoint{
+		Hash:  commitTx.TxHash(),
+		Index: 1,
+	}
+	require.NoError(t, backing.LogContractResolutions(
+		&ContractResolutions{
+			CommitHash: commitTx.TxHash(),
+			AnchorResolution: &lnwallet.AnchorResolution{
+				CommitAnchor: anchor,
+				AnchorSignDescriptor: input.SignDescriptor{
+					Output: &wire.TxOut{Value: 330},
+				},
+			},
+		},
+	))
+	require.NoError(t, backing.InsertConfirmedCommitSet(&CommitSet{
+		ConfCommitKey: fn.Some(LocalHtlcSet),
+		HtlcSets: map[HtlcSetKey][]channeldb.HTLC{
+			LocalHtlcSet: {},
+		},
+	}))
+
+	require.NoError(t, ctx.chanArb.Start(
+		nil, newBeatFromHeight(closingHeight),
+	))
+
+	select {
+	case swept := <-ctx.sweeper.sweptInputs:
+		require.Equal(t, anchor, swept.OutPoint())
+	case <-time.After(defaultTimeout):
+		require.FailNow(t, "anchor was not offered after restart")
+	}
+
+	ctx.AssertStateTransitions(StateFullyResolved)
+	select {
+	case <-ctx.resolvedChan:
+	case <-time.After(defaultTimeout):
+		require.FailNow(t, "channel was not marked resolved")
+	}
+}
+
+// TestChannelArbitratorRestartContractClosedCheckpoints verifies recovery when
+// resolver insertion committed before the transition out of
+// StateContractClosed.
+func TestChannelArbitratorRestartContractClosedCheckpoints(t *testing.T) {
+	t.Parallel()
+
+	const (
+		closingHeight = 100
+		htlcExpiry    = closingHeight + 500
+	)
+
+	type outgoingResolver = htlcOutgoingContestResolver
+	type restartFixture struct {
+		ctx      *chanArbTestCtx
+		backing  ArbitratorLog
+		resolver *htlcOutgoingContestResolver
+	}
+
+	newFixture := func(t *testing.T, includeMissing bool) restartFixture {
+		t.Helper()
+
+		ctx, err := createTestChannelArbitrator(
+			t, nil, withPendingClose(
+				channeldb.RemoteForceClose, closingHeight,
+			),
+		)
+		require.NoError(t, err)
+
+		require.IsType(t, (*testArbLog)(nil), ctx.log)
+		testLog, _ := ctx.log.(*testArbLog)
+		backing := testLog.ArbitratorLog
+		require.NoError(t, backing.CommitState(StateContractClosed))
+
+		closeTx := &wire.MsgTx{TxIn: []*wire.TxIn{{}}}
+		htlcOp := wire.OutPoint{
+			Hash:  closeTx.TxHash(),
+			Index: 0,
+		}
+		outgoingRes := lnwallet.OutgoingHtlcResolution{
+			Expiry:        htlcExpiry,
+			ClaimOutpoint: htlcOp,
+			SweepSignDesc: input.SignDescriptor{
+				Output: &wire.TxOut{},
+			},
+		}
+		htlc := channeldb.HTLC{
+			Amt:           100_000,
+			HtlcIndex:     7,
+			RHash:         lntypes.Hash{1},
+			RefundTimeout: htlcExpiry,
+			OutputIndex:   0,
+		}
+		outgoing := []lnwallet.OutgoingHtlcResolution{
+			outgoingRes,
+		}
+		resolutions := &ContractResolutions{
+			CommitHash: closeTx.TxHash(),
+			HtlcResolutions: lnwallet.HtlcResolutions{
+				OutgoingHTLCs: outgoing,
+			},
+		}
+		commitSet := &CommitSet{
+			ConfCommitKey: fn.Some(RemoteHtlcSet),
+			HtlcSets: map[HtlcSetKey][]channeldb.HTLC{
+				RemoteHtlcSet: {htlc},
+			},
+		}
+		if includeMissing {
+			missingOp := wire.OutPoint{
+				Hash:  closeTx.TxHash(),
+				Index: 1,
+			}
+			missingRes := lnwallet.OutgoingHtlcResolution{
+				Expiry:        htlcExpiry,
+				ClaimOutpoint: missingOp,
+				SweepSignDesc: input.SignDescriptor{
+					Output: &wire.TxOut{},
+				},
+			}
+			missingHTLC := channeldb.HTLC{
+				Amt:           200_000,
+				HtlcIndex:     8,
+				RHash:         lntypes.Hash{2},
+				RefundTimeout: htlcExpiry,
+				OutputIndex:   1,
+			}
+			resolutions.HtlcResolutions.OutgoingHTLCs = append(
+				resolutions.HtlcResolutions.OutgoingHTLCs,
+				missingRes,
+			)
+			commitSet.HtlcSets[RemoteHtlcSet] = append(
+				commitSet.HtlcSets[RemoteHtlcSet], missingHTLC,
+			)
+		}
+		require.NoError(t, backing.LogContractResolutions(resolutions))
+		require.NoError(t, backing.InsertConfirmedCommitSet(commitSet))
+
+		checkpoint := func(res ContractResolver,
+			reports ...*channeldb.ResolverReport) error {
+
+			return backing.InsertUnresolvedContracts(reports, res)
+		}
+		resolver := newOutgoingContestResolver(
+			outgoingRes, closingHeight, htlc,
+			channeldb.SingleFunderBit, ResolverConfig{
+				ChannelArbitratorConfig: ctx.chanArb.cfg,
+				Checkpoint:              checkpoint,
+			},
+		)
+		resolver.outputIncubating = true
+		require.NoError(
+			t, backing.InsertUnresolvedContracts(nil, resolver),
+		)
+
+		return restartFixture{
+			ctx:      ctx,
+			backing:  backing,
+			resolver: resolver,
+		}
+	}
+
+	start := func(t *testing.T, ctx *chanArbTestCtx) {
+		t.Helper()
+
+		require.NoError(t, ctx.chanArb.Start(
+			nil, newBeatFromHeight(closingHeight),
+		))
+		t.Cleanup(func() {
+			require.NoError(t, ctx.chanArb.Stop())
+		})
+	}
+
+	// The replay keeps the checkpointed resolver and adds only the one
+	// that is missing from the log.
+	t.Run("replay retains checkpoint and adds missing", func(t *testing.T) {
+		fixture := newFixture(t, true)
+		start(t, fixture.ctx)
+		fixture.ctx.AssertStateTransitions(
+			StateWaitingFullResolution,
+		)
+
+		err := wait.NoError(func() error {
+			arb := fixture.ctx.chanArb
+			arb.activeResolversLock.RLock()
+			defer arb.activeResolversLock.RUnlock()
+
+			if len(arb.activeResolvers) != 2 {
+				return fmt.Errorf("expected two active " +
+					"resolvers")
+			}
+
+			for _, active := range arb.activeResolvers {
+				resolver, ok := active.(*outgoingResolver)
+				if !ok {
+					return fmt.Errorf("unexpected "+
+						"resolver %T", active)
+				}
+				if resolver.htlc.HtlcIndex == 7 &&
+					!resolver.outputIncubating {
+
+					return fmt.Errorf("checkpoint " +
+						"progress was replaced")
+				}
+			}
+
+			return nil
+		}, defaultTimeout)
+		require.NoError(t, err)
+
+		persisted, err := fixture.backing.FetchUnresolvedContracts()
+		require.NoError(t, err)
+		require.Len(t, persisted, 2)
+		var retained bool
+		for _, saved := range persisted {
+			resolver, ok := saved.(*outgoingResolver)
+			require.Truef(t, ok, "unexpected resolver %T", saved)
+			if resolver.htlc.HtlcIndex == 7 {
+				retained = resolver.outputIncubating
+			}
+		}
+		require.True(t, retained)
+	})
+
+	t.Run("terminal checkpoint is cleaned", func(t *testing.T) {
+		fixture := newFixture(t, false)
+		fixture.resolver.markResolved()
+		require.NoError(t, fixture.backing.InsertUnresolvedContracts(
+			nil, fixture.resolver,
+		))
+
+		start(t, fixture.ctx)
+		fixture.ctx.AssertStateTransitions(
+			StateWaitingFullResolution, StateFullyResolved,
+		)
+
+		select {
+		case <-fixture.ctx.resolvedChan:
+		case <-time.After(defaultTimeout):
+			require.FailNow(t, "channel was not marked resolved")
+		}
+
+		persisted, err := fixture.backing.FetchUnresolvedContracts()
+		require.NoError(t, err)
+		require.Empty(t, persisted)
+	})
+
+	t.Run("failed state commit retains checkpoint", func(t *testing.T) {
+		fixture := newFixture(t, false)
+		failed := make(chan struct{})
+		failLog := &failStateArbLog{
+			ArbitratorLog: fixture.ctx.log,
+			failState:     StateWaitingFullResolution,
+			failed:        failed,
+		}
+		fixture.ctx.log = failLog
+		fixture.ctx.chanArb.log = failLog
+
+		start(t, fixture.ctx)
+		select {
+		case <-failed:
+		case <-time.After(defaultTimeout):
+			require.FailNow(t, "state commit was not attempted")
+		}
+
+		persisted, err := fixture.backing.FetchUnresolvedContracts()
+		require.NoError(t, err)
+		require.Len(t, persisted, 1)
+		persistedResolver, ok :=
+			persisted[0].(*htlcOutgoingContestResolver)
+		require.Truef(t, ok, "unexpected resolver %T", persisted[0])
+		require.True(t, persistedResolver.outputIncubating)
+
+		fixture.ctx.chanArb.activeResolversLock.RLock()
+		defer fixture.ctx.chanArb.activeResolversLock.RUnlock()
+		require.Empty(t, fixture.ctx.chanArb.activeResolvers)
+	})
 }
 
 // TestChannelArbitratorForceCloseBreachedChannel tests that the channel
@@ -3059,6 +3644,229 @@ func TestFindCommitmentDeadlineAndValue(t *testing.T) {
 	}
 }
 
+// newRefreshTestArbitrator returns an arbitrator with one incoming HTLC whose
+// preimage is not yet known, and the anchors it offered at height 100.
+func newRefreshTestArbitrator(t *testing.T) (*chanArbTestCtx,
+	*mockWitnessBeacon, lntypes.Preimage) {
+
+	ctx, err := createTestChannelArbitrator(t, &mockArbitratorLog{})
+	require.NoError(t, err)
+
+	arb := ctx.chanArb
+	beacon := newMockWitnessBeacon()
+	arb.cfg.PreimageDB = beacon
+	preimage := lntypes.Preimage{1}
+	hash := preimage.Hash()
+	arb.unmergedSet[LocalHtlcSet] = htlcSet{
+		incomingHTLCs: map[uint64]channeldb.HTLC{
+			0: {
+				RHash:         hash,
+				RefundTimeout: 120,
+				Amt:           100_000_000,
+			},
+		},
+	}
+
+	anchors := &lnwallet.AnchorResolutions{
+		Local: &lnwallet.AnchorResolution{
+			CommitAnchor: wire.OutPoint{Hash: chainhash.Hash{1}},
+			AnchorSignDescriptor: input.SignDescriptor{
+				Output: &wire.TxOut{
+					Value: int64(AnchorOutputValue),
+				},
+			},
+		},
+	}
+	channel, ok := arb.cfg.Channel.(*mockChannel)
+	require.True(t, ok)
+	channel.anchorResolutions = anchors
+	require.NoError(t, arb.sweepAnchors(anchors, 100))
+	require.Equal(t, []btcutil.Amount{AnchorOutputValue},
+		ctx.sweeper.budgets)
+	require.Empty(t, ctx.sweeper.deadlines)
+
+	return ctx, beacon, preimage
+}
+
+// TestRefreshAnchorSweeps checks that a late preimage raises the offered
+// anchor's budget and deadline without offering the anchor again.
+func TestRefreshAnchorSweeps(t *testing.T) {
+	ctx, beacon, preimage := newRefreshTestArbitrator(t)
+	arb := ctx.chanArb
+
+	// Without the preimage the limits are unchanged; the sweeper ignores
+	// them.
+	require.NoError(t, arb.refreshAnchorSweeps(101, false))
+	require.Len(t, ctx.sweeper.raisedParams, 1)
+	require.Equal(t, AnchorOutputValue, ctx.sweeper.raisedParams[0].Budget)
+	require.True(t, ctx.sweeper.raisedParams[0].DeadlineHeight.IsNone())
+
+	// The preimage puts the HTLC at stake: the deadline is half of the
+	// remaining 18 blocks.
+	beacon.lookupPreimage[preimage.Hash()] = preimage
+	require.NoError(t, arb.refreshAnchorSweeps(102, false))
+	require.Len(t, ctx.sweeper.raisedParams, 2)
+	raised := ctx.sweeper.raisedParams[1]
+	htlcValue := btcutil.Amount(100_000)
+	htlcBudget := calculateBudget(
+		htlcValue, arb.cfg.Budget.DeadlineHTLCRatio,
+		arb.cfg.Budget.DeadlineHTLC,
+	)
+	expectedBudget := calculateBudget(
+		htlcValue-htlcBudget, arb.cfg.Budget.AnchorCPFPRatio,
+		arb.cfg.Budget.AnchorCPFP,
+	) + AnchorOutputValue
+	require.Equal(t, expectedBudget, raised.Budget)
+	require.Equal(t, fn.Some[int32](111), raised.DeadlineHeight)
+
+	// The anchor was offered once.
+	require.Len(t, ctx.sweeper.sweptInputs, 1)
+	require.Equal(t, []wire.OutPoint{{Hash: chainhash.Hash{1}},
+		{Hash: chainhash.Hash{1}}}, ctx.sweeper.raisedOutpoints)
+}
+
+// TestRefreshAnchorSweepsSkipsUnknown checks that an anchor the sweeper no
+// longer tracks does not stop the other commitment versions from refreshing.
+func TestRefreshAnchorSweepsSkipsUnknown(t *testing.T) {
+	ctx, err := createTestChannelArbitrator(t, &mockArbitratorLog{})
+	require.NoError(t, err)
+
+	arb := ctx.chanArb
+	arb.cfg.PreimageDB = newMockWitnessBeacon()
+
+	newAnchor := func(op wire.OutPoint) *lnwallet.AnchorResolution {
+		return &lnwallet.AnchorResolution{
+			CommitAnchor: op,
+			AnchorSignDescriptor: input.SignDescriptor{
+				Output: &wire.TxOut{
+					Value: int64(AnchorOutputValue),
+				},
+			},
+		}
+	}
+	localOp := wire.OutPoint{Hash: chainhash.Hash{1}}
+	remoteOp := wire.OutPoint{Hash: chainhash.Hash{2}}
+	remotePendingOp := wire.OutPoint{Hash: chainhash.Hash{3}}
+	for _, key := range []HtlcSetKey{
+		LocalHtlcSet, RemoteHtlcSet, RemotePendingHtlcSet,
+	} {
+		arb.unmergedSet[key] = htlcSet{}
+	}
+	anchors := &lnwallet.AnchorResolutions{
+		Local:         newAnchor(localOp),
+		Remote:        newAnchor(remoteOp),
+		RemotePending: newAnchor(remotePendingOp),
+	}
+	channel, ok := arb.cfg.Channel.(*mockChannel)
+	require.True(t, ok)
+	channel.anchorResolutions = anchors
+	require.NoError(t, arb.sweepAnchors(anchors, 100))
+
+	ctx.sweeper.raiseAnchorErr = map[wire.OutPoint]error{
+		remotePendingOp: lnwallet.ErrNotMine,
+	}
+	require.NoError(t, arb.refreshAnchorSweeps(101, false))
+	require.ElementsMatch(t, []wire.OutPoint{
+		localOp, remoteOp, remotePendingOp,
+	}, ctx.sweeper.raisedOutpoints)
+
+	// Any other error is returned.
+	ctx.sweeper.raiseAnchorErr[localOp] = sweep.ErrSweeperShuttingDown
+	require.ErrorIs(t, arb.refreshAnchorSweeps(102, false),
+		sweep.ErrSweeperShuttingDown)
+}
+
+// TestHandleBlockbeatRefreshesAnchors checks that blocks refresh the anchors
+// only while the arbitrator waits for a broadcast commitment to confirm.
+func TestHandleBlockbeatRefreshesAnchors(t *testing.T) {
+	ctx, _, _ := newRefreshTestArbitrator(t)
+	process := func(height int32) {
+		t.Helper()
+		result := make(chan error, 1)
+		go func() {
+			beat := newBeatFromHeight(height)
+			result <- ctx.chanArb.ProcessBlock(beat)
+		}()
+		require.NoError(t, ctx.chanArb.handleBlockbeat(
+			<-ctx.chanArb.BlockbeatChan,
+		))
+		require.NoError(t, <-result)
+	}
+	ctx.chanArb.state = StateCommitmentBroadcasted
+	process(101)
+	require.Len(t, ctx.sweeper.raisedParams, 1)
+	require.False(t, ctx.sweeper.raisedParams[0].Immediate)
+
+	ctx.chanArb.state = StateContractClosed
+	process(102)
+	require.Len(t, ctx.sweeper.raisedParams, 1)
+}
+
+// TestChannelAttendantPreimageStreamRefreshesAnchors checks that while waiting
+// in StateCommitmentBroadcasted, the arbitrator subscribes to passive preimage
+// notifications for incoming HTLCs, immediately refreshes anchor sweeps
+// when notified between blocks, and cancels the subscription on shutdown.
+func TestChannelAttendantPreimageStreamRefreshesAnchors(t *testing.T) {
+	t.Parallel()
+
+	ctx, beacon, preimage := newRefreshTestArbitrator(t)
+	arb := ctx.chanArb
+	arb.log = &mockArbitratorLog{
+		state: StateCommitmentBroadcasted,
+	}
+
+	require.NoError(t, arb.Start(nil, newBeatFromHeight(100)))
+	t.Cleanup(func() {
+		require.NoError(t, arb.Stop())
+	})
+
+	// Wait for the passive preimage subscription and its initial
+	// post-subscribe re-check.
+	select {
+	case <-beacon.streamSubCh:
+	case <-time.After(time.Second):
+		require.FailNow(t, "expected preimage stream subscription")
+	}
+	beacon.mu.RLock()
+	hashes := beacon.streamHashes
+	beacon.mu.RUnlock()
+	require.True(t, hashes.Contains(preimage.Hash()))
+	require.EqualValues(t, 1, hashes.Size())
+
+	select {
+	case initial := <-ctx.sweeper.raisedChan:
+		require.True(t, initial.StrengthenOnly)
+		require.True(t, initial.Immediate)
+		require.Equal(t, AnchorOutputValue, initial.Budget)
+	case <-time.After(time.Second):
+		require.FailNow(t, "expected post-subscribe anchor check")
+	}
+
+	// Delivering the matching incoming HTLC preimage between blocks must
+	// immediately raise the anchor budget and deadline without waiting for
+	// the next blockbeat.
+	beacon.setPreimage(preimage)
+	beacon.streamNotify <- struct{}{}
+
+	select {
+	case raised := <-ctx.sweeper.raisedChan:
+		require.True(t, raised.StrengthenOnly)
+		require.True(t, raised.Immediate)
+		require.Greater(t, raised.Budget, AnchorOutputValue)
+		require.Equal(t, fn.Some[int32](110), raised.DeadlineHeight)
+	case <-time.After(time.Second):
+		require.FailNow(t, "expected immediate anchor refresh")
+	}
+
+	// Stopping the arbitrator cancels the preimage subscription cleanly.
+	require.NoError(t, arb.Stop())
+	select {
+	case <-beacon.streamCancelCh:
+	case <-time.After(time.Second):
+		require.FailNow(t, "expected preimage stream cancellation")
+	}
+}
+
 // TestSweepAnchors checks the sweep transactions are created using the
 // expected deadlines for different anchor resolutions.
 func TestSweepAnchors(t *testing.T) {
@@ -3087,7 +3895,8 @@ func TestSweepAnchors(t *testing.T) {
 	htlcIndexBase := uint64(99)
 	deadlineDelta := uint32(10)
 
-	htlcAmt := lnwire.MilliSatoshi(1_000_000)
+	localHtlcAmt := lnwire.MilliSatoshi(1_000)
+	pendingHtlcAmt := lnwire.MilliSatoshi(1_000_000)
 
 	// Create three testing HTLCs.
 	htlcDust := channeldb.HTLC{
@@ -3101,14 +3910,14 @@ func TestSweepAnchors(t *testing.T) {
 		HtlcIndex:     htlcIndexBase + 2,
 		RefundTimeout: heightHint + deadlinePreimageDelta,
 		RHash:         rHash,
-		Amt:           htlcAmt,
+		Amt:           localHtlcAmt,
 	}
 
 	deadlineSmallDelta := deadlineDelta + 4
 	htlcSmallExipry := channeldb.HTLC{
 		HtlcIndex:     htlcIndexBase + 3,
 		RefundTimeout: heightHint + deadlineSmallDelta,
-		Amt:           htlcAmt,
+		Amt:           pendingHtlcAmt,
 	}
 
 	// Setup our local HTLC set such that we will use the HTLC's CLTV from
@@ -3150,8 +3959,9 @@ func TestSweepAnchors(t *testing.T) {
 		},
 	}
 
-	// Setup out pending remote HTLC set such that we will use the HTLC's
-	// CLTV from the outgoing HTLC set.
+	// Setup our pending remote HTLC set with a later deadline and a larger
+	// value than the local set. The local anchor must combine the pending
+	// set's larger budget with its own earlier deadline.
 	expectedPendingDeadline := heightHint + deadlineSmallDelta/2
 	chanArb.activeHTLCs[RemotePendingHtlcSet] = htlcSet{
 		incomingHTLCs: map[uint64]channeldb.HTLC{
@@ -3223,6 +4033,15 @@ func TestSweepAnchors(t *testing.T) {
 		t, expectedPendingDeadline, deadlines[1],
 		"pending remote deadline not matched, want %v, got %v",
 		expectedPendingDeadline, deadlines[1],
+	)
+
+	// Both anchors must retain the larger remote-pending budget. Without
+	// the independent budget merge, the local anchor keeps its smaller
+	// budget even though its earlier deadline is preserved.
+	require.Len(t, chanArbCtx.sweeper.budgets, 3)
+	require.Equal(
+		t, chanArbCtx.sweeper.budgets[0],
+		chanArbCtx.sweeper.budgets[1],
 	)
 }
 
@@ -3421,9 +4240,7 @@ func TestChannelArbitratorAnchors(t *testing.T) {
 
 	heightHint := uint32(1000)
 	beat := newBeatFromHeight(int32(heightHint))
-	if err := chanArb.Start(nil, beat); err != nil {
-		t.Fatalf("unable to start ChannelArbitrator: %v", err)
-	}
+	require.NoError(t, chanArb.Start(nil, beat))
 	t.Cleanup(func() {
 		require.NoError(t, chanArb.Stop())
 	})
@@ -3504,16 +4321,14 @@ func TestChannelArbitratorAnchors(t *testing.T) {
 	select {
 	case <-respChan:
 	case <-time.After(5 * time.Second):
-		t.Fatalf("no response received")
+		require.FailNow(t, "no response received")
 	}
 
 	select {
 	case err := <-errChan:
-		if err != nil {
-			t.Fatalf("error force closing channel: %v", err)
-		}
+		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
-		t.Fatalf("no response received")
+		require.FailNow(t, "no response received")
 	}
 
 	// Act by confirming the close so the real anchor resolver must offer
@@ -3562,21 +4377,16 @@ func TestChannelArbitratorAnchors(t *testing.T) {
 		StateWaitingFullResolution,
 	)
 
-	// We expect to only have the anchor resolver active.
-	if len(chanArb.activeResolvers) != 1 {
-		t.Fatalf("expected single resolver, instead got: %v",
-			len(chanArb.activeResolvers))
-	}
-
-	resolver := chanArb.activeResolvers[0]
-	_, ok := resolver.(*anchorResolver)
-	if !ok {
-		t.Fatalf("expected anchor resolver, got %T", resolver)
-	}
-
 	// The anchor resolver is expected to re-offer the anchor input to the
 	// sweeper.
-	<-chanArbCtx.sweeper.sweptInputs
+	select {
+	case swept := <-chanArbCtx.sweeper.sweptInputs:
+		require.Equal(
+			t, anchorResolution.CommitAnchor, swept.OutPoint(),
+		)
+	case <-time.After(defaultTimeout):
+		require.FailNow(t, "anchor resolver was not launched")
+	}
 
 	// The mock sweeper immediately signals success for that input. This
 	// should transition the channel to the resolved state.
@@ -3584,7 +4394,7 @@ func TestChannelArbitratorAnchors(t *testing.T) {
 	select {
 	case <-chanArbCtx.resolvedChan:
 	case <-time.After(5 * time.Second):
-		t.Fatalf("contract was not resolved")
+		require.FailNow(t, "contract was not resolved")
 	}
 
 	anchorAmt := btcutil.Amount(
@@ -3941,4 +4751,287 @@ func TestChannelArbitratorAMPPreimageAvailable(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, available)
 	require.Nil(t, onionProcessor.offeredOnionBlob)
+}
+
+// TestMaybeAugmentTaprootResolvers tests that grafting the on disk contract
+// resolutions onto a relaunched resolver retains any preimage the resolver has
+// already learned. The on disk resolutions are written once at force close
+// time and never carry a preimage, so a blind overwrite of the incoming
+// resolution would discard the only copy the signing path reads, leaving us
+// unable to sweep an incoming HTLC we're owed.
+func TestMaybeAugmentTaprootResolvers(t *testing.T) {
+	t.Parallel()
+
+	claimOp := wire.OutPoint{Hash: chainhash.Hash{1}, Index: 7}
+
+	var learnedPreimage [32]byte
+	for i := range learnedPreimage {
+		learnedPreimage[i] = 0xaa
+	}
+
+	// The control block is stored separately from resolver checkpoints and
+	// must be grafted in from the contract-resolution log.
+	controlBlock := make([]byte, 33)
+	for i := range controlBlock {
+		controlBlock[i] = 0xbb
+	}
+
+	diskSuccessTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			Witness: wire.TxWitness{nil, nil, nil},
+		}},
+	}
+
+	// diskIncoming is what newIncomingHtlcResolution writes. It has no
+	// preimage, and its success witness has not learned the preimage yet.
+	diskIncoming := lnwallet.IncomingHtlcResolution{
+		ClaimOutpoint:   claimOp,
+		CsvDelay:        144,
+		SignedSuccessTx: diskSuccessTx,
+		SweepSignDesc: input.SignDescriptor{
+			ControlBlock: controlBlock,
+		},
+	}
+	diskOutgoing := lnwallet.OutgoingHtlcResolution{
+		ClaimOutpoint: claimOp,
+		CsvDelay:      144,
+		SweepSignDesc: input.SignDescriptor{ControlBlock: controlBlock},
+	}
+
+	resolutions := &ContractResolutions{
+		HtlcResolutions: lnwallet.HtlcResolutions{
+			IncomingHTLCs: []lnwallet.IncomingHtlcResolution{
+				diskIncoming,
+			},
+			OutgoingHTLCs: []lnwallet.OutgoingHtlcResolution{
+				diskOutgoing,
+			},
+		},
+	}
+
+	taprootChan := channeldb.SimpleTaprootFeatureBit
+	require.True(t, taprootChan.IsTaproot())
+
+	// liveIncoming is the checkpointed state a relaunched resolver
+	// restores.
+	// It has learned the preimage and written it into the success witness.
+	liveIncoming := func() lnwallet.IncomingHtlcResolution {
+		successTx := diskSuccessTx.Copy()
+		successTx.TxIn[0].Witness[2] = learnedPreimage[:]
+
+		return lnwallet.IncomingHtlcResolution{
+			ClaimOutpoint:   claimOp,
+			Preimage:        learnedPreimage,
+			SignedSuccessTx: successTx,
+		}
+	}
+
+	t.Run("remote success resolver retains preimage", func(t *testing.T) {
+		live := liveIncoming()
+		live.SignedSuccessTx = nil
+		r := &htlcSuccessResolver{htlcResolution: live}
+
+		remoteResolutions := *resolutions
+		remoteIncoming := diskIncoming
+		remoteIncoming.SignedSuccessTx = nil
+		remoteResolutions.HtlcResolutions.IncomingHTLCs =
+			[]lnwallet.IncomingHtlcResolution{remoteIncoming}
+
+		maybeAugmentTaprootResolvers(taprootChan, r, &remoteResolutions)
+
+		// The taproot data must have been grafted in.
+		require.Equal(
+			t, controlBlock,
+			r.htlcResolution.SweepSignDesc.ControlBlock,
+		)
+		require.EqualValues(t, 144, r.htlcResolution.CsvDelay)
+
+		// And the preimage we already learned must have survived it.
+		require.Equal(t, learnedPreimage, r.htlcResolution.Preimage)
+		require.Nil(t, r.htlcResolution.SignedSuccessTx)
+	})
+
+	t.Run("incoming contest resolver retains preimage", func(t *testing.T) {
+		r := &htlcIncomingContestResolver{
+			htlcSuccessResolver: &htlcSuccessResolver{
+				htlcResolution: liveIncoming(),
+			},
+		}
+
+		maybeAugmentTaprootResolvers(taprootChan, r, resolutions)
+
+		require.Equal(
+			t, controlBlock,
+			r.htlcResolution.SweepSignDesc.ControlBlock,
+		)
+		require.Equal(t, learnedPreimage, r.htlcResolution.Preimage)
+		require.Equal(
+			t, learnedPreimage[:],
+			r.htlcResolution.SignedSuccessTx.TxIn[0].Witness[2],
+		)
+	})
+
+	t.Run("non taproot channel is untouched", func(t *testing.T) {
+		r := &htlcSuccessResolver{htlcResolution: liveIncoming()}
+
+		maybeAugmentTaprootResolvers(
+			channeldb.SingleFunderBit, r, resolutions,
+		)
+
+		require.Nil(t, r.htlcResolution.SweepSignDesc.ControlBlock)
+		require.Equal(t, learnedPreimage, r.htlcResolution.Preimage)
+	})
+
+	// The outgoing resolutions have no learn-later field, so those cases
+	// stay a straight overwrite. Pin that so the two paths don't silently
+	// converge later.
+	t.Run("timeout resolver is fully overwritten", func(t *testing.T) {
+		r := &htlcTimeoutResolver{
+			htlcResolution: lnwallet.OutgoingHtlcResolution{
+				ClaimOutpoint: claimOp,
+			},
+		}
+
+		maybeAugmentTaprootResolvers(taprootChan, r, resolutions)
+
+		require.Equal(t, diskOutgoing, r.htlcResolution)
+	})
+
+	// A resolution for a different outpoint must not be grafted in at all.
+	t.Run("non matching outpoint is skipped", func(t *testing.T) {
+		other := liveIncoming()
+		other.ClaimOutpoint = wire.OutPoint{
+			Hash:  chainhash.Hash{2},
+			Index: 3,
+		}
+		r := &htlcSuccessResolver{htlcResolution: other}
+
+		maybeAugmentTaprootResolvers(taprootChan, r, resolutions)
+
+		require.Nil(t, r.htlcResolution.SweepSignDesc.ControlBlock)
+		require.Equal(t, learnedPreimage, r.htlcResolution.Preimage)
+	})
+}
+
+// TestTaprootResolverAugmentAfterDBRestart verifies that taproot augmentation
+// adds the separately stored control block without replacing resolver progress
+// restored from its checkpoint.
+func TestTaprootResolverAugmentAfterDBRestart(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "taproot-restart.db")
+	openDB := func() kvdb.Backend {
+		db, err := kvdb.Create(
+			kvdb.BoltBackendName, dbPath, true,
+			kvdb.DefaultDBTimeout, false,
+		)
+		require.NoError(t, err)
+
+		return db
+	}
+
+	db := openDB()
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+
+	logCfg := ChannelArbitratorConfig{
+		PutResolverReport: func(_ kvdb.RwTx,
+			_ *channeldb.ResolverReport) error {
+
+			return nil
+		},
+	}
+	newLog := func() ArbitratorLog {
+		log, err := newBoltArbitratorLog(
+			db, logCfg, testChainHash, testChanPoint1,
+		)
+		require.NoError(t, err)
+
+		return log
+	}
+
+	htlcOp := wire.OutPoint{Hash: chainhash.Hash{1}, Index: 7}
+	claimOp := wire.OutPoint{Hash: chainhash.Hash{2}, Index: 8}
+	preimage := [32]byte{1, 2, 3}
+	controlBlock := []byte{4, 5, 6}
+	taprootPkScript := append([]byte{0x51, 0x20}, make([]byte, 32)...)
+
+	diskSuccessTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: htlcOp,
+			Witness:          wire.TxWitness{nil, nil, nil},
+		}},
+		TxOut: []*wire.TxOut{{Value: 100_000}},
+	}
+	diskResolution := lnwallet.IncomingHtlcResolution{
+		ClaimOutpoint:   claimOp,
+		SignedSuccessTx: diskSuccessTx,
+		SweepSignDesc: input.SignDescriptor{
+			Output:       &wire.TxOut{PkScript: taprootPkScript},
+			ControlBlock: controlBlock,
+		},
+	}
+	contractResolutions := &ContractResolutions{
+		CommitHash: htlcOp.Hash,
+		HtlcResolutions: lnwallet.HtlcResolutions{
+			IncomingHTLCs: []lnwallet.IncomingHtlcResolution{
+				diskResolution,
+			},
+		},
+		AnchorResolution: &lnwallet.AnchorResolution{
+			AnchorSignDescriptor: input.SignDescriptor{
+				Output: &wire.TxOut{PkScript: taprootPkScript},
+			},
+		},
+	}
+
+	checkpointedResolution := diskResolution
+	checkpointedResolution.Preimage = preimage
+	checkpointedResolution.SignedSuccessTx = diskSuccessTx.Copy()
+	checkpointedResolution.SignedSuccessTx.TxIn[0].Witness[2] = preimage[:]
+	checkpointedResolution.SweepSignDesc.ControlBlock = nil
+
+	resolver := newSuccessResolver(
+		checkpointedResolution, 100, channeldb.HTLC{},
+		channeldb.SimpleTaprootFeatureBit, ResolverConfig{},
+	)
+
+	log := newLog()
+	require.NoError(t, log.LogContractResolutions(contractResolutions))
+	require.NoError(t, log.InsertUnresolvedContracts(nil, resolver))
+
+	require.NoError(t, db.Close())
+	db = openDB()
+	log = newLog()
+
+	restoredResolvers, err := log.FetchUnresolvedContracts()
+	require.NoError(t, err)
+	require.Len(t, restoredResolvers, 1)
+
+	restored, ok := restoredResolvers[0].(*htlcSuccessResolver)
+	require.Truef(t, ok, "expected success resolver, got %T",
+		restoredResolvers[0])
+	require.Equal(t, preimage, restored.htlcResolution.Preimage)
+	require.Equal(
+		t, preimage[:],
+		restored.htlcResolution.SignedSuccessTx.TxIn[0].Witness[2],
+	)
+
+	restoredContractResolutions, err := log.FetchContractResolutions()
+	require.NoError(t, err)
+	maybeAugmentTaprootResolvers(
+		channeldb.SimpleTaprootFeatureBit, restored,
+		restoredContractResolutions,
+	)
+
+	require.Equal(
+		t, controlBlock,
+		restored.htlcResolution.SweepSignDesc.ControlBlock,
+	)
+	require.Equal(t, preimage, restored.htlcResolution.Preimage)
+	require.Equal(
+		t, preimage[:],
+		restored.htlcResolution.SignedSuccessTx.TxIn[0].Witness[2],
+	)
 }

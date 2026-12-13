@@ -92,6 +92,17 @@ type WitnessBeacon interface {
 	AddPreimages(preimages ...lntypes.Preimage) error
 }
 
+// PreimageStream is an optional WitnessBeacon capability that signals when
+// newly discovered preimages match a caller's payment hashes without
+// triggering the HTLC interceptor.
+type PreimageStream interface {
+	// SubscribePreimages returns a coalesced wake-up channel signaled when
+	// any preimage matching hashes is added (or any preimage if hashes is
+	// empty), together with a cancel function. The notification channel
+	// remains open after cancellation.
+	SubscribePreimages(hashes ...lntypes.Hash) (<-chan struct{}, func())
+}
+
 // ArbChannel is an abstraction that allows the channel arbitrator to interact
 // with an open channel.
 type ArbChannel interface {
@@ -104,7 +115,8 @@ type ArbChannel interface {
 	ForceCloseChan() (*wire.MsgTx, error)
 
 	// NewAnchorResolutions returns the anchor resolutions for currently
-	// valid commitment transactions.
+	// valid commitment transactions. On success it returns a non-nil
+	// result, even when none of the commitments has an anchor.
 	NewAnchorResolutions() (*lnwallet.AnchorResolutions, error)
 }
 
@@ -349,6 +361,9 @@ type ChannelArbitrator struct {
 	// updates from the link. It is not deleted from, its entries may be
 	// replaced on subsequent calls to notifyContractUpdate.
 	unmergedSet map[HtlcSetKey]htlcSet
+
+	// unmergedMtx guards unmergedSet and cross-arbitrator reads of the
+	// SCID used to identify its HTLCs.
 	unmergedMtx sync.RWMutex
 
 	// cfg contains all the functionality that the ChannelArbitrator requires
@@ -502,10 +517,10 @@ func (c *ChannelArbitrator) progressStateMachineAfterRestart(bestHeight int32,
 	commitSet *CommitSet) error {
 
 	// If the channel has been marked pending close in the database, and we
-	// haven't transitioned the state machine to StateContractClosed (or a
-	// succeeding state), then a state transition most likely failed. We'll
-	// try to recover from this by manually advancing the state by setting
-	// the corresponding close trigger.
+	// haven't transitioned the state machine past StateContractClosed, then
+	// a state transition most likely failed. We'll try to recover from this
+	// by manually advancing the state by setting the corresponding close
+	// trigger.
 	trigger := chainTrigger
 	triggerHeight := uint32(bestHeight)
 	if c.cfg.IsPendingClose {
@@ -515,6 +530,17 @@ func (c *ChannelArbitrator) progressStateMachineAfterRestart(bestHeight int32,
 		case StateBroadcastCommit:
 			fallthrough
 		case StateCommitmentBroadcasted:
+			fallthrough
+
+		// A channel that was already marked closed resolved itself on
+		// restart into this state, so the commitment has confirmed and
+		// the HTLCs on it are ours to resolve. Replaying the step with
+		// the chain trigger would let checkCommitChainActions drop
+		// every
+		// HTLC that isn't yet within its broadcast delta at the closing
+		// height, and the channel would then be marked fully closed
+		// without a resolver watching a single HTLC output.
+		case StateContractClosed:
 			switch c.cfg.CloseType {
 
 			case channeldb.CooperativeClose:
@@ -545,7 +571,14 @@ func (c *ChannelArbitrator) progressStateMachineAfterRestart(bestHeight int32,
 	// We'll now attempt to advance our state forward based on the current
 	// on-chain state, and our set of active contracts.
 	startingState := c.state
-	nextState, _, err := c.advanceState(
+	if startingState == StateWaitingFullResolution {
+		err := c.relaunchResolvers(commitSet, triggerHeight)
+		if err != nil {
+			return err
+		}
+	}
+
+	_, _, err := c.advanceState(
 		triggerHeight, trigger, commitSet,
 	)
 	if err != nil {
@@ -567,35 +600,15 @@ func (c *ChannelArbitrator) progressStateMachineAfterRestart(bestHeight int32,
 		}
 	}
 
-	// If we start and ended at the awaiting full resolution state, then
-	// we'll relaunch our set of unresolved contracts.
-	if startingState == StateWaitingFullResolution &&
-		nextState == StateWaitingFullResolution {
-
-		// In order to relaunch the resolvers, we'll need to fetch the
-		// set of HTLCs that were present in the commitment transaction
-		// at the time it was confirmed. commitSet.ConfCommitKey can't
-		// be nil at this point since we're in
-		// StateWaitingFullResolution. We can only be in
-		// StateWaitingFullResolution after we've transitioned from
-		// StateContractClosed which can only be triggered by the local
-		// or remote close trigger. This trigger is only fired when we
-		// receive a chain event from the chain watcher that the
-		// commitment has been confirmed on chain, and before we
-		// advance our state step, we call InsertConfirmedCommitSet.
-		err := c.relaunchResolvers(commitSet, triggerHeight)
-		if err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
-// maybeAugmentTaprootResolvers will update the contract resolution information
-// for taproot channels. This ensures that all the resolvers have the latest
-// resolution, which may also include data such as the control block and tap
-// tweaks.
+// maybeAugmentTaprootResolvers fills in taproot-only signing data for a
+// relaunched resolver. Resolver checkpoints do not store the control blocks,
+// tap tweaks, sign method or aux resolution blob, so they are copied from the
+// contract-resolution log. That log is written once at close and is older than
+// the checkpoint: it must only fill in fields the checkpoint cannot hold, never
+// replace progress the resolver made after close.
 func maybeAugmentTaprootResolvers(chanType channeldb.ChannelType,
 	resolver ContractResolver,
 	contractResolutions *ContractResolutions) {
@@ -613,6 +626,8 @@ func maybeAugmentTaprootResolvers(chanType channeldb.ChannelType,
 			//nolint:ll
 			r.commitResolution = *contractResolutions.CommitResolution
 		}
+	// Outgoing resolutions have no field that changes after close, so the
+	// logged record can replace the checkpointed one wholesale.
 	case *htlcOutgoingContestResolver:
 		//nolint:ll
 		htlcResolutions := contractResolutions.HtlcResolutions.OutgoingHTLCs
@@ -640,24 +655,44 @@ func maybeAugmentTaprootResolvers(chanType channeldb.ChannelType,
 	case *htlcIncomingContestResolver:
 		//nolint:ll
 		htlcResolutions := contractResolutions.HtlcResolutions.IncomingHTLCs
-		for _, htlcRes := range htlcResolutions {
+		augmentIncomingHtlcRes(&r.htlcResolution, htlcResolutions)
 
-			if r.htlcResolution.ClaimOutpoint ==
-				htlcRes.ClaimOutpoint {
-
-				r.htlcResolution = htlcRes
-			}
-		}
 	case *htlcSuccessResolver:
 		//nolint:ll
 		htlcResolutions := contractResolutions.HtlcResolutions.IncomingHTLCs
-		for _, htlcRes := range htlcResolutions {
+		augmentIncomingHtlcRes(&r.htlcResolution, htlcResolutions)
+	}
+}
 
-			if r.htlcResolution.ClaimOutpoint ==
-				htlcRes.ClaimOutpoint {
+// augmentIncomingHtlcRes copies the logged resolution for the same claim
+// outpoint into res, then restores the fields the resolver learns after close.
+// applyPreimage sets Preimage and, on our own commitment, writes the preimage
+// into the SignedSuccessTx witness. The logged copies of both still hold the
+// zero preimage, and the success resolver never re-reads the preimage store,
+// so losing them would make every later sweep invalid and let the remote party
+// claim the HTLC by timeout.
+//
+// NOTE: Any new IncomingHtlcResolution field that is written after close must
+// be preserved here as well.
+func augmentIncomingHtlcRes(res *lnwallet.IncomingHtlcResolution,
+	htlcResolutions []lnwallet.IncomingHtlcResolution) {
 
-				r.htlcResolution = htlcRes
-			}
+	for _, htlcRes := range htlcResolutions {
+		if res.ClaimOutpoint != htlcRes.ClaimOutpoint {
+			continue
+		}
+
+		// The contest resolver learns the preimage after the channel
+		// closes. For second-level claims, it also writes the preimage
+		// into the success transaction witness.
+		preimage := res.Preimage
+		successTx := res.SignedSuccessTx
+
+		*res = htlcRes
+
+		res.Preimage = preimage
+		if successTx != nil {
+			res.SignedSuccessTx = successTx
 		}
 	}
 }
@@ -677,6 +712,22 @@ func (c *ChannelArbitrator) relaunchResolvers(commitSet *CommitSet,
 	if err != nil {
 		return err
 	}
+
+	// A resolver can checkpoint its terminal state before deleting its row.
+	// Complete that interrupted cleanup before launching workers so a
+	// resolved row cannot race the restart state transition.
+	active := unresolvedContracts[:0]
+	for _, resolver := range unresolvedContracts {
+		if !resolver.IsResolved() {
+			active = append(active, resolver)
+			continue
+		}
+
+		if err := c.log.ResolveContract(resolver); err != nil {
+			return err
+		}
+	}
+	unresolvedContracts = active
 
 	// Retrieve the commitment tx hash from the log.
 	contractResolutions, err := c.log.FetchContractResolutions()
@@ -1362,18 +1413,47 @@ func (c *ChannelArbitrator) stateStep(
 			return StateError, closeTx, err
 		}
 
-		log.Debugf("ChannelArbitrator(%v): inserting %v contract "+
-			"resolvers", c.cfg.ChanPoint, len(resolvers))
+		// A replay of this step must not replace progress that an
+		// earlier run checkpointed, so keep every resolver row that is
+		// already on disk and insert only the missing ones. Stateless
+		// resolvers (nil key) are never persisted; relaunchResolvers
+		// re-creates them.
+		persisted, err := c.log.FetchUnresolvedContracts()
+		if err != nil {
+			return StateError, closeTx, err
+		}
+		persistedKeys := make(map[string]struct{}, len(persisted))
+		for _, resolver := range persisted {
+			key := resolver.ResolverKey()
+			if key != nil {
+				persistedKeys[string(key)] = struct{}{}
+			}
+		}
 
-		err = c.log.InsertUnresolvedContracts(nil, resolvers...)
+		missing := make([]ContractResolver, 0, len(resolvers))
+		for _, resolver := range resolvers {
+			key := resolver.ResolverKey()
+			if key == nil {
+				continue
+			}
+			if _, ok := persistedKeys[string(key)]; ok {
+				continue
+			}
+
+			missing = append(missing, resolver)
+		}
+
+		log.Debugf("ChannelArbitrator(%v): inserting %v missing "+
+			"contract resolvers", c.cfg.ChanPoint, len(missing))
+
+		err = c.log.InsertUnresolvedContracts(nil, missing...)
 		if err != nil {
 			return StateError, closeTx, err
 		}
 
-		// Finally, we'll launch all the required contract resolvers.
-		// Once they're all resolved, we're no longer needed.
-		c.resolveContracts(resolvers)
-
+		// Nothing is launched here. The resolvers are started from the
+		// log once StateWaitingFullResolution is durable, see
+		// advanceState.
 		nextState = StateWaitingFullResolution
 
 	// This is our terminal state. We'll keep returning this state until
@@ -1446,9 +1526,78 @@ func (c *ChannelArbitrator) sweepAnchors(anchors *lnwallet.AnchorResolutions,
 		if err != nil {
 			return err
 		}
+
+		log.Infof("ChannelArbitrator(%v): offering anchor %v to "+
+			"sweeper with %v", c.cfg.ChanPoint,
+			req.input.OutPoint(), req.params)
 	}
 
 	return nil
+}
+
+// refreshAnchorSweeps recomputes the anchor sweep limits at the given height
+// and hands them to the sweeper, which keeps only stronger values. This lets
+// an HTLC that became claimable after the anchors were offered, for example
+// through a late preimage, raise the budget and advance the deadline. The
+// anchors are not offered again, since that would replace their parameters
+// and exclude the other commitment versions' anchors.
+//
+// NOTE: a deadline recomputed at a later height is the midpoint between that
+// height and the HTLC expiry, so it moves later on every block. The sweeper
+// ignores such later deadlines.
+func (c *ChannelArbitrator) refreshAnchorSweeps(height uint32,
+	immediate bool) error {
+
+	anchors, err := c.cfg.Channel.NewAnchorResolutions()
+	if err != nil {
+		return err
+	}
+
+	c.updateActiveHTLCs()
+
+	requests, err := c.prepareAnchorSweeps(height, anchors)
+	if err != nil {
+		return err
+	}
+
+	for _, req := range requests {
+		outpoint := req.input.OutPoint()
+		req.params.StrengthenOnly = true
+		req.params.Immediate = immediate
+		_, err := c.cfg.Sweeper.UpdateParams(outpoint, req.params)
+
+		// The anchor was already swept or excluded.
+		if errors.Is(err, lnwallet.ErrNotMine) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// incomingHTLCHashes returns the unique payment hashes of all incoming HTLCs
+// across the arbitrator's tracked commitment sets.
+func (c *ChannelArbitrator) incomingHTLCHashes() []lntypes.Hash {
+	seen := fn.NewSet[lntypes.Hash]()
+
+	c.unmergedMtx.RLock()
+	for _, set := range c.unmergedSet {
+		for _, htlc := range set.incomingHTLCs {
+			seen.Add(htlc.RHash)
+		}
+	}
+	c.unmergedMtx.RUnlock()
+
+	for _, set := range c.activeHTLCs {
+		for _, htlc := range set.incomingHTLCs {
+			seen.Add(htlc.RHash)
+		}
+	}
+
+	return seen.ToSlice()
 }
 
 // findCommitmentDeadlineAndValue finds the deadline (relative block height)
@@ -1566,7 +1715,7 @@ func (c *ChannelArbitrator) findCommitmentDeadlineAndValue(heightHint uint32,
 	// When the deadline is passed, we will fall back to the smallest conf
 	// target (1 block).
 	case deadlineMinHeight <= heightHint:
-		log.Warnf("ChannelArbitrator(%v): deadline is passed with "+
+		log.Debugf("ChannelArbitrator(%v): deadline is passed with "+
 			"deadlineMinHeight=%d, heightHint=%d",
 			c.cfg.ChanPoint, deadlineMinHeight, heightHint)
 		deadline = 1
@@ -1716,6 +1865,21 @@ func (c *ChannelArbitrator) advanceState(
 			return priorState, nil, err
 		}
 		c.state = nextState
+
+		// Resolvers are persisted in StateContractClosed, but are not
+		// started until StateWaitingFullResolution is durable, so no
+		// resolver can run while a crash would still replay the
+		// StateContractClosed step. They are always started from the
+		// log, which makes a first launch and a replay the same path.
+		if priorState == StateContractClosed &&
+			nextState == StateWaitingFullResolution {
+
+			if err := c.relaunchResolvers(
+				confCommitSet, triggerHeight,
+			); err != nil {
+				return c.state, forceCloseTx, err
+			}
+		}
 	}
 }
 
@@ -2900,6 +3064,37 @@ func (c *ChannelArbitrator) UpdateContractSignals(newSignals *ContractSignals) {
 	}
 }
 
+// updateShortChanID keeps the attendant and its resolver log in sync.
+func (c *ChannelArbitrator) updateShortChanID(scid lnwire.ShortChannelID) {
+	c.unmergedMtx.Lock()
+	defer c.unmergedMtx.Unlock()
+
+	c.cfg.ShortChanID = scid
+	if updater, ok := c.log.(shortChanIDUpdater); ok {
+		updater.updateShortChanID(scid)
+	}
+}
+
+// incomingHTLCDeadline reads the link's latest incoming HTLC sets while the
+// owning attendant continues processing its own commitment snapshots.
+func (c *ChannelArbitrator) incomingHTLCDeadline(
+	circuit models.CircuitKey) fn.Option[int32] {
+
+	c.unmergedMtx.RLock()
+	defer c.unmergedMtx.RUnlock()
+
+	if c.cfg.ShortChanID != circuit.ChanID {
+		return fn.None[int32]()
+	}
+	for _, set := range c.unmergedSet {
+		if htlc, ok := set.incomingHTLCs[circuit.HtlcID]; ok {
+			return fn.Some(int32(htlc.RefundTimeout))
+		}
+	}
+
+	return fn.None[int32]()
+}
+
 // notifyContractUpdate updates the ChannelArbitrator's unmerged mappings such
 // that it can later be merged with activeHTLCs when calling
 // checkLocalChainActions or sweepAnchors. These are the only two places that
@@ -2964,8 +3159,75 @@ func (c *ChannelArbitrator) channelAttendant(bestHeight int32,
 			"restart: %v", err)
 	}
 
+	var (
+		preimageNotify <-chan struct{}
+		preimageCancel func()
+	)
+	cancelPreimageSub := func() {
+		if preimageCancel != nil {
+			preimageCancel()
+			preimageCancel = nil
+			preimageNotify = nil
+		}
+	}
+	defer cancelPreimageSub()
+
+	syncPreimageSub := func() {
+		if c.state != StateCommitmentBroadcasted {
+			cancelPreimageSub()
+
+			return
+		}
+		if preimageCancel != nil {
+			return
+		}
+
+		stream, ok := c.cfg.PreimageDB.(PreimageStream)
+		if !ok {
+			return
+		}
+
+		hashes := c.incomingHTLCHashes()
+		if len(hashes) == 0 {
+			return
+		}
+
+		preimageNotify, preimageCancel = stream.SubscribePreimages(
+			hashes...,
+		)
+
+		// Re-check once after subscribing so a preimage added right
+		// before subscription registration is not delayed until the
+		// next block.
+		err = c.refreshAnchorSweeps(uint32(bestHeight), true)
+		if err != nil {
+			log.Errorf("ChannelArbitrator(%v): could not refresh "+
+				"anchor sweeps after subscribing: %v",
+				c.cfg.ChanPoint, err)
+		}
+	}
+
 	for {
+		syncPreimageSub()
+
 		select {
+
+		// A newly discovered preimage matching one of our incoming
+		// HTLCs can make it claimable between blocks, so immediately
+		// strengthen and trigger the unconfirmed commitment's anchor
+		// sweep.
+		case <-preimageNotify:
+
+			log.Infof("ChannelArbitrator(%v): received preimage "+
+				"signal while commitment unconfirmed, "+
+				"refreshing anchor sweeps", c.cfg.ChanPoint)
+
+			err := c.refreshAnchorSweeps(uint32(bestHeight), true)
+			if err != nil {
+				log.Errorf("ChannelArbitrator(%v): could not "+
+					"refresh anchor sweeps on preimage: %v",
+					c.cfg.ChanPoint, err)
+			}
 
 		// A new block has arrived, we'll examine all the active HTLC's
 		// to see if any of them have expired, and also update our
@@ -2998,7 +3260,7 @@ func (c *ChannelArbitrator) channelAttendant(bestHeight int32,
 				"update!", c.cfg.ChanPoint)
 
 			// We'll update the ShortChannelID.
-			c.cfg.ShortChanID = signalUpdate.newSignals.ShortChanID
+			c.updateShortChanID(signalUpdate.newSignals.ShortChanID)
 
 			// Now that the signal has been updated, we'll now
 			// close the done channel to signal to the caller we've
@@ -3145,7 +3407,9 @@ func (c *ChannelArbitrator) handleBlockbeat(beat chainio.Blockbeat) error {
 	// If the state is StateContractClosed, StateWaitingFullResolution, or
 	// StateFullyResolved, there's no need to read the close event channel
 	// since the arbitrator can only get to this state after processing a
-	// previous close event and launched all its resolvers.
+	// previous close event. In StateContractClosed the resolvers may not
+	// have been persisted or launched yet: a failed StateContractClosed
+	// step is only retried on the next restart.
 	if c.state.IsContractClosed() {
 		log.Infof("ChannelArbitrator(%v): skipping reading close "+
 			"events in state=%v", c.cfg.ChanPoint, c.state)
@@ -3173,6 +3437,16 @@ func (c *ChannelArbitrator) handleBlockbeat(beat chainio.Blockbeat) error {
 		)
 		if err != nil {
 			return fmt.Errorf("unable to advance state: %w", err)
+		}
+	}
+
+	// Raise the anchor limits before the sweeper processes this block, so
+	// it sweeps the anchors with them.
+	if c.state == StateCommitmentBroadcasted {
+		err := c.refreshAnchorSweeps(uint32(beat.Height()), false)
+		if err != nil {
+			log.Errorf("ChannelArbitrator(%v): could not refresh "+
+				"anchor sweeps: %v", c.cfg.ChanPoint, err)
 		}
 	}
 
@@ -3298,7 +3572,7 @@ func (c *ChannelArbitrator) createSweepRequest(
 	// register the anchor output with the sweeper so we are later able to
 	// bump the close fee.
 	if deadline.IsNone() {
-		log.Infof("ChannelArbitrator(%v): no HTLCs at stake, "+
+		log.Debugf("ChannelArbitrator(%v): no HTLCs at stake, "+
 			"sweeping anchor with default deadline",
 			c.cfg.ChanPoint)
 	}
@@ -3342,7 +3616,7 @@ func (c *ChannelArbitrator) createSweepRequest(
 		value, c.cfg.Budget.AnchorCPFPRatio, c.cfg.Budget.AnchorCPFP,
 	) + AnchorOutputValue
 
-	log.Infof("ChannelArbitrator(%v): offering anchor from %s commitment "+
+	log.Tracef("ChannelArbitrator(%v): prepared anchor from %s commitment "+
 		"%v to sweeper with deadline=%v, budget=%v", c.cfg.ChanPoint,
 		anchorPath, anchor.CommitAnchor, deadlineDesc, budget)
 
@@ -3372,9 +3646,9 @@ func (c *ChannelArbitrator) prepareAnchorSweeps(heightHint uint32,
 
 	// remotePendingReq holds the request for sweeping the anchor output on
 	// the remote pending commitment. It's only set when there's an actual
-	// pending remote commitment and it's used to decide whether we need to
-	// update the fee budget when sweeping the anchor output on the local
-	// commitment.
+	// pending remote commitment and is used to merge its budget and
+	// deadline
+	// into the local anchor request.
 	remotePendingReq := fn.None[sweepRequest]()
 
 	// First we check on the remote pending commitment and optionally
@@ -3408,26 +3682,39 @@ func (c *ChannelArbitrator) prepareAnchorSweeps(heightHint uint32,
 			return nil, err
 		}
 
-		// If there's an anchor sweeping request from the pending
-		// remote commitment, we will compare its budget against the
-		// budget used here and choose the params that has a larger
-		// budget. The deadline when choosing the remote pending budget
-		// instead of the local one will always be earlier or equal to
-		// the local deadline because outgoing HTLCs are resolved on
-		// the local commitment first before they are removed from the
-		// remote one.
+		// The local anchor protects both commitment versions. Their
+		// budgets and deadlines are independent, so retain the larger
+		// budget and the earlier deadline from either request.
 		remotePendingReq.WhenSome(func(s sweepRequest) {
-			if s.params.Budget <= req.params.Budget {
+			oldParams := req.params
+			changed := false
+
+			if s.params.Budget > req.params.Budget {
+				req.params.Budget = s.params.Budget
+				changed = true
+			}
+
+			s.params.DeadlineHeight.WhenSome(func(pending int32) {
+				local := req.params.DeadlineHeight
+				if local.IsSome() &&
+					local.UnwrapOr(pending) <= pending {
+
+					return
+				}
+
+				req.params.DeadlineHeight = fn.Some(pending)
+				changed = true
+			})
+
+			if !changed {
 				return
 			}
 
-			log.Infof("ChannelArbitrator(%v): replaced local "+
+			log.Debugf("ChannelArbitrator(%v): merged local "+
 				"anchor(%v) sweep params with pending remote "+
 				"anchor sweep params, \nold:[%v], \nnew:[%v]",
 				c.cfg.ChanPoint, anchors.Local.CommitAnchor,
-				req.params, s.params)
-
-			req.params = s.params
+				oldParams, req.params)
 		})
 
 		// Save the request.

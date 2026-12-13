@@ -216,6 +216,36 @@ func TestSentPaymentSerialization(t *testing.T) {
 	require.Equal(t, s, newWireInfo)
 }
 
+// TestHistoricalAttemptCustomRecords asserts that a stored payment attempt
+// above the fresh-add admission limit remains readable after upgrade.
+func TestHistoricalAttemptCustomRecords(t *testing.T) {
+	t.Parallel()
+
+	const numRecords = 257
+	_, attempt := makeFakeInfo(t)
+	attempt.Route.FirstHopWireCustomRecords = make(
+		lnwire.CustomRecords, numRecords,
+	)
+	for i := range numRecords {
+		recordType := lnwire.MinCustomRecordsTlvType + uint64(i)
+		attempt.Route.FirstHopWireCustomRecords[recordType] = []byte{
+			byte(i),
+		}
+	}
+
+	var buf bytes.Buffer
+	require.NoError(t, serializeHTLCAttemptInfo(&buf, attempt))
+
+	decoded, err := deserializeHTLCAttemptInfo(
+		bytes.NewReader(buf.Bytes()),
+	)
+	require.NoError(t, err)
+	require.Equal(
+		t, attempt.Route.FirstHopWireCustomRecords,
+		decoded.Route.FirstHopWireCustomRecords,
+	)
+}
+
 // TestRouteSerialization tests serialization of a regular and blinded route.
 func TestRouteSerialization(t *testing.T) {
 	t.Parallel()

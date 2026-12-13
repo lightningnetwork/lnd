@@ -85,6 +85,13 @@ var (
 	// ErrAliasNotFound is returned when the alias is not found and can't
 	// be mapped to a base SCID.
 	ErrAliasNotFound = fmt.Errorf("alias not found")
+
+	// errZeroPeerAlias is returned when a peer sends us the all-zero short
+	// channel ID as its alias. The all-zero SCID is not a usable alias: it
+	// is indistinguishable from "no alias stored" in our maps, so storing
+	// it would both hide a later lookup and (for zero-conf channels) leave
+	// the funding flow waiting for an alias that has in fact arrived.
+	errZeroPeerAlias = fmt.Errorf("peer alias is the zero scid")
 )
 
 // Manager is a struct that handles aliases for LND. It has an underlying
@@ -493,6 +500,14 @@ func (m *Manager) DeleteLocalAlias(alias,
 // channel_ready message.
 func (m *Manager) PutPeerAlias(chanID lnwire.ChannelID,
 	alias lnwire.ShortChannelID) error {
+
+	// Reject the zero alias outright. It carries no routing information,
+	// and since the zero SCID is our own "absent" sentinel in peerAlias,
+	// persisting it would let a peer steer the funding manager into
+	// waiting forever on a value that is already on disk.
+	if alias.IsDefault() {
+		return errZeroPeerAlias
+	}
 
 	m.Lock()
 	defer m.Unlock()

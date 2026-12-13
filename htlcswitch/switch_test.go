@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,8 +16,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/davecgh/go-spew/spew"
+	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/actor"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
@@ -3288,6 +3291,103 @@ func TestSwitchGetAttemptResult(t *testing.T) {
 
 	case <-time.After(1 * time.Second):
 		t.Fatalf("result not received")
+	}
+}
+
+// TestSwitchGetPersistedPaddingFailure verifies that a failure which only
+// authenticates under the fixed-work padding key remains unreadable after the
+// network result is stored and the switch restarts.
+func TestSwitchGetPersistedPaddingFailure(t *testing.T) {
+	t.Parallel()
+
+	const (
+		attemptID  = uint64(123)
+		failureHex = "bb14913391f8ae53b5766d8a812600c19810ab62" +
+			"fc4f7655cd36e1da226bdf15c0d1df1529de09b425c92ea5" +
+			"50a9940f" +
+			"3e48474e3b1abea126161f002eb02921d1101b36144758b3" +
+			"3c83698c0" +
+			"12159f20502cf9316b99c7a18604ad1a310fe3f02d31136d" +
+			"cb6e81d" +
+			"c4430fcc48de0a4ee5e919ad5e7df592ada9d0e37d3d1451" +
+			"d116092" +
+			"29238fa9c9abe078fd7a53587c7b0331da3edac3ac4e5784" +
+			"3896f2f" +
+			"35119c4750d66b897ab3e01541c52438022db8cd54e7ca34" +
+			"415a400" +
+			"cad7281e6b84aa48fa56631be48428f5d405e649c7cb98c7" +
+			"2ff28834" +
+			"b8c74cf9fdb6dff345ec78382ba1ec358a079253bc422ba5" +
+			"12dd299d" +
+			"62b2175032e6f40515b58247eb0c09cb9abd16254427a149" +
+			"4c7518b" +
+			"00bba691fec40555dd2dcad57f7039a799d72714cc85"
+	)
+
+	reason, err := hex.DecodeString(failureHex)
+	require.NoError(t, err)
+
+	dbPath := t.TempDir()
+	t.Run("persist result", func(t *testing.T) {
+		db := channeldb.OpenForTesting(t, dbPath)
+		s, err := initSwitchWithDB(testStartingHeight, db)
+		require.NoError(t, err)
+		require.NoError(t, s.Start())
+		t.Cleanup(func() {
+			require.NoError(t, s.Stop())
+		})
+
+		err = s.attemptStore.StoreResult(attemptID, &networkResult{
+			msg: &lnwire.UpdateFailHTLC{
+				Reason: reason,
+			},
+		})
+		require.NoError(t, err)
+	})
+
+	// Reopen the same database so the result must be deserialized from the
+	// durable store rather than delivered from an in-memory subscriber.
+	db := channeldb.OpenForTesting(t, dbPath)
+
+	s, err := initSwitchWithDB(testStartingHeight, db)
+	require.NoError(t, err)
+	require.NoError(t, s.Start())
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+	})
+
+	storedResult, err := s.attemptStore.GetResult(attemptID)
+	require.NoError(t, err)
+	storedFailure, ok := storedResult.msg.(*lnwire.UpdateFailHTLC)
+	require.True(t, ok)
+	require.Equal(t, lnwire.OpaqueReason(reason), storedFailure.Reason)
+
+	routeKeyBytes := make([]byte, 32)
+	routeKeyBytes[31] = 1
+	_, routeKey := btcec.PrivKeyFromBytes(routeKeyBytes)
+	sessionKey, _ := btcec.PrivKeyFromBytes(
+		bytes.Repeat([]byte{'A'}, 32),
+	)
+
+	decrypter := &SphinxErrorDecrypter{
+		OnionErrorDecrypter: sphinx.NewOnionErrorDecrypter(
+			&sphinx.Circuit{
+				SessionKey:  sessionKey,
+				PaymentPath: []*btcec.PublicKey{routeKey},
+			},
+		),
+	}
+	resultChan, err := s.GetAttemptResult(
+		attemptID, lntypes.Hash{}, decrypter,
+	)
+	require.NoError(t, err)
+
+	select {
+	case result := <-resultChan:
+		require.ErrorIs(t, result.Error, ErrUnreadableFailureMessage)
+
+	case <-time.After(time.Second):
+		t.Fatal("result not received")
 	}
 }
 
@@ -6632,4 +6732,137 @@ func TestOnChainResolutionFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestInterceptableSwitchNoOpForwardRequiresAuth verifies that an incoming
+// NoOp forward never creates an outgoing circuit without an explicit
+// interceptor resolution, even when interception is optional. Ordinary
+// forwards keep the optional-interceptor behavior.
+func TestInterceptableSwitchNoOpForwardRequiresAuth(t *testing.T) {
+	t.Parallel()
+
+	c := newInterceptableSwitchTestContext(t)
+	defer c.finish()
+
+	notifier := &mock.ChainNotifier{
+		EpochChan: make(chan *chainntnfs.BlockEpoch, 1),
+	}
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{
+		Height: testStartingHeight,
+	}
+
+	interceptSwitch, err := NewInterceptableSwitch(
+		&InterceptableSwitchConfig{
+			Switch:             c.s,
+			CltvRejectDelta:    c.cltvRejectDelta,
+			CltvInterceptDelta: c.cltvInterceptDelta,
+			Notifier:           notifier,
+		},
+	)
+	require.NoError(t, err)
+	require.NoError(t, interceptSwitch.Start())
+	defer func() {
+		require.NoError(t, interceptSwitch.Stop())
+	}()
+
+	linkQuit := make(chan struct{})
+
+	newNoOpPacket := func() *htlcPacket {
+		packet := c.createTestPacket()
+		packet.incomingNoOp = true
+
+		return packet
+	}
+
+	// Without an interceptor, an ordinary forward is processed normally.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false, c.createTestPacket(),
+	))
+	receivedPkt := assertOutgoingLinkReceive(t, c.bobChannelLink, true)
+	assertNumCircuits(t, c.s, 1, 1)
+
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false,
+		c.createSettlePacket(receivedPkt.outgoingHTLCID),
+	))
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// A new NoOp forward without an interceptor is failed back instead of
+	// being forwarded.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false, newNoOpPacket(),
+	))
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// A replayed NoOp forward without a known circuit is held until an
+	// interceptor connects.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, true, newNoOpPacket(),
+	))
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	interceptSwitch.SetInterceptor(
+		c.forwardInterceptor.InterceptForwardHtlc,
+	)
+	intercepted := c.forwardInterceptor.getIntercepted()
+
+	// Disconnecting the optional interceptor must not release the held
+	// NoOp forward into the switch.
+	interceptSwitch.SetInterceptor(nil)
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// Once the interceptor reconnects, the held forward is replayed and an
+	// explicit resume authorizes it.
+	interceptSwitch.SetInterceptor(
+		c.forwardInterceptor.InterceptForwardHtlc,
+	)
+	require.Equal(
+		t, intercepted.IncomingCircuit,
+		c.forwardInterceptor.getIntercepted().IncomingCircuit,
+	)
+
+	require.NoError(t, interceptSwitch.Resolve(&FwdResolution{
+		Action: FwdActionResume,
+		Key:    intercepted.IncomingCircuit,
+	}))
+	receivedPkt = assertOutgoingLinkReceive(t, c.bobChannelLink, true)
+	assertNumCircuits(t, c.s, 1, 1)
+
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false,
+		c.createSettlePacket(receivedPkt.outgoingHTLCID),
+	))
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// A NoOp forward offered to a connected interceptor is retained when
+	// the interceptor disconnects and is failed back once its auto-fail
+	// height is reached.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false, newNoOpPacket(),
+	))
+	intercepted = c.forwardInterceptor.getIntercepted()
+
+	interceptSwitch.SetInterceptor(nil)
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	autoFailHeight, err := intercepted.Deadline.LeftToSome().UnwrapOrErr(
+		errInvalidHeldDeadlineType,
+	)
+	require.NoError(t, err)
+
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(autoFailHeight),
+	}
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
 }

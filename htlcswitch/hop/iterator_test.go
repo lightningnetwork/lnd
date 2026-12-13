@@ -271,6 +271,80 @@ func TestDecodeHopIterator(t *testing.T) {
 	}
 }
 
+// TestDecodeHopIteratorsReplayRetainsIterator checks that batch replay
+// classification preserves the decoded payload for exact outcome recovery.
+func TestDecodeHopIteratorsReplayRetainsIterator(t *testing.T) {
+	t.Parallel()
+
+	receiverKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	router := sphinx.NewRouter(
+		&sphinx.PrivKeyECDH{PrivKey: receiverKey},
+		sphinx.NewMemoryReplayLog(),
+	)
+	require.NoError(t, router.Start())
+	t.Cleanup(func() {
+		router.Stop()
+	})
+	processor := NewOnionProcessor(router)
+
+	var payload bytes.Buffer
+	amt := uint64(500_000)
+	cltv := uint32(144)
+	stream, err := tlv.NewStream(
+		record.NewAmtToFwdRecord(&amt),
+		record.NewLockTimeRecord(&cltv),
+	)
+	require.NoError(t, err)
+	require.NoError(t, stream.Encode(&payload))
+
+	var path sphinx.PaymentPath
+	path[0] = sphinx.OnionHop{
+		NodePub: *receiverKey.PubKey(),
+		HopPayload: sphinx.HopPayload{
+			Type:    sphinx.PayloadTLV,
+			Payload: payload.Bytes(),
+		},
+	}
+	sessionKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	hash := [32]byte{1}
+	packet, err := sphinx.NewOnionPacket(
+		&path, sessionKey, hash[:], sphinx.DeterministicPacketFiller,
+	)
+	require.NoError(t, err)
+	var onion bytes.Buffer
+	require.NoError(t, packet.Encode(&onion))
+
+	decode := func(id byte) *DecodeHopIteratorResponse {
+		batchID := make([]byte, 16)
+		batchID[0] = id
+		responses, err := processor.DecodeHopIterators(
+			batchID, []DecodeHopIteratorRequest{{
+				OnionReader:    bytes.NewReader(onion.Bytes()),
+				RHash:          hash[:],
+				IncomingCltv:   200,
+				IncomingAmount: 600_000,
+			}}, false,
+		)
+		require.NoError(t, err)
+		require.Len(t, responses, 1)
+
+		return &responses[0]
+	}
+
+	iterator, code := decode(0).Result()
+	require.Equal(t, lnwire.CodeNone, code)
+	require.NotNil(t, iterator)
+
+	iterator, code = decode(1).Result()
+	require.Equal(t, lnwire.CodeInvalidOnionVersion, code)
+	require.NotNil(t, iterator)
+	decoded, _, err := iterator.HopPayload()
+	require.NoError(t, err)
+	require.True(t, decoded.ForwardingInfo().IsExit())
+}
+
 // TestForwardingAmountCalc tests calculation of forwarding amounts from the
 // hop's forwarding parameters.
 func TestForwardingAmountCalc(t *testing.T) {

@@ -38,7 +38,7 @@ require (
 	github.com/klauspost/compress v1.18.5
 	github.com/lightninglabs/neutrino v0.18.1-0.20261212221151-3eaad906eb66
 	github.com/lightninglabs/neutrino/cache v1.1.4
-	github.com/lightningnetwork/lightning-onion v1.4.0
+	github.com/lightningnetwork/lightning-onion v1.4.1
 	github.com/lightningnetwork/lnd/actor v0.0.9
 	github.com/lightningnetwork/lnd/cert v1.3.0
 	github.com/lightningnetwork/lnd/clock v1.2.0
@@ -223,3 +223,5 @@ retract v0.0.2
 // which adds support for programmatic migrations. Replace directives only apply
 // in the main module, so we need to mirror neutrino's replace here.
 replace github.com/golang-migrate/migrate/v4 => github.com/lightninglabs/migrate/v4 v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789
+
+replace github.com/lightningnetwork/lnd/tlv => ./tlv

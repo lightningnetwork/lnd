@@ -6,9 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 
-	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -19,31 +20,32 @@ import (
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/kvdb"
-	"github.com/lightningnetwork/lnd/labels"
 	"github.com/lightningnetwork/lnd/lntypes"
-	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/lightningnetwork/lnd/lnwallet"
-	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/sweep"
 	"github.com/lightningnetwork/lnd/tlv"
 )
 
 const (
-	// justiceTxConfTarget is the number of blocks we'll use as a
-	// confirmation target when creating the justice transaction. We'll
-	// choose an aggressive target, since we want to be sure it confirms
-	// quickly.
-	justiceTxConfTarget = 2
+	// justiceDeadlineMargin makes the fee curve reach its ceiling one block
+	// before the revoked party's CSV path becomes valid.
+	justiceDeadlineMargin = 1
 
-	// blocksPassedSplitPublish is the number of blocks without
-	// confirmation of the justice tx we'll wait before starting to publish
-	// smaller variants of the justice tx. We do this to mitigate an attack
-	// the channel peer can do by pinning the HTLC outputs of the
-	// commitment with low-fee HTLC transactions.
-	blocksPassedSplitPublish = 4
+	// legacyRemoteDelay is the fallback remote CSV delay used for persisted
+	// retribution records created before remoteDelay was stored on disk.
+	legacyRemoteDelay = 5
+
+	// maxBreachRetryBackoff caps the exponential block backoff between
+	// retries of non-hard-deadline breach sweep offers.
+	maxBreachRetryBackoff = 16
 )
 
 var (
+	// justiceDustLimit reserves enough value on a revoked sweep so the
+	// wallet's P2TR change output stays above the dust limit rather than
+	// allowing fee bidding to burn the entire output.
+	justiceDustLimit = lnwallet.DustLimitForSize(input.P2TRSize)
+
 	// retributionBucket stores retribution state on disk between detecting
 	// a contract breach, broadcasting a justice transaction that sweeps the
 	// channel, and finally witnessing the justice transaction confirm on
@@ -57,10 +59,6 @@ var (
 	// commitment outputs, and the taptweak needed to sweep each HTLC (one
 	// for the first and one for the second level).
 	taprootRetributionBucket = []byte("tap-retribution")
-
-	// errBrarShuttingDown is an error returned if the BreachArbitrator has
-	// been signalled to exit.
-	errBrarShuttingDown = errors.New("BreachArbitrator shutting down")
 )
 
 // ContractBreachEvent is an event the BreachArbitrator will receive in case a
@@ -135,30 +133,18 @@ type RetributionStorer interface {
 // instantiation.
 type BreachConfig struct {
 	// CloseLink allows the breach arbiter to shutdown any channel links for
-	// which it detects a breach, ensuring now further activity will
-	// continue across the link. The method accepts link's channel point and
-	// a close type to be included in the channel close summary.
+	// which it detects a breach, ensuring no further activity will continue
+	// across the link. The method accepts the link's channel point and a
+	// close type to be included in the channel close summary.
 	CloseLink func(*wire.OutPoint, ChannelCloseType)
 
 	// DB provides access to the user's closed channels, allowing the breach
 	// arbiter to determine how it should respond to channel closure.
 	DB chanstate.ClosedChannelStore
 
-	// Estimator is used by the breach arbiter to determine an appropriate
-	// fee level when generating, signing, and broadcasting sweep
-	// transactions.
-	Estimator chainfee.Estimator
-
-	// GenSweepScript generates the receiving scripts for swept outputs.
-	GenSweepScript func() fn.Result[lnwallet.AddrWithKey]
-
 	// Notifier provides a publish/subscribe interface for event driven
-	// notifications regarding the confirmation of txids.
+	// notifications regarding the confirmation of txids and output spends.
 	Notifier chainntnfs.ChainNotifier
-
-	// PublishTransaction facilitates the process of broadcasting a
-	// transaction to the network.
-	PublishTransaction func(*wire.MsgTx, string) error
 
 	// ContractBreaches is a channel where the BreachArbitrator will receive
 	// notifications in the event of a contract breach being observed. A
@@ -166,19 +152,19 @@ type BreachConfig struct {
 	// the sending subsystem knows that the event is properly handed off.
 	ContractBreaches <-chan *ContractBreachEvent
 
-	// Signer is used by the breach arbiter to generate sweep transactions,
-	// which move coins from previously open channels back to the user's
-	// wallet.
-	Signer input.Signer
-
 	// Store is a persistent resource that maintains information regarding
 	// breached channels. This is used in conjunction with DB to recover
 	// from crashes, restarts, or other failures.
 	Store RetributionStorer
 
-	// AuxSweeper is an optional interface that can be used to modify the
-	// way sweep transaction are generated.
-	AuxSweeper fn.Option[sweep.AuxSweeper]
+	// Sweeper sweeps breached outputs back to the wallet with deadline fee
+	// bumping, per-output budgets, and input isolation.
+	Sweeper UtxoSweeper
+
+	// Budget holds the existing sweeper fee budgets. Revoked outputs reuse
+	// DeadlineHTLC capped by the dust floor, while to_remote reuses
+	// ToLocal.
+	Budget BudgetConfig
 }
 
 // BreachArbitrator is a special subsystem which is responsible for watching and
@@ -281,7 +267,7 @@ func (b *BreachArbitrator) start() error {
 		}
 	}
 
-	// Spawn the exactRetribution tasks to monitor and resolve any breaches
+	// Spawn the sweepRetribution tasks to monitor and resolve any breaches
 	// that were loaded from the retribution store.
 	for chanPoint := range breachRetInfos {
 		retInfo := breachRetInfos[chanPoint]
@@ -302,10 +288,10 @@ func (b *BreachArbitrator) start() error {
 			return err
 		}
 
-		// Launch a new goroutine which to finalize the channel
-		// retribution after the breach transaction confirms.
+		// Launch a new goroutine to finalize the channel retribution
+		// after the breach transaction confirms.
 		b.wg.Add(1)
-		go b.exactRetribution(confChan, &retInfo)
+		go b.sweepRetribution(confChan, &retInfo)
 	}
 
 	// Start watching the remaining active channels!
@@ -412,12 +398,16 @@ type spend struct {
 	detail *chainntnfs.SpendDetail
 }
 
-// waitForSpendEvent waits for any of the breached outputs to get spent, and
-// returns the spend details for those outputs. The spendNtfns map is a cache
-// used to store registered spend subscriptions, in case we must call this
-// method multiple times.
+// waitForSpendEvent waits for any of the breached outputs to get spent and
+// returns the spend details for those outputs, or nil if canceled or shutting
+// down. The spendNtfns map caches registered spend subscriptions across calls,
+// retry triggers re-registration of any outputs whose earlier RegisterSpendNtfn
+// call failed without stalling already-registered waiters, and cancel lets the
+// caller stop and join all waiter goroutines before mutating breachInfo or
+// exiting.
 func (b *BreachArbitrator) waitForSpendEvent(breachInfo *retributionInfo,
-	spendNtfns map[wire.OutPoint]*chainntnfs.SpendEvent) ([]spend, error) {
+	spendNtfns map[wire.OutPoint]*chainntnfs.SpendEvent,
+	retry, cancel <-chan struct{}) []spend {
 
 	inputs := breachInfo.breachedOutputs
 
@@ -427,115 +417,142 @@ func (b *BreachArbitrator) waitForSpendEvent(breachInfo *retributionInfo,
 	anySpend := make(chan struct{}, len(inputs))
 
 	// The allSpends channel will be used to pass spend events from all the
-	// goroutines that detects a spend before they are signalled to exit.
+	// goroutines that detect a spend before they are signalled to exit.
 	allSpends := make(chan spend, len(inputs))
 
 	// exit will be used to signal the goroutines that they can exit.
 	exit := make(chan struct{})
 	var wg sync.WaitGroup
 
-	// We'll now launch a goroutine for each of the HTLC outputs, that will
-	// signal the moment they detect a spend event.
-	for i := range inputs {
-		breachedOutput := &inputs[i]
+	// launched tracks which indices already have a live waiter goroutine so
+	// retry passes only re-attempt missing registrations.
+	launched := make([]bool, len(inputs))
 
-		brarLog.Infof("Checking spend from %v(%v) for ChannelPoint(%v)",
-			breachedOutput.witnessType, breachedOutput.outpoint,
-			breachInfo.chanPoint)
-
-		// If we have already registered for a notification for this
-		// output, we'll reuse it.
-		spendNtfn, ok := spendNtfns[breachedOutput.outpoint]
-		if !ok {
-			var err error
-			spendNtfn, err = b.cfg.Notifier.RegisterSpendNtfn(
-				&breachedOutput.outpoint,
-				breachedOutput.signDesc.Output.PkScript,
-				breachInfo.breachHeight,
-			)
-			if err != nil {
-				brarLog.Errorf("Unable to check for spentness "+
-					"of outpoint=%v: %v",
-					breachedOutput.outpoint, err)
-
-				// Registration may have failed if we've been
-				// instructed to shutdown. If so, return here
-				// to avoid entering an infinite loop.
-				select {
-				case <-b.quit:
-					return nil, errBrarShuttingDown
-				default:
-					continue
-				}
+	registerMissing := func() bool {
+		for i := range inputs {
+			if launched[i] {
+				continue
 			}
-			spendNtfns[breachedOutput.outpoint] = spendNtfn
-		}
 
-		// Launch a goroutine waiting for a spend event.
-		b.wg.Add(1)
-		wg.Add(1)
-		go func(index int, spendEv *chainntnfs.SpendEvent) {
-			defer b.wg.Done()
-			defer wg.Done()
+			breachedOutput := &inputs[i]
 
-			select {
-			// The output has been taken to the second level!
-			case sp, ok := <-spendEv.Spend:
-				if !ok {
+			brarLog.Infof("Checking spend from %v(%v) for "+
+				"ChannelPoint(%v)", breachedOutput.witnessType,
+				breachedOutput.outpoint, breachInfo.chanPoint)
+
+			spendNtfn, ok := spendNtfns[breachedOutput.outpoint]
+			if !ok {
+				var err error
+				spendNtfn, err = b.cfg.Notifier.
+					RegisterSpendNtfn(
+						&breachedOutput.outpoint,
+						breachedOutput.signDesc.Output.
+							PkScript,
+						breachedOutput.HeightHint(),
+					)
+				if err != nil {
+					brarLog.Errorf("Unable to check for "+
+						"spentness of outpoint=%v: %v",
+						breachedOutput.outpoint, err)
+
+					select {
+					case <-b.quit:
+						return false
+					case <-cancel:
+						return false
+					default:
+						continue
+					}
+				}
+
+				spendNtfns[breachedOutput.outpoint] = spendNtfn
+			}
+
+			launched[i] = true
+			wg.Add(1)
+			go func(index int, spendEv *chainntnfs.SpendEvent) {
+				defer wg.Done()
+
+				select {
+				case sp, ok := <-spendEv.Spend:
+					if !ok {
+						return
+					}
+
+					brarLog.Infof("Detected spend on "+
+						"%s(%v) by txid(%v) for "+
+						"ChannelPoint(%v)",
+						inputs[index].witnessType,
+						inputs[index].outpoint,
+						sp.SpenderTxHash,
+						breachInfo.chanPoint)
+
+					// Send the spend event before
+					// signalling anySpend so the caller can
+					// drain allSpends after wg.Wait()
+					// completes.
+					allSpends <- spend{index, sp}
+					anySpend <- struct{}{}
+
+				case <-exit:
+					return
+				case <-cancel:
+					return
+				case <-b.quit:
 					return
 				}
+			}(i, spendNtfn)
+		}
 
-				brarLog.Infof("Detected spend on %s(%v) by "+
-					"txid(%v) for ChannelPoint(%v)",
-					inputs[index].witnessType,
-					inputs[index].outpoint,
-					sp.SpenderTxHash,
-					breachInfo.chanPoint)
-
-				// First we send the spend event on the
-				// allSpends channel, such that it can be
-				// handled after all go routines have exited.
-				allSpends <- spend{index, sp}
-
-				// Finally we'll signal the anySpend channel
-				// that a spend was detected, such that the
-				// other goroutines can be shut down.
-				anySpend <- struct{}{}
-			case <-exit:
-				return
-			case <-b.quit:
-				return
-			}
-		}(i, spendNtfn)
+		return true
 	}
 
-	// We'll wait for any of the outputs to be spent, or that we are
-	// signalled to exit.
-	select {
-	// A goroutine have signalled that a spend occurred.
-	case <-anySpend:
-		// Signal for the remaining goroutines to exit.
+	if !registerMissing() {
 		close(exit)
 		wg.Wait()
 
-		// At this point all goroutines that can send on the allSpends
-		// channel have exited. We can therefore safely close the
-		// channel before ranging over its content.
-		close(allSpends)
+		return nil
+	}
 
-		// Gather all detected spends and return them.
-		var spends []spend
-		for s := range allSpends {
-			breachedOutput := &inputs[s.index]
-			delete(spendNtfns, breachedOutput.outpoint)
+	// Wait for any output to be spent, retry of missing registrations on a
+	// new block, cancellation, or arbiter shutdown.
+	for {
+		select {
+		case <-anySpend:
+			close(exit)
+			wg.Wait()
+			close(allSpends)
 
-			spends = append(spends, s)
+			var spends []spend
+			for s := range allSpends {
+				breachedOutput := &inputs[s.index]
+				delete(spendNtfns, breachedOutput.outpoint)
+
+				spends = append(spends, s)
+			}
+
+			return spends
+
+		case <-retry:
+			if !registerMissing() {
+				close(exit)
+				wg.Wait()
+
+				return nil
+			}
+
+		case <-cancel:
+			close(exit)
+			wg.Wait()
+
+			return nil
+
+		case <-b.quit:
+			close(exit)
+			wg.Wait()
+
+			return nil
 		}
-
-		return spends, nil
-
-	case <-b.quit:
-		return nil, errBrarShuttingDown
 	}
 }
 
@@ -566,19 +583,30 @@ func convertToSecondLevelRevoke(bo *breachedOutput, breachInfo *retributionInfo,
 		Index: spendInputIndex,
 	}
 
+	// Anchor the second-level output's confirmation height directly to the
+	// spending transaction's block height so its CSV deadline is computed
+	// from that confirmation rather than the current tip height.
+	bo.confHeight = uint32(spendDetails.SpendingHeight)
+
 	// Next, we need to update the amount so we can do fee estimation
 	// properly, and also so we can generate a valid signature as we need
 	// to know the new input value (the second level transactions shaves
-	// off some funds to fees).
-	newAmt := spendingTx.TxOut[spendInputIndex].Value
-	bo.amt = btcutil.Amount(newAmt)
-	bo.signDesc.Output.Value = newAmt
-	bo.signDesc.Output.PkScript = spendingTx.TxOut[spendInputIndex].PkScript
+	// off some funds to fees). We allocate a new output instead of
+	// updating the existing one in place, as other copies of the sign
+	// descriptor may still point to it.
+	newOutput := spendingTx.TxOut[spendInputIndex]
+	bo.amt = btcutil.Amount(newOutput.Value)
+	bo.signDesc.Output = &wire.TxOut{
+		Value:    newOutput.Value,
+		PkScript: bytes.Clone(newOutput.PkScript),
+	}
 
 	// For taproot outputs, the taptweak also needs to be swapped out. We
 	// do this unconditionally as this field isn't used at all for segwit
-	// v0 outputs.
-	bo.signDesc.TapTweak = bo.secondLevelTapTweak[:]
+	// v0 outputs. The tweak is copied, since slicing the array would alias
+	// this element of the outputs slice, which is overwritten when the
+	// slice is compacted after an earlier output has been resolved.
+	bo.signDesc.TapTweak = bytes.Clone(bo.secondLevelTapTweak[:])
 
 	// Finally, we'll need to adjust the witness program in the
 	// SignDescriptor.
@@ -689,258 +717,680 @@ func updateBreachInfo(breachInfo *retributionInfo, spends []spend) (
 	return totalFunds, revokedFunds
 }
 
-// exactRetribution is a goroutine which is executed once a contract breach has
-// been detected by a breachObserver. This function is responsible for
-// punishing a counterparty for violating the channel contract by sweeping ALL
-// the lingering funds within the channel into the daemon's wallet.
+// breachOutputKind classifies a breached output according to its urgency and
+// sweep batching policy.
+type breachOutputKind uint8
+
+const (
+	// breachToRemote identifies our own non-revoked commitment output on
+	// the remote peer's revoked commitment transaction.
+	breachToRemote breachOutputKind = iota
+
+	// breachRevokedCommit identifies the counterparty's revoked to_local
+	// output, which races against the peer's CSV delay from breach
+	// confirmation.
+	breachRevokedCommit
+
+	// breachFirstLevelHTLC identifies a revoked commitment-level HTLC
+	// output that may be taken to the second level by the peer.
+	breachFirstLevelHTLC
+
+	// breachSecondLevelHTLC identifies a revoked second-level HTLC output
+	// whose CSV delay starts at the second-level transaction's confirmation
+	// height.
+	breachSecondLevelHTLC
+)
+
+// breachOutputKindOf classifies a breached output witness type into its sweep
+// policy kind.
+func breachOutputKindOf(wt input.WitnessType) breachOutputKind {
+	switch wt {
+	case input.CommitmentNoDelay, input.CommitSpendNoDelayTweakless,
+		input.CommitmentToRemoteConfirmed,
+		input.LeaseCommitmentToRemoteConfirmed,
+		input.TaprootRemoteCommitSpend,
+		input.TaprootRemoteCommitSpendFinal:
+
+		return breachToRemote
+
+	case input.CommitmentRevoke, input.TaprootCommitmentRevoke,
+		input.TaprootCommitmentRevokeFinal:
+
+		return breachRevokedCommit
+
+	case input.HtlcAcceptedRevoke, input.HtlcOfferedRevoke,
+		input.TaprootHtlcAcceptedRevoke,
+		input.TaprootHtlcOfferedRevoke:
+
+		return breachFirstLevelHTLC
+
+	case input.HtlcSecondLevelRevoke,
+		input.TaprootHtlcSecondLevelRevoke:
+
+		return breachSecondLevelHTLC
+
+	default:
+		// Treat unrecognized breached outputs conservatively as
+		// isolated revoked claims with a hard deadline.
+		return breachRevokedCommit
+	}
+}
+
+// breachSweepBudget calculates the fee budget for a breached output. Our own
+// to_remote output reuses the standard ToLocal budget, while revoked claims
+// reuse DeadlineHTLC and reserve justiceDustLimit so fee bidding cannot burn a
+// revoked output down to dust.
+func breachSweepBudget(cfg BudgetConfig, kind breachOutputKind,
+	value btcutil.Amount) btcutil.Amount {
+
+	if kind == breachToRemote {
+		return calculateBudget(value, cfg.ToLocalRatio, cfg.ToLocal)
+	}
+
+	maxBudget := value - justiceDustLimit
+	if maxBudget <= 0 {
+		return 0
+	}
+
+	budget := calculateBudget(
+		value, cfg.DeadlineHTLCRatio, cfg.DeadlineHTLC,
+	)
+	if budget > maxBudget {
+		return maxBudget
+	}
+
+	return budget
+}
+
+// breachSweepDeadline computes the target confirmation height for a revoked
+// output anchored at confHeight with the peer's CSV delay. A zero remoteDelay
+// falls back to legacyRemoteDelay for records persisted before remoteDelay was
+// stored. Results are clamped to math.MaxInt32 to fit sweep.Params.
+func breachSweepDeadline(confHeight, remoteDelay uint32) int32 {
+	if remoteDelay == 0 {
+		remoteDelay = legacyRemoteDelay
+	}
+
+	var deadline uint64
+	if remoteDelay <= justiceDeadlineMargin {
+		deadline = uint64(confHeight)
+	} else {
+		deadline = uint64(confHeight) +
+			uint64(remoteDelay-justiceDeadlineMargin)
+	}
+
+	if deadline > math.MaxInt32 {
+		return math.MaxInt32
+	}
+
+	return int32(deadline)
+}
+
+// breachRetryDelay returns how many blocks to wait before re-offering a failed
+// breach sweep. Hard-deadline claims retry on every block, while soft or
+// no-deadline claims back off exponentially up to maxBreachRetryBackoff blocks.
+func breachRetryDelay(hardDeadline bool, attempt uint32) uint32 {
+	if hardDeadline || attempt <= 1 {
+		return 1
+	}
+
+	delay := uint32(1)
+	for range attempt - 1 {
+		if delay >= maxBreachRetryBackoff-delay {
+			return maxBreachRetryBackoff
+		}
+		delay <<= 1
+	}
+
+	return delay
+}
+
+// breachClaimState tracks the sweep lifecycle of a single breached outpoint.
+type breachClaimState uint8
+
+const (
+	// breachClaimPending indicates the output is waiting to be offered or
+	// re-offered to UtxoSweeper once nextRetryHeight is reached.
+	breachClaimPending breachClaimState = iota
+
+	// breachClaimOffered indicates an active UtxoSweeper.SweepInput offer
+	// is in flight and waiting for a terminal sweep.Result.
+	breachClaimOffered
+
+	// breachClaimSwept indicates UtxoSweeper reported success or a remote
+	// spend; no further offers are made while waiting for the on-chain
+	// spend watch to remove or convert the output.
+	breachClaimSwept
+)
+
+// breachClaim holds per-outpoint sweep tracking state for a breached output.
+type breachClaim struct {
+	state           breachClaimState
+	attempts        uint32
+	nextRetryHeight int32
+}
+
+// breachSweepResult associates a terminal sweep.Result with the outpoint that
+// was offered to UtxoSweeper.
+type breachSweepResult struct {
+	outpoint wire.OutPoint
+	result   sweep.Result
+}
+
+// breachSpendWatch manages a single cancellable waitForSpendEvent goroutine so
+// the caller can join it before mutating breachedOutputs or exiting. A non-nil
+// cancel channel indicates an active watch.
+type breachSpendWatch struct {
+	arbiter    *BreachArbitrator
+	breachInfo *retributionInfo
+	spendNtfns map[wire.OutPoint]*chainntnfs.SpendEvent
+
+	spends chan []spend
+
+	retry  chan struct{}
+	cancel chan struct{}
+	wg     sync.WaitGroup
+}
+
+// newBreachSpendWatch constructs a spend watcher bound to breachInfo.
+func newBreachSpendWatch(arbiter *BreachArbitrator,
+	breachInfo *retributionInfo) *breachSpendWatch {
+
+	return &breachSpendWatch{
+		arbiter:    arbiter,
+		breachInfo: breachInfo,
+		spendNtfns: make(map[wire.OutPoint]*chainntnfs.SpendEvent),
+		spends:     make(chan []spend, 1),
+	}
+}
+
+// start launches waitForSpendEvent on an inactive spend watch.
+func (w *breachSpendWatch) start() {
+	retry := make(chan struct{}, 1)
+	cancel := make(chan struct{})
+	w.retry = retry
+	w.cancel = cancel
+	w.wg.Add(1)
+
+	go func() {
+		defer w.wg.Done()
+
+		spends := w.arbiter.waitForSpendEvent(
+			w.breachInfo, w.spendNtfns, retry, cancel,
+		)
+		if len(spends) == 0 {
+			return
+		}
+
+		select {
+		case w.spends <- spends:
+		case <-cancel:
+		case <-w.arbiter.quit:
+		}
+	}()
+}
+
+// retryMissing nudges an active spend watch to retry any previously failed
+// spend registrations without disturbing already-registered waiters. When the
+// watch is inactive, w.retry is nil and the select takes the default branch.
+func (w *breachSpendWatch) retryMissing() {
+	select {
+	case w.retry <- struct{}{}:
+	default:
+	}
+}
+
+// wait joins an active spend watch that has already produced a spend batch.
+func (w *breachSpendWatch) wait() {
+	w.wg.Wait()
+	w.retry = nil
+	w.cancel = nil
+}
+
+// stop cancels an active spend watch and waits for all goroutines to exit.
+func (w *breachSpendWatch) stop() {
+	if w.cancel == nil {
+		return
+	}
+
+	close(w.cancel)
+	w.wg.Wait()
+	w.retry = nil
+	w.cancel = nil
+}
+
+// breachSweepSession coordinates UtxoSweeper offers, retries, second-level
+// HTLC conversions, and final breach cleanup for a single confirmed breach.
+type breachSweepSession struct {
+	arbiter *BreachArbitrator
+
+	breachInfo *retributionInfo
+
+	currentHeight int32
+
+	claims map[wire.OutPoint]*breachClaim
+
+	sweepResults chan breachSweepResult
+
+	resultWG sync.WaitGroup
+
+	sweeperDown bool
+
+	totalFunds btcutil.Amount
+
+	revokedFunds btcutil.Amount
+}
+
+// newBreachSweepSession initializes a sweep session for a confirmed breach at
+// currentHeight.
+func newBreachSweepSession(arbiter *BreachArbitrator,
+	breachInfo *retributionInfo,
+	currentHeight uint32) *breachSweepSession {
+
+	if breachInfo.remoteDelay == 0 {
+		brarLog.Warnf("Retribution for ChannelPoint(%v) predates the "+
+			"persisted remote delay; using legacy delay %d",
+			breachInfo.chanPoint, legacyRemoteDelay)
+	}
+
+	return &breachSweepSession{
+		arbiter:       arbiter,
+		breachInfo:    breachInfo,
+		currentHeight: int32(currentHeight),
+		claims: make(
+			map[wire.OutPoint]*breachClaim,
+			len(breachInfo.breachedOutputs),
+		),
+		sweepResults: make(chan breachSweepResult, 1),
+	}
+}
+
+// buildSweepParams constructs the UtxoSweeper parameters for bo based on its
+// breach output classification.
+func (s *breachSweepSession) buildSweepParams(
+	bo *breachedOutput) sweep.Params {
+
+	kind := breachOutputKindOf(bo.WitnessType())
+	budget := breachSweepBudget(s.arbiter.cfg.Budget, kind, bo.Amount())
+
+	switch kind {
+	case breachToRemote:
+		return sweep.Params{
+			Budget:         budget,
+			DeadlineHeight: fn.None[int32](),
+			NoInputBatch:   false,
+			Immediate:      false,
+		}
+
+	case breachFirstLevelHTLC:
+		anchorHeight := uint32(max(s.currentHeight, 0))
+		deadline := breachSweepDeadline(
+			anchorHeight, s.breachInfo.remoteDelay,
+		)
+
+		return sweep.Params{
+			Budget:         budget,
+			DeadlineHeight: fn.Some(deadline),
+			NoInputBatch:   true,
+			Immediate:      false,
+		}
+
+	default:
+		// Revoked to_local and second-level HTLCs race against the
+		// peer's CSV expiry anchored at bo.confHeight.
+		deadline := breachSweepDeadline(
+			bo.confHeight, s.breachInfo.remoteDelay,
+		)
+
+		return sweep.Params{
+			Budget:         budget,
+			DeadlineHeight: fn.Some(deadline),
+			NoInputBatch:   true,
+			Immediate:      true,
+		}
+	}
+}
+
+// offerPending offers every pending output whose retry height has been
+// reached, halting immediately if UtxoSweeper reports shutdown.
+func (s *breachSweepSession) offerPending(sessionDone <-chan struct{}) {
+	for i := range s.breachInfo.breachedOutputs {
+		if s.sweeperDown {
+			return
+		}
+
+		bo := &s.breachInfo.breachedOutputs[i]
+		claim, ok := s.claims[bo.outpoint]
+		if !ok {
+			claim = &breachClaim{
+				state: breachClaimPending,
+			}
+			s.claims[bo.outpoint] = claim
+		}
+
+		if claim.state != breachClaimPending {
+			continue
+		}
+		if claim.nextRetryHeight > s.currentHeight {
+			continue
+		}
+
+		s.offerOutput(bo, claim, sessionDone)
+	}
+}
+
+// offerOutput hands a detached copy of bo to UtxoSweeper and starts draining
+// its result channel.
+func (s *breachSweepSession) offerOutput(bo *breachedOutput,
+	claim *breachClaim, sessionDone <-chan struct{}) {
+
+	params := s.buildSweepParams(bo)
+	offered := bo.detachedCopy()
+
+	brarLog.Debugf("Offering breached %v(%v) for ChannelPoint(%v): "+
+		"budget=%v, deadline=%v, no_batch=%v, immediate=%v, "+
+		"conf_height=%v", bo.WitnessType(), bo.outpoint,
+		s.breachInfo.chanPoint, params.Budget, params.DeadlineHeight,
+		params.NoInputBatch, params.Immediate, bo.confHeight)
+
+	resultChan, err := s.arbiter.cfg.Sweeper.SweepInput(offered, params)
+	if err != nil {
+		if errors.Is(err, sweep.ErrSweeperShuttingDown) {
+			s.sweeperDown = true
+			brarLog.Infof("Sweeper shutting down while offering "+
+				"%v(%v) for ChannelPoint(%v); halting offers",
+				bo.WitnessType(), bo.outpoint,
+				s.breachInfo.chanPoint)
+
+			return
+		}
+
+		s.scheduleRetry(bo, claim, err)
+
+		return
+	}
+
+	claim.state = breachClaimOffered
+	op := bo.outpoint
+
+	s.resultWG.Add(1)
+	go func() {
+		defer s.resultWG.Done()
+
+		select {
+		case res := <-resultChan:
+			select {
+			case s.sweepResults <- breachSweepResult{
+				outpoint: op,
+				result:   res,
+			}:
+			case <-sessionDone:
+			case <-s.arbiter.quit:
+			}
+
+		case <-sessionDone:
+		case <-s.arbiter.quit:
+		}
+	}()
+}
+
+// findOutput returns the active breachedOutput matching op, or nil if it has
+// already been removed or converted.
+func (s *breachSweepSession) findOutput(op wire.OutPoint) *breachedOutput {
+	for i := range s.breachInfo.breachedOutputs {
+		if s.breachInfo.breachedOutputs[i].outpoint == op {
+			return &s.breachInfo.breachedOutputs[i]
+		}
+	}
+
+	return nil
+}
+
+// scheduleRetry transitions a failed claim back to pending at the next
+// eligible retry height.
+func (s *breachSweepSession) scheduleRetry(bo *breachedOutput,
+	claim *breachClaim, err error) {
+
+	claim.state = breachClaimPending
+	claim.attempts++
+
+	kind := breachOutputKindOf(bo.WitnessType())
+	hardDeadline := kind == breachRevokedCommit ||
+		kind == breachSecondLevelHTLC
+	delay := breachRetryDelay(hardDeadline, claim.attempts)
+
+	nextHeight := int64(s.currentHeight) + int64(delay)
+	if nextHeight > math.MaxInt32 {
+		claim.nextRetryHeight = math.MaxInt32
+	} else {
+		claim.nextRetryHeight = int32(nextHeight)
+	}
+
+	brarLog.Warnf("Sweep attempt %d failed for %v(%v) on "+
+		"ChannelPoint(%v): %v; retrying at height %d", claim.attempts,
+		bo.WitnessType(), bo.outpoint, s.breachInfo.chanPoint, err,
+		claim.nextRetryHeight)
+}
+
+// handleSweepResult updates claim tracking for a terminal UtxoSweeper result.
+// Results for outpoints already removed or converted are discarded.
+func (s *breachSweepSession) handleSweepResult(res breachSweepResult) {
+	claim, ok := s.claims[res.outpoint]
+	if !ok {
+		brarLog.Tracef("Ignoring sweep result for removed "+
+			"outpoint=%v on ChannelPoint(%v)", res.outpoint,
+			s.breachInfo.chanPoint)
+
+		return
+	}
+
+	if res.result.Err == nil ||
+		errors.Is(res.result.Err, sweep.ErrRemoteSpend) {
+
+		claim.state = breachClaimSwept
+		brarLog.Debugf("Sweep completed for outpoint=%v on "+
+			"ChannelPoint(%v): err=%v", res.outpoint,
+			s.breachInfo.chanPoint, res.result.Err)
+
+		return
+	}
+
+	bo := s.findOutput(res.outpoint)
+	s.scheduleRetry(bo, claim, res.result.Err)
+}
+
+// tryCleanup marks the breached channel closed and removes its persisted
+// retribution record. If cleanup fails, the caller keeps breachedOutputs empty
+// so handleBlock retries cleanup on the next block before the session exits.
+func (s *breachSweepSession) tryCleanup() bool {
+	err := s.arbiter.cleanupBreach(&s.breachInfo.chanPoint)
+	if err != nil {
+		brarLog.Errorf("Failed to cleanup breached ChannelPoint(%v): "+
+			"%v; will retry on next block", s.breachInfo.chanPoint,
+			err)
+
+		return false
+	}
+
+	return true
+}
+
+// handleSpends removes claims for spent parent outpoints, applies observed
+// on-chain spends to breachInfo, offers newly converted second-level outputs,
+// and attempts cleanup once no outputs remain. It returns true once cleanup
+// succeeds.
+func (s *breachSweepSession) handleSpends(spends []spend,
+	sessionDone <-chan struct{}) bool {
+
+	for _, sp := range spends {
+		op := s.breachInfo.breachedOutputs[sp.index].outpoint
+		delete(s.claims, op)
+	}
+
+	total, revoked := updateBreachInfo(s.breachInfo, spends)
+	s.totalFunds += total
+	s.revokedFunds += revoked
+
+	brarLog.Infof("%v spends from breach tx for ChannelPoint(%v) "+
+		"detected, %v revoked funds (%v total) claimed", len(spends),
+		s.breachInfo.chanPoint, s.revokedFunds, s.totalFunds)
+
+	if len(s.breachInfo.breachedOutputs) == 0 {
+		brarLog.Infof("Justice for ChannelPoint(%v) has been served, "+
+			"%v revoked funds (%v total) have been claimed. No "+
+			"more outputs to sweep, marking fully resolved",
+			s.breachInfo.chanPoint, s.revokedFunds, s.totalFunds)
+
+		return s.tryCleanup()
+	}
+
+	s.offerPending(sessionDone)
+
+	return false
+}
+
+// handleBlock advances the session height, retries pending cleanup if all
+// outputs are already spent, and offers any pending claims whose retry height
+// has been reached. It returns true once cleanup succeeds.
+func (s *breachSweepSession) handleBlock(height int32,
+	sessionDone <-chan struct{}) bool {
+
+	if height > s.currentHeight {
+		s.currentHeight = height
+	}
+
+	if len(s.breachInfo.breachedOutputs) == 0 {
+		return s.tryCleanup()
+	}
+
+	s.offerPending(sessionDone)
+
+	return false
+}
+
+// sweepRetribution is a goroutine executed once a contract breach is observed.
+// After the breach transaction confirms, it hands each breached output to
+// UtxoSweeper, watches for on-chain spends and second-level HTLC conversions,
+// retries failed offers and cleanup across blocks, and marks the channel
+// resolved once every output is spent.
 //
 // NOTE: This MUST be run as a goroutine.
-//
-//nolint:funlen
-func (b *BreachArbitrator) exactRetribution(
+func (b *BreachArbitrator) sweepRetribution(
 	confChan *chainntnfs.ConfirmationEvent, breachInfo *retributionInfo) {
 
 	defer b.wg.Done()
 
-	// TODO(roasbeef): state needs to be checkpointed here
+	var breachConfHeight uint32
 	select {
-	case _, ok := <-confChan.Confirmed:
-		// If the second value is !ok, then the channel has been closed
-		// signifying a daemon shutdown, so we exit.
+	case conf, ok := <-confChan.Confirmed:
 		if !ok {
 			return
 		}
 
-		// Otherwise, if this is a real confirmation notification, then
-		// we fall through to complete our duty.
+		if conf != nil && conf.BlockHeight > 0 {
+			breachConfHeight = conf.BlockHeight
+		} else {
+			breachConfHeight = breachInfo.breachHeight
+		}
+
 	case <-b.quit:
 		return
 	}
 
-	brarLog.Debugf("Breach transaction %v has been confirmed, sweeping "+
-		"revoked funds", breachInfo.commitHash)
+	brarLog.Debugf("Breach transaction %v confirmed at height %d, "+
+		"offering revoked funds to sweeper", breachInfo.commitHash,
+		breachConfHeight)
 
-	// We may have to wait for some of the HTLC outputs to be spent to the
-	// second level before broadcasting the justice tx. We'll store the
-	// SpendEvents between each attempt to not re-register unnecessarily.
-	spendNtfns := make(map[wire.OutPoint]*chainntnfs.SpendEvent)
-
-	// Compute both the total value of funds being swept and the
-	// amount of funds that were revoked from the counter party.
-	var totalFunds, revokedFunds btcutil.Amount
-
-justiceTxBroadcast:
-	// With the breach transaction confirmed, we now create the
-	// justice tx which will claim ALL the funds within the
-	// channel.
-	justiceTxs, err := b.createJusticeTx(breachInfo.breachedOutputs)
-	if err != nil {
-		brarLog.Errorf("Unable to create justice tx: %v", err)
-		return
-	}
-	finalTx := justiceTxs.spendAll
-
-	brarLog.Debugf("Broadcasting justice tx: %v", lnutils.SpewLogClosure(
-		finalTx))
-
-	// As we're about to broadcast our breach transaction, we'll notify the
-	// aux sweeper of our broadcast attempt first.
-	err = fn.MapOptionZ(b.cfg.AuxSweeper, func(aux sweep.AuxSweeper) error {
-		bumpReq := sweep.BumpRequest{
-			Inputs:          finalTx.inputs,
-			DeliveryAddress: finalTx.sweepAddr,
-			ExtraTxOut:      finalTx.extraTxOut,
-		}
-
-		return aux.NotifyBroadcast(
-			&bumpReq, finalTx.justiceTx, finalTx.fee, nil,
-		)
-	})
-	if err != nil {
-		brarLog.Errorf("unable to notify broadcast: %w", err)
-		return
+	// Anchor every root output to the breach confirmation height before
+	// starting spend watches or offering inputs to UtxoSweeper.
+	for i := range breachInfo.breachedOutputs {
+		breachInfo.breachedOutputs[i].confHeight = breachConfHeight
 	}
 
-	// We'll now attempt to broadcast the transaction which finalized the
-	// channel's retribution against the cheating counter party.
-	label := labels.MakeLabel(labels.LabelTypeJusticeTransaction, nil)
-	err = b.cfg.PublishTransaction(finalTx.justiceTx, label)
-	if err != nil {
-		brarLog.Errorf("Unable to broadcast justice tx: %v", err)
-	}
-
-	// Regardless of publication succeeded or not, we now wait for any of
-	// the inputs to be spent. If any input got spent by the remote, we
-	// must recreate our justice transaction.
-	var (
-		spendChan = make(chan []spend, 1)
-		errChan   = make(chan error, 1)
-		wg        sync.WaitGroup
-	)
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-
-		spends, err := b.waitForSpendEvent(breachInfo, spendNtfns)
-		if err != nil {
-			errChan <- err
-			return
-		}
-		spendChan <- spends
-	}()
-
-	// We'll also register for block notifications, such that in case our
-	// justice tx doesn't confirm within a reasonable timeframe, we can
-	// start to more aggressively sweep the time sensitive outputs.
 	newBlockChan, err := b.cfg.Notifier.RegisterBlockEpochNtfn(nil)
 	if err != nil {
 		brarLog.Errorf("Unable to register for block notifications: %v",
 			err)
+
 		return
 	}
 	defer newBlockChan.Cancel()
 
-Loop:
+	// Wait for the initial current-tip block epoch dispatched upon
+	// registration so soft first-level HTLC deadlines are anchored to the
+	// current chain tip rather than a historical breach confirmation height
+	// after a restart.
+	currentHeight := breachConfHeight
+	select {
+	case epoch, ok := <-newBlockChan.Epochs:
+		if !ok {
+			return
+		}
+
+		if epoch.Height > 0 &&
+			uint32(epoch.Height) > currentHeight {
+
+			currentHeight = uint32(epoch.Height)
+		}
+
+	case <-b.quit:
+		return
+	}
+
+	session := newBreachSweepSession(b, breachInfo, currentHeight)
+	sessionDone := make(chan struct{})
+	defer func() {
+		close(sessionDone)
+		session.resultWG.Wait()
+	}()
+
+	spendWatch := newBreachSpendWatch(b, breachInfo)
+	defer spendWatch.stop()
+
+	spendWatch.start()
+	session.offerPending(sessionDone)
+
+	b.runSweepLoop(session, spendWatch, newBlockChan.Epochs, sessionDone)
+}
+
+// runSweepLoop drives a confirmed breachSweepSession until cleanup completes
+// or the arbiter shuts down.
+func (b *BreachArbitrator) runSweepLoop(session *breachSweepSession,
+	spendWatch *breachSpendWatch,
+	blockEpochs <-chan *chainntnfs.BlockEpoch,
+	sessionDone <-chan struct{}) {
+
 	for {
 		select {
-		case spends := <-spendChan:
-			// Update the breach info with the new spends.
-			t, r := updateBreachInfo(breachInfo, spends)
-			totalFunds += t
-			revokedFunds += r
+		case spends := <-spendWatch.spends:
+			// Join the spend watch before handleSpends mutates
+			// breachInfo.breachedOutputs.
+			spendWatch.wait()
 
-			brarLog.Infof("%v spends from breach tx for "+
-				"ChannelPoint(%v) has been detected, %v "+
-				"revoked funds (%v total) have been claimed",
-				len(spends), breachInfo.chanPoint,
-				revokedFunds, totalFunds)
-
-			if len(breachInfo.breachedOutputs) == 0 {
-				brarLog.Infof("Justice for ChannelPoint(%v) "+
-					"has been served, %v revoked funds "+
-					"(%v total) have been claimed. No "+
-					"more outputs to sweep, marking fully "+
-					"resolved", breachInfo.chanPoint,
-					revokedFunds, totalFunds)
-
-				err = b.cleanupBreach(&breachInfo.chanPoint)
-				if err != nil {
-					brarLog.Errorf("Failed to cleanup "+
-						"breached ChannelPoint(%v): %v",
-						breachInfo.chanPoint, err)
-				}
-
-				// TODO(roasbeef): add peer to blacklist?
-
-				// TODO(roasbeef): close other active channels
-				// with offending peer
-				break Loop
+			if session.handleSpends(spends, sessionDone) {
+				return
+			}
+			if len(session.breachInfo.breachedOutputs) > 0 {
+				spendWatch.start()
 			}
 
-			brarLog.Infof("Attempting another justice tx "+
-				"with %d inputs",
-				len(breachInfo.breachedOutputs))
+		case res := <-session.sweepResults:
+			session.handleSweepResult(res)
 
-			wg.Wait()
-			goto justiceTxBroadcast
-
-		// On every new block, we check whether we should republish the
-		// transactions.
-		case epoch, ok := <-newBlockChan.Epochs:
+		case epoch, ok := <-blockEpochs:
 			if !ok {
 				return
 			}
 
-			// If less than four blocks have passed since the
-			// breach confirmed, we'll continue waiting. It was
-			// published with a 2-block fee estimate, so it's not
-			// unexpected that four blocks without confirmation can
-			// pass.
-			splitHeight := breachInfo.breachHeight +
-				blocksPassedSplitPublish
-			if uint32(epoch.Height) < splitHeight {
-				continue Loop
+			if session.handleBlock(epoch.Height, sessionDone) {
+				return
 			}
-
-			brarLog.Warnf("Block height %v arrived without "+
-				"justice tx confirming (breached at "+
-				"height %v), splitting justice tx.",
-				epoch.Height, breachInfo.breachHeight)
-
-			// Otherwise we'll attempt to publish the two separate
-			// justice transactions that sweeps the commitment
-			// outputs and the HTLC outputs separately. This is to
-			// mitigate the case where our "spend all" justice TX
-			// doesn't propagate because the HTLC outputs have been
-			// pinned by low fee HTLC txs.
-			label := labels.MakeLabel(
-				labels.LabelTypeJusticeTransaction, nil,
-			)
-			if justiceTxs.spendCommitOuts != nil {
-				tx := justiceTxs.spendCommitOuts
-
-				brarLog.Debugf("Broadcasting justice tx "+
-					"spending commitment outs: %v",
-					lnutils.SpewLogClosure(tx))
-
-				err = b.cfg.PublishTransaction(
-					tx.justiceTx, label,
-				)
-				if err != nil {
-					brarLog.Warnf("Unable to broadcast "+
-						"commit out spending justice "+
-						"tx: %v", err)
-				}
-			}
-
-			if justiceTxs.spendHTLCs != nil {
-				tx := justiceTxs.spendHTLCs
-
-				brarLog.Debugf("Broadcasting justice tx "+
-					"spending HTLC outs: %v",
-					lnutils.SpewLogClosure(tx))
-
-				err = b.cfg.PublishTransaction(
-					tx.justiceTx, label,
-				)
-				if err != nil {
-					brarLog.Warnf("Unable to broadcast "+
-						"HTLC out spending justice "+
-						"tx: %v", err)
-				}
-			}
-
-			for _, tx := range justiceTxs.spendSecondLevelHTLCs {
-
-				brarLog.Debugf("Broadcasting justice tx "+
-					"spending second-level HTLC output: %v",
-					lnutils.SpewLogClosure(tx))
-
-				err = b.cfg.PublishTransaction(
-					tx.justiceTx, label,
-				)
-				if err != nil {
-					brarLog.Warnf("Unable to broadcast "+
-						"second-level HTLC out "+
-						"spending justice tx: %v", err)
-				}
-			}
-
-		case err := <-errChan:
-			if err != errBrarShuttingDown {
-				brarLog.Errorf("error waiting for "+
-					"spend event: %v", err)
-			}
-			break Loop
+			spendWatch.retryMissing()
 
 		case <-b.quit:
-			break Loop
+			return
 		}
 	}
-
-	// Wait for our go routine to exit.
-	wg.Wait()
 }
 
 // cleanupBreach marks the given channel point as fully resolved and removes the
@@ -1021,6 +1471,7 @@ func (b *BreachArbitrator) handleBreachHandoff(
 
 		// Notify about the failed lookup and return.
 		breachEvent.ProcessACK(err)
+
 		return
 	}
 
@@ -1081,7 +1532,7 @@ func (b *BreachArbitrator) handleBreachHandoff(
 	// finalize the channel retribution after the breach transaction has
 	// been confirmed.
 	b.wg.Add(1)
-	go b.exactRetribution(cfChan, retInfo)
+	go b.sweepRetribution(cfChan, retInfo)
 }
 
 // breachedOutput contains all the information needed to sweep a breached
@@ -1113,7 +1564,7 @@ func makeBreachedOutput(outpoint *wire.OutPoint,
 
 	amount := signDescriptor.Output.Value
 
-	return breachedOutput{
+	bo := breachedOutput{
 		amt:                      btcutil.Amount(amount),
 		outpoint:                 *outpoint,
 		secondLevelWitnessScript: secondLevelScript,
@@ -1122,6 +1573,9 @@ func makeBreachedOutput(outpoint *wire.OutPoint,
 		confHeight:               confHeight,
 		resolutionBlob:           resolutionBlob,
 	}
+	bo.recognizeLeaseOutput()
+
+	return bo
 }
 
 // Amount returns the number of satoshis contained in the breached output.
@@ -1145,7 +1599,88 @@ func (bo *breachedOutput) RequiredTxOut() *wire.TxOut {
 // RequiredLockTime returns whether this input commits to a tx locktime that
 // must be used in the transaction including it.
 func (bo *breachedOutput) RequiredLockTime() (uint32, bool) {
+	if bo.witnessType == input.LeaseCommitmentToRemoteConfirmed {
+		return leaseOutputExpiry(bo.signDesc.WitnessScript)
+	}
+
 	return 0, false
+}
+
+// leaseOutputExpiry recognizes the canonical lease to_remote script.
+func leaseOutputExpiry(script []byte) (uint32, bool) {
+	tok := txscript.MakeScriptTokenizer(0, script)
+	if !tok.Next() {
+		return 0, false
+	}
+
+	key, err := btcec.ParsePubKey(tok.Data())
+	if err != nil || !tok.Next() ||
+		tok.Opcode() != txscript.OP_CHECKSIGVERIFY || !tok.Next() {
+
+		return 0, false
+	}
+
+	var expiry int64
+	if txscript.IsSmallInt(tok.Opcode()) {
+		expiry = int64(txscript.AsSmallInt(tok.Opcode()))
+	} else {
+		n, err := txscript.MakeScriptNum(tok.Data(), true, 5)
+		if err != nil {
+			return 0, false
+		}
+
+		expiry = int64(n)
+	}
+	if expiry <= 0 || expiry > int64(^uint32(0)) {
+		return 0, false
+	}
+
+	canonical, err := input.LeaseCommitScriptToRemoteConfirmed(
+		key, uint32(expiry),
+	)
+
+	return uint32(expiry), err == nil && bytes.Equal(script, canonical)
+}
+
+// recognizeLeaseOutput upgrades retributions written by older versions.
+func (bo *breachedOutput) recognizeLeaseOutput() {
+	if bo.witnessType != input.CommitmentToRemoteConfirmed {
+		return
+	}
+
+	if _, ok := leaseOutputExpiry(bo.signDesc.WitnessScript); ok {
+		bo.witnessType = input.LeaseCommitmentToRemoteConfirmed
+	}
+}
+
+// detachedCopy returns an independent copy of bo safe to pass to UtxoSweeper
+// without aliasing slice storage or SignDescriptor state that may be mutated
+// during second-level conversion or slice compaction.
+func (bo *breachedOutput) detachedCopy() *breachedOutput {
+	cp := *bo
+	cp.signDesc = cloneSignDescriptor(bo.signDesc)
+	cp.secondLevelWitnessScript = bytes.Clone(bo.secondLevelWitnessScript)
+	cp.witnessFunc = nil
+	cp.resolutionBlob = fn.MapOption(bytes.Clone)(bo.resolutionBlob)
+
+	return &cp
+}
+
+// cloneSignDescriptor returns a copy of sd with cloned byte slices and output
+// state so concurrent signing in UtxoSweeper cannot alias mutable breach state.
+func cloneSignDescriptor(sd input.SignDescriptor) input.SignDescriptor {
+	sd.SingleTweak = bytes.Clone(sd.SingleTweak)
+	sd.TapTweak = bytes.Clone(sd.TapTweak)
+	sd.WitnessScript = bytes.Clone(sd.WitnessScript)
+	sd.ControlBlock = bytes.Clone(sd.ControlBlock)
+	sd.Output = &wire.TxOut{
+		Value:    sd.Output.Value,
+		PkScript: bytes.Clone(sd.Output.PkScript),
+	}
+	sd.SigHashes = nil
+	sd.PrevOutputFetcher = nil
+
+	return sd
 }
 
 // WitnessType returns the type of witness that must be generated to spend the
@@ -1196,6 +1731,7 @@ func (bo *breachedOutput) BlocksToMaturity() uint32 {
 	// we must wait one block before claiming it.
 	switch bo.witnessType {
 	case input.CommitmentToRemoteConfirmed,
+		input.LeaseCommitmentToRemoteConfirmed,
 		input.TaprootRemoteCommitSpend,
 		input.TaprootRemoteCommitSpendFinal:
 
@@ -1237,6 +1773,7 @@ type retributionInfo struct {
 	chanPoint    wire.OutPoint
 	chainHash    chainhash.Hash
 	breachHeight uint32
+	remoteDelay  uint32
 
 	breachedOutputs []breachedOutput
 }
@@ -1405,323 +1942,8 @@ func newRetributionInfo(chanPoint *wire.OutPoint,
 		chanPoint:       *chanPoint,
 		breachedOutputs: breachedOutputs,
 		breachHeight:    breachInfo.BreachHeight,
+		remoteDelay:     breachInfo.RemoteDelay,
 	}
-}
-
-// justiceTxVariants is a struct that holds transactions which exacts "justice"
-// by sweeping ALL the funds within the channel which we are now entitled to
-// due to a breach of the channel's contract by the counterparty. There are
-// four variants of justice transactions:
-//
-// 1. The "normal" justice tx that spends all breached outputs.
-// 2. A tx that spends only the breached to_local output and to_remote output
-// (can be nil if none of these exist).
-// 3. A tx that spends all the breached commitment level HTLC outputs (can be
-// nil if none of these exist or if all have been taken to the second level).
-// 4. A set of txs that spend all the second-level HTLC outputs (can be empty if
-// no HTLC second-level txs have been confirmed).
-//
-// The reason we create these three variants, is that in certain cases (like
-// with the anchor output HTLC malleability), the channel counter party can pin
-// the HTLC outputs with low fee children, hindering our normal justice tx that
-// attempts to spend these outputs from propagating. In this case we want to
-// spend the to_local output and commitment level HTLC outputs separately,
-// before the CSV locks expire.
-type justiceTxVariants struct {
-	spendAll              *justiceTxCtx
-	spendCommitOuts       *justiceTxCtx
-	spendHTLCs            *justiceTxCtx
-	spendSecondLevelHTLCs []*justiceTxCtx
-}
-
-// createJusticeTx creates transactions which exacts "justice" by sweeping ALL
-// the funds within the channel which we are now entitled to due to a breach of
-// the channel's contract by the counterparty. This function returns a *fully*
-// signed transaction with the witness for each input fully in place.
-func (b *BreachArbitrator) createJusticeTx(
-	breachedOutputs []breachedOutput) (*justiceTxVariants, error) {
-
-	var (
-		allInputs         []input.Input
-		commitInputs      []input.Input
-		htlcInputs        []input.Input
-		secondLevelInputs []input.Input
-	)
-
-	for i := range breachedOutputs {
-		// Grab locally scoped reference to breached output.
-		inp := &breachedOutputs[i]
-		allInputs = append(allInputs, inp)
-
-		// Check if the input is from a commitment output, a commitment
-		// level HTLC output or a second level HTLC output.
-		switch inp.WitnessType() {
-		case input.HtlcAcceptedRevoke, input.HtlcOfferedRevoke,
-			input.TaprootHtlcAcceptedRevoke,
-			input.TaprootHtlcOfferedRevoke:
-
-			htlcInputs = append(htlcInputs, inp)
-
-		case input.HtlcSecondLevelRevoke,
-			input.TaprootHtlcSecondLevelRevoke:
-
-			secondLevelInputs = append(secondLevelInputs, inp)
-
-		default:
-			commitInputs = append(commitInputs, inp)
-		}
-	}
-
-	var (
-		txs = &justiceTxVariants{}
-		err error
-	)
-
-	// For each group of inputs, create a tx that spends them.
-	txs.spendAll, err = b.createSweepTx(allInputs...)
-	if err != nil {
-		return nil, err
-	}
-
-	txs.spendCommitOuts, err = b.createSweepTx(commitInputs...)
-	if err != nil {
-		brarLog.Errorf("could not create sweep tx for commitment "+
-			"outputs: %v", err)
-	}
-
-	txs.spendHTLCs, err = b.createSweepTx(htlcInputs...)
-	if err != nil {
-		brarLog.Errorf("could not create sweep tx for HTLC outputs: %v",
-			err)
-	}
-
-	// TODO(roasbeef): only register one of them?
-
-	secondLevelSweeps := make([]*justiceTxCtx, 0, len(secondLevelInputs))
-	for _, input := range secondLevelInputs {
-		sweepTx, err := b.createSweepTx(input)
-		if err != nil {
-			brarLog.Errorf("could not create sweep tx for "+
-				"second-level HTLC output: %v", err)
-
-			continue
-		}
-
-		secondLevelSweeps = append(secondLevelSweeps, sweepTx)
-	}
-	txs.spendSecondLevelHTLCs = secondLevelSweeps
-
-	return txs, nil
-}
-
-// justiceTxCtx contains the justice transaction along with other related meta
-// data.
-type justiceTxCtx struct {
-	justiceTx *wire.MsgTx
-
-	sweepAddr lnwallet.AddrWithKey
-
-	extraTxOut fn.Option[sweep.SweepOutput]
-
-	fee btcutil.Amount
-
-	inputs []input.Input
-}
-
-// createSweepTx creates a tx that sweeps the passed inputs back to our wallet.
-func (b *BreachArbitrator) createSweepTx(
-	inputs ...input.Input) (*justiceTxCtx, error) {
-
-	if len(inputs) == 0 {
-		return nil, nil
-	}
-
-	// We will assemble the breached outputs into a slice of spendable
-	// outputs, while simultaneously computing the estimated weight of the
-	// transaction.
-	var (
-		spendableOutputs []input.Input
-		weightEstimate   input.TxWeightEstimator
-	)
-
-	// Allocate enough space to potentially hold each of the breached
-	// outputs in the retribution info.
-	spendableOutputs = make([]input.Input, 0, len(inputs))
-
-	// The justice transaction we construct will be a segwit transaction
-	// that pays to a p2tr output. Components such as the version,
-	// nLockTime, and output are already included in the TxWeightEstimator.
-	weightEstimate.AddP2TROutput()
-
-	// If any of our inputs has a resolution blob, then we'll add another
-	// P2TR _output_, since we'll want to separate the custom channel
-	// outputs from the regular, BTC only outputs. So we only need one such
-	// output, which'll carry the custom channel "valuables" from both the
-	// breached commitment and HTLC outputs.
-	hasBlobs := fn.Any(inputs, func(i input.Input) bool {
-		return i.ResolutionBlob().IsSome()
-	})
-	if hasBlobs {
-		weightEstimate.AddP2TROutput()
-	}
-
-	// Next, we iterate over the breached outputs contained in the
-	// retribution info.  For each, we switch over the witness type such
-	// that we contribute the appropriate weight for each input and
-	// witness, finally adding to our list of spendable outputs.
-	for i := range inputs {
-		// Grab locally scoped reference to breached output.
-		inp := inputs[i]
-
-		// First, determine the appropriate estimated witness weight
-		// for the give witness type of this breached output. If the
-		// witness weight cannot be estimated, we will omit it from the
-		// transaction.
-		witnessWeight, _, err := inp.WitnessType().SizeUpperBound()
-		if err != nil {
-			brarLog.Warnf("could not determine witness weight "+
-				"for breached output in retribution info: %v",
-				err)
-			continue
-		}
-		weightEstimate.AddWitnessInput(witnessWeight)
-
-		// Finally, append this input to our list of spendable outputs.
-		spendableOutputs = append(spendableOutputs, inp)
-	}
-
-	txWeight := weightEstimate.Weight()
-
-	return b.sweepSpendableOutputsTxn(txWeight, spendableOutputs...)
-}
-
-// sweepSpendableOutputsTxn creates a signed transaction from a sequence of
-// spendable outputs by sweeping the funds into a single p2wkh output.
-func (b *BreachArbitrator) sweepSpendableOutputsTxn(txWeight lntypes.WeightUnit,
-	inputs ...input.Input) (*justiceTxCtx, error) {
-
-	// First, we obtain a new public key script from the wallet which we'll
-	// sweep the funds to.
-	// TODO(roasbeef): possibly create many outputs to minimize change in
-	// the future?
-	pkScript, err := b.cfg.GenSweepScript().Unpack()
-	if err != nil {
-		return nil, err
-	}
-
-	// Compute the total amount contained in the inputs.
-	var totalAmt btcutil.Amount
-	for _, inp := range inputs {
-		totalAmt += btcutil.Amount(inp.SignDesc().Output.Value)
-	}
-
-	// We'll actually attempt to target inclusion within the next two
-	// blocks as we'd like to sweep these funds back into our wallet ASAP.
-	feePerKw, err := b.cfg.Estimator.EstimateFeePerKW(justiceTxConfTarget)
-	if err != nil {
-		return nil, err
-	}
-	txFee := feePerKw.FeeForWeight(txWeight)
-
-	// At this point, we'll check to see if we have any extra outputs to
-	// add from the aux sweeper.
-	extraChangeOut := fn.MapOptionZ(
-		b.cfg.AuxSweeper,
-		func(aux sweep.AuxSweeper) fn.Result[sweep.SweepOutput] {
-			return aux.DeriveSweepAddr(inputs, pkScript)
-		},
-	)
-	if err := extraChangeOut.Err(); err != nil {
-		return nil, err
-	}
-
-	// TODO(roasbeef): already start to siphon their funds into fees
-	sweepAmt := int64(totalAmt - txFee)
-
-	// With the fee calculated, we can now create the transaction using the
-	// information gathered above and the provided retribution information.
-	txn := wire.NewMsgTx(2)
-
-	// First, we'll add the extra sweep output if it exists, subtracting the
-	// amount from the sweep amt.
-	if b.cfg.AuxSweeper.IsSome() {
-		extraChangeOut.WhenOk(func(o sweep.SweepOutput) {
-			sweepAmt -= o.Value
-
-			txn.AddTxOut(&o.TxOut)
-		})
-	}
-
-	// Next, we'll add the output to which our funds will be deposited.
-	txn.AddTxOut(&wire.TxOut{
-		PkScript: pkScript.DeliveryAddress,
-		Value:    sweepAmt,
-	})
-
-	// TODO(roasbeef): add other output change modify sweep amt
-
-	// Next, we add all of the spendable outputs as inputs to the
-	// transaction.
-	for _, inp := range inputs {
-		txn.AddTxIn(&wire.TxIn{
-			PreviousOutPoint: inp.OutPoint(),
-			Sequence:         inp.BlocksToMaturity(),
-		})
-	}
-
-	// Before signing the transaction, check to ensure that it meets some
-	// basic validity requirements.
-	btx := btcutil.NewTx(txn)
-	if err := blockchain.CheckTransactionSanity(btx); err != nil {
-		return nil, err
-	}
-
-	// Create a sighash cache to improve the performance of hashing and
-	// signing SigHashAll inputs.
-	prevOutputFetcher, err := input.MultiPrevOutFetcher(inputs)
-	if err != nil {
-		return nil, err
-	}
-	hashCache := txscript.NewTxSigHashes(txn, prevOutputFetcher)
-
-	// Create a closure that encapsulates the process of initializing a
-	// particular output's witness generation function, computing the
-	// witness, and attaching it to the transaction. This function accepts
-	// an integer index representing the intended txin index, and the
-	// breached output from which it will spend.
-	addWitness := func(idx int, so input.Input) error {
-		// First, we construct a valid witness for this outpoint and
-		// transaction using the SpendableOutput's witness generation
-		// function.
-		inputScript, err := so.CraftInputScript(
-			b.cfg.Signer, txn, hashCache, prevOutputFetcher, idx,
-		)
-		if err != nil {
-			return err
-		}
-
-		// Then, we add the witness to the transaction at the
-		// appropriate txin index.
-		txn.TxIn[idx].Witness = inputScript.Witness
-
-		return nil
-	}
-
-	// Finally, generate a witness for each output and attach it to the
-	// transaction.
-	for i, inp := range inputs {
-		if err := addWitness(i, inp); err != nil {
-			return nil, err
-		}
-	}
-
-	return &justiceTxCtx{
-		justiceTx:  txn,
-		sweepAddr:  pkScript,
-		extraTxOut: extraChangeOut.OkToSome(),
-		fee:        txFee,
-		inputs:     inputs,
-	}, nil
 }
 
 // RetributionStore handles persistence of retribution states to disk and is
@@ -2074,7 +2296,15 @@ func (ret *retributionInfo) Encode(w io.Writer) error {
 		}
 	}
 
-	return nil
+	// The delay is a suffix so records written by older versions remain
+	// readable. Older versions also ignore this suffix when reading a
+	// record
+	// written by this version. Zero identifies a legacy record because a
+	// negotiated CSV delay cannot be zero.
+	binary.BigEndian.PutUint32(scratch[:], ret.remoteDelay)
+	_, err := w.Write(scratch[:])
+
+	return err
 }
 
 // Decode deserializes a retribution from the passed byte stream.
@@ -2120,6 +2350,16 @@ func (ret *retributionInfo) Decode(r io.Reader) error {
 			return err
 		}
 	}
+
+	_, err = io.ReadFull(r, scratch[:4])
+	if errors.Is(err, io.EOF) {
+		ret.remoteDelay = 0
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ret.remoteDelay = binary.BigEndian.Uint32(scratch[:4])
 
 	return nil
 }
@@ -2184,6 +2424,7 @@ func (bo *breachedOutput) Decode(r io.Reader) error {
 	bo.witnessType = input.StandardWitnessType(
 		binary.BigEndian.Uint16(scratch[:2]),
 	)
+	bo.recognizeLeaseOutput()
 
 	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/chanstate"
@@ -447,6 +448,14 @@ func NewChannelReservation(capacity, localFundingAmt btcutil.Amount,
 		if thawHeight == 0 {
 			return nil, errors.New("missing absolute expiration " +
 				"for script enforced lease commitment type")
+		}
+		// Script-enforced lease expiries are block heights; reject
+		// timestamp-range locktimes so channel reservations match
+		// UtxoSweeper's height-only maturity gate and int32 deadline
+		// arithmetic.
+		if thawHeight >= txscript.LockTimeThreshold {
+			return nil, fmt.Errorf("lease expiry %d is not a "+
+				"block height", thawHeight)
 		}
 		chanType |= channeldb.LeaseExpirationBit
 	} else if thawHeight > 0 {

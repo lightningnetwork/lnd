@@ -1501,6 +1501,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		Estimator:  cc.FeeEstimator,
 		Notifier:   cc.ChainNotifier,
 		AuxSweeper: s.implCfg.AuxSweeper,
+		Store:      sweeperStore,
 	})
 
 	s.sweeper = sweep.New(&sweep.UtxoSweeperConfig{
@@ -1566,20 +1567,15 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 	s.breachArbitrator = contractcourt.NewBreachArbitrator(
 		&contractcourt.BreachConfig{
-			CloseLink: closeLink,
-			DB:        s.chanStateDB,
-			Estimator: s.cc.FeeEstimator,
-			GenSweepScript: newSweepPkScriptGen(
-				cc.Wallet, s.cfg.ActiveNetParams.Params,
-			),
-			Notifier:           cc.ChainNotifier,
-			PublishTransaction: cc.Wallet.PublishTransaction,
-			ContractBreaches:   contractBreaches,
-			Signer:             cc.Wallet.Cfg.Signer,
+			CloseLink:        closeLink,
+			DB:               s.chanStateDB,
+			Notifier:         cc.ChainNotifier,
+			ContractBreaches: contractBreaches,
 			Store: contractcourt.NewRetributionStore(
 				dbs.ChanStateDB,
 			),
-			AuxSweeper: s.implCfg.AuxSweeper,
+			Sweeper: s.sweeper,
+			Budget:  *s.cfg.Sweeper.Budget,
 		},
 	)
 
@@ -6058,6 +6054,15 @@ type chanAliasLookup func(lnwire.ShortChannelID) (
 func validatePeerAlias(outpoint wire.OutPoint,
 	alias lnwire.ShortChannelID, lookup chanAliasLookup,
 ) error {
+
+	// The all-zero SCID is not a channel ID at all, so a peer naming it
+	// gets nothing from us. It is also the value we use internally to mean
+	// "no peer alias", so accepting it would store a sentinel that a later
+	// lookup reports as missing and that the zero-conf funding flow would
+	// then wait on forever.
+	if alias.IsDefault() {
+		return fmt.Errorf("peer alias is the zero scid")
+	}
 
 	// Aliases inside the reserved alias range are always accepted: each
 	// node allocates its own aliases from that range independently, so

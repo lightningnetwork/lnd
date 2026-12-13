@@ -3643,6 +3643,94 @@ func (d *AuthenticatedGossiper) handleChanUpdate(ctx context.Context,
 	return announcements, true
 }
 
+// zeroConfBroadcastHeightCushion is the number of blocks prior to a zero-conf
+// channel's recorded FundingBroadcastHeight that we still allow when verifying
+// an unconfirmed peer's advertised SCID on chain, tolerating minor height skew
+// or shallow reorgs while preventing arbitrary historical block fetches.
+const zeroConfBroadcastHeightCushion uint32 = 6
+
+// verifyOrphanAnnSigScid verifies that an orphan announcement signature's SCID
+// matches the channel's confirmed SCID. For an unconfirmed zero-conf channel,
+// it falls back to verifying the advertised SCID on chain against the
+// channel's funding outpoint.
+func (d *AuthenticatedGossiper) verifyOrphanAnnSigScid(
+	channel *chanstate.OpenChannel, scid lnwire.ShortChannelID) error {
+
+	if channel.IsZeroConf() && !channel.ZeroConfConfirmed() {
+		return d.verifyUnconfirmedZeroConfScid(channel, scid)
+	}
+
+	expectedScid := channel.ShortChanID()
+	if channel.IsZeroConf() {
+		expectedScid = channel.ZeroConfRealScid()
+	}
+
+	if scid != expectedScid {
+		return fmt.Errorf("short channel ID does not match "+
+			"channel: expected=%v", expectedScid)
+	}
+
+	return nil
+}
+
+// verifyUnconfirmedZeroConfScid verifies an orphan announcement's SCID for a
+// zero-conf channel whose local 6-confirmation state has not yet been
+// persisted. Because the peer may finish its 6-confirmation flow slightly
+// earlier, we verify on chain that the advertised SCID points to the channel's
+// exact funding outpoint before admitting the orphan proof.
+func (d *AuthenticatedGossiper) verifyUnconfirmedZeroConfScid(
+	channel *chanstate.OpenChannel, scid lnwire.ShortChannelID) error {
+
+	zeroHash := chainhash.Hash{}
+	if scid.BlockHeight == 0 ||
+		channel.FundingOutpoint.Hash == zeroHash ||
+		d.cfg.ChainIO == nil {
+
+		return fmt.Errorf("zero-conf channel is not confirmed")
+	}
+
+	// Only public zero-conf channels can ever exchange channel
+	// announcement signatures; reject private channels before querying
+	// chain state.
+	if channel.ChannelFlags&lnwire.FFAnnounceChannel == 0 {
+		return fmt.Errorf("zero-conf channel is not public")
+	}
+
+	// Reject historical heights well before the channel's broadcast height
+	// so an unconfirmed peer cannot trigger arbitrary historical block
+	// fetches from genesis.
+	if channel.FundingBroadcastHeight > zeroConfBroadcastHeightCushion &&
+		scid.BlockHeight <
+			channel.FundingBroadcastHeight-
+				zeroConfBroadcastHeightCushion {
+
+		return fmt.Errorf("short channel ID height %d precedes "+
+			"channel broadcast height %d", scid.BlockHeight,
+			channel.FundingBroadcastHeight)
+	}
+
+	if uint32(scid.TxPosition) != channel.FundingOutpoint.Index {
+		return fmt.Errorf("short channel ID does not match "+
+			"channel funding output index: got=%d, expected=%d",
+			scid.TxPosition, channel.FundingOutpoint.Index)
+	}
+
+	fundingTx, err := lnwallet.FetchFundingTxWrapper(
+		d.cfg.ChainIO, scid, d.quit,
+	)
+	if err != nil {
+		return fmt.Errorf("zero-conf channel is not confirmed: %w", err)
+	}
+
+	if fundingTx.TxHash() != channel.FundingOutpoint.Hash {
+		return fmt.Errorf("short channel ID does not match "+
+			"channel funding txid: got=%v, expected=%v",
+			fundingTx.TxHash(), channel.FundingOutpoint.Hash)
+	}
+
+	return nil
+}
+
 // handleAnnSig processes a new announcement signatures message.
 //
 //nolint:funlen
@@ -3698,7 +3786,16 @@ func (d *AuthenticatedGossiper) handleAnnSig(ctx context.Context,
 		ann.ShortChannelID,
 	)
 	if err != nil {
-		_, err = d.cfg.FindChannel(nMsg.source, ann.ChannelID)
+		channel, findErr := d.cfg.FindChannel(
+			nMsg.source, ann.ChannelID,
+		)
+		err = findErr
+		if findErr == nil {
+			err = d.verifyOrphanAnnSigScid(
+				channel, ann.ShortChannelID,
+			)
+		}
+
 		if err != nil {
 			err := fmt.Errorf("unable to store the proof for "+
 				"short_chan_id=%v: %v", shortChanID, err)

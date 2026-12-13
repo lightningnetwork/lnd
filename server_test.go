@@ -78,6 +78,14 @@ func TestValidatePeerAlias(t *testing.T) {
 		{name: "lookup failure",
 			err:   errors.New("database unavailable"),
 			alias: alias, wantErr: true},
+		{name: "zero alias", alias: lnwire.ShortChannelID{},
+			wantErr: true},
+		{name: "zero alias on a known edge",
+			point: channelPoint, alias: lnwire.ShortChannelID{},
+			wantErr: true},
+		{name: "zero alias with a failing lookup",
+			err:   errors.New("database unavailable"),
+			alias: lnwire.ShortChannelID{}, wantErr: true},
 	}
 
 	for _, test := range tests {

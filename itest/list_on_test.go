@@ -356,6 +356,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testRevokedCloseRetributionRemoteHodl,
 	},
 	{
+		Name:     "revoked uncooperative close retribution fee bump",
+		TestFunc: testRevokedCloseRetributionFeeBump,
+	},
+	{
 		Name:     "multi-hop send to route",
 		TestFunc: testMultiHopSendToRoute,
 	},

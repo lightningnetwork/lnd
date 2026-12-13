@@ -430,12 +430,47 @@ func runBumpFee(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 	// rate.
 	assertFeeRateEqual(testFeeRate)
 
+	// testFeeRateKw specifies a higher starting fee rate in sat/kw, which
+	// is 200 sat/vbyte.
+	testFeeRateKw := chainfee.SatPerKWeight(50_000)
+	testFeeRateKwVb := uint64(testFeeRateKw.FeePerVByte())
+
+	// Fourth bump request - we will specify the fee rate in sat/kw and
+	// expect a fee func to change the starting fee rate of the fee
+	// function,
+	// - starting fee rate: 200 sat/vbyte (50000 sat/kw).
+	// - deadline: 1008 (default deadline).
+	// - budget: 50% of the input value.
+	bumpFeeReq = &walletrpc.BumpFeeRequest{
+		Outpoint: op,
+		// We use a force param to create the sweeping tx immediately.
+		Immediate: true,
+		SatPerKw:  uint64(testFeeRateKw),
+	}
+	alice.RPC.BumpFee(bumpFeeReq)
+
+	// Alice's old sweeping tx should be replaced.
+	ht.AssertTxNotInMempool(sweepTx3.TxHash())
+
+	// Assert the pending sweep is created with the expected values:
+	// - broadcast attempts: 4.
+	// - starting fee rate: 200 sat/vbyte.
+	// - deadline: 1008 (default deadline).
+	// - budget: 50% of the input value.
+	sweepTx4 := assertPendingSweepResp(
+		4, uint64(value/2), deadline, testFeeRateKwVb,
+	)
+
+	// We expect the requested starting fee rate to be the current fee
+	// rate.
+	assertFeeRateEqual(testFeeRateKwVb)
+
 	// testBudget specifies a budget in sats.
 	testBudget := uint64(float64(value) * 0.1)
 
-	// Fourth bump request - we will specify the budget and expect a fee
+	// Fifth bump request - we will specify the budget and expect a fee
 	// func that has,
-	// - starting fee rate: 100 sat/vbyte, stays unchanged.
+	// - starting fee rate: 200 sat/vbyte, stays unchanged.
 	// - deadline: 1008 (default deadline).
 	// - budget: 10% of the input value.
 	bumpFeeReq = &walletrpc.BumpFeeRequest{
@@ -447,26 +482,28 @@ func runBumpFee(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 	alice.RPC.BumpFee(bumpFeeReq)
 
 	// Alice's old sweeping tx should be replaced.
-	ht.AssertTxNotInMempool(sweepTx3.TxHash())
+	ht.AssertTxNotInMempool(sweepTx4.TxHash())
 
 	// Assert the pending sweep is created with the expected values:
-	// - broadcast attempts: 4.
-	// - starting fee rate: 100 sat/vbyte, stays unchanged.
+	// - broadcast attempts: 5.
+	// - starting fee rate: 200 sat/vbyte, stays unchanged.
 	// - deadline: 1008 (default deadline).
 	// - budget: 10% of the input value.
-	sweepTx4 := assertPendingSweepResp(4, testBudget, deadline, testFeeRate)
+	sweepTx5 := assertPendingSweepResp(
+		5, testBudget, deadline, testFeeRateKwVb,
+	)
 
 	// We expect the current fee rate to be increased because we ensure the
 	// initial broadcast always succeeds.
-	assertFeeRateGreater(testFeeRate)
+	assertFeeRateGreater(testFeeRateKwVb)
 
 	// Create a test deadline delta to use in the next test.
 	testDeadlineDelta := uint32(100)
 	deadlineHeight := uint32(currentHeight) + testDeadlineDelta
 
-	// Fifth bump request - we will specify the deadline and expect a fee
+	// Sixth bump request - we will specify the deadline and expect a fee
 	// func that has,
-	// - starting fee rate: 100 sat/vbyte, stays unchanged.
+	// - starting fee rate: 200 sat/vbyte, stays unchanged.
 	// - deadline: 100.
 	// - budget: 10% of the input value, stays unchanged.
 	bumpFeeReq = &walletrpc.BumpFeeRequest{
@@ -479,25 +516,25 @@ func runBumpFee(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 	alice.RPC.BumpFee(bumpFeeReq)
 
 	// Alice's old sweeping tx should be replaced.
-	ht.AssertTxNotInMempool(sweepTx4.TxHash())
+	ht.AssertTxNotInMempool(sweepTx5.TxHash())
 
 	// Assert the pending sweep is created with the expected values:
-	// - broadcast attempts: 5.
-	// - starting fee rate: 100 sat/vbyte, stays unchanged.
+	// - broadcast attempts: 6.
+	// - starting fee rate: 200 sat/vbyte, stays unchanged.
 	// - deadline: 100.
 	// - budget: 10% of the input value, stays unchanged.
-	sweepTx5 := assertPendingSweepResp(
-		5, testBudget, deadlineHeight, testFeeRate,
+	sweepTx6 := assertPendingSweepResp(
+		6, testBudget, deadlineHeight, testFeeRateKwVb,
 	)
 
 	// We expect the current fee rate to be increased because we ensure the
 	// initial broadcast always succeeds.
-	assertFeeRateGreater(testFeeRate)
+	assertFeeRateGreater(testFeeRateKwVb)
 
-	// Sixth bump request - we test the behavior of `Immediate` - every
+	// Seventh bump request - we test the behavior of `Immediate` - every
 	// time it's called, the fee function will keep increasing the fee rate
 	// until the broadcast can succeed. The fee func that has,
-	// - starting fee rate: 100 sat/vbyte, stays unchanged.
+	// - starting fee rate: 200 sat/vbyte, stays unchanged.
 	// - deadline: 100, stays unchanged.
 	// - budget: 10% of the input value, stays unchanged.
 	bumpFeeReq = &walletrpc.BumpFeeRequest{
@@ -508,20 +545,20 @@ func runBumpFee(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 	alice.RPC.BumpFee(bumpFeeReq)
 
 	// Alice's old sweeping tx should be replaced.
-	ht.AssertTxNotInMempool(sweepTx5.TxHash())
+	ht.AssertTxNotInMempool(sweepTx6.TxHash())
 
 	// Assert the pending sweep is created with the expected values:
-	// - broadcast attempts: 6.
-	// - starting fee rate: 100 sat/vbyte, stays unchanged.
+	// - broadcast attempts: 7.
+	// - starting fee rate: 200 sat/vbyte, stays unchanged.
 	// - deadline: 100, stays unchanged.
 	// - budget: 10% of the input value, stays unchanged.
-	sweepTx6 := assertPendingSweepResp(
-		6, testBudget, deadlineHeight, testFeeRate,
+	sweepTx7 := assertPendingSweepResp(
+		7, testBudget, deadlineHeight, testFeeRateKwVb,
 	)
 
 	// We expect the current fee rate to be increased because we ensure the
 	// initial broadcast always succeeds.
-	assertFeeRateGreater(testFeeRate)
+	assertFeeRateGreater(testFeeRateKwVb)
 
 	smallBudget := uint64(1000)
 
@@ -543,7 +580,7 @@ func runBumpFee(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 
 	// Calculate the ending fee rate, which is used in the above fee bump
 	// when fee function's max posistion is reached.
-	txWeight := ht.CalculateTxWeight(sweepTx6)
+	txWeight := ht.CalculateTxWeight(sweepTx7)
 	endingFeeRate := chainfee.NewSatPerKWeight(
 		btcutil.Amount(smallBudget), txWeight,
 	)
@@ -566,23 +603,23 @@ func runBumpFee(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 	expectedStartFeeRate := uint64(endingFeeRate.FeePerVByte()) - 1
 
 	// Assert the pending sweep is created with the expected values:
-	// - broadcast attempts: 7.
+	// - broadcast attempts: 8.
 	// - starting fee rate: 8 sat/vbyte.
 	// - deadline: 1.
 	// - budget: 1000 sats.
-	sweepTx7 := assertPendingSweepResp(
-		7, smallBudget, uint32(currentHeight+1), expectedStartFeeRate,
+	sweepTx8 := assertPendingSweepResp(
+		8, smallBudget, uint32(currentHeight+1), expectedStartFeeRate,
 	)
 
 	// Since this budget is too small to cover the RBF, we expect the
 	// sweeping attempt to fail.
-	require.Equal(ht, sweepTx6.TxHash(), sweepTx7.TxHash(), "tx6 should "+
-		"not be replaced: tx6=%v, tx7=%v", sweepTx6.TxHash(),
-		sweepTx7.TxHash())
+	require.Equal(ht, sweepTx7.TxHash(), sweepTx8.TxHash(), "tx7 should "+
+		"not be replaced: tx7=%v, tx8=%v", sweepTx7.TxHash(),
+		sweepTx8.TxHash())
 
 	// We expect the current fee rate to be increased because we ensure the
 	// initial broadcast always succeeds.
-	assertFeeRateGreater(testFeeRate)
+	assertFeeRateGreater(testFeeRateKwVb)
 
 	// Clean up the mempool.
 	ht.MineBlocksAndAssertNumTxes(1, 2)

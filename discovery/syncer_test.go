@@ -2411,7 +2411,8 @@ func TestGossipSyncerSynchronizeChanIDs(t *testing.T) {
 // If expDelayResponse is true, this method will assert that the call the
 // FetchChanAnns happens between:
 //
-//	[delayedQueryInterval-delayTolerance, delayedQueryInterval+delayTolerance].
+//	[delayedQueryInterval-delayTolerance,
+//	 delayedQueryInterval+delayTolerance].
 func queryBatch(t *testing.T,
 	msgChan1, msgChan2 chan []lnwire.Message,
 	syncer1, syncer2 *GossipSyncer,

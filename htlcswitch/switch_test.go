@@ -4069,7 +4069,10 @@ func testSwitchHoldForward(t *testing.T) {
 	for _, link := range []*mockChannelLink{
 		c.aliceChannelLink, c.bobChannelLink,
 	} {
-		cfg := link.peer.(*mockServer).htlcSwitch.cfg
+		server, ok := link.peer.(*mockServer)
+		require.True(t, ok)
+
+		cfg := server.htlcSwitch.cfg
 		t.Cleanup(cfg.FwdEventTicker.Stop)
 		t.Cleanup(cfg.LogEventTicker.Stop)
 		t.Cleanup(cfg.AckEventTicker.Stop)

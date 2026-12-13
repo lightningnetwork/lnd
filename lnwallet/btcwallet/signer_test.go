@@ -22,6 +22,7 @@ import (
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -921,4 +922,102 @@ func TestSignOutputRawTaprootSigHashesSuccess(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NoError(t, vm.Execute())
+}
+
+// TestSignAuthoredTxSigHashTypes verifies that signAuthoredTx signs a Taproot
+// key-spend input with SIGHASH_DEFAULT, which gives a 64-byte Schnorr
+// signature, and keeps SIGHASH_ALL for the P2WKH and NP2WKH inputs of the same
+// tx. An explicit SIGHASH_ALL on the Taproot input commits to the same data but
+// costs an extra witness byte and marks the tx as one lnd built.
+func TestSignAuthoredTxSigHashTypes(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a spendable wallet and an authored tx that spends one
+	// wallet-owned output of each address type lnd funds from.
+	netParams := &chaincfg.RegressionNetParams
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	addrTypes := []lnwallet.AddressType{
+		lnwallet.TaprootPubkey,
+		lnwallet.WitnessPubKey,
+		lnwallet.NestedWitnessPubKey,
+	}
+
+	authoredTx := &txauthor.AuthoredTx{
+		Tx:          &wire.MsgTx{Version: 2},
+		ChangeIndex: -1,
+	}
+	prevOutputs := make(map[wire.OutPoint]*wire.TxOut, len(addrTypes))
+	for i, addrType := range addrTypes {
+		addr, err := w.NewAddress(
+			addrType, false, lnwallet.DefaultAccountName,
+		)
+		require.NoError(t, err)
+
+		pkScript, err := txscript.PayToAddrScript(addr)
+		require.NoError(t, err)
+
+		op := wire.OutPoint{Hash: chainhash.Hash{byte(i + 1)}}
+		value := btcutil.Amount(100_000 * (i + 1))
+
+		authoredTx.Tx.AddTxIn(&wire.TxIn{PreviousOutPoint: op})
+		authoredTx.PrevScripts = append(
+			authoredTx.PrevScripts, pkScript,
+		)
+		authoredTx.PrevInputValues = append(
+			authoredTx.PrevInputValues, value,
+		)
+		prevOutputs[op] = &wire.TxOut{
+			Value:    int64(value),
+			PkScript: pkScript,
+		}
+	}
+	authoredTx.Tx.AddTxOut(&wire.TxOut{
+		Value:    500_000,
+		PkScript: authoredTx.PrevScripts[0],
+	})
+
+	// Act by signing every input through the wallet-authored tx path.
+	err := w.signAuthoredTx(t.Context(), authoredTx)
+	require.NoError(t, err)
+
+	// Assert that each input's witness has the expected signature size and
+	// sighash type, and that every input verifies under the script engine.
+	tx := authoredTx.Tx
+	fetcher := txscript.NewMultiPrevOutFetcher(prevOutputs)
+	sigHashes := txscript.NewTxSigHashes(tx, fetcher)
+	for i, txIn := range tx.TxIn {
+		prevOut := prevOutputs[txIn.PreviousOutPoint]
+
+		switch addrTypes[i] {
+		// The Taproot key-spend witness is a single 64-byte signature
+		// with no trailing sighash byte.
+		case lnwallet.TaprootPubkey:
+			require.Len(t, txIn.Witness, 1)
+			require.Len(t, txIn.Witness[0], schnorr.SignatureSize)
+			require.Empty(t, txIn.SignatureScript)
+
+		// The v0 witnesses keep their DER signature with a trailing
+		// SIGHASH_ALL byte, followed by the public key.
+		default:
+			require.Len(t, txIn.Witness, 2)
+			sig := txIn.Witness[0]
+			require.Equal(
+				t, byte(txscript.SigHashAll), sig[len(sig)-1],
+			)
+
+			if addrTypes[i] == lnwallet.NestedWitnessPubKey {
+				require.NotEmpty(t, txIn.SignatureScript)
+			} else {
+				require.Empty(t, txIn.SignatureScript)
+			}
+		}
+
+		vm, err := txscript.NewEngine(
+			prevOut.PkScript, tx, i, txscript.StandardVerifyFlags,
+			nil, sigHashes, prevOut.Value, fetcher,
+		)
+		require.NoError(t, err)
+		require.NoError(t, vm.Execute(), "input %d", i)
+	}
 }

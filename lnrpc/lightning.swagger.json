@@ -738,7 +738,7 @@
           },
           {
             "name": "sat_per_byte",
-            "description": "Deprecated, use sat_per_vbyte.\nA manual fee rate set in sat/vbyte that should be used when crafting the\nclosure transaction.",
+            "description": "Removed, use sat_per_vbyte.",
             "in": "query",
             "required": false,
             "type": "string",
@@ -6649,7 +6649,7 @@
         "sat_per_byte": {
           "type": "string",
           "format": "int64",
-          "description": "Deprecated, use sat_per_vbyte.\nA manual fee rate set in sat/vbyte that should be used when crafting the\nfunding transaction."
+          "description": "Removed, use sat_per_vbyte."
         },
         "private": {
           "type": "boolean",
@@ -7647,7 +7647,7 @@
         "sat_per_byte": {
           "type": "string",
           "format": "int64",
-          "description": "Deprecated, use sat_per_vbyte.\nA manual fee rate set in sat/vbyte that should be used when crafting the\ntransaction."
+          "description": "Removed, use sat_per_vbyte."
         },
         "send_all": {
           "type": "boolean",
@@ -7742,7 +7742,7 @@
         "sat_per_byte": {
           "type": "string",
           "format": "int64",
-          "description": "Deprecated, use sat_per_vbyte.\nA manual fee rate set in sat/vbyte that should be used when crafting the\ntransaction."
+          "description": "Removed, use sat_per_vbyte."
         },
         "label": {
           "type": "string",

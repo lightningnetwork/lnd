@@ -50,6 +50,8 @@ import (
 	"github.com/lightningnetwork/lnd/macaroons"
 	"github.com/lightningnetwork/lnd/sweep"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
 	"gopkg.in/macaroon-bakery.v2/bakery"
 )
@@ -1183,19 +1185,7 @@ func validateBumpFeeRequest(in *BumpFeeRequest, estimator chainfee.Estimator) (
 	// Get the specified fee rate if set.
 	satPerKwOpt := fn.None[chainfee.SatPerKWeight]()
 
-	// We only allow using either the deprecated field or the new field.
-	switch {
-	case in.SatPerByte != 0 && in.SatPerVbyte != 0:
-		return satPerKwOpt, false, fmt.Errorf("either SatPerByte or " +
-			"SatPerVbyte should be set, but not both")
-
-	case in.SatPerByte != 0:
-		satPerKw := chainfee.SatPerVByte(
-			in.SatPerByte,
-		).FeePerKWeight()
-		satPerKwOpt = fn.Some(satPerKw)
-
-	case in.SatPerVbyte != 0:
+	if in.SatPerVbyte != 0 {
 		satPerKw := chainfee.SatPerVByte(
 			in.SatPerVbyte,
 		).FeePerKWeight()
@@ -1348,6 +1338,12 @@ func (w *WalletKit) prepareSweepParams(in *BumpFeeRequest,
 // sweep can be checked through the PendingSweeps RPC.
 func (w *WalletKit) BumpFee(ctx context.Context,
 	in *BumpFeeRequest) (*BumpFeeResponse, error) {
+
+	// Reject the removed fee field before querying the chain backend.
+	if in.SatPerByte != 0 {
+		return nil, status.Error(codes.InvalidArgument,
+			lnrpc.ErrSatPerByteRemoved.Error())
+	}
 
 	// Parse the outpoint from the request.
 	op, err := UnmarshallOutPoint(in.Outpoint)

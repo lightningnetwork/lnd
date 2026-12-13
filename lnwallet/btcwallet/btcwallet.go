@@ -1393,13 +1393,25 @@ func (b *BtcWallet) signAuthoredTx(ctx context.Context,
 		tx, txscript.NewMultiPrevOutFetcher(prevOutputs),
 	)
 	for i, txIn := range tx.TxIn {
+		prevOutput := prevOutputs[txIn.PreviousOutPoint]
+
+		// Wallet-owned P2TR outputs are BIP-0086 key spends, so we
+		// sign them with SIGHASH_DEFAULT. It commits to the same data
+		// as SIGHASH_ALL but gives a 64-byte signature without the
+		// trailing sighash byte. SIGHASH_DEFAULT isn't valid for v0
+		// inputs, which keep SIGHASH_ALL.
+		hashType := txscript.SigHashAll
+		if txscript.IsPayToTaproot(prevOutput.PkScript) {
+			hashType = txscript.SigHashDefault
+		}
+
 		unlockScript, err := b.wallet.ComputeUnlockingScript(
 			ctx, &base.UnlockingScriptParams{
 				Tx:         tx,
 				InputIndex: i,
-				Output:     prevOutputs[txIn.PreviousOutPoint],
+				Output:     prevOutput,
 				SigHashes:  sigHashes,
-				HashType:   txscript.SigHashAll,
+				HashType:   hashType,
 			},
 		)
 		if err != nil {

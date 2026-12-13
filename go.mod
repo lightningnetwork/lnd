@@ -16,7 +16,7 @@ require (
 	github.com/btcsuite/btcd/wire/v2 v2.0.0
 	github.com/btcsuite/btclog v1.0.0
 	github.com/btcsuite/btclog/v2 v2.0.1-0.20250728225537-6090e87c6c5b
-	github.com/btcsuite/btcwallet v0.19.0
+	github.com/btcsuite/btcwallet v0.19.1-rc1
 	github.com/btcsuite/btcwallet/wallet/txauthor v1.5.0
 	github.com/btcsuite/btcwallet/wallet/txrules v1.3.0
 	github.com/btcsuite/btcwallet/walletdb v1.6.0
@@ -36,7 +36,7 @@ require (
 	github.com/jrick/logrotate v1.1.2
 	github.com/kkdai/bstream v1.0.0
 	github.com/klauspost/compress v1.18.5
-	github.com/lightninglabs/neutrino v0.18.1-0.20261211050207-6967ecff3b12
+	github.com/lightninglabs/neutrino v0.18.1-0.20261212221151-3eaad906eb66
 	github.com/lightninglabs/neutrino/cache v1.1.4
 	github.com/lightningnetwork/lightning-onion v1.4.0
 	github.com/lightningnetwork/lnd/actor v0.0.9

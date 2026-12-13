@@ -307,7 +307,9 @@ func (noChainEventSub) WatchAddrs(context.Context, []address.Address) error {
 }
 
 // WatchOutputs is a no-op outpoint watch registration for NoChainSource.
-func (noChainEventSub) WatchOutputs(context.Context, []*wire.OutPoint) error {
+func (noChainEventSub) WatchOutputs(context.Context,
+	[]chain.WatchedOutput) error {
+
 	return nil
 }
 

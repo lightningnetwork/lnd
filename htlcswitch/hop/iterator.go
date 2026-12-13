@@ -764,8 +764,9 @@ type DecodeHopIteratorResponse struct {
 // Result returns the (HopIterator, lnwire.FailCode) tuple, which should
 // correspond to the index of a particular DecodeHopIteratorRequest.
 //
-// NOTE: The HopIterator should be considered invalid if the fail code is
-// anything but lnwire.CodeNone.
+// NOTE: A replay response retains its iterator so callers can reconcile an
+// outcome recorded before a forwarding package's processed marker. Other
+// failed responses have a nil iterator.
 func (r *DecodeHopIteratorResponse) Result() (Iterator, lnwire.FailCode) {
 	return r.HopIterator, r.FailCode
 }
@@ -963,6 +964,19 @@ func (p *OnionProcessor) DecodeHopIterators(id []byte,
 			continue
 		}
 
+		// Construct the iterator before classifying a replay. A
+		// retained
+		// forwarding package may need the decoded payload to locate an
+		// exact outcome recorded by an older version.
+		resp.HopIterator = makeSphinxHopIterator(
+			p.router, &onionPkts[i], &packets[i], BlindingKit{
+				Processor:         p.router,
+				UpdateAddBlinding: reqs[i].BlindingPoint,
+				IncomingAmount:    reqs[i].IncomingAmount,
+				IncomingCltv:      reqs[i].IncomingCltv,
+			}, reqs[i].RHash,
+		)
+
 		// If this index is contained in the replay set, and it is not a
 		// reforwarding on startup, mark it with a permanent channel
 		// failure error code. We infer that the offending error was due
@@ -981,17 +995,6 @@ func (p *OnionProcessor) DecodeHopIterators(id []byte,
 			resp.FailCode = lnwire.CodeInvalidOnionVersion
 			continue
 		}
-
-		// Finally, construct a hop iterator from our processed sphinx
-		// packet, simultaneously caching the original onion packet.
-		resp.HopIterator = makeSphinxHopIterator(
-			p.router, &onionPkts[i], &packets[i], BlindingKit{
-				Processor:         p.router,
-				UpdateAddBlinding: reqs[i].BlindingPoint,
-				IncomingAmount:    reqs[i].IncomingAmount,
-				IncomingCltv:      reqs[i].IncomingCltv,
-			}, reqs[i].RHash,
-		)
 	}
 
 	return resps, nil

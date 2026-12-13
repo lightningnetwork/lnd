@@ -3,7 +3,6 @@ package htlcswitch
 import (
 	"context"
 
-	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/chanstate"
@@ -25,6 +24,11 @@ type InvoiceDatabase interface {
 	// LookupInvoice attempts to look up an invoice according to its 32
 	// byte payment hash.
 	LookupInvoice(context.Context, lntypes.Hash) (invoices.Invoice, error)
+
+	// LookupInvoiceByRef attempts to look up an invoice using an explicit
+	// invoice reference.
+	LookupInvoiceByRef(context.Context, invoices.InvoiceRef) (
+		invoices.Invoice, error)
 
 	// NotifyExitHopHtlc attempts to mark an invoice as settled. If the
 	// invoice is a debug invoice, then this method is a noop as debug
@@ -77,10 +81,6 @@ type dustHandler interface {
 	// getDustClosure returns a closure that can evaluate whether a passed
 	// HTLC is dust.
 	getDustClosure() dustClosure
-
-	// getCommitFee returns the commitment fee in satoshis from either the
-	// local or remote commitment. This does not include dust.
-	getCommitFee(remote bool) btcutil.Amount
 }
 
 // scidAliasHandler is an interface that the ChannelLink implements so it can

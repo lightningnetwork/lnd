@@ -10,13 +10,15 @@ import (
 	"github.com/lightningnetwork/lnd/lntest"
 	"github.com/lightningnetwork/lnd/lntest/node"
 	"github.com/lightningnetwork/lnd/lntest/wait"
+	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/sweep"
 	"github.com/stretchr/testify/require"
 )
 
-// testBumpFeeLowBudget checks that when the requested ideal budget cannot be
-// met, the sweeper still sweeps the input with the actual budget.
+// testBumpFeeLowBudget checks that a partially funded sweep bumps to the fee
+// ceiling of its selected inputs, leaves spendable change, and can confirm
+// after the fee schedule reaches its maximum.
 func testBumpFeeLowBudget(ht *lntest.HarnessTest) {
 	// Create a new node with a large `maxfeerate` so it's easier to run the
 	// test.
@@ -35,19 +37,12 @@ func testBumpFeeLowBudget(ht *lntest.HarnessTest) {
 	tx := ht.SendCoins(alice, alice, coin/2)
 	txid := tx.TxHash()
 
-	// Get Alice's wallet balance to calculate the fees used in the above
-	// tx.
+	// Record Alice's balance after the parent transaction fee and before
+	// the sweep fee.
 	resp := alice.RPC.WalletBalance()
-
-	// balance is the expected final balance. Alice's initial balance is
-	// 200k sats, with 100k sats as the budget for the sweeping tx, which
-	// means her final balance should be 100k sats minus the mining fees
-	// used in the above `SendCoins`.
 	balance := btcutil.Amount(
 		resp.UnconfirmedBalance + resp.ConfirmedBalance,
 	)
-	fee := coin*2 - balance
-	ht.Logf("Alice's expected final balance=%v, fee=%v", balance, fee)
 
 	// Alice now tries to bump the first output on this tx.
 	op := &lnrpc.OutPoint{
@@ -144,50 +139,45 @@ func testBumpFeeLowBudget(ht *lntest.HarnessTest) {
 
 	// Mine a block to trigger Alice's sweeper to fee bump the tx.
 	//
-	// Third bump request - we expect it to fail as Alice's current funds
-	// cannot cover the fees now, which is 133.3% of her available funds
-	// given the position of the fee func is at 2.
+	// Third bump request - with effective budget capping, the partially
+	// funded input set ramps to its full available capacity while
+	// reserving a spendable change output.
 	ht.MineEmptyBlocks(1)
 
-	// Assert the above sweeping tx is still in the mempool.
-	ht.AssertTxInMempool(sweepTx2.TxHash())
-
-	// Fund Alice 200k sats, which will be used to cover the budget.
-	//
-	// TODO(yy): We are funding Alice more than enough - at this stage Alice
-	// has a confirmed UTXO of `coin` amount in her wallet, so ideally we
-	// should only fund another UTXO of `coin` amount. However, since the
-	// confirmed wallet UTXO has already been used in sweepTx2, there's no
-	// easy way to tell her wallet to reuse that UTXO in the upcoming
-	// sweeping tx.
-	// To properly fix it, we should provide more granular UTXO management
-	// here by leveraing `LeaseOutput` - whenever we use a wallet UTXO, we
-	// should lock it first. And when the sweeping attempt fails, we should
-	// release it so the UTXO can be used again in another batch.
-	walletTx := ht.FundCoinsUnconfirmed(coin*2, alice)
-
-	// Mine a block to confirm the above funding coin.
-	//
-	// Fourth bump request - we expect it to succeed as Alice's current
-	// funds can cover the full budget.
-	ht.MineBlockWithTx(walletTx)
-
-	flakeRaceInBitcoinClientNotifications(ht)
-
-	// Assert Alice's previous sweeping tx has been replaced.
+	// Assert the old sweeping tx has been replaced by the capped sweep.
 	ht.AssertTxNotInMempool(sweepTx2.TxHash())
-
-	// Assert the pending sweep is created with the expected values:
-	// - deadline: 3+current height.
-	// - budget: 2x the wallet balance.
 	sweepTx3 := assertPendingSweepResp(uint64(budget), deadline)
 	require.NotEqual(ht, sweepTx2.TxHash(), sweepTx3.TxHash())
+
+	var inputValue int64
+	for _, txIn := range sweepTx3.TxIn {
+		prev := txIn.PreviousOutPoint
+		parent := ht.GetRawTransaction(prev.Hash).MsgTx()
+		inputValue += parent.TxOut[prev.Index].Value
+	}
+	require.Len(ht, sweepTx3.TxOut, 1)
+	change := sweepTx3.TxOut[0]
+	dust := lnwallet.DustLimitForSize(len(change.PkScript))
+	require.GreaterOrEqual(ht, change.Value, int64(dust))
+	cappedFee := inputValue - change.Value
+	require.InDelta(ht, inputValue-int64(dust), cappedFee, 1)
+
+	// Mine another empty block without adding funds - the sweep is now at
+	// its effective budget ceiling, so it stays in the mempool.
+	ht.MineEmptyBlocks(1)
+	ht.AssertNodeLogContains(alice, fmt.Sprintf(
+		"Failed to increase fee rate for tx %v at height=%v: %v",
+		sweepTx3.TxHash(), ht.CurrentHeight(), sweep.ErrMaxPosition,
+	))
+	ht.AssertTxInMempool(sweepTx3.TxHash())
 
 	// Mine the sweeping tx.
 	ht.MineBlocksAndAssertNumTxes(1, 2)
 
-	// Assert Alice's wallet balance.       a
-	ht.WaitForBalanceConfirmed(alice, balance)
+	// Assert Alice's wallet balance.
+	ht.WaitForBalanceConfirmed(
+		alice, balance-btcutil.Amount(cappedFee),
+	)
 }
 
 // testBumpFee checks that when a new input is requested, it's first bumped via
@@ -494,8 +484,18 @@ func runBumpFee(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 	// initial broadcast always succeeds.
 	assertFeeRateGreater(testFeeRate)
 
-	// Sixth bump request - we test the behavior of `Immediate` - every
-	// time it's called, the fee function will keep increasing the fee rate
+	// An outpoint-only update preserves the existing fee preferences and
+	// leaves the current sweep in the mempool until the next attempt.
+	alice.RPC.BumpFee(&walletrpc.BumpFeeRequest{Outpoint: op})
+	pendingSweep := ht.AssertNumPendingSweeps(alice, 1)[0]
+	require.False(ht, pendingSweep.Immediate)
+	require.EqualValues(ht, 5, pendingSweep.BroadcastAttempts)
+	require.Equal(ht, testBudget, pendingSweep.Budget)
+	require.Equal(ht, deadlineHeight, pendingSweep.DeadlineHeight)
+	require.Equal(ht, testFeeRate, pendingSweep.RequestedSatPerVbyte)
+	ht.AssertTxInMempool(sweepTx5.TxHash())
+
+	// With Immediate set, the fee function keeps increasing the fee rate
 	// until the broadcast can succeed. The fee func that has,
 	// - starting fee rate: 100 sat/vbyte, stays unchanged.
 	// - deadline: 100, stays unchanged.

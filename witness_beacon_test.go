@@ -139,6 +139,67 @@ func TestWitnessBeaconInterceptNodeID(t *testing.T) {
 	require.Equal(t, fn.Some(nodeID), packet.OutgoingNodeID)
 }
 
+// TestWitnessBeaconSubscribePreimagesPassive verifies that passive preimage
+// subscribers receive coalesced wake-up signals only for matching hashes
+// without triggering or canceling the HTLC interceptor, do not block when a
+// signal is already queued, and remove the subscriber idempotently on cancel.
+func TestWitnessBeaconSubscribePreimagesPassive(t *testing.T) {
+	t.Parallel()
+
+	intercepted := false
+	canceled := false
+	p := newPreimageBeacon(
+		&mockWitnessCache{},
+		func(htlcswitch.InterceptedForward) error {
+			intercepted = true
+			return nil
+		},
+		func(models.CircuitKey) error {
+			canceled = true
+			return nil
+		},
+	)
+
+	target := lntypes.Preimage{7, 8, 9}
+	unrelated := lntypes.Preimage{1, 1, 1}
+
+	notify, cancel := p.SubscribePreimages(target.Hash())
+	require.False(t, intercepted)
+
+	// Unrelated preimages must not wake the subscriber.
+	require.NoError(t, p.AddPreimages(unrelated))
+	select {
+	case <-notify:
+		require.FailNow(t, "unexpected signal for unrelated preimage")
+	default:
+	}
+
+	// Multiple matching notifications while unread must coalesce into a
+	// single buffered wake-up without blocking.
+	require.NoError(t, p.AddPreimages(target))
+	require.NoError(t, p.AddPreimages(target))
+	require.NoError(t, p.AddPreimages(target))
+
+	select {
+	case <-notify:
+	default:
+		require.FailNow(t, "expected coalesced wake-up signal")
+	}
+	select {
+	case <-notify:
+		require.FailNow(t, "expected signals to coalesce to one")
+	default:
+	}
+
+	cancel()
+	cancel()
+	require.False(t, canceled)
+
+	p.RLock()
+	require.Empty(t, p.signalSubscribers)
+	p.RUnlock()
+}
+
 type mockWitnessCache struct {
 	witnessCache
 }

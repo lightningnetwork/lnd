@@ -234,6 +234,13 @@ type TxUpdateInfo struct {
 // NOTE: If the caller wishes to cancel their registered spend notification,
 // the Cancel closure MUST be called.
 type ConfirmationEvent struct {
+	// HistoricalScanDone is signaled once any historical confirmation scan
+	// has completed. If no historical scan is required, it is signaled when
+	// the notifier has made that determination.
+	//
+	// NOTE: This channel must be buffered.
+	HistoricalScanDone chan struct{}
+
 	// Confirmed is a channel that will be sent upon once the transaction
 	// has been fully confirmed. The struct sent will contain all the
 	// details of the channel's confirmation.
@@ -276,11 +283,12 @@ func NewConfirmationEvent(numConfs uint32, cancel func()) *ConfirmationEvent {
 		// We cannot rely on the subscriber to immediately read from
 		// the channel so we need to create a larger buffer to avoid
 		// blocking the notifier.
-		Confirmed:    make(chan *TxConfirmation, 1),
-		Updates:      make(chan TxUpdateInfo, numConfs),
-		NegativeConf: make(chan int32, 1),
-		Done:         make(chan struct{}, 1),
-		Cancel:       cancel,
+		HistoricalScanDone: make(chan struct{}, 1),
+		Confirmed:          make(chan *TxConfirmation, 1),
+		Updates:            make(chan TxUpdateInfo, numConfs),
+		NegativeConf:       make(chan int32, 1),
+		Done:               make(chan struct{}, 1),
+		Cancel:             cancel,
 	}
 }
 
@@ -1000,4 +1008,18 @@ type MempoolWatcher interface {
 	// which spends the given outpoint. A fn.None is returned if it's not
 	// found.
 	LookupInputMempoolSpend(op wire.OutPoint) fn.Option[wire.MsgTx]
+}
+
+// MempoolWatcherWithError extends MempoolWatcher with a strict batch lookup
+// that distinguishes absent spenders from backend lookup failures.
+type MempoolWatcherWithError interface {
+	MempoolWatcher
+
+	// LookupMempoolSpendsErr returns the current mempool spender for each
+	// requested outpoint that has one. A missing map entry proves the
+	// backend currently considers that outpoint unspent. Confirmed spends,
+	// ambiguous results, backend failures, and decoding failures return an
+	// error.
+	LookupMempoolSpendsErr(outpoints []wire.OutPoint) (
+		map[wire.OutPoint]wire.MsgTx, error)
 }

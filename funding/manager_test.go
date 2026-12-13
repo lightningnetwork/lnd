@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -52,6 +53,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet/chanvalidate"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/msgmux"
+	"github.com/lightningnetwork/lnd/shachain"
 	"github.com/stretchr/testify/require"
 )
 
@@ -156,14 +158,29 @@ func (m *mockChanFunder) ProvisionChannel(r *chanfunding.Request) (
 
 type mockAliasMgr struct {
 	peerAliasWrites atomic.Int32
+
+	// peerAliasReads counts calls to GetPeerAlias, so a test can assert
+	// that a waiting funding flow is not polling in a busy loop.
+	peerAliasReads atomic.Int64
+
+	// noPeerAlias makes GetPeerAlias report the peer alias as missing, the
+	// way the alias manager does for a channel whose peer never sent a
+	// usable alias.
+	noPeerAlias atomic.Bool
 }
 
 func (m *mockAliasMgr) RequestAlias() (lnwire.ShortChannelID, error) {
 	return alias, nil
 }
 
-func (m *mockAliasMgr) PutPeerAlias(lnwire.ChannelID,
-	lnwire.ShortChannelID) error {
+func (m *mockAliasMgr) PutPeerAlias(_ lnwire.ChannelID,
+	peerAlias lnwire.ShortChannelID) error {
+
+	// Mirror the alias manager's own rejection so a test driving the
+	// wire path sees the same behaviour as production.
+	if peerAlias.IsDefault() {
+		return errors.New("peer alias is the zero scid")
+	}
 
 	m.peerAliasWrites.Add(1)
 	return nil
@@ -171,6 +188,12 @@ func (m *mockAliasMgr) PutPeerAlias(lnwire.ChannelID,
 
 func (m *mockAliasMgr) GetPeerAlias(lnwire.ChannelID) (lnwire.ShortChannelID,
 	error) {
+
+	m.peerAliasReads.Add(1)
+
+	if m.noPeerAlias.Load() {
+		return lnwire.ShortChannelID{}, aliasmgr.ErrAliasNotFound
+	}
 
 	return alias, nil
 }
@@ -207,17 +230,38 @@ type mockNotifier struct {
 	epochChan        chan *chainntnfs.BlockEpoch
 	oneUpdateChannel chan chainntnfs.TxUpdateInfo
 	reOrgChan        chan int32
+
+	// holdHistoricalConf delays the historical-scan completion signal for
+	// deterministic restart-ordering tests.
+	holdHistoricalConf atomic.Bool
+
+	// historicalConfRegistrations publishes delayed completion channels.
+	historicalConfRegistrations chan chan struct{}
+
+	// holdEpochRegistration delays returning the block-epoch subscription.
+	holdEpochRegistration atomic.Bool
+
+	// epochRegistrations publishes delayed registration release channels.
+	epochRegistrations chan chan struct{}
 }
 
 func (m *mockNotifier) RegisterConfirmationsNtfn(txid *chainhash.Hash,
 	_ []byte, numConfs, heightHint uint32,
 	opts ...chainntnfs.NotifierOption) (*chainntnfs.ConfirmationEvent,
 	error) {
+	historicalDone := make(chan struct{}, 1)
+	if m.holdHistoricalConf.Load() {
+		m.historicalConfRegistrations <- historicalDone
+	} else {
+		historicalDone <- struct{}{}
+	}
 
 	if numConfs == 6 {
 		return &chainntnfs.ConfirmationEvent{
-			Confirmed:    m.sixConfChannel,
-			NegativeConf: m.reOrgChan,
+			HistoricalScanDone: historicalDone,
+			Confirmed:          m.sixConfChannel,
+			Updates:            m.oneUpdateChannel,
+			NegativeConf:       m.reOrgChan,
 		}, nil
 	}
 
@@ -231,9 +275,10 @@ func (m *mockNotifier) RegisterConfirmationsNtfn(txid *chainhash.Hash,
 	}
 
 	return &chainntnfs.ConfirmationEvent{
-		Confirmed:    oneConf,
-		Updates:      m.oneUpdateChannel,
-		NegativeConf: m.reOrgChan,
+		HistoricalScanDone: historicalDone,
+		Confirmed:          oneConf,
+		Updates:            m.oneUpdateChannel,
+		NegativeConf:       m.reOrgChan,
 	}, nil
 }
 
@@ -273,6 +318,12 @@ func (m *mockNotifier) oneConfChannelFor(
 
 func (m *mockNotifier) RegisterBlockEpochNtfn(
 	bestBlock *chainntnfs.BlockEpoch) (*chainntnfs.BlockEpochEvent, error) {
+	if m.holdEpochRegistration.Load() {
+		release := make(chan struct{})
+		m.epochRegistrations <- release
+		<-release
+	}
+
 	return &chainntnfs.BlockEpochEvent{
 		Epochs: m.epochChan,
 		Cancel: func() {},
@@ -533,11 +584,21 @@ func createTestFundingManager(t *testing.T, privKey *btcec.PrivateKey,
 	).FeePerKWeight()
 
 	chainNotifier := &mockNotifier{
-		oneConfChannel:   make(chan *chainntnfs.TxConfirmation, 1),
-		sixConfChannel:   make(chan *chainntnfs.TxConfirmation, 1),
-		epochChan:        make(chan *chainntnfs.BlockEpoch, 2),
-		oneUpdateChannel: make(chan chainntnfs.TxUpdateInfo, 1),
-		reOrgChan:        make(chan int32, 1),
+		oneConfChannel: make(
+			chan *chainntnfs.TxConfirmation, 1,
+		),
+		sixConfChannel: make(
+			chan *chainntnfs.TxConfirmation, 1,
+		),
+		epochChan: make(
+			chan *chainntnfs.BlockEpoch, 2,
+		),
+		oneUpdateChannel: make(
+			chan chainntnfs.TxUpdateInfo, 1,
+		),
+		reOrgChan:                   make(chan int32, 1),
+		historicalConfRegistrations: make(chan chan struct{}, 1),
+		epochRegistrations:          make(chan chan struct{}, 1),
 	}
 
 	aliasMgr := &mockAliasMgr{}
@@ -723,9 +784,7 @@ func createTestFundingManager(t *testing.T, privKey *btcec.PrivateKey,
 
 	f, err := NewFundingManager(fundingCfg)
 	require.NoError(t, err, "failed creating fundingManager")
-	if err = f.Start(); err != nil {
-		t.Fatalf("failed starting fundingManager: %v", err)
-	}
+	require.NoError(t, f.Start(), "start funding manager")
 
 	testNode := &testNode{
 		privKey:         privKey,
@@ -833,13 +892,15 @@ func recreateAliceFundingManager(t *testing.T, alice *testNode) {
 		UpdateLabel: func(chainhash.Hash, string) error {
 			return nil
 		},
-		ZombieSweeperInterval: oldCfg.ZombieSweeperInterval,
-		ReservationTimeout:    oldCfg.ReservationTimeout,
-		OpenChannelPredicate:  chainedAcceptor,
-		DeleteAliasEdge:       oldCfg.DeleteAliasEdge,
-		AliasManager:          oldCfg.AliasManager,
-		AuxLeafStore:          oldCfg.AuxLeafStore,
-		AuxSigner:             oldCfg.AuxSigner,
+		ZombieSweeperInterval:  oldCfg.ZombieSweeperInterval,
+		ReservationTimeout:     oldCfg.ReservationTimeout,
+		OpenChannelPredicate:   chainedAcceptor,
+		DeleteAliasEdge:        oldCfg.DeleteAliasEdge,
+		AliasManager:           oldCfg.AliasManager,
+		NotifyFundingTimeout:   oldCfg.NotifyFundingTimeout,
+		NotifyOpenChannelEvent: oldCfg.NotifyOpenChannelEvent,
+		AuxLeafStore:           oldCfg.AuxLeafStore,
+		AuxSigner:              oldCfg.AuxSigner,
 	})
 	require.NoError(t, err, "failed recreating aliceFundingManager")
 
@@ -2686,19 +2747,20 @@ func TestFundingManagerFundingTimeout(t *testing.T) {
 			len(pendingChannels))
 	}
 
-	// We expect Bob to forget the channel after 2016 blocks (2 weeks), so
-	// mine 2016-1, and check that it is still pending.
+	// We expect Bob to accept a confirmation in the deadline block, so mine
+	// through that block and check that the channel is still pending.
 	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
 		Height: fundingBroadcastHeight +
-			lncfg.DefaultMaxWaitNumBlocksFundingConf - 1,
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
 	}
 
 	// Bob should still be waiting for the channel to open.
 	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
 
 	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
 		Height: fundingBroadcastHeight +
-			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+			lncfg.DefaultMaxWaitNumBlocksFundingConf + 1,
 	}
 
 	// Bob should have sent an Error message to Alice.
@@ -3063,8 +3125,7 @@ func TestFundingManagerFundingNotTimeoutInitiator(t *testing.T) {
 
 	assertNumPendingChannelsRemains(t, bob, 1)
 
-	// Increase both Alice and Bob to DefaultMaxWaitNumBlocksFundingConf
-	// height.
+	// Increase both Alice and Bob through the valid deadline block.
 	alice.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
 		Height: fundingBroadcastHeight +
 			lncfg.DefaultMaxWaitNumBlocksFundingConf,
@@ -3078,11 +3139,330 @@ func TestFundingManagerFundingNotTimeoutInitiator(t *testing.T) {
 	// Since Alice was the initiator, the channel should not have timed out.
 	assertNumPendingChannelsRemains(t, alice, 1)
 
-	// Bob should have sent an Error message to Alice.
+	// Bob should still wait through the complete deadline block.
+	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
+
+	// The following block expires Bob's funding wait.
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf + 1,
+	}
 	assertErrorSent(t, bob.msgChan)
 
 	// Since Bob was not the initiator, the channel should timeout.
 	assertNumPendingChannelsBecomes(t, bob, 0)
+}
+
+// TestFundingManagerFundingConfirmationAtDeadline verifies that a responder
+// accepts a funding transaction confirmed in the final allowed block even if
+// its block epoch is delivered before the confirmation notification.
+func TestFundingManagerFundingConfirmationAtDeadline(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updateChan := make(chan *lnrpc.OpenStatusUpdate)
+	fundingOutpoint, fundingTx := openChannel(
+		t, alice, bob, 500000, 0, 1, updateChan, true, nil,
+	)
+
+	deadlineHeight := uint32(
+		fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+	)
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(deadlineHeight),
+	}
+
+	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
+
+	bob.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          fundingTx,
+		BlockHeight: deadlineHeight,
+	}
+
+	msg := assertFundingMsgSent(t, bob.msgChan, "ChannelReady")
+	channelReady, ok := msg.(*lnwire.ChannelReady)
+	require.True(t, ok)
+	require.Equal(
+		t, lnwire.NewChanIDFromOutPoint(*fundingOutpoint),
+		channelReady.ChanID,
+	)
+	assertNumPendingChannelsBecomes(t, bob, 0)
+}
+
+// TestFundingManagerQueuedConfirmationBeatsTimeout verifies that a confirmation
+// already queued for the deadline block wins over the following catch-up epoch.
+func TestFundingManagerQueuedConfirmationBeatsTimeout(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	// Hold the responder in block-epoch registration so both the producer's
+	// confirmation and its later epoch are queued before the event loop
+	// runs.
+	bob.mockNotifier.holdEpochRegistration.Store(true)
+	updateChan := make(chan *lnrpc.OpenStatusUpdate)
+	fundingOutpoint, fundingTx := openChannel(
+		t, alice, bob, 500000, 0, 1, updateChan, true, nil,
+	)
+
+	var releaseEpochRegistration chan struct{}
+	select {
+	case releaseEpochRegistration = <-bob.mockNotifier.epochRegistrations:
+	case <-time.After(5 * time.Second):
+		t.Fatal("block epoch registration not received")
+	}
+
+	deadlineHeight := uint32(
+		fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+	)
+	bob.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          fundingTx,
+		BlockHeight: deadlineHeight,
+	}
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(deadlineHeight + 1),
+	}
+	close(releaseEpochRegistration)
+
+	msg := assertFundingMsgSent(t, bob.msgChan, "ChannelReady")
+	channelReady, ok := msg.(*lnwire.ChannelReady)
+	require.True(t, ok)
+	require.Equal(
+		t, lnwire.NewChanIDFromOutPoint(*fundingOutpoint),
+		channelReady.ChanID,
+	)
+	assertNumPendingChannelsBecomes(t, bob, 0)
+	assertErrorNotSent(t, bob.msgChan)
+}
+
+// TestFundingManagerRestartConfirmationAtDeadline verifies that the catch-up
+// block epoch on restart cannot expire a channel before its historical
+// confirmation scan completes.
+func TestFundingManagerRestartConfirmationAtDeadline(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updateChan := make(chan *lnrpc.OpenStatusUpdate)
+	fundingOutpoint, fundingTx := openChannel(
+		t, alice, bob, 500000, 0, 1, updateChan, true, nil,
+	)
+
+	// Delay only the restarted manager's historical completion signal.
+	bob.mockNotifier.holdHistoricalConf.Store(true)
+	recreateAliceFundingManager(t, bob)
+
+	var historicalDone chan struct{}
+	select {
+	case historicalDone = <-bob.mockNotifier.
+		historicalConfRegistrations:
+	case <-time.After(5 * time.Second):
+		t.Fatal("historical confirmation registration not received")
+	}
+
+	deadlineHeight := uint32(
+		fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+	)
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(deadlineHeight + 1),
+	}
+
+	// The catch-up epoch is above the deadline, but it cannot arm the
+	// timeout while the historical scan is still pending.
+	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
+
+	// TxNotifier queues a historical confirmation before signaling that
+	// its scan has completed. Preserve that production ordering here.
+	bob.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          fundingTx,
+		BlockHeight: deadlineHeight,
+	}
+	historicalDone <- struct{}{}
+
+	msg := assertFundingMsgSent(t, bob.msgChan, "ChannelReady")
+	channelReady, ok := msg.(*lnwire.ChannelReady)
+	require.True(t, ok)
+	require.Equal(
+		t, lnwire.NewChanIDFromOutPoint(*fundingOutpoint),
+		channelReady.ChanID,
+	)
+	assertNumPendingChannelsBecomes(t, bob, 0)
+}
+
+// TestFundingManagerRestartPartialConfirmationAtDeadline verifies that a
+// historical scan which finds the funding transaction before it reaches the
+// required confirmation depth disables the unconfirmed-funding timeout.
+func TestFundingManagerRestartPartialConfirmationAtDeadline(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updateChan := make(chan *lnrpc.OpenStatusUpdate)
+	fundingOutpoint, fundingTx := openChannel(
+		t, alice, bob, 500000, 0, 6, updateChan, true, nil,
+	)
+	chanID := lnwire.NewChanIDFromOutPoint(*fundingOutpoint)
+	pendingChannel, err := bob.fundingMgr.cfg.Wallet.Cfg.Database.
+		FetchChannelByID(chanID)
+	require.NoError(t, err)
+	require.Greater(t, pendingChannel.NumConfsRequired, uint16(1))
+
+	// Delay only the restarted manager's historical completion signal.
+	bob.mockNotifier.holdHistoricalConf.Store(true)
+	recreateAliceFundingManager(t, bob)
+
+	var historicalDone chan struct{}
+	select {
+	case historicalDone = <-bob.mockNotifier.
+		historicalConfRegistrations:
+	case <-time.After(5 * time.Second):
+		t.Fatal("historical confirmation registration not received")
+	}
+
+	deadlineHeight := uint32(
+		fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+	)
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(deadlineHeight + 1),
+	}
+
+	// TxNotifier queues the partial-confirmation update before signaling
+	// that its historical scan has completed.
+	bob.mockNotifier.oneUpdateChannel <- chainntnfs.TxUpdateInfo{
+		NumConfsLeft: uint32(pendingChannel.NumConfsRequired - 1),
+		BlockHeight:  deadlineHeight,
+	}
+	historicalDone <- struct{}{}
+
+	assertConfirmationHeight(
+		t, bob, chanID, deadlineHeight,
+	)
+	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
+
+	// Later epochs cannot expire a funding transaction that is already in
+	// the chain and still accumulating confirmations.
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(deadlineHeight + 2),
+	}
+	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
+
+	bob.mockNotifier.oneConfChannel <- &chainntnfs.TxConfirmation{
+		Tx:          fundingTx,
+		BlockHeight: deadlineHeight,
+	}
+
+	msg := assertFundingMsgSent(t, bob.msgChan, "ChannelReady")
+	channelReady, ok := msg.(*lnwire.ChannelReady)
+	require.True(t, ok)
+	require.Equal(
+		t, chanID, channelReady.ChanID,
+	)
+	assertNumPendingChannelsBecomes(t, bob, 0)
+}
+
+// TestFundingManagerRestartHistoricalMissPreservesConfirmation verifies that a
+// responder restart whose historical scan completes without emitting an update
+// (for example, when TxNotifier narrowed startHeight via confirmHintCache or
+// skipped scanning because startHeight exceeded currentHeight) preserves a
+// persisted first-confirmation height across post-deadline block epochs.
+func TestFundingManagerRestartHistoricalMissPreservesConfirmation(
+	t *testing.T) {
+
+	t.Parallel()
+
+	// Arrange: open a multi-confirmation inbound channel on Bob, record its
+	// first confirmation at the 2,016-block deadline height, and restart
+	// Bob's funding manager with both historical scan completion and
+	// block-epoch registration held so we can prove historical-miss
+	// handling finishes before delivering the post-deadline epoch.
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updateChan := make(chan *lnrpc.OpenStatusUpdate)
+	fundingOutpoint, _ := openChannel(
+		t, alice, bob, 500000, 0, 6, updateChan, true, nil,
+	)
+	chanID := lnwire.NewChanIDFromOutPoint(*fundingOutpoint)
+	pendingChannel, err := bob.fundingMgr.cfg.Wallet.Cfg.Database.
+		FetchChannelByID(chanID)
+	require.NoError(t, err)
+	require.Greater(t, pendingChannel.NumConfsRequired, uint16(1))
+
+	deadlineHeight := uint32(
+		fundingBroadcastHeight +
+			lncfg.DefaultMaxWaitNumBlocksFundingConf,
+	)
+	bob.mockNotifier.oneUpdateChannel <- chainntnfs.TxUpdateInfo{
+		NumConfsLeft: uint32(pendingChannel.NumConfsRequired - 1),
+		BlockHeight:  deadlineHeight,
+	}
+	assertConfirmationHeight(t, bob, chanID, deadlineHeight)
+
+	bob.mockNotifier.holdHistoricalConf.Store(true)
+	bob.mockNotifier.holdEpochRegistration.Store(true)
+	recreateAliceFundingManager(t, bob)
+
+	var historicalDone chan struct{}
+	select {
+	case historicalDone = <-bob.mockNotifier.
+		historicalConfRegistrations:
+	case <-time.After(5 * time.Second):
+		require.FailNow(
+			t, "historical confirmation registration not received",
+		)
+	}
+
+	// Act: complete the historical scan without queuing any confirmation or
+	// partial update, wait for the restarted confirmation loop to reach
+	// block-epoch registration (proving historical-miss processing has
+	// finished), release that registration, and advance the chain past the
+	// responder's funding confirmation deadline.
+	historicalDone <- struct{}{}
+
+	var releaseEpochRegistration chan struct{}
+	select {
+	case releaseEpochRegistration = <-bob.mockNotifier.epochRegistrations:
+	case <-time.After(5 * time.Second):
+		require.FailNow(
+			t, "block epoch registration not received",
+		)
+	}
+	close(releaseEpochRegistration)
+
+	bob.mockNotifier.epochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(deadlineHeight + 1),
+	}
+
+	// Assert: after both historical-miss completion and post-deadline
+	// epoch handling, the channel remains pending, no timeout error is sent
+	// to the peer, and the persisted confirmation height survives intact.
+	assertNumPendingChannelsRemains(t, bob, 1)
+	assertErrorNotSent(t, bob.msgChan)
+	assertConfirmationHeight(t, bob, chanID, deadlineHeight)
 }
 
 // TestFundingManagerReceiveChannelReadyTwice checks that the fundingManager
@@ -3756,6 +4136,74 @@ func TestFundingManagerAuxChanStatePsbt(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("aux funding controller was not called")
 	}
+}
+
+// TestFundingManagerPsbtRepeatedAcceptChannel asserts that a peer cannot
+// re-enter a PSBT reservation by repeating accept_channel.
+func TestFundingManagerPsbtRepeatedAcceptChannel(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	const fundingAmt = btcutil.Amount(5_000_000)
+	// One legitimate response plus five duplicates fit without blocking.
+	updateChan := make(chan *lnrpc.OpenStatusUpdate, 6)
+	errChan := make(chan error, 1)
+	assembler := chanfunding.NewPsbtAssembler(
+		fundingAmt, nil, fundingNetParams.Params, false,
+	)
+	alice.fundingMgr.InitFundingWorkflow(&InitFundingMsg{
+		Peer:            bob,
+		TargetPubkey:    bob.privKey.PubKey(),
+		ChainHash:       *fundingNetParams.GenesisHash,
+		LocalFundingAmt: fundingAmt,
+		ChanFunder:      assembler,
+		Updates:         updateChan,
+		Err:             errChan,
+	})
+
+	openChannel, ok := assertFundingMsgSent(
+		t, alice.msgChan, "OpenChannel",
+	).(*lnwire.OpenChannel)
+	require.True(t, ok)
+	bob.fundingMgr.ProcessFundingMsg(openChannel, alice)
+	acceptChannel, ok := assertFundingMsgSent(
+		t, bob.msgChan, "AcceptChannel",
+	).(*lnwire.AcceptChannel)
+	require.True(t, ok)
+
+	// Process the legitimate response without consuming its PSBT update.
+	alice.fundingMgr.ProcessFundingMsg(acceptChannel, bob)
+
+	// Repeated responses exercise one-shot admission. The buffer holds
+	// every
+	// possible update so duplication is observed without blocking a send.
+	for range 5 {
+		alice.fundingMgr.ProcessFundingMsg(acceptChannel, bob)
+	}
+
+	// An error behind the duplicates on the same queue is a barrier: the
+	// coordinator cannot deliver it until every repeated response returns.
+	alice.fundingMgr.ProcessFundingMsg(&lnwire.Error{
+		ChanID: openChannel.PendingChannelID,
+		Data:   lnwire.ErrorData("test barrier"),
+	}, bob)
+	select {
+	case err := <-errChan:
+		require.ErrorContains(t, err, "test barrier")
+
+	case <-time.After(5 * time.Second):
+		t.Fatal("repeated accept_channel wedged the funding manager")
+	}
+
+	// Exactly one PSBT request belongs to the legitimate accept_channel.
+	require.Len(t, updateChan, 1)
+	update := <-updateChan
+	_, ok = update.Update.(*lnrpc.OpenStatusUpdate_PsbtFund)
+	require.True(t, ok)
 }
 
 // TestFundingManagerCustomChannelParameters checks that custom requirements we
@@ -4483,6 +4931,314 @@ func TestFundingManagerMaxPendingChannels(t *testing.T) {
 	_ = assertFundingMsgSent(
 		t, bob.msgChan, "AcceptChannel",
 	).(*lnwire.AcceptChannel)
+}
+
+// addTestChannelRecord writes a channel record for the given remote identity
+// into the node's channel database. Only the fields the funding manager's
+// inbound admission checks and the channel-fetch paths read are populated,
+// which is enough to make the record visible to FetchPendingChannels and
+// FetchOpenChannels. A non-pending zero-conf channel can additionally be
+// marked confirmed to persist its real SCID.
+func addTestChannelRecord(t *testing.T, cdb chanstate.Store,
+	identity *btcec.PublicKey, chanType chanstate.ChannelType,
+	pending, confirmed, restored bool) {
+
+	t.Helper()
+
+	var chanPoint wire.OutPoint
+	_, err := rand.Read(chanPoint.Hash[:])
+	require.NoError(t, err)
+	chanPoint.Index = 0
+
+	keyDesc := func() keychain.KeyDescriptor {
+		return keychain.KeyDescriptor{
+			PubKey: identity,
+		}
+	}
+
+	var revRoot chainhash.Hash
+	_, err = rand.Read(revRoot[:])
+	require.NoError(t, err)
+
+	// The commitment transaction is only round-tripped through the codec
+	// here, so it is a plain legacy transaction with one input and output
+	// and no witnesses. An empty transaction would not survive that
+	// round trip, since its zero input count reads back as the segwit
+	// marker.
+	commitTx := wire.NewMsgTx(1)
+	commitTx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
+	commitTx.AddTxOut(wire.NewTxOut(1, []byte{0x51}))
+	commit := chanstate.ChannelCommitment{
+		CommitTx: commitTx,
+	}
+
+	channel := &chanstate.OpenChannel{
+		ChanType:        chanType,
+		ChainHash:       *fundingNetParams.GenesisHash,
+		FundingOutpoint: chanPoint,
+		IsPending:       pending,
+		IsInitiator:     false,
+		IdentityPub:     identity,
+		Capacity:        100000,
+		LocalChanCfg: chanstate.ChannelConfig{
+			MultiSigKey:         keyDesc(),
+			RevocationBasePoint: keyDesc(),
+			PaymentBasePoint:    keyDesc(),
+			DelayBasePoint:      keyDesc(),
+			HtlcBasePoint:       keyDesc(),
+		},
+		RemoteChanCfg: chanstate.ChannelConfig{
+			MultiSigKey:         keyDesc(),
+			RevocationBasePoint: keyDesc(),
+			PaymentBasePoint:    keyDesc(),
+			DelayBasePoint:      keyDesc(),
+			HtlcBasePoint:       keyDesc(),
+		},
+		RemoteCurrentRevocation: identity,
+		RevocationProducer: shachain.NewRevocationProducer(
+			revRoot,
+		),
+		RevocationStore:  shachain.NewRevocationStore(),
+		LocalCommitment:  commit,
+		RemoteCommitment: commit,
+		Db:               cdb,
+	}
+
+	addr := &net.TCPAddr{
+		IP:   net.ParseIP("127.0.0.1"),
+		Port: 9735,
+	}
+	require.NoError(t, cdb.SyncPendingChannel(channel, addr, 1))
+
+	if !pending {
+		require.NoError(t, channel.MarkAsOpen(lnwire.ShortChannelID{
+			BlockHeight: 100,
+		}))
+	}
+
+	if channel.IsZeroConf() && confirmed {
+		require.NoError(t, channel.MarkRealScid(lnwire.ShortChannelID{
+			BlockHeight: 101,
+		}))
+	}
+
+	if restored {
+		require.NoError(t, channel.ApplyChanStatus(
+			chanstate.ChanStatusRestored,
+		))
+	}
+}
+
+// fillPendingChannels writes num pending channel records, each for a distinct
+// fresh peer identity, into the node's database. This is the state a node is
+// left in by an attacker that completes the funding flow with one fake channel
+// per identity and never broadcasts the funding transactions.
+func fillPendingChannels(t *testing.T, cdb chanstate.Store, num int) {
+	t.Helper()
+
+	for range num {
+		var privBytes [32]byte
+		_, err := rand.Read(privBytes[:])
+		require.NoError(t, err)
+
+		_, pub := btcec.PrivKeyFromBytes(privBytes[:])
+		addTestChannelRecord(
+			t, cdb, pub, chanstate.SingleFunderTweaklessBit,
+			true, false, false,
+		)
+	}
+}
+
+// newAdmissionTestPeer returns a peer that can drive bob's fundee admission
+// checks without a funding manager of its own. Whatever bob sends in response
+// is delivered on replyChan, which for these tests is alice's message channel,
+// the same one bob's real test wiring writes to.
+func newAdmissionTestPeer(t *testing.T, features []lnwire.FeatureBit,
+	replyChan chan lnwire.Message) *testNode {
+
+	t.Helper()
+
+	var privBytes [32]byte
+	_, err := rand.Read(privBytes[:])
+	require.NoError(t, err)
+
+	privKey, pubKey := btcec.PrivKeyFromBytes(privBytes[:])
+
+	tcpAddr, err := net.ResolveTCPAddr("tcp", "10.0.0.3:9001")
+	require.NoError(t, err)
+
+	return &testNode{
+		privKey: privKey,
+		addr: &lnwire.NetAddress{
+			IdentityKey: pubKey,
+			Address:     tcpAddr,
+		},
+		msgChan:         make(chan lnwire.Message),
+		shutdownChannel: make(chan struct{}),
+		localFeatures:   features,
+		remoteFeatures:  features,
+		sendMessage: func(msg lnwire.Message) error {
+			replyChan <- msg
+
+			return nil
+		},
+	}
+}
+
+// admissionChannelType returns the feature bits both sides must advertise, and
+// the channel type the initiator must propose, for a channel that clears every
+// admission check other than the pending-channel limits.
+func admissionChannelType() ([]lnwire.FeatureBit, *lnwire.ChannelType) {
+	featureBits := []lnwire.FeatureBit{
+		lnwire.AnchorsZeroFeeHtlcTxOptional,
+		lnwire.StaticRemoteKeyOptional,
+		lnwire.ExplicitChannelTypeOptional,
+	}
+	channelType := lnwire.ChannelType(
+		*lnwire.NewRawFeatureVector(
+			lnwire.StaticRemoteKeyRequired,
+			lnwire.AnchorsZeroFeeHtlcTxRequired,
+		),
+	)
+
+	return featureBits, &channelType
+}
+
+type pendingLimitPeerState struct {
+	chanType  chanstate.ChannelType
+	confirmed bool
+	restored  bool
+}
+
+// pendingLimitAdmission fills the durable pending-channel set and returns the
+// admission response for a peer with the requested existing channel state.
+func pendingLimitAdmission(t *testing.T, state *pendingLimitPeerState,
+	peerPending, globalPending int, responseType string) lnwire.Message {
+
+	t.Helper()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	featureBits, channelType := admissionChannelType()
+	alice.localFeatures = featureBits
+	alice.remoteFeatures = featureBits
+	bob.localFeatures = featureBits
+	bob.remoteFeatures = featureBits
+
+	cdb := bob.fundingMgr.cfg.ChannelDB
+	peer := newAdmissionTestPeer(t, featureBits, alice.msgChan)
+	if state != nil {
+		addTestChannelRecord(
+			t, cdb, peer.IdentityKey(), state.chanType, false,
+			state.confirmed, state.restored,
+		)
+	}
+	for range peerPending {
+		addTestChannelRecord(
+			t, cdb, peer.IdentityKey(),
+			chanstate.SingleFunderTweaklessBit, true, false, false,
+		)
+	}
+	fillPendingChannels(t, cdb, globalPending)
+
+	bob.fundingMgr.ProcessFundingMsg(
+		anchorOpenChannel(
+			62500, 10000000, 100000, channelType,
+		), peer,
+	)
+
+	return assertFundingMsgSent(t, alice.msgChan, responseType)
+}
+
+// TestFundingManagerPendingLimitAdmission checks that confirmed peers remain
+// available at the global threshold without bypassing the per-peer limit.
+func TestFundingManagerPendingLimitAdmission(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		state         *pendingLimitPeerState
+		peerPending   int
+		globalPending int
+		accept        bool
+	}{
+		{
+			name: "confirmed channel",
+			state: &pendingLimitPeerState{
+				chanType:  chanstate.SingleFunderTweaklessBit,
+				confirmed: true,
+			},
+			globalPending: pendingChansLimit + 1,
+			accept:        true,
+		},
+		{
+			name: "confirmed zero-conf channel",
+			state: &pendingLimitPeerState{
+				chanType: chanstate.SingleFunderTweaklessBit |
+					chanstate.ZeroConfBit,
+				confirmed: true,
+			},
+			globalPending: pendingChansLimit + 1,
+			accept:        true,
+		},
+		{
+			name: "unconfirmed zero-conf channel",
+			state: &pendingLimitPeerState{
+				chanType: chanstate.SingleFunderTweaklessBit |
+					chanstate.ZeroConfBit,
+			},
+			globalPending: pendingChansLimit,
+		},
+		{
+			name: "restored channel shell",
+			state: &pendingLimitPeerState{
+				chanType: chanstate.SingleFunderTweaklessBit,
+				restored: true,
+			},
+			globalPending: pendingChansLimit,
+		},
+		{
+			name:          "stranger at global limit",
+			globalPending: pendingChansLimit,
+		},
+		{
+			name: "established peer at per-peer limit",
+			state: &pendingLimitPeerState{
+				chanType:  chanstate.SingleFunderTweaklessBit,
+				confirmed: true,
+			},
+			peerPending:   lncfg.DefaultMaxPendingChannels,
+			globalPending: pendingChansLimit + 1,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			responseType := "Error"
+			if test.accept {
+				responseType = "AcceptChannel"
+			}
+			msg := pendingLimitAdmission(
+				t, test.state, test.peerPending,
+				test.globalPending, responseType,
+			)
+			if test.accept {
+				return
+			}
+
+			require.IsType(t, (*lnwire.Error)(nil), msg)
+			errMsg, _ := msg.(*lnwire.Error)
+			require.Equal(
+				t, lnwire.ErrMaxPendingChannels.String(),
+				string(errMsg.Data),
+			)
+		})
+	}
 }
 
 // TestFundingManagerRejectPush checks behaviour of 'rejectpush'
@@ -6710,6 +7466,95 @@ func TestFundingManagerProposedCommitFeeRate(t *testing.T) {
 			assertCommitFeeRate(t, bob, tc.expected)
 		})
 	}
+}
+
+// TestFundingManagerZeroConfMissingPeerAliasWaits verifies the channel opening
+// loop waits between missing alias reads and exits immediately on shutdown.
+func TestFundingManagerZeroConfMissingPeerAliasWaits(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		aliasMgr := &mockAliasMgr{}
+		aliasMgr.noPeerAlias.Store(true)
+		manager := &Manager{
+			cfg:  &Config{AliasManager: aliasMgr},
+			quit: make(chan struct{}),
+		}
+		channel := &chanstate.OpenChannel{
+			ChanType: chanstate.ZeroConfBit |
+				chanstate.ScidAliasFeatureBit,
+		}
+		scid := lnwire.NewShortChanIDFromInt(1)
+
+		const iterations = 3
+		start := time.Now()
+		for range iterations {
+			require.NoError(t, manager.handleChannelReadyReceived(
+				channel, &scid, PendingChanID{}, nil,
+			))
+		}
+		require.Equal(t, iterations*checkPeerChannelReadyInterval,
+			time.Since(start))
+		require.EqualValues(
+			t, iterations, aliasMgr.peerAliasReads.Load(),
+		)
+
+		start = time.Now()
+		done := make(chan error, 1)
+		go func() {
+			done <- manager.handleChannelReadyReceived(
+				channel, &scid, PendingChanID{}, nil,
+			)
+		}()
+		synctest.Wait()
+		require.Empty(t, done)
+		close(manager.quit)
+		require.ErrorIs(t, <-done, ErrFundingManagerShuttingDown)
+		require.Equal(t, start, time.Now())
+	})
+}
+
+// TestFundingManagerRejectsZeroPeerAlias asserts that a peer cannot store the
+// all-zero short channel ID as its alias. The zero SCID is the alias
+// manager's own "absent" sentinel, so storing it would leave a zero-conf
+// channel waiting for an alias that has already arrived.
+func TestFundingManagerRejectsZeroPeerAlias(t *testing.T) {
+	t.Parallel()
+
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	aliasMgr, ok := alice.fundingMgr.cfg.AliasManager.(*mockAliasMgr)
+	require.True(t, ok)
+
+	channel := &chanstate.OpenChannel{
+		ChanType: chanstate.ZeroConfBit | chanstate.ScidAliasFeatureBit,
+		FundingOutpoint: wire.OutPoint{
+			Index: 1,
+		},
+	}
+	chanID := lnwire.NewChanIDFromOutPoint(channel.FundingOutpoint)
+
+	zeroAlias := lnwire.ShortChannelID{}
+	msg := lnwire.NewChannelReady(chanID, bobPubKey)
+	msg.AliasScid = &zeroAlias
+
+	// The message must be rejected outright, and nothing may be stored.
+	require.False(t, alice.fundingMgr.handleChannelReadyAlias(
+		bob, channel, msg, nil,
+	))
+	require.EqualValues(t, 0, aliasMgr.peerAliasWrites.Load())
+
+	// A usable alias for the same channel is still accepted, so the
+	// rejection is specific to the zero alias and not to the channel.
+	validAlias := alias
+	msg.AliasScid = &validAlias
+	require.True(t, alice.fundingMgr.handleChannelReadyAlias(
+		bob, channel, msg, nil,
+	))
+	require.EqualValues(t, 1, aliasMgr.peerAliasWrites.Load())
 }
 
 // TestFundingManagerZeroConf tests that the fundingmanager properly handles

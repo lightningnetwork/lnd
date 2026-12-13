@@ -1269,74 +1269,20 @@ func (w *WalletKit) prepareSweepParams(in *BumpFeeRequest,
 			"pending inputs: %w", err)
 	}
 
-	// Find the pending input.
-	//
-	// TODO(yy): act differently based on the state of the input?
-	inp, ok := inputMap[op]
+	_, ok := inputMap[op]
 
-	if !ok {
-		// NOTE: if this input doesn't exist and the new budget is not
-		// specified, the params would have a zero budget.
-		params := sweep.Params{
-			Immediate:       immediate,
-			StartingFeeRate: feeRate,
-			Budget:          btcutil.Amount(in.Budget),
-		}
-
-		if in.DeadlineDelta != 0 {
-			params.DeadlineHeight = fn.Some(
-				int32(in.DeadlineDelta) + currentHeight,
-			)
-		}
-
-		return params, ok, nil
-	}
-
-	// Find the existing budget used for this input. Note that this value
-	// must be greater than zero.
-	budget := inp.Params.Budget
-
-	// Set the new budget if specified. If a new deadline delta is
-	// specified we also require the budget value which is checked in the
-	// validateBumpFeeRequest function.
-	if in.Budget != 0 {
-		budget = btcutil.Amount(in.Budget)
-	}
-
-	// For an existing input, we assign it first, then overwrite it if
-	// a deadline is requested.
-	deadline := inp.Params.DeadlineHeight
-
-	// Set the deadline if it was specified.
-	//
-	// TODO(yy): upgrade `falafel` so we can make this field optional. Atm
-	// we cannot distinguish between user's not setting the field and
-	// setting it to 0.
-	if in.DeadlineDelta != 0 {
-		deadline = fn.Some(int32(in.DeadlineDelta) + currentHeight)
-	}
-
-	startingFeeRate := inp.Params.StartingFeeRate
-
-	// We only set the starting fee rate if it was specified else we keep
-	// the existing one.
-	if feeRate.IsSome() {
-		startingFeeRate = feeRate
-	}
-
-	// Prepare the new sweep params.
-	//
-	// NOTE: if this input doesn't exist and the new budget is not
-	// specified, the params would have a zero budget.
+	// Pass only explicitly supplied preferences. The sweeper merges them
+	// with the latest parameters when it processes an existing input.
 	params := sweep.Params{
 		Immediate:       immediate,
-		DeadlineHeight:  deadline,
-		StartingFeeRate: startingFeeRate,
-		Budget:          budget,
+		StartingFeeRate: feeRate,
+		Budget:          btcutil.Amount(in.Budget),
 	}
-
-	log.Infof("[BumpFee]: bumping fee for existing input=%v, old "+
-		"params=%v, new params=%v", op, inp.Params, params)
+	if in.DeadlineDelta != 0 {
+		params.DeadlineHeight = fn.Some(
+			int32(in.DeadlineDelta) + currentHeight,
+		)
+	}
 
 	return params, ok, nil
 }

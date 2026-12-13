@@ -74,6 +74,71 @@ func TestBlindedPathValidation(t *testing.T) {
 	}
 }
 
+// TestBlindedPaymentPathSetOverlap tests that path sets cannot be stitched
+// together at a shared blinded node. Multiple paths may still share their
+// clear introduction node.
+func TestBlindedPaymentPathSetOverlap(t *testing.T) {
+	t.Parallel()
+
+	var (
+		_, intro1 = btcec.PrivKeyFromBytes([]byte{1})
+		_, intro2 = btcec.PrivKeyFromBytes([]byte{2})
+		_, hop1   = btcec.PrivKeyFromBytes([]byte{3})
+		_, hop2   = btcec.PrivKeyFromBytes([]byte{4})
+	)
+
+	newPayment := func(intro, hop *btcec.PublicKey) *BlindedPayment {
+		return &BlindedPayment{
+			BlindedPath: &sphinx.BlindedPath{
+				IntroductionPoint: intro,
+				BlindedHops: []*sphinx.BlindedHopInfo{
+					{},
+					{BlindedNodePub: hop},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		payments []*BlindedPayment
+		err      error
+	}{
+		{
+			name: "shared introduction node",
+			payments: []*BlindedPayment{
+				newPayment(intro1, hop1),
+				newPayment(intro1, hop2),
+			},
+		},
+		{
+			name: "blinded node is introduction node",
+			payments: []*BlindedPayment{
+				newPayment(intro1, intro2),
+				newPayment(intro2, hop2),
+			},
+			err: errBlindedPathOverlap,
+		},
+		{
+			name: "shared blinded node",
+			payments: []*BlindedPayment{
+				newPayment(intro1, hop1),
+				newPayment(intro2, hop1),
+			},
+			err: errBlindedPathOverlap,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := NewBlindedPaymentPathSet(test.payments)
+			require.ErrorIs(t, err, test.err)
+		})
+	}
+}
+
 // TestBlindedPaymentToHints tests conversion of a blinded path to a chain of
 // route hints. As our function assumes that the blinded payment has already
 // been validated.

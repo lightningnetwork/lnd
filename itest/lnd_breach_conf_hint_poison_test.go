@@ -7,7 +7,6 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
-	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
@@ -169,42 +168,14 @@ func testBreachConfHintPoisonedByFakeFunding(ht *lntest.HarnessTest) {
 	ht.MineBlocks(closeConfs - 1)
 	ht.AssertNumPendingOpenChannels(alice, 1)
 
-	// Justice must spend the revoked to_local before Mallory's CSV delay
-	// and include Alice's to_remote output in the same transaction.
+	// Justice must isolate Mallory's revoked to_local immediately before
+	// her CSV delay without batching Alice's to_remote output.
 	justiceTx := ht.AssertOutpointInMempool(toLocalOp)
-	var sweepsRemote bool
 	for _, txIn := range justiceTx.TxIn {
-		if txIn.PreviousOutPoint == toRemoteOp {
-			sweepsRemote = true
-		}
-	}
-	require.True(ht, sweepsRemote)
-
-	block = ht.MineBlocksAndAssertNumTxes(1, 1)[0]
-	ht.AssertTxInBlock(block, justiceTx.TxHash())
-}
-
-// breachOutpoints returns Mallory's to_local and Alice's to_remote outpoints
-// on the breach transaction: the largest and second largest outputs, since
-// Mallory owns most of the revoked state and anchors are tiny.
-func breachOutpoints(ht *lntest.HarnessTest, tx *wire.MsgTx,
-	txid chainhash.Hash) (wire.OutPoint, wire.OutPoint) {
-
-	require.GreaterOrEqual(ht, len(tx.TxOut), 2)
-
-	var first, second int
-	if tx.TxOut[1].Value > tx.TxOut[0].Value {
-		first, second = 1, 0
-	}
-	for i := 2; i < len(tx.TxOut); i++ {
-		switch {
-		case tx.TxOut[i].Value > tx.TxOut[first].Value:
-			first, second = i, first
-		case tx.TxOut[i].Value > tx.TxOut[second].Value:
-			second = i
-		}
+		require.NotEqual(ht, toRemoteOp, txIn.PreviousOutPoint)
 	}
 
-	return wire.OutPoint{Hash: txid, Index: uint32(first)},
-		wire.OutPoint{Hash: txid, Index: uint32(second)}
+	// Confirm the immediate justice sweep and Alice's separate to_remote
+	// sweep.
+	confirmSeparateBreachSweeps(ht, toLocalOp, toRemoteOp)
 }

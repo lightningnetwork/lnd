@@ -1,13 +1,21 @@
 package watchtower
 
 import (
+	"fmt"
 	"strconv"
 	"time"
+
+	"github.com/lightningnetwork/lnd/watchtower/wtdb"
 )
 
 // Conf specifies the watchtower options that can be configured from the command
 // line or configuration file.
 type Conf struct {
+	// MaxReservedUpdates is the maximum number of update slots that all
+	// sessions may reserve in the tower database.
+	//nolint:ll // Struct tag contains the CLI option and help text.
+	MaxReservedUpdates uint64 `long:"max-reserved-updates" description:"The maximum number of update slots that all watchtower sessions may reserve."`
+
 	// RawListeners configures the watchtower's listening ports/interfaces.
 	RawListeners []string `long:"listen" description:"Add interfaces/ports to listen for peer connections"`
 
@@ -26,9 +34,19 @@ type Conf struct {
 // DefaultConf returns a Conf with some default values filled in.
 func DefaultConf() *Conf {
 	return &Conf{
-		ReadTimeout:  DefaultReadTimeout,
-		WriteTimeout: DefaultWriteTimeout,
+		MaxReservedUpdates: wtdb.DefaultMaxReservedUpdates,
+		ReadTimeout:        DefaultReadTimeout,
+		WriteTimeout:       DefaultWriteTimeout,
 	}
+}
+
+// Validate ensures that the watchtower configuration is valid.
+func (c *Conf) Validate() error {
+	if c.MaxReservedUpdates == 0 {
+		return fmt.Errorf("max-reserved-updates must be non-zero")
+	}
+
+	return nil
 }
 
 // Apply completes the passed Config struct by applying any parsed Conf options.

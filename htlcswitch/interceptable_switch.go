@@ -454,7 +454,9 @@ func (s *InterceptableSwitch) setInterceptor(interceptor ForwardInterceptor) {
 		return
 	}
 
-	// Interceptor is not required. Release off-chain held forwards.
+	// Interceptor is not required. Release off-chain held forwards, except
+	// for those that require an explicit interceptor authorization. Those
+	// are retained until the interceptor reconnects or they expire.
 	log.Infof("Interceptor disconnected, resolving held packets")
 
 	errs := s.heldHtlcSet.releaseAllOffChainHeld()
@@ -617,6 +619,13 @@ func (s *InterceptableSwitch) interceptForward(packet *htlcPacket,
 				"incoming_timeout=%v, err=%v",
 				packet.inKey(), packet.incomingTimeout, err)
 
+			// A forward that requires explicit authorization must
+			// never reach the switch without it. Keep it out of the
+			// switch even though it may now remain stuck.
+			if packet.incomingNoOp {
+				return true, nil
+			}
+
 			// Return false so that the packet is offered as normal
 			// to the switch. This isn't ideal because interception
 			// may be configured as always-on and is skipped now.
@@ -639,18 +648,38 @@ func (s *InterceptableSwitch) interceptForward(packet *htlcPacket,
 
 // forwardOffChain records an off-chain intercepted htlc and forwards it to the
 // interceptor if needed.
+//
+// An incoming NoOp forward is always handled as if an interceptor was
+// required: settling it can credit the incoming amount back to the sender, so
+// it may only create an outgoing circuit once an interceptor has explicitly
+// authorized it.
 func (s *InterceptableSwitch) forwardOffChain(
-	fwd InterceptedForward, isReplay bool) (bool, error) {
+	fwd *interceptedForward, isReplay bool) (bool, error) {
+
+	requiresAuth := fwd.packet.incomingNoOp
+
+	addHeld := s.heldHtlcSet.addOffChain
+	if requiresAuth {
+		addHeld = s.heldHtlcSet.addAuthRequiredOffChain
+	}
 
 	// If there is no interceptor currently registered, configuration and packet
 	// replay status determine how the packet is handled.
 	if s.interceptor == nil {
-		// Process normally if an interceptor is not required.
-		if !s.requireInterceptor {
+		// Process normally if an interceptor is not required and the
+		// forward doesn't need explicit authorization.
+		if !s.requireInterceptor && !requiresAuth {
 			return false, nil
 		}
 
-		// We are in interceptor-required mode. If this is a new packet, it is
+		if requiresAuth {
+			log.Debugf("No interceptor registered for NoOp "+
+				"forward %v, not forwarding without "+
+				"authorization", fwd.packet.inKey())
+		}
+
+		// We are in interceptor-required mode, or the forward requires
+		// explicit authorization. If this is a new packet, it is
 		// still safe to fail back. The interceptor has never seen this packet
 		// yet. This limits the backlog of htlcs when the interceptor is down.
 		if !isReplay {
@@ -667,7 +696,7 @@ func (s *InterceptableSwitch) forwardOffChain(
 		// This packet is a replay. It is not safe to fail back, because the
 		// interceptor may still signal otherwise upon reconnect. Keep the
 		// packet in the queue until then.
-		if err := s.heldHtlcSet.addOffChain(fwd); err != nil {
+		if err := addHeld(fwd); err != nil {
 			return false, err
 		}
 
@@ -676,7 +705,7 @@ func (s *InterceptableSwitch) forwardOffChain(
 
 	// There is an interceptor registered. We can notify it right now. Hold
 	// the packet in the queue too to track what is outstanding.
-	if err := s.heldHtlcSet.addOffChain(fwd); err != nil {
+	if err := addHeld(fwd); err != nil {
 		return false, err
 	}
 

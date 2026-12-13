@@ -27,19 +27,23 @@ var (
 	byteOrder = binary.BigEndian
 )
 
-// isFirstInit returns true if the given database has not yet been initialized,
-// e.g. no metadata bucket is present yet.
+// isFirstInit returns true if the given database namespace is entirely empty.
+// A namespace with surviving data buckets but no metadata is corrupt rather
+// than fresh and must proceed through the normal open path to fail closed.
 func isFirstInit(db kvdb.Backend) (bool, error) {
-	var metadataExists bool
+	var empty bool
 	err := kvdb.View(db, func(tx kvdb.RTx) error {
-		metadataExists = tx.ReadBucket(metadataBkt) != nil
-		return nil
+		empty = true
+		return tx.ForEachBucket(func(_ []byte) error {
+			empty = false
+			return nil
+		})
 	}, func() {
-		metadataExists = false
+		empty = false
 	})
 	if err != nil {
 		return false, err
 	}
 
-	return !metadataExists, nil
+	return empty, nil
 }

@@ -171,13 +171,13 @@ type FwdPkg struct {
 	// to reprocess the package in the event of failures.
 	State FwdState
 
-	// Adds contains all add messages which need to be processed and
-	// forwarded to the switch. Adds does not change over the life of a
-	// forwarding package.
+	// Adds contains all add messages which need to be processed by the
+	// channel link. Adds does not change over the life of a forwarding
+	// package.
 	Adds []LogUpdate
 
 	// FwdFilter is a filter containing the indices of all Adds that were
-	// forwarded to the switch.
+	// admitted for forwarding to the switch or exit-hop processing.
 	//
 	// NOTE: This value signals when persisted to disk that the fwd package
 	// has been processed and garbage collection can happen. So it also

@@ -4,11 +4,13 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/htlcswitch/hop"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,6 +62,55 @@ func TestProcessRemoteAddsSparseAckFilterPreservesIndex(t *testing.T) {
 	require.Equal(t, add1.ID, forwarded[0].incomingHTLCID)
 	require.NotNil(t, forwarded[0].sourceRef)
 	require.Equal(t, uint16(1), forwarded[0].sourceRef.Index)
+}
+
+// TestProcessRemoteAddsReplaysAdmittedBlindedRelay asserts that a relay which
+// was durably admitted is re-forwarded after route blinding is disabled. The
+// forwarding decision predates the policy change, so rejecting it on replay
+// could strand an outgoing HTLC that the switch already accepted.
+func TestProcessRemoteAddsReplaysAdmittedBlindedRelay(t *testing.T) {
+	const (
+		chanAmt = btcutil.SatoshiPerBitcoin * 5
+		height  = uint64(42)
+	)
+
+	harness, err := newSingleLinkTestHarness(t, chanAmt, 0)
+	require.NoError(t, err)
+	require.NoError(t, harness.start())
+	t.Cleanup(harness.aliceLink.Stop)
+
+	coreLink, ok := harness.aliceLink.(*channelLink)
+	require.True(t, ok)
+	coreLink.cfg.DisallowRouteBlinding = true
+
+	nextHop := lnwire.NewShortChanIDFromInt(99)
+	add := makeSparseReplayTestAdd(t, 100, nextHop)
+	_, blinding := btcec.PrivKeyFromBytes([]byte("blinding point"))
+	add.BlindingPoint = tlv.SomeRecordT(
+		tlv.NewPrimitiveRecord[lnwire.BlindingPointTlvType](blinding),
+	)
+
+	pkg := channeldb.NewFwdPkg(
+		coreLink.ShortChanID(), height,
+		[]channeldb.LogUpdate{{UpdateMsg: add}}, nil,
+	)
+	pkg.State = channeldb.FwdStateProcessed
+	pkg.FwdFilter.Set(0)
+
+	var forwarded []*htlcPacket
+	coreLink.cfg.ForwardPackets = func(_ <-chan struct{}, _ bool,
+		packets ...*htlcPacket) error {
+
+		forwarded = append(forwarded, packets...)
+		return nil
+	}
+
+	coreLink.processRemoteAdds(pkg)
+
+	require.Len(t, forwarded, 1)
+	require.Equal(t, add.ID, forwarded[0].incomingHTLCID)
+	require.NotNil(t, forwarded[0].sourceRef)
+	require.Equal(t, uint16(0), forwarded[0].sourceRef.Index)
 }
 
 func makeSparseReplayTestAdd(t *testing.T, id uint64,

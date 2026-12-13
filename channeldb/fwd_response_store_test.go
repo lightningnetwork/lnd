@@ -14,6 +14,30 @@ import (
 // forwarding response store tests.
 var testFwdSource = lnwire.NewShortChanIDFromInt(42)
 
+// TestHistoricalFwdResponseCustomRecords asserts that stored responses above
+// the fresh-add admission limit remain readable after upgrade.
+func TestHistoricalFwdResponseCustomRecords(t *testing.T) {
+	t.Parallel()
+
+	const numRecords = 257
+	customRecords := make(lnwire.CustomRecords, numRecords)
+	for i := range numRecords {
+		customRecords[lnwire.MinCustomRecordsTlvType+uint64(i)] =
+			[]byte{byte(i)}
+	}
+
+	want := &lnwire.UpdateFulfillHTLC{
+		CustomRecords: customRecords,
+	}
+
+	var buf bytes.Buffer
+	require.NoError(t, serializeFwdResponse(&buf, want))
+
+	msg, err := deserializeFwdResponse(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	require.Equal(t, want, msg)
+}
+
 // addTestFwdPkg writes a forwarding package holding the given settle/fail
 // updates for the test source channel and returns it.
 func addTestFwdPkg(t *testing.T, cdb *ChannelStateDB, height uint64,

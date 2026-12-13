@@ -1331,9 +1331,7 @@ func BuildBlindedPathSet(paths []*zpay32.BlindedPaymentPath) (
 
 	marshalledPaths := make([]*routing.BlindedPayment, len(paths))
 	for i, path := range paths {
-		paymentPath := marshalBlindedPayment(path)
-
-		err := paymentPath.Validate()
+		paymentPath, err := marshalBlindedPayment(path)
 		if err != nil {
 			return nil, err
 		}
@@ -1347,13 +1345,12 @@ func BuildBlindedPathSet(paths []*zpay32.BlindedPaymentPath) (
 // marshalBlindedPayment marshals a zpay32.BLindedPaymentPath into a
 // routing.BlindedPayment.
 func marshalBlindedPayment(
-	path *zpay32.BlindedPaymentPath) *routing.BlindedPayment {
+	path *zpay32.BlindedPaymentPath) (*routing.BlindedPayment, error) {
 
-	return &routing.BlindedPayment{
+	payment := &routing.BlindedPayment{
 		BlindedPath: &sphinx.BlindedPath{
-			IntroductionPoint: path.Hops[0].BlindedNodePub,
-			BlindingPoint:     path.FirstEphemeralBlindingPoint,
-			BlindedHops:       path.Hops,
+			BlindingPoint: path.FirstEphemeralBlindingPoint,
+			BlindedHops:   path.Hops,
 		},
 		BaseFee:             path.FeeBaseMsat,
 		ProportionalFeeRate: path.FeeRate,
@@ -1362,6 +1359,14 @@ func marshalBlindedPayment(
 		HtlcMaximum:         path.HTLCMaxMsat,
 		Features:            path.Features,
 	}
+
+	if err := payment.Validate(); err != nil {
+		return nil, err
+	}
+
+	payment.BlindedPath.IntroductionPoint = path.Hops[0].BlindedNodePub
+
+	return payment, nil
 }
 
 // unmarshallRouteHints unmarshalls a list of route hints.

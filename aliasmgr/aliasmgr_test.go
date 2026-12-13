@@ -45,6 +45,63 @@ func TestAliasStorePeerAlias(t *testing.T) {
 	require.Equal(t, StartingAlias, storedAlias)
 }
 
+// TestAliasStoreRejectsZeroPeerAlias tests that the all-zero short channel ID
+// cannot be stored as a peer alias. The zero SCID is the manager's own "no
+// alias" sentinel, so storing it would make a later lookup report the alias as
+// missing even though the peer did send one.
+func TestAliasStoreRejectsZeroPeerAlias(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "testdb")
+	db, err := kvdb.Create(
+		kvdb.BoltBackendName, dbPath, true, kvdb.DefaultDBTimeout,
+		false,
+	)
+	require.NoError(t, err)
+	defer db.Close()
+
+	linkUpdater := func(shortID lnwire.ShortChannelID) error {
+		return nil
+	}
+
+	aliasStore, err := NewManager(db, linkUpdater)
+	require.NoError(t, err)
+
+	var chanID [32]byte
+	_, err = rand.Read(chanID[:])
+	require.NoError(t, err)
+
+	// The zero alias must be refused, and the lookup must still report the
+	// alias as absent rather than as present-but-zero.
+	err = aliasStore.PutPeerAlias(chanID, lnwire.ShortChannelID{})
+	require.ErrorIs(t, err, errZeroPeerAlias)
+
+	_, err = aliasStore.GetPeerAlias(chanID)
+	require.ErrorIs(t, err, errNoPeerAlias)
+
+	// A real alias for the same channel is still accepted, so the refusal
+	// is specific to the zero value.
+	err = aliasStore.PutPeerAlias(chanID, StartingAlias)
+	require.NoError(t, err)
+
+	storedAlias, err := aliasStore.GetPeerAlias(chanID)
+	require.NoError(t, err)
+	require.Equal(t, StartingAlias, storedAlias)
+
+	// Reject a zero rotation without replacing the previously saved alias.
+	err = aliasStore.PutPeerAlias(chanID, lnwire.ShortChannelID{})
+	require.ErrorIs(t, err, errZeroPeerAlias)
+	storedAlias, err = aliasStore.GetPeerAlias(chanID)
+	require.NoError(t, err)
+	require.Equal(t, StartingAlias, storedAlias)
+
+	reloadedStore, err := NewManager(db, linkUpdater)
+	require.NoError(t, err)
+	storedAlias, err = reloadedStore.GetPeerAlias(chanID)
+	require.NoError(t, err)
+	require.Equal(t, StartingAlias, storedAlias)
+}
+
 // TestAliasStoreRequest tests that the aliasStore delivers the expected SCID.
 func TestAliasStoreRequest(t *testing.T) {
 	t.Parallel()

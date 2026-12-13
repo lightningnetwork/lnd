@@ -63,6 +63,15 @@ type clusterGroup map[int32][]SweeperInput
 // 5. optionally split a cluster if it exceeds the max input limit.
 // 6. create input sets from each of the clusters.
 // 7. create an input set for each input that must be swept separately.
+//
+// Inputs stay strictly partitioned by exact policy deadline rather than being
+// batched across deadlines: BudgetInputSet validates a uniform deadline per
+// set, NewLinearFeeFunction prices sets with confTarget <= 1 immediately at
+// maxFeeRate (which would overcharge later-deadline claims if mixed into an
+// urgent batch), and StartingFeeRate persists on surviving inputs across failed
+// or replaced attempts. This intentionally trades off potential multi-block
+// thin-wallet lockup when all confirmed wallet UTXOs are already committed to
+// unconfirmed sweeps.
 func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 	// Filter out inputs that have a budget below min relay fee.
 	filteredInputs := b.filterInputs(inputs)
@@ -134,7 +143,63 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 		}
 	}
 
+	// Order healthy sets ahead of isolated outgoing Stage 1 timeouts so
+	// disputed timeout claims cannot starve healthy sweeps of scarce
+	// wallet UTXOs. Within each tier, order by nearest deadline, immediate
+	// flag, and descending budget.
+	sort.SliceStable(inputSets, func(i, j int) bool {
+		leftIsolated := isIsolatedOutgoingTimeout(inputSets[i])
+		rightIsolated := isIsolatedOutgoingTimeout(inputSets[j])
+		if leftIsolated != rightIsolated {
+			return !leftIsolated
+		}
+
+		leftDeadline := inputSets[i].DeadlineHeight()
+		rightDeadline := inputSets[j].DeadlineHeight()
+		if leftDeadline != rightDeadline {
+			return leftDeadline < rightDeadline
+		}
+
+		leftImmediate := inputSets[i].Immediate()
+		rightImmediate := inputSets[j].Immediate()
+		if leftImmediate != rightImmediate {
+			return leftImmediate
+		}
+
+		return inputSets[i].Budget() > inputSets[j].Budget()
+	})
+
 	return inputSets
+}
+
+// isOutgoingTimeout reports whether inp uses a Stage 1 outgoing HTLC timeout
+// witness type whose spend competes directly with the counterparty preimage.
+func isOutgoingTimeout(inp input.Input) bool {
+	wt, ok := inp.WitnessType().(input.StandardWitnessType)
+	if !ok {
+		return false
+	}
+
+	switch wt {
+	case input.HtlcOfferedTimeoutSecondLevelInputConfirmed,
+		input.TaprootHtlcLocalOfferedTimeout,
+		input.HtlcOfferedRemoteTimeout,
+		input.TaprootHtlcOfferedRemoteTimeout,
+		input.TaprootHtlcOfferedRemoteTimeoutFinal:
+
+		return true
+	default:
+		return false
+	}
+}
+
+// isIsolatedOutgoingTimeout reports whether set is a singleton non-batchable
+// Stage 1 outgoing HTLC timeout isolated after a foreign mempool conflict.
+func isIsolatedOutgoingTimeout(set InputSet) bool {
+	bs, ok := set.(*BudgetInputSet)
+
+	return ok && len(bs.inputs) == 1 && bs.inputs[0].params.NoInputBatch &&
+		isOutgoingTimeout(bs.inputs[0].Input)
 }
 
 // createInputSet takes a set of inputs which share the same deadline height

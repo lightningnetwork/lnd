@@ -8,6 +8,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/kvdb"
+	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -113,7 +114,34 @@ func TestTxRecord(t *testing.T) {
 	require.Equal(t, tr, result)
 }
 
-// TestGetTx asserts that the GetTx method behaves as expected.
+// TestTxRecordLegacyTLV asserts that historical TLV records decode cleanly.
+func TestTxRecordLegacyTLV(t *testing.T) {
+	t.Parallel()
+
+	var (
+		feeRate   uint64 = 1000
+		fee       uint64 = 2000
+		published        = true
+	)
+	stream, err := tlv.NewStream(
+		tlv.MakeBigSizeRecord(0, &feeRate),
+		tlv.MakeBigSizeRecord(1, &fee),
+		tlv.MakePrimitiveRecord(2, &published),
+	)
+	require.NoError(t, err)
+
+	var encoded bytes.Buffer
+	require.NoError(t, stream.Encode(&encoded))
+
+	record, err := deserializeTxRecord(&encoded)
+	require.NoError(t, err)
+	require.Equal(t, feeRate, record.FeeRate)
+	require.Equal(t, fee, record.Fee)
+	require.True(t, record.Published)
+}
+
+// TestGetTx asserts that the GetTx method behaves as expected and repeat
+// pre-publication StoreTx writes preserve Published without mutating callers.
 func TestGetTx(t *testing.T) {
 	t.Parallel()
 
@@ -143,13 +171,63 @@ func TestGetTx(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, tr, result)
 
+	// Arrange a pre-publication record on the already-stored Published
+	// TLV txid.
+	prePub := &TxRecord{
+		Txid:      txid,
+		FeeRate:   1000,
+		Fee:       10000,
+		Published: false,
+	}
+
+	// Act by writing prePub through StoreTx.
+	err = store.StoreTx(prePub)
+
+	// Assert StoreTx succeeds without mutating the caller's Published=false
+	// struct while database readback preserves Published=true.
+	require.NoError(t, err)
+	require.False(t, prePub.Published)
+
+	result, err = store.GetTx(txid)
+	require.NoError(t, err)
+	require.True(t, result.Published)
+
+	// Arrange a corrupt TLV byte slice directly inside txHashesBucket under
+	// corruptID before attempting any pre-publication StoreTx write.
+	corruptID := chainhash.Hash{7, 8, 9}
+	corruptBytes := []byte{0xff, 0x01}
+	err = kvdb.Update(cdb, func(tx kvdb.RwTx) error {
+		b := tx.ReadWriteBucket(txHashesBucketKey)
+		return b.Put(corruptID[:], corruptBytes)
+	}, func() {})
+	require.NoError(t, err)
+
+	// Act by calling StoreTx with Published false over the corrupt entry.
+	err = store.StoreTx(&TxRecord{
+		Txid:      corruptID,
+		FeeRate:   1000,
+		Fee:       10000,
+		Published: false,
+	})
+
+	// Assert StoreTx returns the decode error and leaves the original raw
+	// bytes in txHashesBucket intact.
+	require.Error(t, err)
+
+	err = kvdb.View(cdb, func(tx kvdb.RTx) error {
+		b := tx.ReadBucket(txHashesBucketKey)
+		require.Equal(t, corruptBytes, b.Get(corruptID[:]))
+		return nil
+	}, func() {})
+	require.NoError(t, err)
+
 	// Assert we get an error when querying a non-existing tx.
 	_, err = store.GetTx(chainhash.Hash{4, 5, 6})
 	require.ErrorIs(t, ErrTxNotFound, err)
 }
 
 // TestGetTxCompatible asserts that when there's old tx record data in the
-// database it can be successfully queried.
+// database it can be successfully queried and retains Published on StoreTx.
 func TestGetTxCompatible(t *testing.T) {
 	t.Parallel()
 
@@ -177,6 +255,27 @@ func TestGetTxCompatible(t *testing.T) {
 	require.Equal(t, txid, result.Txid)
 
 	// Assert the Published field is true.
+	require.True(t, result.Published)
+
+	// Arrange a pre-publication record targeting the legacy empty-slice
+	// entry whose existing row represents Published=true.
+	prePub := &TxRecord{
+		Txid:      txid,
+		FeeRate:   1000,
+		Fee:       10000,
+		Published: false,
+	}
+
+	// Act by overwriting the legacy entry with prePub via StoreTx.
+	err = store.StoreTx(prePub)
+
+	// Assert StoreTx preserves Published=true in storage and leaves the
+	// caller's Published=false struct untouched.
+	require.NoError(t, err)
+	require.False(t, prePub.Published)
+
+	result, err = store.GetTx(txid)
+	require.NoError(t, err)
 	require.True(t, result.Published)
 }
 

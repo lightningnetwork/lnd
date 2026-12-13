@@ -4,6 +4,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -30,7 +31,7 @@ func (s *MockSweeperStore) IsOurTx(hash chainhash.Hash) bool {
 	return args.Bool(0)
 }
 
-// StoreTx stores a tx we are about to publish.
+// StoreTx stores a sweep transaction intent or completed publication.
 func (s *MockSweeperStore) StoreTx(tr *TxRecord) error {
 	args := s.Called(tr)
 	return args.Error(0)
@@ -182,6 +183,59 @@ func (m *MockWallet) FetchTx(txid chainhash.Hash) (*wire.MsgTx, error) {
 	return args.Get(0).(*wire.MsgTx), args.Error(1)
 }
 
+// FetchOutpointInfo returns wallet metadata for a prior output.
+func (m *MockWallet) FetchOutpointInfo(
+	outpoint *wire.OutPoint) (*lnwallet.Utxo, error) {
+
+	args := m.Called(outpoint)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).(*lnwallet.Utxo), args.Error(1)
+}
+
+// ListTransactionDetails returns wallet transactions in the requested range.
+func (m *MockWallet) ListTransactionDetails(startHeight, endHeight int32,
+	accountFilter string, indexOffset uint32,
+	maxTransactions uint32) ([]*lnwallet.TransactionDetail, uint64,
+	uint64, error) {
+
+	args := m.Called(
+		startHeight, endHeight, accountFilter, indexOffset,
+		maxTransactions,
+	)
+	var details []*lnwallet.TransactionDetail
+	if args.Get(0) != nil {
+		details = args.Get(0).([]*lnwallet.TransactionDetail)
+	}
+
+	return details, args.Get(1).(uint64), args.Get(2).(uint64),
+		args.Error(3)
+}
+
+// LockedOutpoints returns the wallet's transiently locked outputs.
+func (m *MockWallet) LockedOutpoints() []*wire.OutPoint {
+	args := m.Called()
+	if args.Get(0) == nil {
+		return nil
+	}
+
+	return args.Get(0).([]*wire.OutPoint)
+}
+
+// ListLeasedOutputs returns the wallet's durable output leases.
+func (m *MockWallet) ListLeasedOutputs() ([]*base.ListLeasedOutputResult,
+	error) {
+
+	args := m.Called()
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).([]*base.ListLeasedOutputResult), args.Error(1)
+}
+
 // CancelRebroadcast is used to inform the rebroadcaster sub-system
 // that it no longer needs to try to rebroadcast a transaction. This is
 // used to ensure that invalid transactions (inputs spent) aren't
@@ -207,6 +261,7 @@ func (m *MockWallet) GetTransactionDetails(txHash *chainhash.Hash) (
 // MockInputSet is a mock implementation of the InputSet interface.
 type MockInputSet struct {
 	mock.Mock
+	walletInputs []wire.OutPoint
 }
 
 // Compile-time constraint to ensure MockInputSet implements InputSet.
@@ -238,6 +293,11 @@ func (m *MockInputSet) AddWalletInputs(wallet Wallet,
 	args := m.Called(wallet, relayFeeRate, excludedInputs)
 
 	return args.Error(0)
+}
+
+// WalletInputOutpoints returns the wallet inputs selected by this set.
+func (m *MockInputSet) WalletInputOutpoints() []wire.OutPoint {
+	return append([]wire.OutPoint(nil), m.walletInputs...)
 }
 
 // NeedWalletInput returns true if the input set needs more wallet

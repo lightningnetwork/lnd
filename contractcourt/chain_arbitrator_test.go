@@ -1,6 +1,7 @@
 package contractcourt
 
 import (
+	"bytes"
 	"net"
 	"testing"
 
@@ -10,10 +11,14 @@ import (
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/clock"
+	"github.com/lightningnetwork/lnd/fn/v2"
+	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/graph/db/models"
+	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lntest/mock"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -284,5 +289,214 @@ func TestShouldSuppressClosedChannelNotify(t *testing.T) {
 			)
 			require.Equal(t, tc.wantSuppress, got)
 		})
+	}
+}
+
+// TestActiveArbitratorShortChanID checks the routing SCID used for deadline
+// lookups, close summaries and resolvers after a pending channel confirms.
+func TestActiveArbitratorShortChanID(t *testing.T) {
+	t.Parallel()
+
+	var (
+		live    = lnwire.NewShortChanIDFromInt(101)
+		watcher = lnwire.NewShortChanIDFromInt(102)
+		alias   = lnwire.ShortChannelID{BlockHeight: 16_000_000}
+	)
+
+	for _, tc := range []struct {
+		name                  string
+		signal, summary, want lnwire.ShortChannelID
+		tombstone             bool
+	}{
+		{name: "live", signal: live, summary: watcher, want: live},
+		{name: "watcher", summary: watcher, want: watcher},
+		{name: "persisted alias", want: alias},
+		{name: "tombstone persisted alias",
+			want: alias, tombstone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			alice, _, err := lnwallet.CreateTestChannels(
+				t, channeldb.SingleFunderTweaklessBit|
+					channeldb.ZeroConfBit,
+				channeldb.OptionTombstoneClosedChannels(
+					tc.tombstone),
+			)
+			require.NoError(t, err)
+			state := alice.State()
+			cdb := testChannelStateDB(t, state)
+			point := state.FundingOutpoint
+
+			// The watcher began tracking this channel before the
+			// funding manager had assigned a SCID.
+			startup, err := cdb.FetchChannel(point)
+			require.NoError(t, err)
+			startup.ShortChannelID = lnwire.ShortChannelID{}
+			var queried models.CircuitKey
+			cfg := ChainArbitratorConfig{
+				Clock:               clock.NewDefaultClock(),
+				NotifyClosedChannel: func(wire.OutPoint) {},
+				QueryIncomingCircuit: func(
+					out models.CircuitKey,
+				) *models.CircuitKey {
+
+					queried = out
+					if out.ChanID != live {
+						return nil
+					}
+
+					return &models.CircuitKey{
+						ChanID: live, HtlcID: 4,
+					}
+				},
+			}
+			chainArb := NewChainArbitrator(cfg, cdb.GetParentDB())
+			arb, err := newActiveChannelArbitrator(
+				startup, chainArb, &ChainEventSubscription{},
+			)
+			require.NoError(t, err)
+			chainArb.activeChannels[point] = arb
+			require.NoError(t, arb.Start(nil, newBeatFromHeight(0)))
+			t.Cleanup(func() { require.NoError(t, arb.Stop()) })
+
+			// If the funding manager shares the channel object,
+			// MarkAsOpen can precede the first signal update.
+			if !tc.signal.IsDefault() {
+				require.NoError(t, startup.MarkAsOpen(alias))
+				htlc := channeldb.HTLC{HtlcIndex: 7}
+				arb.cfg.FindOutgoingHTLCDeadline(htlc)
+				require.Equal(t, models.CircuitKey{
+					ChanID: alias, HtlcID: htlc.HtlcIndex,
+				}, queried)
+
+				arb.UpdateContractSignals(&ContractSignals{
+					ShortChanID: tc.signal,
+				})
+				arb.notifyContractUpdate(&ContractUpdate{
+					HtlcKey: LocalHtlcSet,
+					Htlcs: []channeldb.HTLC{{
+						Incoming:      true,
+						HtlcIndex:     4,
+						RefundTimeout: 144,
+					}},
+				})
+				deadline := arb.cfg.FindOutgoingHTLCDeadline(
+					htlc,
+				)
+				require.Equal(t, tc.signal, queried.ChanID)
+				require.Equal(t, fn.Some(int32(144)), deadline)
+			}
+
+			// The persisted routing ID remains the alias even
+			// after the zero-conf channel gets its confirmed SCID.
+			require.NoError(t, state.MarkAsOpen(alias))
+			require.NoError(t, state.MarkRealScid(watcher))
+			summary := &channeldb.ChannelCloseSummary{
+				ChanPoint:   point,
+				ShortChanID: tc.summary,
+				RemotePub:   state.IdentityPub,
+				IsPending:   true,
+			}
+			require.NoError(t, arb.cfg.MarkChannelClosed(summary))
+			closed, err := cdb.FetchClosedChannel(&point)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, closed.ShortChanID)
+			require.Equal(t, tc.want, arb.cfg.ShortChanID)
+			require.IsType(t, (*boltArbitratorLog)(nil), arb.log)
+			log, _ := arb.log.(*boltArbitratorLog)
+			require.Equal(t, tc.want, log.cfg.ShortChanID)
+			require.Equal(t, tc.summary, summary.ShortChanID)
+			require.Nil(t, summary.RemoteCurrentRevocation)
+		})
+	}
+}
+
+// TestPendingArbitratorShortChanID loads a pre-upgrade close summary and checks
+// that the restarted arbitrator, and the resolvers its log decodes, use the
+// channel's current SCID when the closed channel history is available.
+func TestPendingArbitratorShortChanID(t *testing.T) {
+	t.Parallel()
+
+	alice, _, err := lnwallet.CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit,
+	)
+	require.NoError(t, err)
+	state := alice.State()
+	cdb := testChannelStateDB(t, state)
+	db := cdb.GetParentDB()
+	point := state.FundingOutpoint
+	scid := state.ShortChanID()
+
+	summary := channeldb.ChannelCloseSummary{
+		ChanPoint: point,
+		RemotePub: state.IdentityPub,
+		IsPending: true,
+		CloseType: channeldb.RemoteForceClose,
+	}
+	require.NoError(t, state.CloseChannel(&summary))
+	const knownID, unknownID = 7, 8
+
+	// Write the legacy summary directly so the current close transaction
+	// cannot repair the fixture. The second outpoint has no history.
+	noHistory := point
+	noHistory.Index++
+	summary.ShortChanID = lnwire.ShortChannelID{}
+	for _, op := range []wire.OutPoint{point, noHistory} {
+		summary.ChanPoint = op
+		var key, value bytes.Buffer
+		require.NoError(t, graphdb.WriteOutpoint(&key, &op))
+		require.NoError(t, chanstate.SerializeChannelCloseSummary(
+			&value, &summary,
+		))
+		err := kvdb.Update(db, func(tx kvdb.RwTx) error {
+			b := tx.ReadWriteBucket(
+				chanstate.ClosedChannelBucketKey(),
+			)
+
+			return b.Put(key.Bytes(), value.Bytes())
+		}, func() {})
+		require.NoError(t, err)
+	}
+
+	var queried models.CircuitKey
+	chainArb := NewChainArbitrator(ChainArbitratorConfig{
+		QueryIncomingCircuit: func(
+			out models.CircuitKey,
+		) *models.CircuitKey {
+
+			queried = out
+			return nil
+		},
+	}, db)
+	require.NoError(t, chainArb.loadPendingCloseChannels())
+	for _, op := range []wire.OutPoint{point, noHistory} {
+		want := lnwire.ShortChannelID{}
+		htlc := channeldb.HTLC{HtlcIndex: unknownID}
+		hasHistory := op == point
+		if hasHistory {
+			want = scid
+			htlc.HtlcIndex = knownID
+		}
+		arb := chainArb.activeChannels[op]
+		require.NotNil(t, arb)
+		require.Equal(t, want, arb.cfg.ShortChanID)
+		arb.cfg.FindOutgoingHTLCDeadline(htlc)
+		require.Equal(t, want, queried.ChanID)
+
+		// The log supplies the SCID when it decodes a resolver. The
+		// index is supplied separately from the commitment HTLC set.
+		success := &htlcSuccessResolver{
+			htlcResolution: lnwallet.IncomingHtlcResolution{
+				ClaimOutpoint: testChanPoint1,
+				SweepSignDesc: testSignDesc,
+			},
+		}
+		err := arb.log.InsertUnresolvedContracts(nil, success)
+		require.NoError(t, err)
+		resolvers, err := arb.log.FetchUnresolvedContracts()
+		require.NoError(t, err)
+		require.Len(t, resolvers, 1)
+		require.IsType(t, (*htlcSuccessResolver)(nil), resolvers[0])
+		resolver, _ := resolvers[0].(*htlcSuccessResolver)
+		require.Equal(t, want, resolver.ShortChanID)
 	}
 }

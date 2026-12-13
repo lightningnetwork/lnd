@@ -159,6 +159,22 @@ func newConfNtfnSet() *confNtfnSet {
 	}
 }
 
+// notifyHistoricalConfDone signals that a confirmation notification no longer
+// has a historical scan in flight.
+func notifyHistoricalConfDone(ntfn *ConfNtfn) {
+	select {
+	case ntfn.Event.HistoricalScanDone <- struct{}{}:
+	default:
+	}
+}
+
+// notifyHistoricalConfSetDone signals every subscriber in a confirmation set.
+func notifyHistoricalConfSetDone(confSet *confNtfnSet) {
+	for _, ntfn := range confSet.ntfns {
+		notifyHistoricalConfDone(ntfn)
+	}
+}
+
 // spendNtfnSet holds all known, registered spend notifications for a spend
 // request (outpoint/output script). If duplicate notifications are requested,
 // only one historical dispatch will be spawned to ensure redundant scans are
@@ -813,6 +829,7 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 				return nil, err
 			}
 		}
+		notifyHistoricalConfDone(ntfn)
 
 		return &ConfRegistration{
 			Event:              ntfn.Event,
@@ -885,6 +902,7 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 		// notifier can start delivering messages for it immediately.
 		if confSet.pendingRescans == 0 {
 			confSet.rescanStatus = rescanComplete
+			notifyHistoricalConfDone(ntfn)
 		}
 		return &ConfRegistration{
 			Event:              ntfn.Event,
@@ -994,6 +1012,10 @@ func (n *TxNotifier) UpdateConfDetails(confRequest ConfRequest,
 
 	if confSet.pendingRescans > 0 {
 		confSet.pendingRescans--
+	}
+
+	if confSet.pendingRescans == 0 {
+		defer notifyHistoricalConfSetDone(confSet)
 	}
 
 	// Keep the active confirmation. If this scan found an older payment

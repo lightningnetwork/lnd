@@ -69,6 +69,7 @@ watchtower:
       --watchtower.externalip=                                Add interfaces/ports where the watchtower can accept peer connections
       --watchtower.readtimeout=                               Duration the watchtower server will wait for messages to be received before hanging up on client connections
       --watchtower.writetimeout=                              Duration the watchtower server will wait for messages to be written before hanging up on client connections
+      --watchtower.max-reserved-updates=                      The maximum number of update slots that all watchtower sessions may reserve (default: 4194304)
 ...
 ```
 
@@ -142,6 +143,23 @@ watchtower database at `/path/to/towerdir/bitcoin/mainnet/watchtower.db`.
 
 On Linux, for example, the default watchtower database will be located at:
 `/home/$USER/.lnd/data/watchtower/bitcoin/mainnet/watchtower.db`
+
+### Session Reservation Budget
+
+The `watchtower.max-reserved-updates` option limits the total number of update
+slots reserved by sessions in the watchtower database. The value must be
+positive and defaults to 4,194,304 slots (2^22). Each session reserves
+`max(1024, MaxUpdates)` slots, where `MaxUpdates` is the maximum negotiated with
+that client. This accounts for both the promised updates and the fixed storage
+overhead of admitting many small sessions.
+
+The database persists the aggregate reservation count. During the first
+upgrade to a version with this option, `lnd` reconstructs the count from all
+existing sessions. Existing sessions remain valid and may use their promised
+updates even if the reconstructed count exceeds the configured limit. In that
+case, the tower rejects only new reservations and reservation increases until
+deletions or decreases bring usage back under the limit. Lowering the option
+therefore does not invalidate existing sessions.
 
 ## Configuring a Watchtower Client
 

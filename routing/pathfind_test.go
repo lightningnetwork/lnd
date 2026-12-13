@@ -4142,6 +4142,153 @@ func TestBlindedRouteConstruction(t *testing.T) {
 	require.Equal(t, expectedRoute, route)
 }
 
+// TestNewRouteRejectsMixedBlindedPayments tests that newRoute rejects a
+// path that stitches together edges from two different blinded paths.
+// Such a route can be selected by findPath when two blinded paths of the
+// payment's path set share vertices, but it isn't coherent: the encrypted
+// data only makes sense for a single blinded path.
+func TestNewRouteRejectsMixedBlindedPayments(t *testing.T) {
+	t.Parallel()
+
+	var (
+		_, alicePk       = btcec.PrivKeyFromBytes([]byte{2})
+		_, carolPk       = btcec.PrivKeyFromBytes([]byte{3})
+		_, daveBlindedPk = btcec.PrivKeyFromBytes([]byte{4})
+		_, eveBlindedPk  = btcec.PrivKeyFromBytes([]byte{5})
+		_, blindingPk    = btcec.PrivKeyFromBytes([]byte{9})
+
+		carolVertex       = route.NewVertex(carolPk)
+		daveBlindedVertex = route.NewVertex(daveBlindedPk)
+
+		currentHeight uint32 = 100
+
+		cipherText = bytes.Repeat([]byte{1}, 32)
+	)
+
+	// A two-hop blinded path: carol (introduction point) -> dave.
+	blindedPath := &sphinx.BlindedPath{
+		IntroductionPoint: carolPk,
+		BlindingPoint:     blindingPk,
+		BlindedHops: []*sphinx.BlindedHopInfo{
+			{CipherText: cipherText},
+			{
+				BlindedNodePub: daveBlindedPk,
+				CipherText:     cipherText,
+			},
+		},
+	}
+
+	blindedPayment := &BlindedPayment{
+		BlindedPath:     blindedPath,
+		CltvExpiryDelta: 120,
+		HtlcMinimum:     1,
+		HtlcMaximum:     100_000,
+		Features:        tlvFeatures,
+	}
+
+	require.NoError(t, blindedPayment.Validate())
+
+	// Both "paths" below are two hops long, so the dummy NUMS target is
+	// appended by the path set constructor. The mixed path enters the
+	// blinded portion of the route via path one's carol -> dave edge, then
+	// "continues" along a second, distinct blinded payment that happens
+	// to claim dave as its introduction point.
+	secondBlindedPayment := &BlindedPayment{
+		BlindedPath: &sphinx.BlindedPath{
+			IntroductionPoint: daveBlindedPk,
+			BlindingPoint:     blindingPk,
+			BlindedHops: []*sphinx.BlindedHopInfo{
+				{CipherText: cipherText},
+				{
+					BlindedNodePub: eveBlindedPk,
+					CipherText:     cipherText,
+				},
+			},
+		},
+		CltvExpiryDelta: 120,
+		HtlcMinimum:     1,
+		HtlcMaximum:     100_000,
+		Features:        tlvFeatures,
+	}
+	require.NoError(t, secondBlindedPayment.Validate())
+
+	_, err := NewBlindedPaymentPathSet(
+		[]*BlindedPayment{blindedPayment, secondBlindedPayment},
+	)
+	require.ErrorIs(t, err, errBlindedPathOverlap)
+
+	// Bypass admission to exercise the route-construction guard directly.
+	// Production callers cannot construct this path set.
+	blindedPathSet := &BlindedPaymentPathSet{
+		paths: []*BlindedPayment{
+			blindedPayment, secondBlindedPayment,
+		},
+	}
+
+	blindedEdges, err := blindedPayment.toRouteHints()
+	require.NoError(t, err)
+
+	secondBlindedEdges, err := secondBlindedPayment.toRouteHints()
+	require.NoError(t, err)
+
+	var (
+		firstHopEdge  = blindedEdges[carolVertex][0]
+		secondHopEdge = secondBlindedEdges[daveBlindedVertex][0]
+	)
+
+	sourceVertex := route.NewVertex(alicePk)
+	introEdge := &unifiedEdge{
+		policy: &models.CachedEdgePolicy{
+			ToNodePubKey: func() route.Vertex {
+				return carolVertex
+			},
+		},
+	}
+	edges := []*unifiedEdge{
+		introEdge,
+		{
+			policy:         firstHopEdge.EdgePolicy(),
+			blindedPayment: blindedPayment,
+		},
+		{
+			policy:         secondHopEdge.EdgePolicy(),
+			blindedPayment: secondBlindedPayment,
+		},
+	}
+
+	finalHopParams := finalHopParams{
+		amt:      100,
+		totalAmt: 100,
+	}
+
+	// The mixed path must be rejected with an error, not panic.
+	_, err = newRoute(
+		sourceVertex, edges, currentHeight, finalHopParams,
+		blindedPathSet,
+	)
+	require.ErrorIs(t, err, errBlindedPaymentMix)
+
+	// Even a malformed route that labels every edge with one payment must
+	// fail with an error rather than index past that payment's encrypted
+	// hop data.
+	overflowEdges := []*unifiedEdge{
+		introEdge,
+		{
+			policy:         firstHopEdge.EdgePolicy(),
+			blindedPayment: blindedPayment,
+		},
+		{
+			policy:         secondHopEdge.EdgePolicy(),
+			blindedPayment: blindedPayment,
+		},
+	}
+	_, err = newRoute(
+		sourceVertex, overflowEdges, currentHeight, finalHopParams,
+		blindedPathSet,
+	)
+	require.ErrorContains(t, err, "more hops")
+}
+
 // TestLastHopPayloadSize tests the final hop payload size. The final hop
 // payload structure differes from the intermediate hop payload for both the
 // non-blinded and blinded case.

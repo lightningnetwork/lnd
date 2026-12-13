@@ -41,12 +41,10 @@ func (b *breachResolver) ResolverKey() []byte {
 	return key[:]
 }
 
-// Resolve queries the BreachArbitrator to see if the justice transaction has
-// been broadcast.
+// Resolve waits for the BreachArbitrator to finish sweeping the breached
+// channel's outputs through UtxoSweeper and clean up its retribution record.
 //
 // NOTE: Part of the ContractResolver interface.
-//
-// TODO(yy): let sweeper handle the breach inputs.
 func (b *breachResolver) Resolve() (ContractResolver, error) {
 	if !b.subscribed {
 		complete, err := b.SubscribeBreachComplete(
@@ -123,12 +121,11 @@ func newBreachResolverFromReader(r io.Reader, resCfg ResolverConfig) (
 // interface.
 var _ ContractResolver = (*breachResolver)(nil)
 
-// Launch offers the breach outputs to the sweeper - currently it's a NOOP as
-// the outputs here are not offered to the sweeper.
+// Launch marks the breachResolver as launched. BreachArbitrator offers
+// breached outputs to UtxoSweeper directly, so Launch does not submit separate
+// sweep requests here.
 //
 // NOTE: Part of the ContractResolver interface.
-//
-// TODO(yy): implement it once the outputs are offered to the sweeper.
 func (b *breachResolver) Launch() error {
 	if b.isLaunched() {
 		b.log.Tracef("already launched")

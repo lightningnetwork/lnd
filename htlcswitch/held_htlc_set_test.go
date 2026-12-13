@@ -242,6 +242,32 @@ func TestHeldHtlcSetReleaseAllOffChainHeldKeepsOnChain(t *testing.T) {
 	fwd.AssertNotCalled(t, "Resume")
 }
 
+// TestHeldHtlcSetReleaseAllOffChainHeldKeepsAuthRequired verifies an optional
+// interceptor disconnect keeps off-chain entries that may only be resumed by an
+// explicit interceptor resolution, while ordinary entries are released.
+func TestHeldHtlcSetReleaseAllOffChainHeldKeepsAuthRequired(t *testing.T) {
+	set := newHeldHtlcSet()
+
+	authKey := testCircuitKey()
+	authFwd := newMockInterceptedForward(authKey, 100)
+
+	plainKey := models.CircuitKey{
+		ChanID: authKey.ChanID,
+		HtlcID: authKey.HtlcID + 1,
+	}
+	plainFwd := newMockInterceptedForward(plainKey, 100)
+	plainFwd.On("Resume").Return(nil).Once()
+
+	require.NoError(t, set.addAuthRequiredOffChain(authFwd))
+	require.NoError(t, set.addOffChain(plainFwd))
+	require.Empty(t, set.releaseAllOffChainHeld())
+
+	require.True(t, set.exists(authKey))
+	require.False(t, set.exists(plainKey))
+	authFwd.AssertNotCalled(t, "Resume")
+	plainFwd.AssertExpectations(t)
+}
+
 // TestHeldHtlcSetReleaseAllOffChainHeldKeepsReleaseErrors verifies release
 // errors leave off-chain entries available for later resolution or expiry.
 func TestHeldHtlcSetReleaseAllOffChainHeldKeepsReleaseErrors(t *testing.T) {

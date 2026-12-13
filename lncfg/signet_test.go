@@ -3,6 +3,7 @@ package lncfg_test
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -53,7 +54,7 @@ func TestSignetChallengeDigestSuccess(t *testing.T) {
 			t.Parallel()
 
 			params := chaincfg.CustomSignetParams(tc.challenge, nil)
-			payload := append(tc.prefix, tc.challenge...)
+			payload := slices.Concat(tc.prefix, tc.challenge)
 			expected := chainhash.DoubleHashB(payload)
 
 			digest := lncfg.SignetChallengeDigest(tc.challenge)

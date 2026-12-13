@@ -6,10 +6,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"math"
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lightningnetwork/lnd/build"
@@ -638,183 +638,50 @@ func TestResponseError(t *testing.T) {
 	msf.stream.waitRecv(t, 3)
 }
 
-// TestStreamCreationBackoff tests that the client will retry to create a stream
-// if the stream creation fails, and that the backoff duration before retrying
-// to set up the stream again increases with each failed attempt.
+// TestStreamCreationBackoff checks the initial delay, the 1.5x increase,
+// the cap, and the reset after a successful handshake.
 func TestStreamCreationBackoff(t *testing.T) {
 	t.Parallel()
 
-	// Arrange the exact connection and wire traffic before starting the
-	// client; fixture cleanup verifies each mock once after shutdown.
-	msf := newMockStreamFeeder(t)
-	msf.expectStreamFailures(4)
-	msf.expectStream(t, 1, 2)
-	next := msf.expectStream(t, 1, 0)
+	synctest.Test(t, func(t *testing.T) {
+		msf := newMockStreamFeeder(t)
+		msf.expectStreamFailures(4)
+		msf.expectStream(t, 1, 2)
+		next := msf.expectStream(t, 1, 0)
 
-	client := newTestRemoteSignerClient(t, msf, false)
-	defer func() {
-		// Ensure that the remote signer client is stopped successfully
-		// after the test.
-		require.NoError(t, client.Stop())
-	}()
+		client := newTestRemoteSignerClient(t, msf, false)
+		defer func() {
+			require.NoError(t, client.Stop())
+		}()
 
-	// For testing purposes, we set the max retry timeout to a value that
-	// ensures that the retry timeout will be capped on the fourth backoff.
-	client.maxRetryTimeout = defaultRetryTimeout * 3
+		// The first attempt waits on the unbuffered streamCreated
+		// channel. Set the cap before allowing the first retry.
+		client.maxRetryTimeout = 3 * time.Second
+		require.ErrorIs(t, <-msf.streamCreated, ErrStreamError)
 
-	// Act by observing the four arranged connection failures. Their
-	// timestamps expose the public retry backoff before either success.
-	err := <-msf.streamCreated
-	require.Equal(t, ErrStreamError, err)
+		// Virtual time advances only while all goroutines are blocked.
+		// Check the delays exactly, independently of host scheduling.
+		checkRetry := func(delay time.Duration, wantErr error) {
+			t.Helper()
 
-	lastStreamCreationAttempt := time.Now()
+			start := time.Now()
+			err := <-msf.streamCreated
+			require.ErrorIs(t, err, wantErr)
+			require.Equal(t, delay, time.Since(start))
+		}
 
-	// The first time the client fails to set up a stream, we expect that
-	// the client will retry to create the stream after the default retry
-	// timeout, without any multiplied backoff. Once that happens, the
-	// streamCreated channel should receive the ErrStreamError.
-	err = <-msf.streamCreated
-	require.Equal(t, ErrStreamError, err)
+		checkRetry(time.Second, ErrStreamError)
+		checkRetry(1500*time.Millisecond, ErrStreamError)
+		checkRetry(2250*time.Millisecond, ErrStreamError)
+		checkRetry(3*time.Second, nil)
 
-	// Assert each measured interval follows the configured backoff. We
-	// allow a small margin of error (100ms) on the range bound to account
-	// for the time it takes to execute the test code. We also allow a small
-	// margin of error (10ms) on the lower bound to account for the time the
-	// code execution takes between the creation of the stream, and when
-	// retryBackoff is set.
-	retryBackoff := time.Since(lastStreamCreationAttempt)
-	expectedBackoff := time.Duration(float64(defaultRetryTimeout) *
-		math.Pow(float64(retryMultiplier), 0))
-	require.GreaterOrEqual(
-		t, retryBackoff, expectedBackoff-10*time.Millisecond,
-	)
-	require.LessOrEqual(
-		t, retryBackoff, expectedBackoff+100*time.Millisecond,
-	)
-
-	// Reset the last attempt time, so we can check the next retry.
-	lastStreamCreationAttempt = time.Now()
-
-	// Now let's wait until the client retries to create the stream again.
-	// This time we expect that a multiplier of retryMultiplier^1 has been
-	// applied to the backoff duration.
-	err = <-msf.streamCreated
-	require.Equal(t, ErrStreamError, err)
-
-	// Verify that the retry backoff is within the expected range, with the
-	// multiplier applied.
-	retryBackoff = time.Since(lastStreamCreationAttempt)
-
-	// The second backoff should have the multiplier applied once, therefore
-	// the multiplier raised to the power of 1.
-	expectedBackoff = time.Duration(float64(defaultRetryTimeout) *
-		math.Pow(float64(retryMultiplier), 1))
-
-	// Verify that the retry backoff is within the expected range.
-	require.GreaterOrEqual(
-		t, retryBackoff, expectedBackoff-10*time.Millisecond,
-	)
-	require.LessOrEqual(
-		t, retryBackoff, expectedBackoff+100*time.Millisecond,
-	)
-
-	// Reset the last attempt time, so that we can check that the retry
-	// timeout correctly gets multiplied again.
-	lastStreamCreationAttempt = time.Now()
-
-	// Now let's wait until the client retries to create the stream again.
-	// This time we expect that a multiplier of retryMultiplier^2 has been
-	// applied to the backoff duration.
-	err = <-msf.streamCreated
-	require.Equal(t, ErrStreamError, err)
-
-	// Verify that the retry backoff is within the expected range, with the
-	// multiplier applied.
-	retryBackoff = time.Since(lastStreamCreationAttempt)
-
-	// The third backoff should have the multiplier applied twice, therefore
-	// the multiplier raised to the power of 2.
-	expectedBackoff = time.Duration(float64(defaultRetryTimeout) *
-		math.Pow(float64(retryMultiplier), 2))
-
-	// Verify that the retry backoff is within the expected range.
-	require.GreaterOrEqual(
-		t, retryBackoff, expectedBackoff-10*time.Millisecond,
-	)
-	require.LessOrEqual(
-		t, retryBackoff, expectedBackoff+100*time.Millisecond,
-	)
-
-	// The next arranged attempt succeeds. Completing its handshake resets
-	// the retry delay without changing any expectations during Act.
-
-	// Reset the last attempt time, so we can check the next retry.
-	lastStreamCreationAttempt = time.Now()
-
-	// Now let's wait until the client retries to create the stream again.
-	// Even though the creation will succeed, it'll still take the expected
-	// backoff time before the client attempts to make the successful stream
-	// creation. However, since we capped the maximum retry timeout, and
-	// this was the third time the retry timeout was multiplied, the maximum
-	// retry timeout should have been reached. Therefore, we expect the
-	// retry timeout to be set to client.maxRetryTimeout.
-	err = <-msf.streamCreated
-
-	// We expect the stream creation to succeed this time.
-	require.NoError(t, err)
-
-	// Verify that the retry backoff is within the expected range, with the
-	// multiplier applied.
-	retryBackoff = time.Since(lastStreamCreationAttempt)
-
-	// The fourth backoff should have the multiplier applied three times,
-	// which would result in a backoff larger than the client’s
-	// maxRetryTimeout. Therefore, the backoff should have been capped at
-	// the client’s maxRetryTimeout.
-	expectedBackoff = client.maxRetryTimeout
-
-	// Verify that the retry backoff was capped.
-	require.GreaterOrEqual(
-		t, retryBackoff, expectedBackoff-10*time.Millisecond,
-	)
-	require.LessOrEqual(
-		t, retryBackoff, expectedBackoff+100*time.Millisecond,
-	)
-
-	// As the steam creation was successful, the client will proceed with
-	// the handshake procedure before the stream creation is considered
-	// successful. We therefore need to simulate the handshake procedure.
-	err = msf.stream.handleHandshake(t)
-	require.NoError(t, err)
-
-	// Now let's cause the stream to fail again, to verify that the client
-	// reset the backoff to the default value, as the last stream creation
-	// attempt was successful.
-	err = msf.stream.recvErr(ErrStreamCanceled)
-	require.NoError(t, err)
-
-	// Reset the last attempt time, so we can check the next retry.
-	lastStreamCreationAttempt = time.Now()
-
-	// Now let's wait till the client retries to create the stream again.
-	err = <-msf.streamCreated
-	// We expect the stream creation to also succeed this time.
-	require.NoError(t, err)
-
-	// As the backoff is reset to the default value, we expect that no
-	// multiplier has been applied to the backoff duration.
-	retryBackoff = time.Since(lastStreamCreationAttempt)
-	expectedBackoff = time.Duration(float64(defaultRetryTimeout) *
-		math.Pow(float64(retryMultiplier), 0))
-
-	// Verify that the retry backoff is within the expected range.
-	require.GreaterOrEqual(
-		t, retryBackoff, expectedBackoff-10*time.Millisecond,
-	)
-	require.LessOrEqual(
-		t, retryBackoff, expectedBackoff+100*time.Millisecond,
-	)
-	next.waitSend(t)
+		// Once a connection succeeds, a disconnect should restart
+		// the schedule at the initial delay.
+		require.NoError(t, msf.stream.handleHandshake(t))
+		require.NoError(t, msf.stream.recvErr(ErrStreamCanceled))
+		checkRetry(time.Second, nil)
+		next.waitSend(t)
+	})
 }
 
 // mockWalletKitServer is a mock walletrpc.WalletKitServer implementation that

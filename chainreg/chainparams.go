@@ -14,8 +14,7 @@ type BitcoinNetParams struct {
 	CoinType uint32
 
 	// SignetChallengeDigest stores the 32-byte Signet challenge digest
-	// DoubleSHA256(byte(len(challenge)) || challenge) when SigNet is
-	// active.
+	// of the CompactSize-prefixed challenge when Signet is active.
 	SignetChallengeDigest []byte
 }
 

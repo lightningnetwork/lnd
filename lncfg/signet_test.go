@@ -11,37 +11,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSignetChallengeDigestSuccess verifies that SignetChallengeDigest returns
-// the DoubleSHA256 length-prefixed digest matching CustomSignetParams network
-// magic for both the 71-byte default challenge and a custom challenge >= 253
-// bytes.
+// TestSignetChallengeDigestSuccess checks the entire digest against explicit
+// CompactSize encodings and its network prefix against chaincfg.
 func TestSignetChallengeDigestSuccess(t *testing.T) {
 	t.Parallel()
-
-	// Arrange: Compute reference digests for both standard 71-byte and
-	// 260-byte custom Signet challenges using single-byte length prefixes.
-	defaultChallenge := chaincfg.DefaultSignetChallenge
-	customChallenge := bytes.Repeat([]byte{0x51}, 260)
-
-	expectedDigest := func(challenge []byte) []byte {
-		payload := append([]byte{byte(len(challenge))}, challenge...)
-		return chainhash.DoubleHashB(payload)
-	}
 
 	testCases := []struct {
 		name      string
 		challenge []byte
-		expDigest []byte
+		prefix    []byte
 	}{
 		{
 			name:      "default 71-byte signet challenge",
-			challenge: defaultChallenge,
-			expDigest: expectedDigest(defaultChallenge),
+			challenge: chaincfg.DefaultSignetChallenge,
+			prefix:    []byte{0x47},
+		},
+		{
+			name:      "last single-byte length",
+			challenge: bytes.Repeat([]byte{0x51}, 252),
+			prefix:    []byte{0xfc},
+		},
+		{
+			name:      "first three-byte length",
+			challenge: bytes.Repeat([]byte{0x51}, 253),
+			prefix:    []byte{0xfd, 0xfd, 0x00},
 		},
 		{
 			name:      "custom 260-byte signet challenge",
-			challenge: customChallenge,
-			expDigest: expectedDigest(customChallenge),
+			challenge: bytes.Repeat([]byte{0x51}, 260),
+			prefix:    []byte{0xfd, 0x04, 0x01},
+		},
+		{
+			name:      "first five-byte length",
+			challenge: bytes.Repeat([]byte{0x51}, 65536),
+			prefix:    []byte{0xfe, 0x00, 0x00, 0x01, 0x00},
 		},
 	}
 
@@ -49,18 +52,14 @@ func TestSignetChallengeDigestSuccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			// Arrange: Derive custom Signet parameters from test
-			// challenge to compare the little-endian magic prefix.
 			params := chaincfg.CustomSignetParams(tc.challenge, nil)
+			payload := append(tc.prefix, tc.challenge...)
+			expected := chainhash.DoubleHashB(payload)
 
-			// Act: Compute the normalized Signet challenge digest
-			// for the test case challenge.
 			digest := lncfg.SignetChallengeDigest(tc.challenge)
 
-			// Assert: Verify 32-byte digest length, exact bytes,
-			// and matching little-endian Signet network prefix.
 			require.Len(t, digest, chainhash.HashSize)
-			require.Equal(t, tc.expDigest, digest)
+			require.Equal(t, expected, digest)
 			require.Equal(
 				t, uint32(params.Net),
 				binary.LittleEndian.Uint32(digest[:4]),

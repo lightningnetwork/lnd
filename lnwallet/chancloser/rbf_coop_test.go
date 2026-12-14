@@ -3733,3 +3733,77 @@ func TestRbfLocalCloseReqBuffering(t *testing.T) {
 		closeHarness.assertNoStateTransitions()
 	})
 }
+
+// TestRbfShutdownContinuesOnDisableChannelErr verifies that an RBF cooperative
+// close continues to ShutdownPending and sends a single Shutdown message when
+// DisableChannel fails (for example, when a private channel edge is not yet
+// recorded in the graph).
+func TestRbfShutdownContinuesOnDisableChannelErr(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure an active channel closer with an upfront shutdown
+	// script, mock DisableChannel to fail with an edge-not-found error
+	// while channel suspension and persistence hooks succeed, and require
+	// exactly one outbound Shutdown message carrying localAddr.
+	ctx := t.Context()
+	feeRate := chainfee.SatPerVByte(1000)
+
+	closeHarness := newCloser(t, &harnessCfg{
+		localUpfrontAddr: fn.Some(localAddr),
+	})
+	defer closeHarness.stopAndAssert()
+
+	closeHarness.chanObserver.On(
+		"FinalBalances",
+	).Return(fn.None[ShutdownBalances]()).Once()
+
+	closeHarness.chanObserver.On(
+		"NoDanglingUpdates",
+	).Return(true).Once()
+
+	closeHarness.chanObserver.On(
+		"DisableChannel",
+	).Return(errors.New("edge not found")).Once()
+
+	closeHarness.chanObserver.On(
+		"DisableOutgoingAdds",
+	).Return(nil).Once()
+
+	closeHarness.chanObserver.On(
+		"MarkShutdownSent",
+		[]byte(localAddr),
+		true,
+	).Return(nil).Once()
+
+	shutdownMatcher := singleMsgMatcher(func(msg *lnwire.Shutdown) bool {
+		return bytes.Equal(msg.Address, localAddr)
+	})
+	closeHarness.daemonAdapters.On(
+		"SendMessages",
+		closeHarness.peerPub,
+		mock.MatchedBy(shutdownMatcher),
+	).Return(nil).Once()
+
+	// Act: trigger a locally initiated shutdown request from ChannelActive.
+	closeHarness.chanCloser.SendEvent(
+		ctx,
+		&SendShutdown{
+			IdealFeeRate: feeRate,
+		},
+	)
+
+	// Assert: the FSM transitions cleanly to ShutdownPending with the
+	// expected fee rate and delivery script, and the single Shutdown
+	// message is dispatched without aborting the close.
+	closeHarness.assertStateTransitions(&ShutdownPending{})
+	currentState := assertStateT[*ShutdownPending](closeHarness)
+	require.Equal(
+		t, feeRate, currentState.IdealFeeRate.UnsafeFromSome(),
+	)
+	require.Equal(
+		t, localAddr,
+		currentState.ShutdownScripts.LocalDeliveryScript,
+	)
+
+	closeHarness.waitForMsgSent()
+}

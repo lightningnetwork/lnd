@@ -669,7 +669,11 @@ func revokedCloseRetributionRemoteHodlCase(ht *lntest.HarnessTest,
 		if !maps.Equal(recoveredOps, expectedOps) ||
 			len(ht.GetRawMempool()) > 0 {
 
-			ht.Miner().MineBlocks(1)
+			// Wait for Dave to catch up before checking his
+			// sweeps. Otherwise a slow backend can mine past
+			// the block budget while processing earlier blocks.
+			block := ht.Miner().MineBlocks(1)[0]
+			ht.WaitForBlockchainSyncTo(dave, block.BlockHash())
 		}
 
 		recordDaveSweeps()

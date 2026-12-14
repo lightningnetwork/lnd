@@ -6198,7 +6198,6 @@ func TestFundingManagerFundMax(t *testing.T) {
 	}
 
 	for _, test := range tests {
-
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			// We set up our mock wallet to control a list of UTXOs
@@ -6306,7 +6305,6 @@ func TestGetUpfrontShutdownScript(t *testing.T) {
 	}
 
 	for _, test := range tests {
-
 		t.Run(test.name, func(t *testing.T) {
 			var mockPeer testNode
 
@@ -6319,13 +6317,10 @@ func TestGetUpfrontShutdownScript(t *testing.T) {
 			}
 
 			addr, err := getUpfrontShutdownScript(
-				test.localEnabled, &mockPeer, test.upfrontScript,
-				test.getScript,
+				test.localEnabled, &mockPeer,
+				test.upfrontScript, test.getScript,
 			)
-			if err != test.expectedErr {
-				t.Fatalf("got: %v, expected error: %v", err,
-					test.expectedErr)
-			}
+			require.ErrorIs(t, err, test.expectedErr)
 
 			if !bytes.Equal(addr, test.expectedScript) {
 				t.Fatalf("expected address: %x, got: %x",
@@ -6583,7 +6578,6 @@ func TestFundingManagerUpfrontShutdown(t *testing.T) {
 	}
 
 	for _, test := range tests {
-
 		t.Run(test.name, func(t *testing.T) {
 			testUpfrontFailure(t, test.pkscript, test.expectErr)
 		})

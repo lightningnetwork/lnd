@@ -7592,18 +7592,18 @@ func TestChannelLinkRevocationWindowRegular(t *testing.T) {
 	}
 	t.Cleanup(harness.aliceLink.Stop)
 
-	var (
-		//nolint:forcetypeassert
-		coreLink  = harness.aliceLink.(*channelLink)
-		registry  = coreLink.cfg.Registry.(*mockInvoiceRegistry)
-		aliceMsgs = coreLink.cfg.Peer.(*mockPeer).sentMsgs
-	)
+	coreLink, ok := harness.aliceLink.(*channelLink)
+	require.True(t, ok)
+	registry, ok := coreLink.cfg.Registry.(*mockInvoiceRegistry)
+	require.True(t, ok)
+	alice, ok := coreLink.cfg.Peer.(*mockPeer)
+	require.True(t, ok)
 
 	ctx := linkTestContext{
 		t:           t,
 		aliceSwitch: harness.aliceSwitch,
 		aliceLink:   harness.aliceLink,
-		aliceMsgs:   aliceMsgs,
+		aliceMsgs:   alice.sentMsgs,
 		bobChannel:  harness.bobChannel,
 	}
 

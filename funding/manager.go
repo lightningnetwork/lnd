@@ -1685,7 +1685,10 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		f.resMtx.RUnlock()
 
 		if totalPending >= pendingChansLimit {
-			f.failFundingFlow(peer, cid, lnwire.ErrMaxPendingChannels)
+			f.failFundingFlow(
+				peer, cid, lnwire.ErrMaxPendingChannels,
+			)
+
 			return
 		}
 	}
@@ -3659,6 +3662,7 @@ func (f *Manager) waitForFundingConfirmation(
 				"ChannelPoint(%v)",
 				completeChan.FundingOutpoint)
 			timeoutChan <- ErrConfirmationTimeout
+
 			return
 
 		case <-cancelChan:

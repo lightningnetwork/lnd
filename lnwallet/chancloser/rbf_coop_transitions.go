@@ -77,8 +77,9 @@ func sendShutdownEvents(chanID lnwire.ChannelID, chanPoint wire.OutPoint,
 		// script so ungraphed or failing channels do not advance the
 		// wallet address index when DisableChannel fails.
 		if err := chanState.DisableChannel(); err != nil {
-			return nil, nil, none, nil, fmt.Errorf("unable to disable "+
-				"channel: %w", err)
+			return nil, nil, none, nil, fmt.Errorf(
+				"unable to disable channel: %w", err,
+			)
 		}
 	}
 
@@ -106,8 +107,9 @@ func sendShutdownEvents(chanID lnwire.ChannelID, chanPoint wire.OutPoint,
 		// As we're about to send a shutdown, we'll disable adds in the
 		// outgoing direction.
 		if err := chanState.DisableOutgoingAdds(); err != nil {
-			return nil, nil, none, nil, fmt.Errorf("unable to disable "+
-				"outgoing adds: %w", err)
+			return nil, nil, none, nil, fmt.Errorf(
+				"unable to disable outgoing adds: %w", err,
+			)
 		}
 	}
 

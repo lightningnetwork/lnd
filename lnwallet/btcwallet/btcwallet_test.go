@@ -776,9 +776,11 @@ func TestFetchTxSuccess(t *testing.T) {
 			expectedTx: foundTx,
 		},
 		{
-			name:       "wrapped missing tx returns nil",
-			txHash:     chainhash.Hash{3},
-			mockErr:    fmt.Errorf("missing: %w", wallet.ErrTxNotFound),
+			name:   "wrapped missing tx returns nil",
+			txHash: chainhash.Hash{3},
+			mockErr: fmt.Errorf(
+				"missing: %w", wallet.ErrTxNotFound,
+			),
 			expectedTx: nil,
 		},
 	}

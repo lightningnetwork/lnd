@@ -34,6 +34,8 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet/chanfunding"
 	testifymock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -1758,4 +1760,24 @@ func TestListAccountsBirthday(t *testing.T) {
 			)
 		})
 	}
+}
+
+// TestBumpFeeSatPerByte checks that BumpFee rejects the removed fee field
+// before parsing the outpoint or accessing the chain backend.
+func TestBumpFeeSatPerByte(t *testing.T) {
+	t.Parallel()
+
+	w := &WalletKit{}
+	_, err := w.BumpFee(t.Context(), &BumpFeeRequest{SatPerByte: 1})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.ErrorContains(t, err, lnrpc.ErrSatPerByteRemoved.Error())
+
+	// The same fee rate expressed via sat_per_vbyte is accepted and yields
+	// a starting fee rate.
+	valid := &BumpFeeRequest{
+		SatPerVbyte: 1,
+	}
+	feeRate, _, err := validateBumpFeeRequest(valid, nil)
+	require.NoError(t, err)
+	require.False(t, feeRate.IsNone())
 }

@@ -1445,11 +1445,7 @@ message BumpFeeRequest {
     // estimate the starting fee rate for the fee function.
     uint32 target_conf = 2;
 
-    /*
-    Deprecated, use sat_per_vbyte.
-    The fee rate, expressed in sat/vbyte, that should be used to spend the input
-    with.
-    */
+    // Removed, use sat_per_vbyte.
     uint32 sat_per_byte = 3 [deprecated = true];
 
     /*

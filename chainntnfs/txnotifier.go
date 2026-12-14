@@ -175,8 +175,8 @@ type spendNtfnSet struct {
 	// coverageStart is the earliest height from which every block is
 	// known, or is being scanned, not to include the request. It combines
 	// the origin of a cached hint, the historical scans dispatched for
-	// this set, and tip notifications. It is the origin of every hint this
-	// set persists.
+	// this set, and tip notifications. An outstanding script scan can lower
+	// this boundary before it is safe to persist as a hint origin.
 	coverageStart uint32
 
 	// pendingRescans is the number of historical scans whose results have
@@ -194,6 +194,14 @@ type spendNtfnSet struct {
 	// script that we'll use to determine if it has already been spent at
 	// the time of registration.
 	details *SpendDetail
+}
+
+// scriptScanPending reports whether an outstanding scan can still find a
+// different transaction spending this script. A known outpoint can only be
+// spent once on the active chain, so its match height can be used
+// immediately.
+func (s *spendNtfnSet) scriptScanPending(request SpendRequest) bool {
+	return request.OutPoint == ZeroOutPoint && s.pendingRescans > 0
 }
 
 // newSpendNtfnSet constructs a new spend notification set.
@@ -997,14 +1005,16 @@ func (n *TxNotifier) UpdateConfDetails(confRequest ConfRequest,
 	}
 
 	// Keep the active confirmation. If this scan found an older payment
-	// to the same script, exclude that block from the verified range so
-	// a restart can find it if the active payment disconnects.
+	// to the same script, the ascending scan stopped at that earlier
+	// match, so some blocks below active.BlockHeight may never have been
+	// scanned. The active height is a safe upper bound for that range, so
+	// raise coverageStart to it to keep the range scannable on restart.
 	if active := confSet.details; active != nil {
 		if confRequest.TxID == ZeroHash && details != nil &&
 			details.BlockHeight < active.BlockHeight {
 
 			confSet.coverageStart = max(
-				confSet.coverageStart, details.BlockHeight+1,
+				confSet.coverageStart, active.BlockHeight,
 			)
 		}
 
@@ -1556,10 +1566,21 @@ func (n *TxNotifier) updateSpendDetails(spendRequest SpendRequest,
 			spendRequest)
 	}
 
-	// If the spend details have already been found either at tip, then the
-	// notifications should have already been dispatched, so we can exit
-	// early to prevent sending duplicate notifications.
-	if spendSet.details != nil {
+	// Keep the active spend. If this scan found an older spend of the same
+	// script, the ascending scan stopped at that earlier match, so some
+	// blocks below active.SpendingHeight may never have been scanned. The
+	// active height is a safe upper bound for that range, so raise
+	// coverageStart to it to keep the range scannable on restart.
+	if active := spendSet.details; active != nil {
+		if spendRequest.OutPoint == ZeroOutPoint && details != nil &&
+			details.SpendingHeight < active.SpendingHeight {
+
+			spendSet.coverageStart = max(
+				spendSet.coverageStart,
+				uint32(active.SpendingHeight),
+			)
+		}
+
 		return nil
 	}
 
@@ -1627,15 +1648,22 @@ func (n *TxNotifier) updateSpendDetails(spendRequest SpendRequest,
 	err := n.commitSpendHint(
 		spendRequest, spendSet, uint32(details.SpendingHeight),
 	)
-	if err != nil {
+	switch {
+	case err != nil:
 		// The error is not fatal as this is an optimistic optimization,
 		// so we'll avoid returning an error.
 		Log.Debugf("Unable to update spend hint to %d for %v: %v",
 			details.SpendingHeight, spendRequest, err)
-	}
 
-	Log.Debugf("Updated spend hint to height=%v for confirmed spend "+
-		"request %v", details.SpendingHeight, spendRequest)
+	case spendSet.scriptScanPending(spendRequest):
+		Log.Debugf("Purged spend hint for spend request %v while a "+
+			"script scan is pending", spendRequest)
+
+	default:
+		Log.Debugf("Updated spend hint to height=%v for confirmed "+
+			"spend request %v", details.SpendingHeight,
+			spendRequest)
+	}
 
 	spendSet.details = details
 	for _, ntfn := range spendSet.ntfns {
@@ -1649,10 +1677,16 @@ func (n *TxNotifier) updateSpendDetails(spendRequest SpendRequest,
 }
 
 // commitSpendHint persists the height from which a new scan for the request
-// must begin, with the set's coverage as its origin. The caller must hold the
-// TxNotifier's lock.
+// must begin, or removes the hint if a script scan is still outstanding. The
+// caller must hold the TxNotifier's lock.
 func (n *TxNotifier) commitSpendHint(spendRequest SpendRequest,
 	spendSet *spendNtfnSet, height uint32) error {
+
+	// Neither the new match nor a cached height from before a reorg can
+	// rule out an earlier spend in the outstanding range.
+	if spendSet.scriptScanPending(spendRequest) {
+		return n.spendHintCache.PurgeSpendHint(spendRequest)
+	}
 
 	return CommitSpendHints(n.spendHintCache, SpendHints{
 		spendRequest: {Height: height, Origin: spendSet.coverageStart},
@@ -1981,6 +2015,15 @@ func (n *TxNotifier) handleSpendDetailsAtTip(spendRequest SpendRequest,
 
 	// TODO(wilmer): cancel pending historical rescans if any?
 	spendSet := n.spendNotifications[spendRequest]
+
+	// If we already have details for this request, don't overwrite them
+	// when the same script is spent again at tip.
+	if spendSet.details != nil {
+		Log.Warnf("Ignoring address reuse spend for %s at height %d.",
+			spendRequest, details.SpendingHeight)
+		return
+	}
+
 	spendSet.rescanStatus = rescanComplete
 	spendSet.details = details
 
@@ -2195,6 +2238,12 @@ func (n *TxNotifier) DisconnectTip(blockHeight uint32) error {
 		spendSet := n.spendNotifications[op]
 		spendSet.details = nil
 
+		// Once the match disconnects, resume waiting for the scan
+		// before advancing hints at tip.
+		if spendSet.scriptScanPending(op) {
+			spendSet.rescanStatus = rescanPending
+		}
+
 		// For all requests which have had a spend notification
 		// dispatched, we'll attempt to drain it and send a reorg
 		// notification instead.
@@ -2270,8 +2319,29 @@ func (n *TxNotifier) updateHints(height uint32) {
 	// unspent requests along with the ones that were spent at the height
 	// being connected/disconnected.
 	spendRequests := n.unspentRequests()
+	var purgeSpendRequests []SpendRequest
 	for spendRequest := range n.spendsByHeight[height] {
+		// A match is indexed here during connect and disconnect.
+		// Neither update certifies a pending script scan.
+		spendSet := n.spendNotifications[spendRequest]
+		if spendSet.scriptScanPending(spendRequest) {
+			purgeSpendRequests = append(
+				purgeSpendRequests, spendRequest,
+			)
+
+			continue
+		}
 		spendRequests = append(spendRequests, spendRequest)
+	}
+
+	// Invalidate these hints together. A hint verified on the old chain can
+	// otherwise skip a lower spend on the replacement chain.
+	if len(purgeSpendRequests) > 0 {
+		err := n.spendHintCache.PurgeSpendHint(purgeSpendRequests...)
+		if err != nil {
+			Log.Debugf("Unable to purge spend hints for %v: %v",
+				purgeSpendRequests, err)
+		}
 	}
 	spendHints := make(SpendHints, len(spendRequests))
 	for _, spendRequest := range spendRequests {

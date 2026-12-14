@@ -2226,6 +2226,7 @@ func TestChannelArbitratorForceCloseBreachedChannel(t *testing.T) {
 		case <-chanArb.quit:
 			return fmt.Errorf("exiting")
 		}
+
 		return expErr
 	}
 
@@ -2256,10 +2257,7 @@ func TestChannelArbitratorForceCloseBreachedChannel(t *testing.T) {
 	// Make sure we get the expected error.
 	select {
 	case err := <-errChan:
-		if err != expErr {
-			t.Fatalf("unexpected error force closing channel: %v",
-				err)
-		}
+		require.ErrorIs(t, err, expErr)
 	case <-time.After(defaultTimeout):
 		t.Fatalf("no response received")
 	}
@@ -2335,7 +2333,8 @@ func TestChannelArbitratorCommitFailure(t *testing.T) {
 				closeInfo := &CooperativeCloseInfo{
 					&channeldb.ChannelCloseSummary{},
 				}
-				chanArb.cfg.ChainEvents.CooperativeClosure <- closeInfo
+				events := chanArb.cfg.ChainEvents
+				events.CooperativeClosure <- closeInfo
 			},
 			expectedStates: []ArbitratorState{StateFullyResolved},
 		},
@@ -2346,15 +2345,21 @@ func TestChannelArbitratorCommitFailure(t *testing.T) {
 					SpenderTxHash: &chainhash.Hash{},
 				}
 
+				htlcs := &lnwallet.HtlcResolutions{}
 				uniClose := &lnwallet.UnilateralCloseSummary{
 					SpendDetail:     commitSpend,
-					HtlcResolutions: &lnwallet.HtlcResolutions{},
+					HtlcResolutions: htlcs,
 				}
-				chanArb.cfg.ChainEvents.RemoteUnilateralClosure <- &RemoteUnilateralCloseInfo{
+				info := &RemoteUnilateralCloseInfo{
 					UnilateralCloseSummary: uniClose,
 				}
+
+				events := chanArb.cfg.ChainEvents
+				events.RemoteUnilateralClosure <- info
 			},
-			expectedStates: []ArbitratorState{StateContractClosed, StateFullyResolved},
+			expectedStates: []ArbitratorState{
+				StateContractClosed, StateFullyResolved,
+			},
 		},
 		{
 			closeType: channeldb.LocalForceClose,
@@ -2371,12 +2376,13 @@ func TestChannelArbitratorCommitFailure(t *testing.T) {
 					ChannelCloseSummary: &channeldb.ChannelCloseSummary{},
 				}
 			},
-			expectedStates: []ArbitratorState{StateContractClosed, StateFullyResolved},
+			expectedStates: []ArbitratorState{
+				StateContractClosed, StateFullyResolved,
+			},
 		},
 	}
 
 	for _, test := range testCases {
-
 		log := &mockArbitratorLog{
 			state:      StateDefault,
 			newStates:  make(chan ArbitratorState, 5),
@@ -2427,7 +2433,7 @@ func TestChannelArbitratorCommitFailure(t *testing.T) {
 			t.Fatalf("expected to stay in StateDefault, instead "+
 				"has %v", log.state)
 		}
-		chanArb.Stop()
+		require.NoError(t, chanArb.Stop())
 
 		// Start the arbitrator again, with IsPendingClose reporting
 		// the channel closed in the database.
@@ -2493,7 +2499,7 @@ func TestChannelArbitratorEmptyResolutions(t *testing.T) {
 	if log.state != StateContractClosed {
 		t.Fatalf("expected to stay in StateContractClosed")
 	}
-	chanArb.Stop()
+	require.NoError(t, chanArb.Stop())
 }
 
 // TestChannelArbitratorAlreadyForceClosed ensures that we cannot force close a
@@ -2513,7 +2519,9 @@ func TestChannelArbitratorAlreadyForceClosed(t *testing.T) {
 	if err := chanArb.Start(nil, beat); err != nil {
 		t.Fatalf("unable to start ChannelArbitrator: %v", err)
 	}
-	defer chanArb.Stop()
+	defer func() {
+		require.NoError(t, chanArb.Stop())
+	}()
 
 	// Then, we'll create a request to signal a force close request to the
 	// channel arbitrator.
@@ -2532,9 +2540,7 @@ func TestChannelArbitratorAlreadyForceClosed(t *testing.T) {
 	// the expected errAlreadyForceClosed error.
 	select {
 	case err = <-errChan:
-		if err != errAlreadyForceClosed {
-			t.Fatalf("expected errAlreadyForceClosed, got %v", err)
-		}
+		require.ErrorIs(t, err, errAlreadyForceClosed)
 	case <-time.After(time.Second):
 		t.Fatal("expected to receive error response")
 	}
@@ -2561,18 +2567,13 @@ func TestChannelArbitratorDanglingCommitForceClose(t *testing.T) {
 	for _, htlcExpired := range testOptions {
 		for _, remotePendingHTLC := range testOptions {
 			for _, commitConf := range confOptions {
-				switch {
-				// If the HTLC is on the remote commitment, and
-				// that one confirms, then there's no special
-				// behavior, we should play all the HTLCs on
-				// that remote commitment as normal.
-				case !remotePendingHTLC && commitConf == RemoteHtlcSet:
-					fallthrough
-
-				// If the HTLC is on the remote pending, and
-				// that confirms, then we don't have any
-				// special actions.
-				case remotePendingHTLC && commitConf == RemotePendingHtlcSet:
+				// Skip the normal case where the commitment
+				// containing the HTLC confirms.
+				remoteSet := RemoteHtlcSet
+				if remotePendingHTLC {
+					remoteSet = RemotePendingHtlcSet
+				}
+				if commitConf == remoteSet {
 					continue
 				}
 
@@ -2603,15 +2604,15 @@ func TestChannelArbitratorDanglingCommitForceClose(t *testing.T) {
 			chanArbCtx, err := createTestChannelArbitrator(
 				t, arbLog,
 			)
-			if err != nil {
-				t.Fatalf("unable to create ChannelArbitrator: %v", err)
-			}
+			require.NoError(t, err)
 			chanArb := chanArbCtx.chanArb
 			beat := newBeatFromHeight(0)
 			err = chanArb.Start(nil, beat)
 			require.NoError(t, err)
 
-			defer chanArb.Stop()
+			defer func() {
+				require.NoError(t, chanArb.Stop())
+			}()
 
 			// Now that our channel arb has started, we'll set up
 			// its contract signals channel so we can send it
@@ -2664,7 +2665,6 @@ func TestChannelArbitratorDanglingCommitForceClose(t *testing.T) {
 					errResp: errChan,
 					closeTx: respChan,
 				}
-
 			}
 
 			// At this point, the resolver should now have
@@ -2682,7 +2682,6 @@ func TestChannelArbitratorDanglingCommitForceClose(t *testing.T) {
 			closeTx := &wire.MsgTx{
 				TxIn: []*wire.TxIn{
 					{
-						PreviousOutPoint: wire.OutPoint{},
 						Witness: [][]byte{
 							{0x9},
 						},
@@ -2731,13 +2730,14 @@ func TestChannelArbitratorDanglingCommitForceClose(t *testing.T) {
 			// dangling remote commitment, or a regular locked in
 			// one.
 			htlcs := []channeldb.HTLC{danglingHTLC}
+			remoteSet := RemoteHtlcSet
 			if testCase.remotePendingHTLC {
-				uniCloseInfo.CommitSet.HtlcSets[RemotePendingHtlcSet] = htlcs
-			} else {
-				uniCloseInfo.CommitSet.HtlcSets[RemoteHtlcSet] = htlcs
+				remoteSet = RemotePendingHtlcSet
 			}
+			uniCloseInfo.CommitSet.HtlcSets[remoteSet] = htlcs
 
-			chanArb.cfg.ChainEvents.LocalUnilateralClosure <- uniCloseInfo
+			events := chanArb.cfg.ChainEvents
+			events.LocalUnilateralClosure <- uniCloseInfo
 
 			// The channel arb should now transition to waiting
 			// until the HTLCs have been fully resolved.
@@ -2755,10 +2755,7 @@ func TestChannelArbitratorDanglingCommitForceClose(t *testing.T) {
 						"instead got %v", len(msgs))
 				}
 
-				if msgs[0].HtlcIndex != htlcIndex {
-					t.Fatalf("wrong htlc index: expected %v, got %v",
-						htlcIndex, msgs[0].HtlcIndex)
-				}
+				require.Equal(t, htlcIndex, msgs[0].HtlcIndex)
 			case <-time.After(defaultTimeout):
 				t.Fatalf("resolution msgs not sent")
 			}

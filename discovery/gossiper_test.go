@@ -1890,6 +1890,7 @@ func TestSignatureAnnouncementRetryAtStartup(t *testing.T) {
 	notifyPeers := make(chan chan<- lnpeer.Peer, 1)
 	tCtx.gossiper.reliableSender.cfg.NotifyWhenOnline = func(peer [33]byte,
 		connectedChan chan<- lnpeer.Peer) {
+
 		notifyPeers <- connectedChan
 	}
 
@@ -4440,7 +4441,7 @@ func TestRateLimitDeDup(t *testing.T) {
 	require.NoError(t, err)
 
 	timeout := time.After(2 * trickleDelay)
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		select {
 		case <-tCtx.broadcastedMessage:
 		case <-timeout:

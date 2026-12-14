@@ -2376,13 +2376,31 @@ func (m *mockQueueWriteConn) SetWriteDeadline(deadline time.Time) error {
 
 // WriteMessage lets each test control when a serialized message is accepted.
 func (m *mockQueueWriteConn) WriteMessage(msg []byte) error {
-	return m.Called(msg).Error(0)
+	// Testify retains arguments for later assertions. The caller can
+	// recycle the write buffer as soon as WriteMessage returns.
+	return m.Called(bytes.Clone(msg)).Error(0)
 }
 
 // Flush records the final wire flush and returns its configured outcome.
 func (m *mockQueueWriteConn) Flush() (int, error) {
 	args := m.Called()
 	return args.Int(0), args.Error(1)
+}
+
+// TestQueueWriteConnSnapshotsMessage verifies that later mock assertions
+// see the bytes sent even after the caller reuses its write buffer.
+func TestQueueWriteConnSnapshotsMessage(t *testing.T) {
+	t.Parallel()
+
+	conn := &mockQueueWriteConn{}
+	conn.On("WriteMessage", mock.Anything).Return(nil).Once()
+	msg := []byte{1, 2, 3}
+
+	require.NoError(t, conn.WriteMessage(msg))
+	clear(msg)
+
+	conn.AssertCalled(t, "WriteMessage", []byte{1, 2, 3})
+	conn.AssertExpectations(t)
 }
 
 // TestMsgQueueRejectsOverflowWithoutRetention verifies that prospective limit

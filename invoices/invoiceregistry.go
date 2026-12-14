@@ -1456,18 +1456,16 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	invoice := &existingInvoice
 	var updateSubscribers bool
 	var addedInvoice *Invoice
-	if !isReplayed {
-		// Reject a fresh HTLC that is already expired before invoking
-		// the external interceptor. Recorded HTLCs bypass this check so
-		// their durable outcome remains authoritative after expiry. The
-		// normal CLTV-window checks retain their existing update
-		// ordering below.
-		if ctx.currentHeight >= 0 &&
-			uint32(ctx.currentHeight) >= ctx.expiry {
+	switch {
+	case isReplayed:
+		// A recorded outcome remains authoritative after expiry.
 
-			return ctx.failRes(ResultExpiryTooSoon), nil, nil
-		}
+	case ctx.currentHeight >= 0 && uint32(ctx.currentHeight) >= ctx.expiry:
+		// Reject an expired, fresh HTLC before the interceptor. Keep
+		// the normal CLTV-window checks in the invoice update below.
+		return ctx.failRes(ResultExpiryTooSoon), nil, nil
 
+	default:
 		setID := (*SetID)(ctx.setID())
 		var cancelSet bool
 
@@ -1545,8 +1543,8 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 			}
 
 			invoice, err = i.updateInvoice(
-				context.Background(), invoiceRef, setID, rebuilt,
-				callback,
+				context.Background(), invoiceRef, setID,
+				rebuilt, callback,
 			)
 			if err != nil {
 				if isInvoiceUpdateNotFoundErr(err) {

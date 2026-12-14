@@ -688,8 +688,8 @@ func TestHtlcIncomingResolverLaunchRecordedSettlement(t *testing.T) {
 				require.True(t, ctx.resolver.isLaunched())
 				require.Len(t, ctx.sweeper.sweptInputs, 1)
 
-				// Resolve returns the success resolver that already
-				// owns the HTLC without replaying the invoice.
+				// Resolve returns the resolver that owns
+				// this HTLC without replaying the invoice.
 				ctx.resolve()
 				ctx.waitForResult(true)
 				require.Zero(t, ctx.registry.notifyCalls.Load())

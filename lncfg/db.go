@@ -1,6 +1,7 @@
 package lncfg
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btclog/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
@@ -1135,15 +1137,15 @@ func ResolveBoltWalletConfig(walletDBPath string,
 	return mgrCfg, probe
 }
 
-// SignetChallengeDigest computes the 32-byte Signet challenge digest
-// DoubleSHA256(byte(len(challenge)) || challenge). The single length-byte
-// prefix matches chaincfg.CustomSignetParams across all challenge lengths.
+// SignetChallengeDigest returns the double SHA-256 of the CompactSize-prefixed
+// challenge. The wallet requires the first four bytes to match the network
+// magic derived by chaincfg.CustomSignetParams.
 func SignetChallengeDigest(challenge []byte) []byte {
-	buf := make([]byte, 1+len(challenge))
-	buf[0] = byte(len(challenge))
-	copy(buf[1:], challenge)
+	// A bytes.Buffer write cannot return an error.
+	var buf bytes.Buffer
+	_ = wire.WriteVarBytes(&buf, 0, challenge)
 
-	return chainhash.DoubleHashB(buf)
+	return chainhash.DoubleHashB(buf.Bytes())
 }
 
 // warnExistingBoltDBs checks if there is an existing bbolt database in the

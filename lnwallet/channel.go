@@ -4230,6 +4230,7 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 	ourLogCounter uint64, whoseCommitChain lntypes.ChannelParty,
 	buffer BufferType, predictOurAdd, predictTheirAdd *paymentDescriptor,
 	sigHashDefault bool) error {
+
 	for _, add := range []*paymentDescriptor{
 		predictOurAdd, predictTheirAdd,
 	} {

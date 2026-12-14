@@ -1263,6 +1263,11 @@ func TestFinalizePsbtWalletOwnedInput(t *testing.T) {
 				packet, err := psbt.NewFromUnsignedTx(tx)
 				require.NoError(t, err)
 
+				// FundPsbt is rejected while the wallet is
+				// syncing, which it briefly is after the new
+				// block, so wait for it to settle first.
+				waitForWalletSynced(t, w)
+
 				_, err = w.FundPsbt(
 					packet, 1, chainfee.FeePerKwFloor,
 					lnwallet.DefaultAccountName, nil,

@@ -43,9 +43,9 @@ require (
 	github.com/lightningnetwork/lnd/clock v1.2.0
 	github.com/lightningnetwork/lnd/fn/v2 v2.0.10
 	github.com/lightningnetwork/lnd/healthcheck v1.3.0
-	github.com/lightningnetwork/lnd/kvdb v1.7.2
+	github.com/lightningnetwork/lnd/kvdb v1.7.3
 	github.com/lightningnetwork/lnd/queue v1.3.0
-	github.com/lightningnetwork/lnd/sqldb v1.1.2
+	github.com/lightningnetwork/lnd/sqldb v1.1.3
 	github.com/lightningnetwork/lnd/ticker v1.2.0
 	github.com/lightningnetwork/lnd/tlv v1.4.1
 	github.com/lightningnetwork/lnd/tor v1.2.1
@@ -218,9 +218,3 @@ retract v0.0.2
 replace github.com/golang-migrate/migrate/v4 => github.com/lightninglabs/migrate/v4 v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789
 
 replace github.com/lightningnetwork/lnd/tlv => ./tlv
-
-// TODO: Remove these once the sqldb and kvdb changes in this branch are
-// tagged, and require the new tags instead.
-replace github.com/lightningnetwork/lnd/sqldb => ./sqldb
-
-replace github.com/lightningnetwork/lnd/kvdb => ./kvdb

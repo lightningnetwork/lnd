@@ -491,6 +491,11 @@ type Config struct {
 	// from the peer.
 	HandleCustomMessage func(peer [33]byte, msg *lnwire.Custom) error
 
+	// PeerStorage keeps the blobs our peers send us with peer_storage. It
+	// is nil if we don't offer option_provide_storage, in which case we
+	// neither store blobs nor send any back.
+	PeerStorage PeerStorageStore
+
 	// GetAliases is passed to created links so the Switch and link can be
 	// aware of the channel's aliases.
 	GetAliases func(base lnwire.ShortChannelID) []lnwire.ShortChannelID
@@ -655,6 +660,10 @@ type Brontide struct {
 	//
 	// MUST be used atomically.
 	lastPingPayload atomic.Value
+
+	// storageWriter stores the blobs this peer sends us with peer_storage.
+	// It is nil if we don't offer peer storage.
+	storageWriter *peerStorageWriter
 
 	cfg Config
 
@@ -866,6 +875,16 @@ func NewBrontide(cfg Config) *Brontide {
 			strings.Contains(remoteAddr, "127.0.0.1")
 	}
 
+	if cfg.PeerStorage != nil {
+		p.storageWriter = newPeerStorageWriter(
+			cfg.PeerStorage, route.Vertex(cfg.PubKeyBytes),
+			peerStorageWriteInterval, func(err error) {
+				p.log.Errorf("Unable to store peer storage "+
+					"blob: %v", err)
+			},
+		)
+	}
+
 	var (
 		lastBlockHeader           *wire.BlockHeader
 		lastSerializedBlockHeader [wire.MaxBlockHeaderPayload]byte
@@ -1034,6 +1053,13 @@ func (p *Brontide) Start() error {
 	} else {
 		return errors.New("very first message between nodes " +
 			"must be init message")
+	}
+
+	// BOLT 1 asks us to give the peer its blob back after every reconnect.
+	// It must go out before any channel_reestablish, so the peer can still
+	// recover its channels from it if it lost its data.
+	if err := p.maybeSendPeerStorageRetrieval(); err != nil {
+		return err
 	}
 
 	// Next, load all the active channels we have with this peer,
@@ -2757,6 +2783,7 @@ func newDiscMsgStream(p *Brontide) *msgStream {
 // NOTE: This method MUST be run as a goroutine.
 func (p *Brontide) readHandler() {
 	defer p.cg.WgDone()
+	defer p.stopPeerStorageWriter()
 
 	// We'll stop the timer after a new messages is received, and also
 	// reset it after we process the next message.
@@ -3038,6 +3065,15 @@ out:
 					ref.Tell(ctx, req)
 				},
 			)
+
+		case *lnwire.PeerStorage:
+			p.handlePeerStorage(msg)
+
+		// We never ask peers to store anything for us yet, so a
+		// retrieval only matters to an operator who handles these
+		// messages through the custom message API.
+		case *lnwire.PeerStorageRetrieval:
+			p.forwardPeerStorageAsCustom(msg)
 
 		case *lnwire.Custom:
 			err := p.handleCustomMessage(msg)
@@ -3372,6 +3408,12 @@ func messageSummary(msg lnwire.Message) string {
 
 	case *lnwire.Error:
 		return fmt.Sprintf("%v", msg.Error())
+
+	case *lnwire.PeerStorage:
+		return fmt.Sprintf("blob_len=%d", len(msg.Blob))
+
+	case *lnwire.PeerStorageRetrieval:
+		return fmt.Sprintf("blob_len=%d", len(msg.Blob))
 
 	case *lnwire.AnnounceSignatures1:
 		return fmt.Sprintf("chan_id=%v, short_chan_id=%v", msg.ChannelID,

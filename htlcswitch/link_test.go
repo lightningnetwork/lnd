@@ -7560,14 +7560,12 @@ func TestChannelLinkMalformedReplayFailsHTLC(t *testing.T) {
 	ctx.receiveCommitSigAliceToBob(1)
 	ctx.sendRevAndAckBobToAlice()
 
-	select {
-	case msg := <-peer.sentMsgs:
-		_, ok := msg.(*lnwire.UpdateFailMalformedHTLC)
-		require.True(t, ok, "expected malformed failure, got %T", msg)
+	// Alice signs the failure immediately, acknowledging the Add. Wait
+	// for that commitment before checking the durable package state.
+	assertMalformedCodePersisted(
+		t, link, peer.sentMsgs, htlc, lnwire.CodeInvalidOnionVersion,
+	)
 
-	case <-time.After(wait.DefaultTimeout):
-		t.Fatal("missing malformed replay failure")
-	}
 	select {
 	case failure := <-failed:
 		t.Fatalf("unexpected link failure: %v", failure)
@@ -7575,14 +7573,11 @@ func TestChannelLinkMalformedReplayFailsHTLC(t *testing.T) {
 	default:
 	}
 
-	var loadErr error
-	require.Eventually(t, func() bool {
-		pkgs, err := link.channel.LoadFwdPkgs()
-		loadErr = err
-		return err == nil && len(pkgs) == 1 &&
-			pkgs[0].State == channeldb.FwdStateProcessed
-	}, wait.DefaultTimeout, 10*time.Millisecond)
-	require.NoError(t, loadErr)
+	pkgs, err := link.channel.LoadFwdPkgs()
+	require.NoError(t, err)
+	require.Len(t, pkgs, 1)
+	require.Equal(t, channeldb.FwdStateCompleted, pkgs[0].State)
+	require.False(t, pkgs[0].FwdFilter.Contains(0))
 }
 
 // TestChannelLinkLegacyReleasedExitReplay checks that an exact exit-hop

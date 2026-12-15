@@ -33,7 +33,16 @@ const (
 
 // newPostgresTestBackend spins up an embedded Postgres instance and returns a
 // SQL backend that is connected to it.
-func newPostgresTestBackend(t *testing.T) *db {
+func newPostgresTestBackend(t testing.TB) *db {
+	t.Helper()
+
+	startPostgresTestServer(t)
+
+	return openPostgresTestBackend(t, false)
+}
+
+// startPostgresTestServer starts one instance for all isolation levels.
+func startPostgresTestServer(t testing.TB) {
 	t.Helper()
 
 	Init(testPgMaxConnections)
@@ -58,13 +67,20 @@ func newPostgresTestBackend(t *testing.T) *db {
 	t.Cleanup(func() {
 		require.NoError(t, pg.Stop())
 	})
+}
 
+// openPostgresTestBackend opens a backend on the running test server.
+func openPostgresTestBackend(t testing.TB, rrWrites bool) *db {
+	t.Helper()
+
+	dsn := fmt.Sprintf(testPgDsnTemplate, testPgPort)
 	backend, err := NewSqlBackend(t.Context(), &Config{
-		DriverName:      postgresDriverName,
-		Dsn:             fmt.Sprintf(testPgDsnTemplate, testPgPort),
-		Timeout:         time.Minute,
-		Schema:          "public",
-		TableNamePrefix: "test",
+		WriteTxRepeatableRead: rrWrites,
+		DriverName:            postgresDriverName,
+		Dsn:                   dsn,
+		Timeout:               time.Minute,
+		Schema:                "public",
+		TableNamePrefix:       "test",
 		SQLiteCmdReplacements: SQLiteCmdReplacements{
 			"BLOB":                "BYTEA",
 			"INTEGER PRIMARY KEY": "BIGSERIAL PRIMARY KEY",
@@ -85,7 +101,7 @@ func newPostgresTestBackend(t *testing.T) *db {
 // We also assert the read-only flag that Postgres reports, so that dropping it
 // from the tx options would be caught here as well.
 func TestPostgresTxIsolationLevel(t *testing.T) {
-	backend := newPostgresTestBackend(t)
+	startPostgresTestServer(t)
 
 	tests := []struct {
 		name         string
@@ -124,12 +140,7 @@ func TestPostgresTxIsolationLevel(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			// The config isn't consulted anywhere else while a
-			// transaction is being opened, and these sub tests are
-			// not run in parallel, so it's safe to flip the knob in
-			// place rather than to bring up a second backend.
-			backend.cfg.WriteTxRepeatableRead = test.rrWrites
-
+			backend := openPostgresTestBackend(t, test.rrWrites)
 			tx, err := newReadWriteTx(backend, test.readOnly)
 			require.NoError(t, err)
 			defer func() {

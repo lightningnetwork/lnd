@@ -33,8 +33,8 @@ var (
 // sendShutdownEvents returns the daemon events needed to send a shutdown
 // message and marks the channel as closing. Delivery script derivation via
 // presetDeliveryAddr or env.NewDeliveryScript runs after Taproot nonce
-// generation and network channel disablement so ClosingNonce and
-// DisableChannel failures do not advance the wallet address index, and before
+// generation so ClosingNonce failures do not advance the wallet address
+// index, and before
 // disabling outgoing link adds or updating ShutdownInfo so derivation errors
 // leave link add state and the shutdown record untouched. It also returns the
 // resolved local delivery script and the Taproot local closee nonce.
@@ -73,21 +73,25 @@ func sendShutdownEvents(chanID lnwire.ChannelID, chanPoint wire.OutPoint,
 	needLinkDisable := chanState.FinalBalances().IsNone()
 	if needLinkDisable {
 		// Before closing, we'll attempt to send a disable update for
-		// the channel. We do so before deriving a wallet delivery
-		// script so ungraphed or failing channels do not advance the
-		// wallet address index when DisableChannel fails.
+		// the channel. We do so before closing the channel as
+		// otherwise the current edge policy won't be retrievable from
+		// the graph. A failure here (for example when the channel's
+		// graph edge is not yet written or has already been pruned)
+		// is non-fatal, matching legacy cooperative close so shutdown
+		// proceeds cleanly without emitting a peer error. Wallet
+		// address derivation stays bounded because MarkShutdownSent
+		// below persists the delivery script, and a rebuilt closer
+		// reuses it.
 		if err := chanState.DisableChannel(); err != nil {
-			return nil, nil, none, nil, fmt.Errorf(
-				"unable to disable channel: %w", err,
-			)
+			chancloserLog.Warnf("Unable to disable channel %v on "+
+				"close: %v", chanPoint, err)
 		}
 	}
 
-	// Resolve our local delivery script after ClosingNonce and
-	// DisableChannel succeed so those failures do not derive wallet
-	// addresses, and before DisableOutgoingAdds and
-	// MarkShutdownSent run so a derivation error leaves link add state
-	// and the shutdown record untouched.
+	// Wait for ClosingNonce to succeed before deriving a wallet address.
+	// Resolve the delivery script before DisableOutgoingAdds and
+	// MarkShutdownSent so a derivation error leaves the link state and
+	// shutdown record untouched.
 	deliveryAddr, err := presetDeliveryAddr.UnwrapOrFuncErr(
 		env.NewDeliveryScript,
 	)
@@ -322,7 +326,7 @@ func (c *ChannelActive) ProcessEvent(event ProtocolEvent, env *Environment,
 		// Now that we know the shutdown message is valid, we'll obtain
 		// the set of daemon events we need to emit, deferring wallet
 		// script derivation inside sendShutdownEvents until
-		// ClosingNonce and DisableChannel succeed. Once the message
+		// ClosingNonce succeeds. Once the message
 		// has actually been sent, we'll receive an input event of
 		// ShutdownComplete.
 		daemonEvents, shutdownAddr, closeeNonce, customRecords, err :=

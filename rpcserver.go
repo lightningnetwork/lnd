@@ -9023,6 +9023,13 @@ func (r *rpcServer) SubscribeOnionMessages(
 	}
 	defer client.Cancel()
 
+	// Send a subscribed update so that the caller knows the point from
+	// which new onion messages reach the stream.
+	err = server.Send(&lnrpc.OnionMessageUpdate{Subscribed: true})
+	if err != nil {
+		return err
+	}
+
 	for {
 		select {
 		case <-client.Quit():

@@ -1917,6 +1917,11 @@ type OnionMessageUpdate struct {
 	// Custom onion message tlv records. These are customized fields that are
 	// not defined by LND and cannot be extracted.
 	CustomRecords map[uint64][]byte `protobuf:"bytes,6,rep,name=custom_records,json=customRecords,proto3" json:"custom_records,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// subscribed is set only on the first update of a stream. The server sends
+	// that update after it has registered the subscriber, and all other fields
+	// of it are empty. Every onion message that arrives later reaches the
+	// stream.
+	Subscribed    bool `protobuf:"varint,7,opt,name=subscribed,proto3" json:"subscribed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1991,6 +1996,13 @@ func (x *OnionMessageUpdate) GetCustomRecords() map[uint64][]byte {
 		return x.CustomRecords
 	}
 	return nil
+}
+
+func (x *OnionMessageUpdate) GetSubscribed() bool {
+	if x != nil {
+		return x.Subscribed
+	}
+	return false
 }
 
 type SendOnionMessageRequest struct {
@@ -19288,7 +19300,7 @@ const file_lightning_proto_rawDesc = "" +
 	"\x04data\x18\x03 \x01(\fR\x04data\"3\n" +
 	"\x19SendCustomMessageResponse\x12\x16\n" +
 	"\x06status\x18\x01 \x01(\tR\x06status\"\x1f\n" +
-	"\x1dSubscribeOnionMessagesRequest\"\xdd\x02\n" +
+	"\x1dSubscribeOnionMessagesRequest\"\xfd\x02\n" +
 	"\x12OnionMessageUpdate\x12\x12\n" +
 	"\x04peer\x18\x01 \x01(\fR\x04peer\x12\x19\n" +
 	"\bpath_key\x18\x02 \x01(\fR\apathKey\x12\x14\n" +
@@ -19296,7 +19308,10 @@ const file_lightning_proto_rawDesc = "" +
 	"\n" +
 	"reply_path\x18\x04 \x01(\v2\x12.lnrpc.BlindedPathR\treplyPath\x128\n" +
 	"\x18encrypted_recipient_data\x18\x05 \x01(\fR\x16encryptedRecipientData\x12S\n" +
-	"\x0ecustom_records\x18\x06 \x03(\v2,.lnrpc.OnionMessageUpdate.CustomRecordsEntryR\rcustomRecords\x1a@\n" +
+	"\x0ecustom_records\x18\x06 \x03(\v2,.lnrpc.OnionMessageUpdate.CustomRecordsEntryR\rcustomRecords\x12\x1e\n" +
+	"\n" +
+	"subscribed\x18\a \x01(\bR\n" +
+	"subscribed\x1a@\n" +
 	"\x12CustomRecordsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x04R\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"^\n" +

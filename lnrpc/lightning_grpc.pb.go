@@ -407,6 +407,8 @@ type LightningClient interface {
 	SendOnionMessage(ctx context.Context, in *SendOnionMessageRequest, opts ...grpc.CallOption) (*SendOnionMessageResponse, error)
 	// lncli: `subscribeonion`
 	//SubscribeOnionMessages subscribes to a stream of incoming onion messages.
+	//The first update has only the subscribed flag set and marks the point from
+	//which new onion messages reach the stream.
 	SubscribeOnionMessages(ctx context.Context, in *SubscribeOnionMessagesRequest, opts ...grpc.CallOption) (Lightning_SubscribeOnionMessagesClient, error)
 	// lncli: `listaliases`
 	//ListAliases returns the set of all aliases that have ever existed with
@@ -1698,6 +1700,8 @@ type LightningServer interface {
 	SendOnionMessage(context.Context, *SendOnionMessageRequest) (*SendOnionMessageResponse, error)
 	// lncli: `subscribeonion`
 	//SubscribeOnionMessages subscribes to a stream of incoming onion messages.
+	//The first update has only the subscribed flag set and marks the point from
+	//which new onion messages reach the stream.
 	SubscribeOnionMessages(*SubscribeOnionMessagesRequest, Lightning_SubscribeOnionMessagesServer) error
 	// lncli: `listaliases`
 	//ListAliases returns the set of all aliases that have ever existed with

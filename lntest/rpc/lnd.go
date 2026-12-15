@@ -757,12 +757,18 @@ func (h *HarnessRPC) SubscribeOnionMessages() (OnionMessageClient,
 
 	req := &lnrpc.SubscribeOnionMessagesRequest{}
 
-	// SubscribeCustomMessages needs to have the context alive for the
+	// SubscribeOnionMessages needs to have the context alive for the
 	// entire test case as the returned client will be used for send and
 	// receive events stream. Thus we use runCtx here instead of a timeout
 	// context.
 	stream, err := h.LN.SubscribeOnionMessages(ctxt, req)
 	h.NoError(err, "SubscribeOnionMessages")
+
+	// Wait for the subscribed update, so that no onion message that
+	// arrives after this call is lost.
+	update, err := stream.Recv()
+	h.NoError(err, "SubscribeOnionMessages subscribed update")
+	require.True(h, update.Subscribed, "expected subscribed update")
 
 	return stream, cancel
 }

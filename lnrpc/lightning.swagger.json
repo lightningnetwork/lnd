@@ -2084,7 +2084,7 @@
     },
     "/v1/onionmessage/subscribe": {
       "get": {
-        "summary": "lncli: `subscribeonion`\nSubscribeOnionMessages subscribes to a stream of incoming onion messages.",
+        "summary": "lncli: `subscribeonion`\nSubscribeOnionMessages subscribes to a stream of incoming onion messages.\nThe first update has only the subscribed flag set and marks the point from\nwhich new onion messages reach the stream.",
         "operationId": "Lightning_SubscribeOnionMessages",
         "responses": {
           "200": {
@@ -6611,6 +6611,10 @@
             "format": "byte"
           },
           "description": "Custom onion message tlv records. These are customized fields that are\nnot defined by LND and cannot be extracted."
+        },
+        "subscribed": {
+          "type": "boolean",
+          "description": "subscribed is set only on the first update of a stream. The server sends\nthat update after it has registered the subscriber, and all other fields\nof it are empty. Every onion message that arrives later reaches the\nstream."
         }
       }
     },

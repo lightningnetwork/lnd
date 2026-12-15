@@ -606,7 +606,19 @@ func newHarness(t *testing.T, cfg harnessCfg) *testHarness {
 		commitHeight uint64) (*lnwallet.BreachRetribution,
 		chanstate.ChannelType, error) {
 
-		_, retribution := h.channelFromID(id).getState(commitHeight)
+		// This runs on the client's goroutines, so it must report a
+		// closed channel as an error, which the client handles by
+		// rejecting the task. Failing the test from here instead would
+		// exit the client goroutine while it holds the session queue's
+		// lock and hang the shutdown.
+		h.mu.Lock()
+		channel, ok := h.channels[id]
+		h.mu.Unlock()
+		if !ok {
+			return nil, 0, fmt.Errorf("channel %s is closed", id)
+		}
+
+		_, retribution := channel.getState(commitHeight)
 
 		return retribution, chanstate.SimpleTaprootFeatureBit, nil
 	}
@@ -697,21 +709,6 @@ func (h *testHarness) channel(id uint64) *mockChannel {
 	c, ok := h.channels[chanIDFromInt(id)]
 	h.mu.Unlock()
 	require.Truef(h.t, ok, "unable to fetch channel %d", id)
-
-	return c
-}
-
-// channelFromID retrieves the channel corresponding to id.
-//
-// NOTE: The method fails if a channel for id does not exist.
-func (h *testHarness) channelFromID(chanID lnwire.ChannelID) *mockChannel {
-	h.t.Helper()
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	c, ok := h.channels[chanID]
-	require.Truef(h.t, ok, "unable to fetch channel %s", chanID)
 
 	return c
 }
@@ -2808,25 +2805,13 @@ var clientTests = []clientTest{
 				chanIDInt, numUpdates/2, numUpdates-1, nil,
 			)
 
-			// Wait for the tasks to be bound to sessions.
-			fetchSessions := h.clientDB.FetchSessionCommittedUpdates
+			// Wait for all of the tasks to be bound to sessions.
+			// The client reads the channel's state when it binds a
+			// task, so the channel must not be closed before then.
 			err := wait.Predicate(func() bool {
-				sessions, err := h.clientDB.ListClientSessions(
-					nil,
-				)
-				require.NoError(h.t, err)
+				stats := h.clientMgr.Stats()
 
-				var updates []wtdb.CommittedUpdate
-				for id := range sessions {
-					updates, err = fetchSessions(&id)
-					require.NoError(h.t, err)
-
-					if len(updates) != numUpdates-1 {
-						return true
-					}
-				}
-
-				return false
+				return stats.NumTasksAccepted == numUpdates-1
 			}, waitTime)
 			require.NoError(h.t, err)
 
@@ -2876,6 +2861,7 @@ var clientTests = []clientTest{
 
 			// Show that the committed update for the closed channel
 			// is cleared from the DB.
+			fetchSessions := h.clientDB.FetchSessionCommittedUpdates
 			err = wait.Predicate(func() bool {
 				sessions, err := h.clientDB.ListClientSessions(
 					nil,

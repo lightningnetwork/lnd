@@ -1268,3 +1268,67 @@ func TestMarkerCollision(t *testing.T) {
 		"marked for external lifecycle management",
 	)
 }
+
+// TestNetworkResultStoreHasAttempt verifies that HasAttempt reports false
+// before initialization and after deletion, and true while an attempt is
+// pending or settled in the store.
+func TestNetworkResultStoreHasAttempt(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: open an external-lifecycle store with no attempt records.
+	db := channeldb.OpenForTesting(t, t.TempDir())
+	store, err := newNetworkResultStore(db, true)
+	require.NoError(t, err)
+
+	const attemptID = uint64(42)
+
+	// Act & Assert: check false before init, true for pending and terminal
+	// states, and false again after deletion.
+	existsBeforeInit, err := store.HasAttempt(attemptID)
+	require.NoError(t, err)
+	require.False(t, existsBeforeInit)
+
+	require.NoError(t, store.InitAttempt(attemptID))
+	existsPending, err := store.HasAttempt(attemptID)
+	require.NoError(t, err)
+	require.True(t, existsPending)
+
+	require.NoError(t, store.StoreResult(attemptID, &networkResult{
+		msg:          &lnwire.UpdateFulfillHTLC{},
+		unencrypted:  true,
+		isResolution: true,
+	}))
+	existsTerminal, err := store.HasAttempt(attemptID)
+	require.NoError(t, err)
+	require.True(t, existsTerminal)
+
+	delRes, err := store.DeleteAttempts([]uint64{attemptID})
+	require.NoError(t, err)
+	require.Equal(t, DeletionOK, delRes[attemptID])
+
+	existsAfterDelete, err := store.HasAttempt(attemptID)
+	require.NoError(t, err)
+	require.False(t, existsAfterDelete)
+}
+
+// TestInitAttemptAfterDisableRemoteRouter verifies that InitAttempt rejects
+// new attempts with ErrRemoteRouterDisabled once DisableRemoteRouter removes
+// the external lifecycle marker.
+func TestInitAttemptAfterDisableRemoteRouter(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: create an external-lifecycle store and disable the remote
+	// router while the store is empty.
+	db := channeldb.OpenForTesting(t, t.TempDir())
+	store, err := newNetworkResultStore(db, true)
+	require.NoError(t, err)
+	require.NoError(t, store.DisableRemoteRouter())
+
+	// Act: attempt to initialize a new payment attempt after disable.
+	err = store.InitAttempt(99)
+
+	// Assert: InitAttempt returns ErrRemoteRouterDisabled rather than
+	// succeeding or wrapping in ErrAmbiguousAttemptInit.
+	require.ErrorIs(t, err, ErrRemoteRouterDisabled)
+	require.NotErrorIs(t, err, ErrAmbiguousAttemptInit)
+}

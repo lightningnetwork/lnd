@@ -611,3 +611,123 @@ func genPreimage() ([32]byte, error) {
 	}
 	return preimage, nil
 }
+
+// TestControlTowerInitAndDeleteSerialize asserts that InitPayment and
+// DeletePayment serialize on paymentsMtx for the same payment hash, and that
+// DeletePayments serializes against per-payment mutations via deleteAllMtx.
+func TestControlTowerInitAndDeleteSerialize(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	db := initDB(t)
+	paymentDB, err := paymentsdb.NewKVStore(db)
+	require.NoError(t, err)
+
+	pControl, ok := NewControlTower(paymentDB).(*controlTower)
+	require.True(t, ok)
+
+	info, _, _, err := genInfo()
+	require.NoError(t, err)
+	otherInfo, _, _, err := genInfo()
+	require.NoError(t, err)
+
+	// Holding paymentsMtx for info's hash must block InitPayment on that
+	// hash, while a different payment hash proceeds immediately.
+	pControl.paymentsMtx.Lock(info.PaymentIdentifier)
+
+	initErr := make(chan error, 1)
+	go func() {
+		initErr <- pControl.InitPayment(
+			ctx, info.PaymentIdentifier, info,
+		)
+	}()
+
+	// An unrelated payment hash must not be blocked.
+	require.NoError(t, pControl.InitPayment(
+		ctx, otherInfo.PaymentIdentifier, otherInfo,
+	))
+
+	select {
+	case err := <-initErr:
+		t.Fatalf("InitPayment did not wait for paymentsMtx: %v", err)
+
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	pControl.paymentsMtx.Unlock(info.PaymentIdentifier)
+
+	select {
+	case err := <-initErr:
+		require.NoError(t, err)
+
+	case <-time.After(testTimeout):
+		t.Fatal("InitPayment did not complete")
+	}
+
+	// Fail the payment so it becomes eligible for deletion.
+	require.NoError(t, pControl.FailPayment(
+		ctx, info.PaymentIdentifier, paymentsdb.FailureReasonTimeout,
+	))
+
+	// Holding paymentsMtx for info's hash must block DeletePayment on that
+	// hash until the mutex is released.
+	pControl.paymentsMtx.Lock(info.PaymentIdentifier)
+
+	deleteErr := make(chan error, 1)
+	go func() {
+		deleteErr <- pControl.DeletePayment(
+			ctx, info.PaymentIdentifier, false,
+		)
+	}()
+
+	select {
+	case err := <-deleteErr:
+		t.Fatalf("DeletePayment did not wait for paymentsMtx: %v", err)
+
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	pControl.paymentsMtx.Unlock(info.PaymentIdentifier)
+
+	select {
+	case err := <-deleteErr:
+		require.NoError(t, err)
+
+	case <-time.After(testTimeout):
+		t.Fatal("DeletePayment did not complete")
+	}
+
+	// Fail the second payment and verify DeletePayments waits for
+	// deleteAllMtx.RLock (held by per-payment operations) before running.
+	require.NoError(t, pControl.FailPayment(
+		ctx, otherInfo.PaymentIdentifier,
+		paymentsdb.FailureReasonTimeout,
+	))
+
+	pControl.deleteAllMtx.RLock()
+
+	deleteAllErr := make(chan error, 1)
+	go func() {
+		_, err := pControl.DeletePayments(ctx, false, false)
+		deleteAllErr <- err
+	}()
+
+	select {
+	case err := <-deleteAllErr:
+		t.Fatalf("DeletePayments did not wait for deleteAllMtx: %v",
+			err)
+
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	pControl.deleteAllMtx.RUnlock()
+
+	select {
+	case err := <-deleteAllErr:
+		require.NoError(t, err)
+
+	case <-time.After(testTimeout):
+		t.Fatal("DeletePayments did not complete")
+	}
+}

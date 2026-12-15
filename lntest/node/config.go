@@ -156,6 +156,10 @@ type BaseNodeConfig struct {
 	NativeSQL       bool
 	NativeSQLWallet bool
 
+	// PostgresTxIsolation is the transaction isolation level used on the
+	// postgres backend. An empty value keeps lnd's default.
+	PostgresTxIsolation string
+
 	// NodeID is a unique ID used to identify the node.
 	NodeID uint32
 
@@ -351,6 +355,10 @@ func (cfg *BaseNodeConfig) GenArgs() []string {
 	case BackendPostgres:
 		args = append(args, "--db.backend=postgres")
 		args = append(args, "--db.postgres.dsn="+cfg.PostgresDsn)
+		if cfg.PostgresTxIsolation != "" {
+			args = append(args, "--db.postgres.tx-isolation="+
+				cfg.PostgresTxIsolation)
+		}
 		if cfg.NativeSQL {
 			args = append(args, "--db.use-native-sql")
 		}

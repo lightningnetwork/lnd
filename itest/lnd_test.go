@@ -86,6 +86,13 @@ var (
 	nativeSQLWalletFlag = flag.Bool("nativesqlwallet", true, "Enable "+
 		"native SQL wallet storage on sqlite and postgres")
 
+	// postgresTxIsolationFlag sets the transaction isolation level that
+	// lnd nodes use on the postgres backend. An empty value keeps lnd's
+	// default.
+	postgresTxIsolationFlag = flag.String("postgrestxisolation", "",
+		"Transaction isolation level for lnd nodes on the postgres "+
+			"backend (serializable, repeatable-read)")
+
 	// lndExecutable is the full path to the lnd binary.
 	lndExecutable = flag.String(
 		"lndexec", itestLndBinary, "full path to lnd binary",
@@ -125,6 +132,7 @@ func TestLightningNetworkDaemon(t *testing.T) {
 		t, binary, *dbBackendFlag, *nativeSQLFlag, feeService, minerCfg,
 	)
 	harnessTest.SetNativeSQLWallet(*nativeSQLWalletFlag)
+	harnessTest.SetPostgresTxIsolation(*postgresTxIsolationFlag)
 	defer harnessTest.Stop()
 
 	// Get the current block height.

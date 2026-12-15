@@ -93,6 +93,9 @@ endif
 ifneq ($(nativesqlwallet),)
 ITEST_FLAGS += -nativesqlwallet=$(nativesqlwallet)
 endif
+ifneq ($(txisolation),)
+ITEST_FLAGS += -postgrestxisolation=$(txisolation)
+endif
 DEV_TAGS += kvdb_postgres
 endif
 

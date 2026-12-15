@@ -933,9 +933,20 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 
 	path := paths[0]
 
-	// Check that all the accumulated policy values are correct.
-	require.EqualValues(t, 403, path.FeeBaseMsat)
-	require.EqualValues(t, 2003, path.FeeRate)
+	// Dummy hops have zero fees, so the accumulated fees are those of the
+	// two real hops only. The CLTV delta still includes the dummy hops.
+	realRelayInfo := &record.PaymentRelayInfo{
+		FeeRate:         500,
+		BaseFee:         100,
+		CltvExpiryDelta: 144,
+	}
+	realBase, realRate, _, err := calcBlindedPathPolicies(
+		[]*record.PaymentRelayInfo{realRelayInfo, realRelayInfo}, 12,
+	)
+	require.NoError(t, err)
+
+	require.EqualValues(t, realBase, path.FeeBaseMsat)
+	require.EqualValues(t, realRate, path.FeeRate)
 	require.EqualValues(t, 588, path.CltvExpiryDelta)
 	require.EqualValues(t, 1000, path.HTLCMinMsat)
 	require.EqualValues(t, lnwire.MaxMilliSatoshi, path.HTLCMaxMsat)
@@ -1013,7 +1024,9 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 		t, privA, blindingPoint, hop.CipherText,
 	)
 	require.True(t, data.ShortChannelID.IsNone())
-	require.True(t, data.RelayInfo.IsSome())
+	require.Equal(t, record.PaymentRelayInfo{
+		CltvExpiryDelta: 144,
+	}, data.RelayInfo.UnwrapOrFail(t).Val)
 	require.True(t, data.Constraints.IsSome())
 	require.Equal(t, pkA, data.NextNodeID.UnwrapOrFail(t).Val)
 
@@ -1024,7 +1037,9 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 		t, privA, blindingPoint, hop.CipherText,
 	)
 	require.True(t, data.ShortChannelID.IsNone())
-	require.True(t, data.RelayInfo.IsSome())
+	require.Equal(t, record.PaymentRelayInfo{
+		CltvExpiryDelta: 144,
+	}, data.RelayInfo.UnwrapOrFail(t).Val)
 	require.True(t, data.Constraints.IsSome())
 	require.Equal(t, pkA, data.NextNodeID.UnwrapOrFail(t).Val)
 
@@ -1109,6 +1124,52 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
+}
+
+// TestBuildBlindedPathDummyHopsNoRealHops asserts that the dummy hops have
+// zero fees when we are the introduction node, even though the default dummy
+// hop policy has non-zero fees. The dummy hops keep the buffered default CLTV
+// delta.
+func TestBuildBlindedPathDummyHopsNoRealHops(t *testing.T) {
+	t.Parallel()
+
+	privKey, _ := btcec.PrivKeyFromBytes([]byte{1})
+
+	cfg := envelopePathCfg(2, nil)
+	cfg.AddPolicyBuffer = func(p *BlindedHopPolicy) (*BlindedHopPolicy,
+		error) {
+
+		return AddPolicyBuffer(p, 1.5, 1)
+	}
+
+	// The amount must cover the buffered MinHTLCMsat, otherwise the
+	// buffered policy is not used.
+	cfg.ValueMsat = 10_000
+
+	paths, err := BuildBlindedPaymentPaths(cfg)
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+
+	// The default CLTV delta of 50 is buffered to 75 for each of the two
+	// dummy hops, on top of the final CLTV delta of 12.
+	path := paths[0]
+	require.Len(t, path.Hops, 3)
+	require.Zero(t, path.FeeBaseMsat)
+	require.Zero(t, path.FeeRate)
+	require.EqualValues(t, 12+2*75, path.CltvExpiryDelta)
+
+	// Each dummy hop carries only the buffered CLTV delta and no fees.
+	ephem := path.FirstEphemeralBlindingPoint
+	for _, hop := range path.Hops[:2] {
+		var data *record.BlindedRouteData
+		data, ephem = decryptAndDecodeHopData(
+			t, privKey, ephem, hop.CipherText,
+		)
+
+		require.Equal(t, record.PaymentRelayInfo{
+			CltvExpiryDelta: 75,
+		}, data.RelayInfo.UnwrapOrFail(t).Val)
+	}
 }
 
 // TestSingleHopBlindedPath tests that blinded path construction is done

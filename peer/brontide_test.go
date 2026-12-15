@@ -3410,6 +3410,33 @@ func TestRemovePendingChannel(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestFwdPkgGCSchedule verifies that forwarding-package GC schedules stay
+// within the expected initial-delay and jitter bounds and vary across calls so
+// links do not fire in lockstep.
+func TestFwdPkgGCSchedule(t *testing.T) {
+	t.Parallel()
+
+	const samples = 64
+
+	seenDelays := make(map[time.Duration]struct{}, samples)
+	seenIntervals := make(map[time.Duration]struct{}, samples)
+
+	for range samples {
+		initialDelay, interval := fwdPkgGCSchedule()
+
+		require.Greater(t, initialDelay, time.Duration(0))
+		require.LessOrEqual(t, initialDelay, fwdPkgGCInterval)
+		require.GreaterOrEqual(t, interval, fwdPkgGCInterval)
+		require.Less(t, interval, fwdPkgGCInterval+fwdPkgGCJitter)
+
+		seenDelays[initialDelay] = struct{}{}
+		seenIntervals[interval] = struct{}{}
+	}
+
+	require.Greater(t, len(seenDelays), 1)
+	require.Greater(t, len(seenIntervals), 1)
+}
+
 // mockAuxTrafficShaper is a mock implementation of htlcswitch.AuxTrafficShaper
 // for testing the createHtlcValidator function.
 type mockAuxTrafficShaper struct {

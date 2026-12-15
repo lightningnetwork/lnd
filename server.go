@@ -2982,6 +2982,12 @@ func (s *server) Start(ctx context.Context) error {
 			return
 		}
 
+		// Old peer storage blobs only take disk space, so failing to
+		// remove them is no reason to stop the node.
+		if err := s.prunePeerStorage(); err != nil {
+			srvrLog.Errorf("Unable to prune peer storage: %v", err)
+		}
+
 		if s.torController != nil {
 			cleanup = cleanup.add(s.torController.Stop)
 			if err := s.createNewHiddenService(ctx); err != nil {

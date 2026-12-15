@@ -608,6 +608,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testCustomMessage,
 	},
 	{
+		Name:     "peer storage",
+		TestFunc: testPeerStorage,
+	},
+	{
 		Name:     "onion message",
 		TestFunc: testOnionMessage,
 	},

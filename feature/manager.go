@@ -81,6 +81,10 @@ type Config struct {
 	// messaging.
 	NoOnionMessages bool
 
+	// NoPeerStorage unsets any bits that signal that we store blobs for
+	// our peers.
+	NoPeerStorage bool
+
 	// CustomFeatures is a set of custom features to advertise in each
 	// set.
 	CustomFeatures map[Set][]lnwire.FeatureBit
@@ -230,6 +234,10 @@ func newManager(cfg Config, desc setDesc) (*Manager, error) {
 		if cfg.NoOnionMessages {
 			raw.Unset(lnwire.OnionMessagesOptional)
 			raw.Unset(lnwire.OnionMessagesRequired)
+		}
+		if cfg.NoPeerStorage {
+			raw.Unset(lnwire.ProvideStorageOptional)
+			raw.Unset(lnwire.ProvideStorageRequired)
 		}
 
 		for _, custom := range cfg.CustomFeatures[set] {

@@ -238,6 +238,13 @@ func (h *HarnessTest) SetNativeSQLWallet(enabled bool) {
 	h.manager.nativeSQLWallet = enabled
 }
 
+// SetPostgresTxIsolation configures the transaction isolation level that
+// nodes launched by the harness use on the postgres backend. An empty value
+// keeps lnd's default.
+func (h *HarnessTest) SetPostgresTxIsolation(level string) {
+	h.manager.postgresTxIsolation = level
+}
+
 // setupWatchOnlyNode initializes a node with the watch-only accounts of an
 // associated remote signing instance.
 func (h *HarnessTest) setupWatchOnlyNode(name string,

@@ -251,7 +251,7 @@ func TestNativeSQLWalletRejectsLegacyBoltError(t *testing.T) {
 
 	// Attempt backend resolution with --db.use-native-sql-wallet enabled.
 	_, err := sqliteCfg.GetBackends(
-		t.Context(), tmpDir, tmpDir, tmpDir, false, false,
+		t.Context(), nil, tmpDir, tmpDir, tmpDir, false, false,
 		btclog.Disabled,
 	)
 

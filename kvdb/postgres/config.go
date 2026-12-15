@@ -14,4 +14,13 @@ type Config struct {
 	// WriteTxRepeatableRead indicates that read-write transactions should
 	// be opened at REPEATABLE READ instead of SERIALIZABLE.
 	WriteTxRepeatableRead bool
+
+	// Quit is an optional channel that is closed once the daemon starts
+	// shutting down. It is used to abort an in-flight transaction retry
+	// loop, so that a transaction which keeps hitting serialization errors
+	// can't delay shutdown for the length of the retry budget.
+	//
+	// NOTE: This is injected at runtime and is deliberately not a command
+	// line flag.
+	Quit <-chan struct{}
 }

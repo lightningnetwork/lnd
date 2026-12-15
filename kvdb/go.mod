@@ -8,7 +8,7 @@ require (
 	github.com/google/btree v1.0.1
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/lightningnetwork/lnd/healthcheck v1.2.4
-	github.com/lightningnetwork/lnd/sqldb v1.0.6
+	github.com/lightningnetwork/lnd/sqldb v1.1.3
 	github.com/stretchr/testify v1.11.1
 	go.etcd.io/bbolt v1.4.3
 	go.etcd.io/etcd/api/v3 v3.5.12
@@ -135,5 +135,3 @@ require (
 )
 
 go 1.27.5
-
-replace github.com/lightningnetwork/lnd/sqldb => ../sqldb

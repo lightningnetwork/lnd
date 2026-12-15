@@ -1593,6 +1593,29 @@ func (c *ChannelStateDB) CountFwdPkgs(channel *OpenChannel) (int, error) {
 	return count, err
 }
 
+// LoadCompletedFwdPkgHeights scans the forwarding log for any packages that
+// have reached FwdStateCompleted and returns their remote commitment heights
+// without reading or deserializing any HTLC payloads.
+func (c *ChannelStateDB) LoadCompletedFwdPkgHeights(
+	channel *OpenChannel) ([]uint64, error) {
+
+	var heights []uint64
+	err := kvdb.View(c.backend, func(tx kvdb.RTx) error {
+		var err error
+		packager := NewChannelPackager(channel.ShortChannelID)
+		heights, err = packager.LoadCompletedFwdPkgHeights(tx)
+
+		return err
+	}, func() {
+		heights = nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return heights, nil
+}
+
 // AckAddHtlcs updates the AckAddFilter containing any of the provided AddRefs
 // indicating that a response to this Add has been committed to the remote party.
 // Doing so will prevent these Add HTLCs from being reforwarded internally.
@@ -1630,24 +1653,21 @@ func (c *ChannelStateDB) SetFwdFilter(channel *OpenChannel, height uint64,
 }
 
 // RemoveFwdPkgs atomically removes forwarding packages specified by the remote
-// commitment heights. If one of the intermediate RemovePkg calls fails, then the
+// commitment heights. If one of the intermediate deletions fails, then the
 // later packages won't be removed.
 //
 // NOTE: This method should only be called on packages marked FwdStateCompleted.
 func (c *ChannelStateDB) RemoveFwdPkgs(channel *OpenChannel,
 	heights ...uint64) error {
 
+	if len(heights) == 0 {
+		return nil
+	}
+
 	return kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
 		packager := NewChannelPackager(channel.ShortChannelID)
 
-		for _, height := range heights {
-			err := packager.RemovePkg(tx, height)
-			if err != nil {
-				return err
-			}
-		}
-
-		return nil
+		return packager.RemovePkgs(tx, heights...)
 	}, func() {})
 }
 

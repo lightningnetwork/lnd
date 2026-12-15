@@ -2102,3 +2102,62 @@ func TestUpdateChannelCommitmentPreservesDBErrorChain(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadCompletedFwdPkgHeightsAndRemove verifies ChannelStateDB's
+// metadata-only completed forwarding package query and batched removal across
+// all configured kvdb backends.
+func TestLoadCompletedFwdPkgHeightsAndRemove(t *testing.T) {
+	t.Parallel()
+
+	fullDB, err := MakeTestDB(t)
+	require.NoError(t, err)
+
+	cdb := fullDB.ChannelStateDB()
+	state := createTestChannel(t, cdb)
+	packager := NewChannelPackager(state.ShortChannelID)
+
+	// No packages yet: query returns empty and empty RemoveFwdPkgs is a
+	// no-op.
+	heights, err := state.LoadCompletedFwdPkgHeights()
+	require.NoError(t, err)
+	require.Empty(t, heights)
+	require.NoError(t, state.RemoveFwdPkgs())
+
+	// Add 3 packages: height 1 incomplete (no fwd filter), heights 2 and 3
+	// completed.
+	err = kvdb.Update(cdb.backend, func(tx kvdb.RwTx) error {
+		for h := uint64(1); h <= 3; h++ {
+			pkg := NewFwdPkg(state.ShortChannelID, h, nil, nil)
+			if err := packager.AddFwdPkg(tx, pkg); err != nil {
+				return err
+			}
+			if h >= 2 {
+				err := packager.SetFwdFilter(
+					tx, h, pkg.FwdFilter,
+				)
+				if err != nil {
+					return err
+				}
+			}
+		}
+
+		return nil
+	}, func() {})
+	require.NoError(t, err)
+
+	heights, err = state.LoadCompletedFwdPkgHeights()
+	require.NoError(t, err)
+	require.Equal(t, []uint64{2, 3}, heights)
+
+	// Batch-remove the completed heights and verify height 1 remains.
+	require.NoError(t, state.RemoveFwdPkgs(heights...))
+
+	heights, err = state.LoadCompletedFwdPkgHeights()
+	require.NoError(t, err)
+	require.Empty(t, heights)
+
+	remaining, err := state.LoadFwdPkgs()
+	require.NoError(t, err)
+	require.Len(t, remaining, 1)
+	require.Equal(t, uint64(1), remaining[0].Height)
+}

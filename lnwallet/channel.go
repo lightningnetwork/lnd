@@ -6544,6 +6544,13 @@ func (lc *LightningChannel) LoadFwdPkgs() ([]*channeldb.FwdPkg, error) {
 	return lc.channelState.LoadFwdPkgs()
 }
 
+// LoadCompletedFwdPkgHeights returns the remote commitment heights of all
+// completed forwarding packages without loading or deserializing their HTLC
+// payloads.
+func (lc *LightningChannel) LoadCompletedFwdPkgHeights() ([]uint64, error) {
+	return lc.channelState.LoadCompletedFwdPkgHeights()
+}
+
 // AckAddHtlcs sets a bit in the FwdFilter of a forwarding package belonging to
 // this channel, that corresponds to the given AddRef. This method also succeeds
 // if no forwarding package is found.

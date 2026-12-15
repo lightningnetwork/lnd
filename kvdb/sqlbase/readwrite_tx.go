@@ -54,19 +54,14 @@ type readWriteTx struct {
 // lnd is extremely read heavy, this removes a large amount of needless abort
 // pressure from the system.
 //
-// Read-write transactions run at SERIALIZABLE by default, since that is the
-// level the kvdb abstraction has always promised for writers, but they can be
-// moved to REPEATABLE READ with the db.postgres.tx-isolation option. REPEATABLE
-// READ on Postgres is snapshot isolation, which still rules out dirty reads,
-// non-repeatable reads, phantom reads and lost updates: a transaction that
-// writes a row another in-flight transaction has already written is aborted
-// with a serialization failure. The one anomaly class that remains is write
-// skew, where two transactions each read what the other writes but write
-// disjoint sets of rows, so neither conflicts and both commit. Every write path
-// that was known to be exposed to that has been hardened to either touch a
-// shared row or to serialize in process, which is what makes offering this at
-// all defensible. It nonetheless stays opt-in until it has accumulated soak
-// time on real nodes.
+// Read-write transactions default to SERIALIZABLE. The experimental
+// db.postgres.tx-isolation=repeatable-read option permits write skew.
+// Two transactions can each read data the other changes and both commit
+// if they write different rows. Even writes to the same key can target
+// different rows when an upsert follows a concurrent delete.
+//
+// At REPEATABLE READ, Put locks the snapshot row as part of the upsert
+// to detect a concurrent delete. See docs/postgres.md for details.
 //
 // SQLite is always effectively serializable because it only ever admits a
 // single writer, so there is nothing to gain there and we leave it alone.

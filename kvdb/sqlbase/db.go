@@ -105,8 +105,9 @@ type Config struct {
 
 // db holds a reference to the sql db connection.
 type db struct {
-	// cfg is the sql db connection config.
-	cfg *Config
+	// Keep a copy so the transaction isolation level always matches the
+	// Put statements built when we open the backend.
+	cfg Config
 
 	// prefix is the table name prefix that is used to simulate namespaces.
 	// We don't use schemas because at least sqlite does not support that.
@@ -125,6 +126,11 @@ type db struct {
 	// top-level buckets that have keys that cannot be mapped to a distinct
 	// sql table.
 	table string
+
+	// put and putRoot are the two upserts for the backend's write
+	// isolation level and partial unique indexes.
+	put     string
+	putRoot string
 
 	// lock is the global write lock that ensures single writer. This is
 	// only used if cfg.WithTxLevelLock is set.
@@ -195,14 +201,19 @@ func NewSqlBackend(ctx context.Context, cfg *Config) (*db, error) {
 		return nil, err
 	}
 
-	return &db{
-		cfg:    cfg,
+	backend := &db{
+		cfg:    *cfg,
 		ctx:    ctx,
 		db:     dbConn,
 		table:  table,
 		prefix: cfg.TableNamePrefix,
 		quit:   cfg.Quit,
-	}, nil
+	}
+	lockRow := txIsolationLevel(backend, false) == sql.LevelRepeatableRead
+	backend.put = newPutStatement(table, false, lockRow)
+	backend.putRoot = newPutStatement(table, true, lockRow)
+
+	return backend, nil
 }
 
 // HasRootBucket reports whether the SQL KV table for cfg.TableNamePrefix

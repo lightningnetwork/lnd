@@ -8,7 +8,41 @@ import (
 	"fmt"
 
 	"github.com/btcsuite/btcwallet/walletdb"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/lightningnetwork/lnd/sqldb"
 )
+
+// pgUniqueViolation is the Postgres SQLSTATE code for a unique constraint
+// violation.
+const pgUniqueViolation = "23505"
+
+// bucketInsertErr converts a Postgres unique constraint violation from a
+// bucket insert into a serialization error, so the transaction is retried.
+// The caller has just found no row for the key in its own snapshot, so the
+// violation can only come from a concurrent transaction that created the same
+// bucket. Under load, Postgres reports some of these conflicts as unique
+// violations instead of serialization failures, because it cannot always link
+// the earlier read to the conflicting insert. On retry, the read finds the
+// existing bucket.
+//
+// The driver error is checked directly rather than through
+// sqldb.MapSQLError, whose older releases do not recognize pgx/v5 errors. The
+// original error is kept as text only. Wrapping it would let
+// sqldb.MapSQLError find the driver error again and map it back to a unique
+// constraint violation.
+func bucketInsertErr(err error) error {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != pgUniqueViolation {
+		return err
+	}
+
+	return &sqldb.ErrSerializationError{
+		// The driver error must not be wrapped, see above.
+		//
+		//nolint:errorlint
+		DBError: fmt.Errorf("concurrent bucket creation: %v", err),
+	}
+}
 
 // readWriteBucket stores the bucket id and the buckets transaction.
 type readWriteBucket struct {
@@ -192,7 +226,7 @@ func (b *readWriteBucket) CreateBucket(key []byte) (
 	defer cancel()
 	err = row.Scan(&id)
 	if err != nil {
-		return nil, err
+		return nil, bucketInsertErr(err)
 	}
 
 	b.tx.bucketIDs.put(b.id, key, &id)
@@ -235,7 +269,7 @@ func (b *readWriteBucket) CreateBucketIfNotExists(key []byte) (
 		defer cancel()
 		err := row.Scan(&id)
 		if err != nil {
-			return nil, err
+			return nil, bucketInsertErr(err)
 		}
 
 	case err == nil && value != nil:

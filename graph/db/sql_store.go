@@ -434,12 +434,30 @@ func (s *SQLStore) AddrsForNode(ctx context.Context, v lnwire.GossipVersion,
 func (s *SQLStore) DeleteNode(ctx context.Context, v lnwire.GossipVersion,
 	pubKey route.Vertex) error {
 
+	// Like every other mutator of the graph, we take the cache mutex before
+	// opening the write transaction. See the comment on the KV store's
+	// implementation of this method for why a node deletion in particular
+	// must not be allowed to interleave with a channel edge being added.
+	//
+	// NOTE: The lock ordering here is cacheMu -> DB, which all other
+	// callers respect.
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+
+	var scids [][]byte
+	reset := func() {
+		scids = nil
+	}
+
 	err := s.db.ExecTx(ctx, sqldb.WriteTxOpt(), func(db SQLQueries) error {
 		// Deleting the node cascades to its channels of this version,
 		// and from those to any preferred-channel mapping that points
 		// at them. Collect the SCIDs first, so that the mapping can be
-		// pointed at a version of the channel that survives.
-		scids, err := nodeChannelSCIDs(ctx, db, v, pubKey)
+		// pointed at a version of the channel that survives and so we
+		// can evict the cascade-deleted channels from our caches once
+		// the transaction commits.
+		var err error
+		scids, err = nodeChannelSCIDs(ctx, db, v, pubKey)
 		if err != nil {
 			return err
 		}
@@ -479,10 +497,20 @@ func (s *SQLStore) DeleteNode(ctx context.Context, v lnwire.GossipVersion,
 		}
 
 		return db.UpsertPreferredNode(ctx, pubKey[:])
-	}, sqldb.NoOpReset)
+	}, reset)
 	if err != nil {
 		return fmt.Errorf("unable to delete node: %w", err)
 	}
+
+	// Evict any channels that were cascade-deleted along with the node from
+	// both the reject cache and the channel cache so subsequent lookups do
+	// not serve stale entries.
+	for _, scid := range scids {
+		chanID := byteOrder.Uint64(scid)
+		s.rejectCache.remove(v, chanID)
+		s.chanCache.remove(v, chanID)
+	}
+	s.cacheGen++
 
 	return nil
 }

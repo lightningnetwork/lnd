@@ -139,3 +139,110 @@ func TestUpdateChanCacheBatchSkipsStaleGen(t *testing.T) {
 	store.cacheMu.RUnlock()
 	require.True(t, inChanCache)
 }
+
+// TestDeleteNodeEvictsCaches asserts that SQLStore.DeleteNode evicts all
+// channels cascade-deleted along with the node from both rejectCache and
+// chanCache.
+func TestDeleteNodeEvictsCaches(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	store, ok := NewTestDB(t).(*SQLStore)
+	require.True(t, ok)
+
+	node1 := createTestVertex(t, lnwire.GossipVersion1)
+	node2 := createTestVertex(t, lnwire.GossipVersion1)
+	require.NoError(t, store.AddNode(ctx, node1))
+	require.NoError(t, store.AddNode(ctx, node2))
+
+	edgeInfo, edge1, edge2 := createChannelEdge(
+		node1, node2, lnwire.GossipVersion1,
+	)
+	require.NoError(t, store.AddChannelEdge(ctx, edgeInfo))
+	_, _, err := store.UpdateEdgePolicy(ctx, edge1)
+	require.NoError(t, err)
+	_, _, err = store.UpdateEdgePolicy(ctx, edge2)
+	require.NoError(t, err)
+
+	// Populate rejectCache via HasV1ChannelEdge and confirm it holds the
+	// channel.
+	_, _, exists, isZombie, err := store.HasV1ChannelEdge(
+		ctx, edgeInfo.ChannelID,
+	)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.False(t, isZombie)
+
+	store.cacheMu.RLock()
+	_, inRejectCache := store.rejectCache.get(
+		lnwire.GossipVersion1, edgeInfo.ChannelID,
+	)
+	store.cacheMu.RUnlock()
+	require.True(t, inRejectCache)
+
+	// Populate chanCache via ChanUpdatesInHorizon and confirm it holds the
+	// channel.
+	updateRange := ChanUpdateRange{
+		StartTime: fn.Some(time.Unix(0, 0)),
+		EndTime:   fn.Some(edge2.LastUpdate.Add(time.Hour)),
+	}
+	var seen int
+	for _, err := range store.ChanUpdatesInHorizon(
+		ctx, lnwire.GossipVersion1, updateRange,
+	) {
+		require.NoError(t, err)
+		seen++
+	}
+	require.Equal(t, 1, seen)
+
+	store.cacheMu.RLock()
+	_, inChanCache := store.chanCache.get(
+		lnwire.GossipVersion1, edgeInfo.ChannelID,
+	)
+	store.cacheMu.RUnlock()
+	require.True(t, inChanCache)
+
+	// Deleting node1 cascade-deletes the channel in SQL. Both caches must
+	// evict the cascade-deleted channel.
+	require.NoError(t, store.DeleteNode(
+		ctx, lnwire.GossipVersion1, node1.PubKeyBytes,
+	))
+
+	store.cacheMu.RLock()
+	_, inRejectCache = store.rejectCache.get(
+		lnwire.GossipVersion1, edgeInfo.ChannelID,
+	)
+	_, inChanCache = store.chanCache.get(
+		lnwire.GossipVersion1, edgeInfo.ChannelID,
+	)
+	store.cacheMu.RUnlock()
+	require.False(t, inRejectCache)
+	require.False(t, inChanCache)
+
+	// Neither HasV1ChannelEdge nor HasChannelEdge may serve a stale entry
+	// for the cascade-deleted channel.
+	_, _, exists, isZombie, err = store.HasV1ChannelEdge(
+		ctx, edgeInfo.ChannelID,
+	)
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.False(t, isZombie)
+
+	exists, isZombie, err = store.HasChannelEdge(
+		ctx, lnwire.GossipVersion1, edgeInfo.ChannelID,
+	)
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.False(t, isZombie)
+
+	// ChanUpdatesInHorizon must no longer return the cascade-deleted edge.
+	seen = 0
+	for _, err := range store.ChanUpdatesInHorizon(
+		ctx, lnwire.GossipVersion1, updateRange,
+	) {
+		require.NoError(t, err)
+		seen++
+	}
+	require.Equal(t, 0, seen)
+}

@@ -38,6 +38,38 @@ case "$(uname -m)" in
         ;;
 esac
 
+# Pinned sha256 of every os/arch jar this script may fetch. A host that
+# serves a bad file can also serve a matching .sha256 next to it, so the
+# expected hash must come from here instead of the download. macOS ships
+# bash 3.2, which has no associative arrays, hence the case list. After a
+# version bump, download the new jars from both MAVEN_HOSTS, confirm the
+# two hashes agree with sha256sum, and extend the list below.
+pinned_sha256() {
+    case "$VERSION/$os/$arch" in
+    15.3.0/linux/amd64)
+        echo "ecf023809071c1f5b3538445bec0a190a9068ee1e76f2fc12cb5ed3dff032ca2"
+        ;;
+    15.3.0/linux/arm64v8)
+        echo "deed2c47435d0350569b9178b2a3bf858c162cc4ecb4f3d810e3b6e1f95395a7"
+        ;;
+    15.3.0/darwin/amd64)
+        echo "88059150f277ee5003c8ec65548e776d6ed009773ec842895b224c5c4fd14d30"
+        ;;
+    15.3.0/darwin/arm64v8)
+        echo "baa20fdc74f6d142a977aef22976256967c7c9e5df65bd1ea470f23c51677fc0"
+        ;;
+    *)
+        echo "No pinned hash for $VERSION on $os/$arch." >&2
+        echo "Extend pinned_sha256 before fetching." >&2
+        return 1
+        ;;
+    esac
+}
+
+if ! want=$(pinned_sha256); then
+    exit 1
+fi
+
 name="embedded-postgres-binaries-$os-$arch"
 target="$CACHE_DIR/$name-$VERSION.txz"
 
@@ -63,8 +95,7 @@ fetch() {
 url=""
 for host in $MAVEN_HOSTS; do
     url="$host/$path"
-    if fetch "$url" "$tmp/postgres.jar" &&
-        fetch "$url.sha256" "$tmp/postgres.jar.sha256"; then
+    if fetch "$url" "$tmp/postgres.jar"; then
         break
     fi
     echo "Could not fetch $url, trying the next host." >&2
@@ -76,7 +107,6 @@ if [[ -z "$url" ]]; then
     exit 1
 fi
 
-want=$(tr -d '[:space:]' < "$tmp/postgres.jar.sha256")
 if command -v sha256sum > /dev/null; then
     got=$(sha256sum "$tmp/postgres.jar" | cut -d' ' -f1)
 else
@@ -84,7 +114,7 @@ else
 fi
 
 if [[ "$want" != "$got" ]]; then
-    echo "Checksum mismatch for $url: want $want, got $got" >&2
+    echo "Checksum mismatch for $url: want pinned $want, got $got" >&2
     exit 1
 fi
 

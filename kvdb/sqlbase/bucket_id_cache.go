@@ -102,6 +102,13 @@ func (c *bucketIDCache) put(parentID *int64, key []byte, id *int64) {
 // invalidateOnValuePut drops cached bucket ids if a Put succeeds on a key that
 // was previously cached as a bucket. Clear the whole cache in that case
 // because any cached descendants would also be stale.
+//
+// If another transaction deleted the bucket after our snapshot, Put already
+// fails with a serialization error at both isolation levels: at REPEATABLE
+// READ through the row lock in the upsert, and at SERIALIZABLE through
+// Postgres' conflict detection. We keep the eviction as a defensive measure,
+// so the cache never reports a bucket for a key that this transaction has
+// overwritten with a value.
 func (c *bucketIDCache) invalidateOnValuePut(parentID *int64, key []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -409,21 +409,29 @@ func TestPostgresPutAfterDelete(t *testing.T) {
 		require.Nil(t, b.Get(child))
 	})
 
-	for _, root := range []bool{false, true} {
-		name := "nested"
-		if root {
-			name = "root"
-		}
+	// A deleted value and a cascade-deleted bucket must both make the
+	// upsert fail, under both partial unique indexes.
+	tests := []struct {
+		name   string
+		root   bool
+		bucket bool
+	}{
+		{name: "nested value"},
+		{name: "root value", root: true},
+		{name: "nested bucket", bucket: true},
+		{name: "root bucket", root: true, bucket: true},
+	}
 
-		t.Run(name, func(t *testing.T) {
-			key := []byte("key")
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			key := []byte(test.name)
 			parent := []byte("parent")
 			before := []byte("before")
 
 			// Exercise both partial unique indexes. The public
 			// transaction API only exposes buckets at the root.
 			get := func(tx *readWriteTx) walletdb.ReadWriteBucket {
-				if root {
+				if test.root {
 					return newReadWriteBucket(tx, nil)
 				}
 
@@ -434,7 +442,12 @@ func TestPostgresPutAfterDelete(t *testing.T) {
 			require.NoError(t, err)
 			_, err = seed.CreateTopLevelBucket(parent)
 			require.NoError(t, err)
-			require.NoError(t, get(seed).Put(key, before))
+			if test.bucket {
+				_, err = get(seed).CreateBucket(key)
+				require.NoError(t, err)
+			} else {
+				require.NoError(t, get(seed).Put(key, before))
+			}
 			require.NoError(t, seed.Commit())
 
 			writer, err := newReadWriteTx(backend, false)
@@ -443,14 +456,25 @@ func TestPostgresPutAfterDelete(t *testing.T) {
 				require.NoError(t, writer.Rollback())
 			}()
 
+			// Take the writer's snapshot while the row still
+			// exists.
 			b := get(writer)
-			require.Equal(t, before, b.Get(key))
+			if test.bucket {
+				require.NotNil(t, b.NestedReadBucket(key))
+			} else {
+				require.Equal(t, before, b.Get(key))
+			}
 
 			// Commit the deletion before Put checks the unique
 			// index. There is no live row left to conflict with.
 			deleter, err := newReadWriteTx(backend, false)
 			require.NoError(t, err)
-			require.NoError(t, get(deleter).Delete(key))
+			if test.bucket {
+				err = get(deleter).DeleteNestedBucket(key)
+			} else {
+				err = get(deleter).Delete(key)
+			}
+			require.NoError(t, err)
 			require.NoError(t, deleter.Commit())
 
 			err = b.Put(key, []byte("after"))

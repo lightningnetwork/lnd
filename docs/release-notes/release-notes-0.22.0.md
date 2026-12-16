@@ -19,6 +19,7 @@
     - [Code Health](#code-health)
     - [Tooling and Documentation](#tooling-and-documentation)
     - [Experimental](#experimental)
+- [Security Acknowledgments](#security-acknowledgments)
 - [Contributors (Alphabetical Order)](#contributors-alphabetical-order)
 
 # Bug Fixes
@@ -240,6 +241,24 @@
   smartly compared to cache.
 
 ## Experimental
+
+# Security Acknowledgments
+
+We thank the researchers who reported issues, independently confirmed
+findings, and shared evidence that helped us improve this release.
+
+* **Anthropic OSS Scanner** reported issues across channel funding, payment
+  forwarding, and on-chain recovery.
+* **Dickson Wu** published an analysis of onion error handling.
+* **Erick** reported issues with channel closing and on-chain payment recovery.
+* **Matt Morehouse** independently reported issues with gossip processing
+  and channel aliases.
+* **Nuhiat Arefin** reported issues and provided measurements that helped
+  us improve on-chain recovery and fee estimation.
+* **Pinsdorf** reported a timing issue with on-chain payment claims.
+
+We also thank the other reporters and reviewers who helped us investigate
+these issues and test the fixes.
 
 # Contributors (Alphabetical Order)
 

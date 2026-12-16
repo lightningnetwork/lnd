@@ -6037,30 +6037,28 @@ func testZeroConf(t *testing.T, chanType *lnwire.ChannelType) {
 		return nil
 	}, time.Second))
 
-	// Reject an alias rotation after the channel is established. The peer
-	// alias stored by the successful retry must remain unchanged.
+	// Reject an alias rotation after the channel is established. The
+	// handler must signal completion even though it rejects the alias.
 	rotatedAlias := alias
 	rotatedAlias.TxIndex++
 	bobChannelReady.AliasScid = &rotatedAlias
 	rejectAlias.Store(true)
-	alice.fundingMgr.ProcessFundingMsg(bobChannelReady, bob)
-	require.NoError(t, wait.NoError(func() error {
-		if validationCalls.Load() != 3 {
-			return errors.New("rotated alias validation not called")
-		}
+	result := make(chan error, 1)
+	go func() {
+		result <- alice.fundingMgr.ProcessFundingMsgAndWait(
+			t.Context(), bobChannelReady, bob,
+		)
+	}()
 
-		return nil
-	}, time.Second))
-	require.NoError(t, wait.NoError(func() error {
-		_, loaded := alice.fundingMgr.handleChannelReadyBarriers.
-			Load(chanID)
-		if loaded {
-			return errors.New(
-				"rejected alias rotation still active")
-		}
-
-		return nil
-	}, time.Second))
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("rejected alias rotation did not signal completion")
+	}
+	_, loaded := alice.fundingMgr.handleChannelReadyBarriers.Load(chanID)
+	require.False(t, loaded)
+	require.EqualValues(t, 3, validationCalls.Load())
 	require.EqualValues(t, 1, aliasMgr.peerAliasWrites.Load())
 
 	// We'll now assert that both sides send ChannelAnnouncement and

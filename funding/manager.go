@@ -4379,8 +4379,9 @@ func (f *Manager) handleChannelReady(peer lnpeer.Peer,
 		return
 	}
 	finish := func() {
-		close(barrier)
+		// A waiter may immediately redeliver channel_ready.
 		f.handleChannelReadyBarriers.Delete(msg.ChanID)
+		close(barrier)
 		if complete != nil {
 			close(complete)
 		}
@@ -4451,9 +4452,7 @@ func (f *Manager) handleChannelReady(peer lnpeer.Peer,
 				if err != nil {
 					log.Errorf("rejecting peer "+
 						"alias: %v", err)
-					f.handleChannelReadyBarriers.Delete(
-						msg.ChanID,
-					)
+					finish()
 
 					return
 				}

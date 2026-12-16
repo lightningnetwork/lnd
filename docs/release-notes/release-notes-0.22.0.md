@@ -244,21 +244,10 @@
 
 # Security Acknowledgments
 
-We thank the researchers who reported issues, independently confirmed
-findings, and shared evidence that helped us improve this release.
-
-* **Anthropic OSS Scanner** reported issues across channel funding, payment
-  forwarding, and on-chain recovery.
-* **Dickson Wu** published an analysis of onion error handling.
-* **Erick** reported issues with channel closing and on-chain payment recovery.
-* **Matt Morehouse** independently reported issues with gossip processing
-  and channel aliases.
-* **Nuhiat Arefin** reported issues and provided measurements that helped
-  us improve on-chain recovery and fee estimation.
-* **Pinsdorf** reported a timing issue with on-chain payment claims.
-
-We also thank the other reporters and reviewers who helped us investigate
-these issues and test the fixes.
+We thank **Anthropic OSS Scanner**, **Dickson Wu**, **Erick**,
+**Matt Morehouse**, **Nuhiat Arefin**, and **Pinsdorf** for helping
+make lnd more secure. We also thank everyone else who reported or
+reviewed security issues for this release.
 
 # Contributors (Alphabetical Order)
 

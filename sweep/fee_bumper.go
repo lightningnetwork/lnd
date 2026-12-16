@@ -105,8 +105,8 @@ const (
 	// Retry can regroup inputs or adjust fees within the budget. A supplied
 	// retry fee rate applies to the next attempt. Initialization can still
 	// reject a zero rate delta and trigger re-estimation.
-	// BadInput scopes an attributable failure; a mempool conflict keeps
-	// that input retryable instead of terminal.
+	// BadInput scopes an attributable failure; conflicts and missing
+	// inputs can still be retried.
 	//
 	// TODO(yy): Remove the above usage once we remove sweeping non-CPFP
 	// anchors.
@@ -334,10 +334,9 @@ type BumpResult struct {
 	// current tx to be failed.
 	SpentInputs map[wire.OutPoint]*wire.MsgTx
 
-	// BadInput identifies a singleton rejected by a diagnostic probe. When
-	// Err is a mempool conflict it remains retryable; other attributable
-	// failures are terminal or quarantined. Nil means no input was
-	// isolated.
+	// BadInput identifies a singleton rejected by a diagnostic probe.
+	// Conflicts remain retryable and missing inputs get bounded retries
+	// before termination or quarantine. Nil means no input was isolated.
 	BadInput *wire.OutPoint
 
 	// requestID is the ID of the request that created this record.

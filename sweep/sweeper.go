@@ -409,6 +409,10 @@ type UtxoSweeper struct {
 	// remain excluded from coin selection for the lifetime of the sweeper.
 	excludedWalletInputs fn.Set[wire.OutPoint]
 
+	// missingWalletInputs tracks consecutive misses for fee inputs, which
+	// have no persistent SweeperInput across coin selections.
+	missingWalletInputs map[wire.OutPoint]int
+
 	currentOutputScript fn.Option[lnwallet.AddrWithKey]
 
 	relayFeeRate chainfee.SatPerKWeight
@@ -546,6 +550,7 @@ func New(cfg *UtxoSweeperConfig) *UtxoSweeper {
 		quit:                 make(chan struct{}),
 		inputs:               make(InputsMap),
 		excludedWalletInputs: fn.NewSet[wire.OutPoint](),
+		missingWalletInputs:  make(map[wire.OutPoint]int),
 		bumpRespChan:         make(chan *bumpResp, 100),
 		preSignedReqs:        make(chan *preSignedTxMessage),
 		preSignedAnchorResults: make(
@@ -1183,6 +1188,7 @@ func (s *UtxoSweeper) markInputsPublished(tr *TxRecord, set InputSet) error {
 	// Reschedule sweep.
 	for _, input := range set.Inputs() {
 		op := input.OutPoint()
+		delete(s.missingWalletInputs, op)
 		pi, ok := s.inputs[op]
 		if !ok {
 			// It could be that this input is an additional wallet
@@ -1223,6 +1229,7 @@ func (s *UtxoSweeper) markInputsPublishFailed(set InputSet,
 	// Reschedule sweep.
 	for _, inp := range set.Inputs() {
 		op := inp.OutPoint()
+		delete(s.missingWalletInputs, op)
 
 		pi, ok := s.inputs[op]
 		if !ok {
@@ -2237,21 +2244,15 @@ func (s *UtxoSweeper) handleBumpEventTxFailed(resp *bumpResp) {
 			err)
 	}
 
-	// A diagnosed bad input means the publisher isolated one input via
-	// no-broadcast probes. Handle it separately so the bad input becomes
-	// fatal while the rest of the set can be retried.
-	if r.BadInput != nil {
-		s.handleBumpEventBadInputs(resp)
+	// A singleton probe can identify a missing input, but cannot tell
+	// an orphan from a spend whose notification hasn't arrived yet.
+	if errors.Is(r.Err, ErrInputMissing) {
+		s.handleBumpEventMissingInputs(resp)
 		return
 	}
 
-	// Missing inputs without an observed spend notification may reflect a
-	// lagging spend index or a genuinely orphaned input (such as a remote
-	// commitment anchor after the local commitment confirmed). Retry a
-	// bounded number of times with the spend watch intact, then mark the
-	// input fatal so true orphans are not retried forever.
-	if errors.Is(r.Err, ErrInputMissing) {
-		s.handleBumpEventMissingInputs(resp)
+	if r.BadInput != nil {
+		s.handleBumpEventBadInputs(resp)
 		return
 	}
 
@@ -2284,9 +2285,20 @@ func (s *UtxoSweeper) handleBumpEventMissingInputs(resp *bumpResp) {
 		op := inp.OutPoint()
 		pi, ok := s.inputs[op]
 		if !ok {
-			log.Tracef("Skipped missing-input handling: %v not "+
-				"found in pending inputs", op)
+			// Only quarantine a wallet input after repeated,
+			// independent attribution to that same outpoint.
+			if r.BadInput == nil || op != *r.BadInput {
+				delete(s.missingWalletInputs, op)
+				continue
+			}
 
+			s.missingWalletInputs[op]++
+			if s.missingWalletInputs[op] >= maxMissingInputRetries {
+				delete(s.missingWalletInputs, op)
+				s.excludedWalletInputs.Add(op)
+				log.Warnf("Quarantined missing wallet "+
+					"input %v", op)
+			}
 			continue
 		}
 
@@ -2295,6 +2307,14 @@ func (s *UtxoSweeper) handleBumpEventMissingInputs(resp *bumpResp) {
 				"instead it has %v", op, PendingPublish,
 				Published, pi.state)
 
+			continue
+		}
+
+		// Retry siblings without charging them for another input's
+		// failure or changing their requested starting fee.
+		if r.BadInput != nil && op != *r.BadInput {
+			pi.missingInputAttempts = 0
+			pi.state = PublishFailed
 			continue
 		}
 

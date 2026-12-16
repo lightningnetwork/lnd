@@ -1370,13 +1370,43 @@ func TestHandleMissingInputsFundsAnchor(t *testing.T) {
 	// anchor's otherwise unconstructible singleton before attributing it.
 	result := tp.handleMissingInputs(record)
 
-	// Assert that only the missing anchor is terminal; the wallet funder's
-	// fee rejection must not strand the set or carry its aggregate fee.
+	// Only the anchor is missing. The wallet funder's fee rejection
+	// must not strand the set or carry its aggregate fee.
 	require.Equal(t, TxFailed, result.Event)
 	require.ErrorIs(t, result.Err, ErrInputMissing)
 	require.NotNil(t, result.BadInput)
 	require.Equal(t, anchor.OutPoint(), *result.BadInput)
 	require.Zero(t, result.FeeRate)
+
+	// The probe identifies the missing outpoint, not whether its spend
+	// notification is merely late. Keep the watch until it arrives.
+	s := New(&UtxoSweeperConfig{})
+	resolved := make(chan Result, 1)
+	canceled := false
+	pi := &SweeperInput{
+		Input:         &anchor,
+		state:         PendingPublish,
+		listeners:     []chan Result{resolved},
+		ntfnRegCancel: func() { canceled = true },
+	}
+	s.inputs[anchor.OutPoint()] = pi
+	set := &BudgetInputSet{
+		inputs: []*SweeperInput{pi, {Input: &funder}},
+	}
+	require.NoError(t, s.handleBumpEvent(&bumpResp{
+		result: result, set: set,
+	}))
+	require.Equal(t, PublishFailed, pi.state)
+	require.False(t, canceled)
+	require.Empty(t, resolved)
+	require.False(t, s.excludedWalletInputs.Contains(funder.OutPoint()))
+
+	spend := wire.NewMsgTx(2)
+	spend.AddTxIn(&wire.TxIn{PreviousOutPoint: anchor.OutPoint()})
+	s.markInputsSwept(spend, true)
+	require.True(t, canceled)
+	require.Len(t, resolved, 1)
+	require.Equal(t, Result{Tx: spend}, <-resolved)
 }
 
 // TestHandleMissingInputsNoAttributionFatal checks that a completed diagnosis
@@ -2631,14 +2661,19 @@ func TestReplacementRejectionKeepsOldTx(t *testing.T) {
 					t, diagnosed.Err, ErrInputMissing,
 				)
 				require.NotNil(t, diagnosed.BadInput)
-				s.handleBumpEventBadInputs(&bumpResp{
+				// Model the final miss before the remote
+				// anchor is removed from the sweeper.
+				remotePI.missingInputAttempts =
+					maxMissingInputRetries - 1
+				resp := &bumpResp{
 					set: &BudgetInputSet{
 						inputs: []*SweeperInput{
 							remotePI,
 						},
 					},
 					result: diagnosed,
-				})
+				}
+				require.NoError(t, s.handleBumpEvent(resp))
 				s.updateSweeperInputs()
 				require.NotContains(t, s.inputs, remoteOp)
 				if testCase.winner {
@@ -2793,6 +2828,9 @@ func TestReplacementRejectionKeepsOldTx(t *testing.T) {
 					},
 				})
 				require.NoError(t, err)
+				// Exhaust the local anchor's retry budget too.
+				s.inputs[op].missingInputAttempts =
+					maxMissingInputRetries - 1
 				s.markInputsPendingPublish(set)
 				failed := <-tp.Broadcast(&retry)
 				require.Equal(t, TxFailed, failed.Event)

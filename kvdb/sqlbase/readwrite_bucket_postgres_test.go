@@ -372,3 +372,165 @@ func TestBucketInsertErr(t *testing.T) {
 	plain := errors.New("connection reset")
 	require.Same(t, plain, bucketInsertErr(plain))
 }
+
+// TestPostgresPutAfterDelete checks that a Put can't reinsert a key that
+// another transaction deleted after the writer took its snapshot.
+func TestPostgresPutAfterDelete(t *testing.T) {
+	startPostgresTestServer(t)
+	backend := openPostgresTestBackend(t, true)
+
+	t.Run("own writes", func(t *testing.T) {
+		tx, err := newReadWriteTx(backend, false)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, tx.Rollback())
+		}()
+
+		b, err := tx.CreateTopLevelBucket([]byte("own"))
+		require.NoError(t, err)
+
+		// A delete by this transaction must still allow reinsertion.
+		key := []byte("key")
+		require.NoError(t, b.Put(key, nil))
+		require.Equal(t, []byte{}, b.Get(key))
+		require.NoError(t, b.Put(key, []byte("overwrite")))
+		require.Equal(t, []byte("overwrite"), b.Get(key))
+		require.NoError(t, b.Delete(key))
+		require.NoError(t, b.Put(key, []byte("new")))
+		require.Equal(t, []byte("new"), b.Get(key))
+
+		// A bucket has a SQL NULL value and must remain a bucket.
+		child := []byte("child")
+		_, err = b.CreateBucket(child)
+		require.NoError(t, err)
+		err = b.Put(child, nil)
+		require.ErrorIs(t, err, walletdb.ErrIncompatibleValue)
+		require.NotNil(t, b.NestedReadBucket(child))
+		require.Nil(t, b.Get(child))
+	})
+
+	// A deleted value and a cascade-deleted bucket must both make the
+	// upsert fail, under both partial unique indexes.
+	tests := []struct {
+		name   string
+		root   bool
+		bucket bool
+	}{
+		{name: "nested value"},
+		{name: "root value", root: true},
+		{name: "nested bucket", bucket: true},
+		{name: "root bucket", root: true, bucket: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			key := []byte(test.name)
+			parent := []byte("parent")
+			before := []byte("before")
+
+			// Exercise both partial unique indexes. The public
+			// transaction API only exposes buckets at the root.
+			get := func(tx *readWriteTx) walletdb.ReadWriteBucket {
+				if test.root {
+					return newReadWriteBucket(tx, nil)
+				}
+
+				return tx.ReadWriteBucket(parent)
+			}
+
+			seed, err := newReadWriteTx(backend, false)
+			require.NoError(t, err)
+			_, err = seed.CreateTopLevelBucket(parent)
+			require.NoError(t, err)
+			if test.bucket {
+				_, err = get(seed).CreateBucket(key)
+				require.NoError(t, err)
+			} else {
+				require.NoError(t, get(seed).Put(key, before))
+			}
+			require.NoError(t, seed.Commit())
+
+			writer, err := newReadWriteTx(backend, false)
+			require.NoError(t, err)
+			defer func() {
+				require.NoError(t, writer.Rollback())
+			}()
+
+			// Take the writer's snapshot while the row still
+			// exists.
+			b := get(writer)
+			if test.bucket {
+				require.NotNil(t, b.NestedReadBucket(key))
+			} else {
+				require.Equal(t, before, b.Get(key))
+			}
+
+			// Commit the deletion before Put checks the unique
+			// index. There is no live row left to conflict with.
+			deleter, err := newReadWriteTx(backend, false)
+			require.NoError(t, err)
+			if test.bucket {
+				err = get(deleter).DeleteNestedBucket(key)
+			} else {
+				err = get(deleter).Delete(key)
+			}
+			require.NoError(t, err)
+			require.NoError(t, deleter.Commit())
+
+			err = b.Put(key, []byte("after"))
+			var pgErr *pgconn.PgError
+			require.ErrorAs(t, err, &pgErr)
+			require.Equal(t, "40001", pgErr.Code)
+		})
+	}
+}
+
+// TestPostgresPutRetry verifies that a managed read-modify-write sees the
+// deletion on retry and leaves the key absent.
+func TestPostgresPutRetry(t *testing.T) {
+	startPostgresTestServer(t)
+	backend := openPostgresTestBackend(t, true)
+
+	parent := []byte("parent")
+	key := []byte("key")
+	err := backend.Update(func(tx walletdb.ReadWriteTx) error {
+		b, err := tx.CreateTopLevelBucket(parent)
+		if err != nil {
+			return err
+		}
+
+		return b.Put(key, []byte("before"))
+	}, func() {})
+	require.NoError(t, err)
+
+	deleteKey := func(other walletdb.ReadWriteTx) error {
+		return other.ReadWriteBucket(parent).Delete(key)
+	}
+
+	var attempts int
+	err = backend.Update(func(tx walletdb.ReadWriteTx) error {
+		attempts++
+		b := tx.ReadWriteBucket(parent)
+		if b.Get(key) == nil {
+			return nil
+		}
+
+		if attempts == 1 {
+			err := backend.Update(deleteKey, func() {})
+			if err != nil {
+				return err
+			}
+		}
+
+		return b.Put(key, []byte("after"))
+	}, func() {})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+
+	err = backend.View(func(tx walletdb.ReadTx) error {
+		require.Nil(t, tx.ReadBucket(parent).Get(key))
+
+		return nil
+	}, func() {})
+	require.NoError(t, err)
+}

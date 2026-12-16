@@ -14,7 +14,13 @@ import (
 // TestExternalDriver preserves bucket semantics and shared connection ownership
 // when an application supplies its SQL driver without the kvdb_sqlite tag.
 func TestExternalDriver(t *testing.T) {
-	Init(1)
+	// Init is process-wide and first call wins. Keep this test serial
+	// and restore the original pool after closing the test backends so
+	// concurrent Postgres transactions aren't limited to one connection.
+	previous := dbConns
+	dbConns = newDbConnSet(1)
+	t.Cleanup(func() { dbConns = previous })
+
 	cfg := Config{
 		DriverName:      "sqlite",
 		Dsn:             filepath.Join(t.TempDir(), "channels.sqlite"),

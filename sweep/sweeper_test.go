@@ -862,6 +862,73 @@ func TestHandleBumpEventTxFailedBadInputs(t *testing.T) {
 	require.True(t, s.inputs[op3].params.StartingFeeRate.IsNone())
 }
 
+// TestDiagnosedMissingInputRetries checks that only the diagnosed outpoint
+// uses up its retry budget, even if it is a transient wallet input.
+func TestDiagnosedMissingInputRetries(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		wallet bool
+	}{
+		{name: "tracked"},
+		{name: "wallet", wallet: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(&UtxoSweeperConfig{})
+			inputs := createBadInputTestRequest(2).Inputs
+			rate := fn.Some(chainfee.SatPerKWeight(2500))
+			good := &SweeperInput{
+				Input:  inputs[0],
+				params: Params{StartingFeeRate: rate},
+			}
+			s.inputs[good.OutPoint()] = good
+			bad := &SweeperInput{Input: inputs[1]}
+			op := bad.OutPoint()
+			if !tc.wallet {
+				s.inputs[op] = bad
+			}
+			set := &BudgetInputSet{
+				inputs: []*SweeperInput{good, bad},
+			}
+			resp := &bumpResp{
+				set: set,
+				result: &BumpResult{
+					Event:    TxFailed,
+					Err:      ErrInputMissing,
+					BadInput: &op,
+				},
+			}
+
+			for i := range maxMissingInputRetries {
+				s.markInputsPendingPublish(set)
+				require.NoError(t, s.handleBumpEvent(resp))
+				require.Equal(t, PublishFailed, good.state)
+				require.Zero(t, good.missingInputAttempts)
+				require.Equal(
+					t, rate, good.params.StartingFeeRate,
+				)
+
+				last := i == maxMissingInputRetries-1
+				if tc.wallet {
+					excluded := s.excludedWalletInputs
+					require.Equal(
+						t, last, excluded.Contains(op),
+					)
+
+					continue
+				}
+
+				want := PublishFailed
+				if last {
+					want = Fatal
+				}
+				require.Equal(t, want, bad.state)
+			}
+		})
+	}
+}
+
 // TestHandleBumpEventTxFailedWalletInput checks that a diagnosed wallet input
 // is quarantined while tracked inputs remain retryable.
 func TestHandleBumpEventTxFailedWalletInput(t *testing.T) {

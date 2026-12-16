@@ -7,7 +7,6 @@ require (
 	github.com/btcsuite/btcd v0.28.0-rc1
 	github.com/btcsuite/btcd/address/v2 v2.0.1
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
-	github.com/btcsuite/btcd/btcutil v1.2.0
 	github.com/btcsuite/btcd/btcutil/v2 v2.0.3
 	github.com/btcsuite/btcd/chaincfg/v2 v2.0.1
 	github.com/btcsuite/btcd/chainhash/v2 v2.0.0
@@ -44,9 +43,9 @@ require (
 	github.com/lightningnetwork/lnd/clock v1.2.0
 	github.com/lightningnetwork/lnd/fn/v2 v2.0.10
 	github.com/lightningnetwork/lnd/healthcheck v1.3.0
-	github.com/lightningnetwork/lnd/kvdb v1.7.1
+	github.com/lightningnetwork/lnd/kvdb v1.7.3
 	github.com/lightningnetwork/lnd/queue v1.3.0
-	github.com/lightningnetwork/lnd/sqldb v1.1.1
+	github.com/lightningnetwork/lnd/sqldb v1.1.3
 	github.com/lightningnetwork/lnd/ticker v1.2.0
 	github.com/lightningnetwork/lnd/tlv v1.4.1
 	github.com/lightningnetwork/lnd/tor v1.2.1
@@ -59,13 +58,13 @@ require (
 	github.com/urfave/cli v1.22.14
 	go.etcd.io/etcd/client/pkg/v3 v3.5.12
 	go.etcd.io/etcd/client/v3 v3.5.12
-	golang.org/x/crypto v0.57.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/exp v0.0.0-20250811191247-51f88131bc50
 	golang.org/x/mobile v0.0.0-20190719004257-d2bd2a29d028
-	golang.org/x/mod v0.41.0
-	golang.org/x/sync v0.23.0
-	golang.org/x/term v0.46.0
-	golang.org/x/text v0.42.0
+	golang.org/x/mod v0.43.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/term v0.49.0
+	golang.org/x/text v0.45.0
 	golang.org/x/time v0.16.0
 	google.golang.org/grpc v1.83.1
 	google.golang.org/protobuf v1.36.11
@@ -184,8 +183,8 @@ require (
 	go.uber.org/zap v1.17.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.2 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/net v0.60.0 // indirect
-	golang.org/x/sys v0.48.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	google.golang.org/genproto v0.0.0-20240213162025-012b6fc9bca9 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260526163538-3dc84a4a5aaa // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect

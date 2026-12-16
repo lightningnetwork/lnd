@@ -43,7 +43,21 @@ func parsePostgresError(pqErr *pgconn.PgError) error {
 	// Unable to serialize the transaction, so we'll need to try again.
 	case pgerrcode.SerializationFailure:
 		return &ErrSerializationError{
-			DBError: pqErr,
+			DBError: withPostgresDetail(pqErr),
+		}
+
+	// In failed SQL transaction because we didn't catch a previous
+	// serialization error, so return this one as a serialization error.
+	case pgerrcode.InFailedSQLTransaction:
+		return &ErrSerializationError{
+			DBError: withPostgresDetail(pqErr),
+		}
+
+	// Deadlock detected because of a serialization error, so return this
+	// one as a serialization error.
+	case pgerrcode.DeadlockDetected:
+		return &ErrSerializationError{
+			DBError: withPostgresDetail(pqErr),
 		}
 
 	default:
@@ -83,4 +97,10 @@ func (e ErrSerializationError) Error() string {
 func IsSerializationError(err error) bool {
 	var serializationError *ErrSerializationError
 	return errors.As(err, &serializationError)
+}
+
+// isSQLiteInternalError returns false on builds that do not include the SQLite
+// driver.
+func isSQLiteInternalError(_ error) bool {
+	return false
 }

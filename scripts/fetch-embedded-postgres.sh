@@ -14,7 +14,11 @@ set -euo pipefail
 
 VERSION=${1:-15.3.0}
 CACHE_DIR=${EMBEDDED_POSTGRES_CACHE_DIR:-$HOME/.embedded-postgres-go}
-MAVEN_HOST=https://repo1.maven.org/maven2
+
+# Hosts that serve the Maven Central repository, tried in order. The second is
+# Google's mirror of it, which does not throttle the shared addresses of hosted
+# runners the way Maven Central itself does.
+MAVEN_HOSTS=${MAVEN_HOSTS:-"https://repo1.maven.org/maven2 https://maven-central.storage-download.googleapis.com/maven2"}
 
 case "$(uname -s)" in
     Linux) os=linux ;;
@@ -42,18 +46,35 @@ if [[ -s "$target" ]]; then
     exit 0
 fi
 
-url="$MAVEN_HOST/io/zonky/test/postgres/$name/$VERSION/$name-$VERSION.jar"
+path="io/zonky/test/postgres/$name/$VERSION/$name-$VERSION.jar"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Maven Central answers 429 to the shared IP addresses of hosted runners when
+# many jobs start at once, and a five minute exponential backoff did not outlast
+# it. So each host gets a short backoff (curl doubles the delay from one second
+# and honors a Retry-After header) before the next host is tried.
 fetch() {
     curl --fail --silent --show-error --location \
-        --retry 5 --retry-delay 5 --retry-all-errors \
+        --retry 4 --retry-max-time 60 --retry-all-errors \
         --output "$2" "$1"
 }
 
-fetch "$url" "$tmp/postgres.jar"
-fetch "$url.sha256" "$tmp/postgres.jar.sha256"
+url=""
+for host in $MAVEN_HOSTS; do
+    url="$host/$path"
+    if fetch "$url" "$tmp/postgres.jar" &&
+        fetch "$url.sha256" "$tmp/postgres.jar.sha256"; then
+        break
+    fi
+    echo "Could not fetch $url, trying the next host." >&2
+    url=""
+done
+
+if [[ -z "$url" ]]; then
+    echo "Could not fetch $path from any of: $MAVEN_HOSTS" >&2
+    exit 1
+fi
 
 want=$(tr -d '[:space:]' < "$tmp/postgres.jar.sha256")
 if command -v sha256sum > /dev/null; then

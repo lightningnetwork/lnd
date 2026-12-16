@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
@@ -822,7 +823,12 @@ func TestServerStateUpdates(t *testing.T) {
 
 	for _, test := range stateUpdateTests {
 		t.Run(test.name, func(t *testing.T) {
-			testServerStateUpdates(t, test)
+			// Keep slow Bolt writes off the reply timer. Virtual
+			// time still advances when both peers are idle, so
+			// the reconnect cases exercise the read deadline.
+			synctest.Test(t, func(t *testing.T) {
+				testServerStateUpdates(t, test)
+			})
 		})
 	}
 }

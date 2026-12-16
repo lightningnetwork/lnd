@@ -9,8 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// isSQLite is true for the default and test_db_sqlite builds. Tests use
-// it to distinguish SQLite from the test_db_postgres build.
+// isSQLite is true unless the build tag is set to test_db_postgres. It is used
+// in tests that compile for both SQLite and Postgres databases to determine
+// which database implementation is being used.
 //
 // TODO(elle): once we've updated to using sqldbv2, we can remove this since
 // then we will have access to the DatabaseType on the BaseDB struct at runtime.

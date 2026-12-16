@@ -7,7 +7,6 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
-	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/htlcswitch"
 	"github.com/lightningnetwork/lnd/lntest/mock"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -269,11 +268,12 @@ func TestRbfDeliveryScriptRejectsEmptyRecord(t *testing.T) {
 	require.Zero(t, counting.draws.Load())
 }
 
-// TestRbfRepeatedShutdownDisableChannelError verifies that repeated inbound
-// shutdown messages for a channel whose DisableChannel step fails (for example,
-// before a channel edge exists in the graph) do not derive fresh wallet
-// delivery addresses or persist ShutdownInfo across ReportError closer
-// re-initializations.
+// TestRbfRepeatedShutdownDisableChannelError verifies that a channel whose
+// graph edge is missing still closes cooperatively, and that a peer repeating
+// its shutdown cannot make us derive more than one delivery address.
+// DisableChannel fails on every attempt here, which is logged and does not
+// stop the close, so the first shutdown derives and persists one script and
+// every later closer reuses it.
 func TestRbfRepeatedShutdownDisableChannelError(t *testing.T) {
 	t.Parallel()
 
@@ -293,53 +293,51 @@ func TestRbfRepeatedShutdownDisableChannelError(t *testing.T) {
 		Message: lnwire.NewShutdown(chanID, remoteScript),
 	}
 
-	prevCloser, err := alicePeer.initRbfChanCloser(lnChan)
+	// Act: deliver the first inbound shutdown and wait for the close to
+	// persist its delivery script despite the DisableChannel failure.
+	_, err := alicePeer.initRbfChanCloser(lnChan)
 	require.NoError(t, err)
+	require.NoError(t, routeMsg(t, alicePeer, shutdownMsg))
 
-	// Act: route five consecutive inbound shutdown messages, awaiting both
-	// the outbound DisableChannel error reply and ReportError's replacement
-	// RbfChanCloser instance before delivering the next attempt.
+	require.Eventually(t, func() bool {
+		info, err := lnChan.State().ShutdownInfo()
+
+		return err == nil && info.IsSome()
+	}, timeout, 10*time.Millisecond)
+	firstScript := persistedShutdownScript(t, lnChan)
+	require.NotEmpty(t, firstScript)
+	require.EqualValues(t, 1, counting.draws.Load())
+
+	// Act: repeat the shutdown five times, each time over a freshly
+	// initialized closer, as a reconnecting peer would.
 	for range 5 {
+		_, err := alicePeer.initRbfChanCloser(lnChan)
+		require.NoError(t, err)
 		require.NoError(t, routeMsg(t, alicePeer, shutdownMsg))
-
-		select {
-		case outMsg := <-sent:
-			errMsg, ok := outMsg.(*lnwire.Error)
-			require.True(
-				t, ok, "expected *lnwire.Error, got %T", outMsg,
-			)
-			require.Equal(t, chanID, errMsg.ChanID)
-			require.Contains(
-				t, string(errMsg.Data),
-				graphdb.ErrEdgeNotFound.Error(),
-			)
-
-		case <-time.After(timeout):
-			require.FailNow(
-				t, "timed out waiting for peer error message",
-			)
-		}
-
-		observed := prevCloser
-		require.Eventually(t, func() bool {
-			closerE, _ := alicePeer.activeChanCloses.Load(chanID)
-			nextCloser := closerE.UnwrapRightOr(nil)
-			if nextCloser == nil || nextCloser == prevCloser {
-				return false
-			}
-
-			observed = nextCloser
-
-			return true
-		}, timeout, 10*time.Millisecond)
-		prevCloser = observed
 	}
 
-	// Assert: zero wallet delivery addresses were derived, no ShutdownInfo
-	// record was persisted, and neither link direction had adds disabled.
-	require.Zero(t, counting.draws.Load())
-	_, err = lnChan.State().ShutdownInfo()
-	require.ErrorIs(t, err, channeldb.ErrNoShutdownInfo)
-	require.False(t, mockLink.isOutgoingAddBlocked.Load())
-	require.False(t, mockLink.isIncomingAddBlocked.Load())
+	// Assert: no further address was derived, the persisted script did not
+	// change, outgoing adds were disabled for the close, and the
+	// DisableChannel failure never reached the peer as an error.
+	require.Never(t, func() bool {
+		return counting.draws.Load() > 1
+	}, shortTimeout, time.Millisecond)
+	require.EqualValues(t, 1, counting.draws.Load(),
+		"repeated shutdowns advanced the wallet address index")
+	require.Equal(t, firstScript, persistedShutdownScript(t, lnChan))
+	require.True(t, mockLink.isOutgoingAddBlocked.Load())
+
+	for {
+		select {
+		case msg := <-sent:
+			_, isErr := msg.(*lnwire.Error)
+			require.False(t, isErr, "peer got error: %v", msg)
+
+			continue
+
+		default:
+		}
+
+		break
+	}
 }

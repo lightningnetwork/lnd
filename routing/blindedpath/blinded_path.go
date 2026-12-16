@@ -62,9 +62,8 @@ type BuildBlindedPathCfg struct {
 	// values of the given channel edge. The main reason for doing this is
 	// to add a safety buffer so that if the node makes small policy changes
 	// during the lifetime of the blinded path, then the path remains valid
-	// and so probing is more difficult. Note that this will only be called
-	// for the policies of real nodes and won't be applied to
-	// DefaultDummyHopPolicy.
+	// and so probing is more difficult. It applies to every hop, dummy hops
+	// included.
 	AddPolicyBuffer func(policy *BlindedHopPolicy) (*BlindedHopPolicy,
 		error)
 
@@ -111,12 +110,12 @@ type BuildBlindedPathCfg struct {
 	// route.
 	MinNumHops uint8
 
-	// DefaultDummyHopPolicy holds the policy values that should be used for
-	// dummy hops in the cases where it cannot be derived via other means
-	// such as averaging the policy values of other hops on the path. This
-	// would happen in the case where the introduction node is also the
-	// introduction node. If these default policy values are used, then
-	// the MaxHTLCMsat value must be carefully chosen.
+	// DefaultDummyHopPolicy holds the CLTV delta and MinHTLCMsat values
+	// that should be used for dummy hops in the cases where they cannot be
+	// derived via other means such as averaging the policy values of other
+	// hops on the path. This happens when we are the introduction node.
+	// Dummy hops have zero fees, and their MaxHTLCMsat value is the
+	// average capacity of our channels. So the other fields are not used.
 	DefaultDummyHopPolicy *BlindedHopPolicy
 }
 
@@ -406,11 +405,9 @@ type hopRelayInfo struct {
 // 1.
 //
 // For any dummy hops on the route, this function also decides what to use as
-// policy values for the dummy hops. If there are other real hops, then the
-// dummy hop policy values are derived by taking the average of the real
-// policy values. If there are no real hops (in other words we are the
-// introduction node), then we use some default routing values and we use the
-// average of our channel capacities for the MaxHTLC value.
+// policy values for the dummy hops. Dummy hops have zero fees.
+// computeDummyHopPolicy gives their CLTV delta and HTLC values, and the policy
+// buffer applies to them too.
 func collectRelayInfo(cfg *BuildBlindedPathCfg, path *candidatePath) (
 	[]*hopRelayInfo, lnwire.MilliSatoshi, lnwire.MilliSatoshi, error) {
 
@@ -516,6 +513,16 @@ func collectRelayInfo(cfg *BuildBlindedPathCfg, path *candidatePath) (
 			policy = bufferPolicy
 		}
 
+		// The payer should not pay for the privacy of the recipient,
+		// so dummy hops have zero fees. They keep the CLTV delta so
+		// that the payer cannot tell them from real hops.
+		if hop.isDummy {
+			dummyPolicy := *policy
+			dummyPolicy.BaseFee = 0
+			dummyPolicy.FeeRate = 0
+			policy = &dummyPolicy
+		}
+
 		// If this is the first policy we are collecting, then use this
 		// policy to set the base values for min/max htlc.
 		if len(hops) == 0 {
@@ -579,12 +586,11 @@ func buildDummyRouteData(node route.Vertex, relayInfo *record.PaymentRelayInfo,
 	}, nil
 }
 
-// computeDummyHopPolicy determines policy values to use for a dummy hop on a
-// blinded path. If other real policy values exist, then we use the average of
-// those values for the dummy hop policy values. Otherwise, in the case were
-// there are no real policy values due to this node being the introduction node,
-// we use the provided default policy values, and we get the average capacity of
-// this node's channels to compute a MaxHTLC value.
+// computeDummyHopPolicy determines the CLTV delta and HTLC values to use for a
+// dummy hop on a blinded path. The returned policy has zero fees. It uses the
+// average of the real policy values. If there are none, we are the
+// introduction node. Then it uses the default policy values, and the MaxHTLC
+// value is the average capacity of our channels.
 func computeDummyHopPolicy(defaultPolicy *BlindedHopPolicy,
 	fetchOurChannels func() ([]*chanstate.OpenChannel, error),
 	policies map[uint64]*BlindedHopPolicy) (*BlindedHopPolicy, error) {
@@ -616,8 +622,6 @@ func computeDummyHopPolicy(defaultPolicy *BlindedHopPolicy,
 
 		return &BlindedHopPolicy{
 			CLTVExpiryDelta: defaultPolicy.CLTVExpiryDelta,
-			FeeRate:         defaultPolicy.FeeRate,
-			BaseFee:         defaultPolicy.BaseFee,
 			MinHTLCMsat:     defaultPolicy.MinHTLCMsat,
 			MaxHTLCMsat:     lnwire.NewMSatFromSatoshis(maxHTLC),
 		}, nil
@@ -628,8 +632,6 @@ func computeDummyHopPolicy(defaultPolicy *BlindedHopPolicy,
 	for _, policy := range policies {
 		avgPolicy.MinHTLCMsat += policy.MinHTLCMsat
 		avgPolicy.MaxHTLCMsat += policy.MaxHTLCMsat
-		avgPolicy.BaseFee += policy.BaseFee
-		avgPolicy.FeeRate += policy.FeeRate
 		avgPolicy.CLTVExpiryDelta += policy.CLTVExpiryDelta
 	}
 
@@ -638,12 +640,6 @@ func computeDummyHopPolicy(defaultPolicy *BlindedHopPolicy,
 	)
 	avgPolicy.MaxHTLCMsat = lnwire.MilliSatoshi(
 		float64(avgPolicy.MaxHTLCMsat) / float64(numPolicies),
-	)
-	avgPolicy.BaseFee = lnwire.MilliSatoshi(
-		float64(avgPolicy.BaseFee) / float64(numPolicies),
-	)
-	avgPolicy.FeeRate = uint32(
-		float64(avgPolicy.FeeRate) / float64(numPolicies),
 	)
 	avgPolicy.CLTVExpiryDelta = uint16(
 		float64(avgPolicy.CLTVExpiryDelta) / float64(numPolicies),

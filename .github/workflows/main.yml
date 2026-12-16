@@ -935,6 +935,8 @@ jobs:
             args: backend=bitcoind dbbackend=sqlite nativesql=true tags=test_native_sql
           - name: bitcoind-postgres-nativesql
             args: backend=bitcoind dbbackend=postgres nativesql=true
+          - name: bitcoind-postgres-repeatable-read
+            args: backend=bitcoind dbbackend=postgres txisolation=repeatable-read
           - name: bitcoind-postgres-nativesql-experiment
             args: backend=bitcoind dbbackend=postgres nativesql=true tags=test_native_sql
     steps: *integration-test-steps

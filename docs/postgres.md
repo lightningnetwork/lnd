@@ -75,29 +75,30 @@ configured it must be generous enough to cover a full pathfinding pass or
 Postgres will terminate the transaction mid-flight. The same caution applies to
 `statement_timeout` for the individual queries these transactions run.
 
-The default for read-write transactions can be relaxed with:
+To opt in to snapshot isolation for writes, set
+`db.postgres.tx-isolation=repeatable-read`. This option is experimental.
+The default remains `serializable`. Both settings use `REPEATABLE READ` for
+read-only transactions.
 
-* `db.postgres.tx-isolation=repeatable-read` to also run read-write
-  transactions at `REPEATABLE READ` (default is `serializable`).
+At `REPEATABLE READ`, Postgres can abort fewer transactions under contention.
+It still aborts a transaction that tries to update or delete a row another
+writer changed and committed after the transaction took its snapshot.
+But two transactions can read data the other changes, write different rows
+and both commit. This is called *write skew*. To protect against it, some
+write paths in `lnd` update a shared row or serialize the operations in
+process.
 
-**This option is experimental and opt-in.** Under `SERIALIZABLE`, Postgres
-detects and aborts any pair of transactions whose interleaving is not
-equivalent to running them one after the other. That safety costs a lot of
-aborted transactions on a busy node, each of which `lnd` has to retry.
+Two writes to the same kvdb key don't always target the same row. Suppose
+one transaction reads a key and another deletes it and commits. A plain
+upsert can now insert a new row for the key while the first transaction
+still sees the old row. To prevent that, kvdb's `Put` at `REPEATABLE READ`
+locks the row visible in its snapshot as part of the upsert. If another
+transaction already deleted that row, Postgres returns a serialization
+failure (`40001`) and a managed update retries from a fresh snapshot.
+The check adds no extra round trip.
 
-`REPEATABLE READ` on Postgres is snapshot isolation. It still rules out dirty
-reads, non-repeatable reads, phantom reads and lost updates: a transaction that
-writes a row that another in-flight transaction has already written is aborted
-with a serialization failure. The one anomaly it permits is *write skew*, where
-two transactions each read what the other writes but write to disjoint sets of
-rows, so neither of them conflicts and both are allowed to commit.
-
-The write paths that were known to be exposed to write skew have been changed
-to either conflict on a shared row or to serialize in process, which is what
-makes this option safe enough to offer at all. It nonetheless stays off by
-default until it has accumulated soak time on real nodes. If you turn it on and
-observe database inconsistencies, set it back to `serializable` and open an
-issue.
+If you observe database inconsistencies with the experimental option,
+switch back to `serializable` and open an issue.
 
 The option has no effect on SQLite, which only ever admits a single writer and
 so is always effectively serializable.

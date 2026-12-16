@@ -99,7 +99,7 @@ func TestTxIsolationLevel(t *testing.T) {
 			t.Parallel()
 
 			db := &db{
-				cfg: &Config{
+				cfg: Config{
 					DriverName:            test.driverName,
 					WriteTxRepeatableRead: test.rrWrites,
 				},

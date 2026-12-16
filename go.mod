@@ -43,7 +43,7 @@ require (
 	github.com/lightningnetwork/lnd/clock v1.2.0
 	github.com/lightningnetwork/lnd/fn/v2 v2.0.10
 	github.com/lightningnetwork/lnd/healthcheck v1.3.0
-	github.com/lightningnetwork/lnd/kvdb v1.7.3
+	github.com/lightningnetwork/lnd/kvdb v1.7.4
 	github.com/lightningnetwork/lnd/queue v1.3.0
 	github.com/lightningnetwork/lnd/sqldb v1.1.3
 	github.com/lightningnetwork/lnd/ticker v1.2.0

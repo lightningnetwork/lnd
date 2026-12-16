@@ -56,13 +56,13 @@ var bakeMacaroonCommand = cli.Command{
 	Category: "Macaroons",
 	Usage: "Bakes a new macaroon with the provided list of permissions " +
 		"and restrictions.",
-	ArgsUsage: "[--save_to=] [--timeout=] [--ip_address=] " +
+	ArgsUsage: "[--save_to=] [--timeout=] [--ip_address=] [--ip_range=] " +
 		"[--custom_caveat_name= [--custom_caveat_condition=]] " +
 		"[--root_key_id=] [--allow_external_permissions] " +
 		"[--root_key=] permissions...",
 	Description: `
 	Bake a new macaroon that grants the provided permissions and
-	optionally adds restrictions (timeout, IP address) to it.
+	optionally adds restrictions (timeout, IP address, IP range) to it.
 
 	The new macaroon can either be shown on command line in hex serialized
 	format or it can be saved directly to a file using the --save_to
@@ -100,6 +100,7 @@ var bakeMacaroonCommand = cli.Command{
 		},
 		macTimeoutFlag,
 		macIPAddressFlag,
+		macIPRangeFlag,
 		macCustomCaveatNameFlag,
 		macCustomCaveatConditionFlag,
 		cli.Uint64Flag{
@@ -464,9 +465,9 @@ var constrainMacaroonCommand = cli.Command{
 	Name:     "constrainmacaroon",
 	Category: "Macaroons",
 	Usage:    "Adds one or more restriction(s) to an existing macaroon",
-	ArgsUsage: "[--timeout=] [--ip_address=] [--custom_caveat_name= " +
-		"[--custom_caveat_condition=]] input-macaroon-file " +
-		"constrained-macaroon-file",
+	ArgsUsage: "[--timeout=] [--ip_address=] [--ip_range=] " +
+		"[--custom_caveat_name= [--custom_caveat_condition=]] " +
+		"input-macaroon-file constrained-macaroon-file",
 	Description: `
 	Add one or more first-party caveat(s) (a.k.a. constraints/restrictions)
 	to an existing macaroon.
@@ -474,6 +475,7 @@ var constrainMacaroonCommand = cli.Command{
 	Flags: []cli.Flag{
 		macTimeoutFlag,
 		macIPAddressFlag,
+		macIPRangeFlag,
 		macCustomCaveatNameFlag,
 		macCustomCaveatConditionFlag,
 	},
@@ -562,15 +564,16 @@ func applyMacaroonConstraints(ctx *cli.Context,
 	}
 
 	if ctx.IsSet(macIPRangeFlag.Name) {
-		_, net, err := net.ParseCIDR(ctx.String(macIPRangeFlag.Name))
+		ipRange := ctx.String(macIPRangeFlag.Name)
+		_, ipNet, err := net.ParseCIDR(ipRange)
 		if err != nil {
 			return nil, fmt.Errorf("unable to parse ip_range "+
-				"%s: %w", ctx.String("ip_range"), err)
+				"%s: %w", ipRange, err)
 		}
 
 		macConstraints = append(
 			macConstraints,
-			macaroons.IPLockConstraint(net.String()),
+			macaroons.IPRangeLockConstraint(ipNet.String()),
 		)
 	}
 

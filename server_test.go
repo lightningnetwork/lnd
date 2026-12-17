@@ -584,6 +584,14 @@ func TestResolveSelfNodeAlias(t *testing.T) {
 		},
 		{
 			name: "legacy stored alias", stored: "my\tnode",
+			want: "my\tnode",
+		},
+		{
+			name: "configured legacy alias", configured: "👨‍💻",
+			want: "👨‍💻",
+		},
+		{
+			name: "invalid stored alias", stored: "my\xffnode",
 			want: defaultAlias,
 		},
 		{
@@ -600,7 +608,7 @@ func TestResolveSelfNodeAlias(t *testing.T) {
 		})
 	}
 
-	_, err := resolveSelfNodeAlias("invalid\talias", "valid", vertex)
+	_, err := resolveSelfNodeAlias("invalid\xffalias", "valid", vertex)
 	require.ErrorContains(t, err, "invalid configured alias")
 }
 

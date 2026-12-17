@@ -3401,8 +3401,9 @@ func boltTextCases() []struct {
 	}
 }
 
-// TestBoltTextFields verifies strict text validation on offers, invoice
-// requests and invoices in both directions.
+// TestBoltTextFields verifies text validation on offers, invoice requests and
+// invoices. We author only text that meets the BOLT 1 writer rules, and accept
+// any valid UTF-8 from others.
 func TestBoltTextFields(t *testing.T) {
 	t.Parallel()
 
@@ -3433,7 +3434,7 @@ func TestBoltTextFields(t *testing.T) {
 				o, time.Unix(1_700_000_000, 0),
 				bitcoinMainnetGenesisHash, nil,
 			)
-			if tc.valid {
+			if tc.name != "malformed UTF-8" {
 				require.NoError(t, err)
 			} else {
 				require.ErrorIs(t, err, ErrInvalidUTF8)
@@ -3472,7 +3473,7 @@ func TestBoltTextFields(t *testing.T) {
 			err = ValidateInvoiceRequestRead(
 				ir, bitcoinMainnetGenesisHash, nil,
 			)
-			if tc.valid {
+			if tc.name != "malformed UTF-8" {
 				priv, _ := bobKey()
 				sig, signErr := SignInvoiceRequest(ir, priv)
 				require.NoError(t, signErr)
@@ -3523,7 +3524,7 @@ func TestBoltTextFields(t *testing.T) {
 				inv, bitcoinMainnetGenesisHash,
 				InvoiceKnownFeatures{},
 			)
-			if tc.valid {
+			if tc.name != "malformed UTF-8" {
 				priv, _ := bobKey()
 				sig, signErr := SignInvoice(inv, priv)
 				require.NoError(t, signErr)

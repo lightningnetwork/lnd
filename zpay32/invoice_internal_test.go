@@ -408,18 +408,17 @@ func TestParseDescription(t *testing.T) {
 		data, err := bech32.ConvertBits([]byte(tc.text), 8, 5, true)
 		require.NoError(t, err)
 
+		// Received descriptions only need to be valid UTF-8.
 		text := tc.text
+		valid := tc.name != "malformed UTF-8"
 		testCase := struct {
 			data        []byte
 			valid       bool
 			result      *string
 			expectedErr string
-		}{data: data, valid: tc.valid, result: &text}
-		if !tc.valid {
-			testCase.expectedErr = "disallowed Unicode character"
-			if tc.name == "malformed UTF-8" {
-				testCase.expectedErr = invalidUTF8Message
-			}
+		}{data: data, valid: valid, result: &text}
+		if !valid {
+			testCase.expectedErr = invalidUTF8Message
 			testCase.result = nil
 		}
 

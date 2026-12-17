@@ -50,8 +50,12 @@ func TestNodeAliasValidation(t *testing.T) {
 		}
 	}
 
+	// We don't author a zero-width joiner, but we accept one from others.
 	_, err := NewNodeAlias("👨‍💻")
 	require.ErrorContains(t, err, "disallowed Unicode character U+200D")
+	zwj, err := ParseNodeAlias("👨‍💻")
+	require.NoError(t, err)
+	require.Equal(t, "👨‍💻", zwj.String())
 
 	// Readers can preserve an unassigned code point in a received alias.
 	const unassigned = "node \u0378"
@@ -103,16 +107,19 @@ func TestNodeAliasWirePadding(t *testing.T) {
 	require.NoError(t, ReadElement(bytes.NewReader(buf.Bytes()), &decoded))
 	require.Equal(t, original, decoded)
 
+	// An embedded NUL is valid UTF-8, so it round-trips like any other
+	// received alias.
 	var embedded NodeAlias
 	copy(embedded[:], "mer\x00uem")
 
 	buf.Reset()
-	var invalidAlias *ErrInvalidNodeAlias
-	require.ErrorAs(t, WriteElement(&buf, embedded), &invalidAlias)
-	require.ErrorAs(
+	require.NoError(t, WriteElement(&buf, embedded))
+	require.NoError(
 		t, ReadElement(bytes.NewReader(embedded[:]), &decoded),
-		&invalidAlias,
 	)
+	require.Equal(t, embedded, decoded)
+
+	var invalidAlias *ErrInvalidNodeAlias
 
 	// The constructor sees the complete unpadded input, so a trailing NUL
 	// supplied by a local caller is invalid too.

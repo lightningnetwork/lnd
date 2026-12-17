@@ -326,7 +326,7 @@ func (n *NodeAlias2) Record() tlv.Record {
 	)
 }
 
-// ValidateNodeAlias2 validates that the node alias contains BOLT text and is
+// ValidateNodeAlias2 checks that the alias is UTF-8 without NUL bytes and is
 // within the 32-byte limit.
 func ValidateNodeAlias2(alias []byte) error {
 	if len(alias) == 0 {
@@ -338,11 +338,7 @@ func ValidateNodeAlias2(alias []byte) error {
 			len(alias))
 	}
 
-	if !ValidBoltText(alias) {
-		return errors.New("node alias contains invalid BOLT text")
-	}
-
-	return nil
+	return validateAliasText(alias)
 }
 
 // nodeAlias2Encoder encodes a NodeAlias2 as raw UTF-8 bytes.

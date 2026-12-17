@@ -147,12 +147,12 @@
 
 ## BOLT Spec Updates
 
-* lnd now writes node aliases, BOLT 11 descriptions and BOLT 12 text fields
-  following the BOLT 1 Unicode writer rules, but accepts any valid UTF-8 in
-  these fields from others. It does not apply the BOLT 1 reader rule that
-  rejects control and format characters, so an invoice or node alias
-  containing a zero-width joiner emoji such as 👩‍💻 is still accepted. A
-  configured alias that breaks the writer rules is kept with a warning.
+* lnd applies the BOLT 1 Unicode writer rules to new node aliases, BOLT 11
+  descriptions and BOLT 12 text fields. It accepts valid UTF-8 from peers,
+  including compound emoji such as 👩‍💻, except for NUL characters in node
+  aliases. Trailing NUL padding in fixed-width aliases is still allowed.
+  At startup, lnd keeps a configured or stored alias that passes the reader
+  checks but violates the writer rules and logs a warning.
 
 * The fundee now [enforces the BOLT-02 bound on
   `push_msat`](https://github.com/lightningnetwork/lnd/pull/10765),

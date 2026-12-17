@@ -203,8 +203,9 @@ func TestCreateRPCInvoiceLegacyDescription(t *testing.T) {
 	const memo = "legacy\ninvoice"
 
 	net := &chaincfg.MainNetParams
-	_, err := zpay32.Decode(paymentRequest, net)
-	require.ErrorContains(t, err, "disallowed Unicode character U+000A")
+	decoded, err := zpay32.Decode(paymentRequest, net)
+	require.NoError(t, err)
+	require.Equal(t, memo, *decoded.Description)
 
 	stored := &invoices.Invoice{
 		Memo:           []byte(memo),

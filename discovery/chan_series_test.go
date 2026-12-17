@@ -46,7 +46,7 @@ func TestReplyShortChanIDsWithLegacyAlias(t *testing.T) {
 	}
 
 	// Seed the graph with an alias from before the upgrade.
-	legacy, sig := addNode("legacy\u200b")
+	legacy, sig := addNode("legacy\xff")
 	first, _ := addNode("first")
 	second, _ := addNode("second")
 	healthy := []route.Vertex{first, second}

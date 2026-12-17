@@ -63,6 +63,7 @@ var ErrInvalidBoltTextUTF8 = errors.New("invalid UTF-8")
 
 // ValidateBoltText checks text received from others: node aliases, BOLT 11
 // descriptions and BOLT 12 text fields. It only requires valid UTF-8.
+// Alias validation separately rejects non-padding NUL bytes.
 //
 // BOLT 1 also tells readers to reject the Cc, Cf, Cs and Co categories and
 // the line and paragraph separators. We deliberately do not. Common text
@@ -109,7 +110,20 @@ func ValidateBoltTextForWrite(data []byte) error {
 // validateNodeAlias validates the complete alias after removing only the
 // fixed-width field's trailing NUL padding.
 func validateNodeAlias(alias []byte) error {
-	if err := ValidateBoltText(bytes.TrimRight(alias, "\x00")); err != nil {
+	return validateAliasText(bytes.TrimRight(alias, "\x00"))
+}
+
+// validateAliasText checks an unpadded alias. A NUL in the text can change
+// the signed bytes when reconstructing an announcement from the graph,
+// and PostgreSQL cannot store it in a text column.
+func validateAliasText(alias []byte) error {
+	if bytes.IndexByte(alias, 0) >= 0 {
+		return &ErrInvalidNodeAlias{
+			cause: errors.New("node alias contains NUL"),
+		}
+	}
+
+	if err := ValidateBoltText(alias); err != nil {
 		return &ErrInvalidNodeAlias{cause: err}
 	}
 

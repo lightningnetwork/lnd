@@ -19,6 +19,7 @@
     - [Code Health](#code-health)
     - [Tooling and Documentation](#tooling-and-documentation)
     - [Experimental](#experimental)
+- [Security Acknowledgments](#security-acknowledgments)
 - [Contributors (Alphabetical Order)](#contributors-alphabetical-order)
 
 # Bug Fixes
@@ -240,6 +241,13 @@
   smartly compared to cache.
 
 ## Experimental
+
+# Security Acknowledgments
+
+We thank **Anthropic OSS Scanner**, **Dickson Wu**, **Erick**,
+**Matt Morehouse**, **Nuhiat Arefin**, and **Pinsdorf** for helping
+make lnd more secure. We also thank everyone else who reported or
+reviewed security issues for this release.
 
 # Contributors (Alphabetical Order)
 

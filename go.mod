@@ -47,7 +47,7 @@ require (
 	github.com/lightningnetwork/lnd/queue v1.3.0
 	github.com/lightningnetwork/lnd/sqldb v1.1.3
 	github.com/lightningnetwork/lnd/ticker v1.2.0
-	github.com/lightningnetwork/lnd/tlv v1.4.1
+	github.com/lightningnetwork/lnd/tlv v1.4.2
 	github.com/lightningnetwork/lnd/tor v1.2.1
 	github.com/ltcsuite/ltcd v0.0.0-20190101042124-f37f8bf35796
 	github.com/miekg/dns v1.1.43
@@ -216,5 +216,3 @@ retract v0.0.2
 // which adds support for programmatic migrations. Replace directives only apply
 // in the main module, so we need to mirror neutrino's replace here.
 replace github.com/golang-migrate/migrate/v4 => github.com/lightninglabs/migrate/v4 v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789
-
-replace github.com/lightningnetwork/lnd/tlv => ./tlv

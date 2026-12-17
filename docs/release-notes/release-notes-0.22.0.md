@@ -147,6 +147,13 @@
 
 ## BOLT Spec Updates
 
+* lnd applies the BOLT 1 Unicode writer rules to new node aliases, BOLT 11
+  descriptions and BOLT 12 text fields. It accepts valid UTF-8 from peers,
+  including compound emoji such as 👩‍💻, except for NUL characters in node
+  aliases. Trailing NUL padding in fixed-width aliases is still allowed.
+  At startup, lnd keeps a configured or stored alias that passes the reader
+  checks but violates the writer rules and logs a warning.
+
 * The fundee now [enforces the BOLT-02 bound on
   `push_msat`](https://github.com/lightningnetwork/lnd/pull/10765),
   rejecting incoming `open_channel` messages where `push_msat` exceeds

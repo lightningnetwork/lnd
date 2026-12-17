@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/jedib0t/go-pretty/v6/table"
@@ -295,9 +296,23 @@ func retrieveFeeLimit(ctx *cli.Context, amt int64) (int64, error) {
 	return int64(limitMsat.ToSatoshis()), nil
 }
 
+// paymentDisplayText keeps printable text readable and quotes untrusted
+// text containing terminal controls, line breaks or formatting characters.
+// Only escape at display time so the signed data stays intact.
+func paymentDisplayText(s string) string {
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return strconv.Quote(s)
+		}
+	}
+
+	return s
+}
+
 func confirmPayReq(resp *lnrpc.PayReq, amt, feeLimit int64) error {
 	fmt.Printf("Payment hash: %v\n", resp.GetPaymentHash())
-	fmt.Printf("Description: %v\n", resp.GetDescription())
+	description := paymentDisplayText(resp.GetDescription())
+	fmt.Printf("Description: %s\n", description)
 	fmt.Printf("Amount (in satoshis): %v\n", amt)
 	fmt.Printf("Fee limit (in satoshis): %v\n", feeLimit)
 	fmt.Printf("Destination: %v\n", resp.GetDestination())
@@ -862,7 +877,7 @@ func formatPayment(ctxc context.Context, payment *lnrpc.Payment,
 		hops := []string{}
 		for _, h := range route.Hops {
 			alias := aliases.get(ctxc, h.PubKey)
-			hops = append(hops, alias)
+			hops = append(hops, paymentDisplayText(alias))
 		}
 
 		state := htlc.Status.String()

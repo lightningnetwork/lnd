@@ -3473,7 +3473,15 @@ func TestBoltTextFields(t *testing.T) {
 			err = ValidateInvoiceRequestRead(
 				ir, bitcoinMainnetGenesisHash, nil,
 			)
-			if tc.name != "malformed UTF-8" {
+			switch {
+			// We can't sign a payer note that breaks the writer
+			// rules, so check the unsigned read fails on the
+			// missing signature rather than on the text.
+			case !tc.valid && tc.name != "malformed UTF-8":
+				require.Error(t, err)
+				require.NotErrorIs(t, err, ErrInvalidUTF8)
+
+			case tc.valid:
 				priv, _ := bobKey()
 				sig, signErr := SignInvoiceRequest(ir, priv)
 				require.NoError(t, signErr)
@@ -3486,7 +3494,8 @@ func TestBoltTextFields(t *testing.T) {
 					ir, bitcoinMainnetGenesisHash, nil,
 				)
 				require.NoError(t, err)
-			} else {
+
+			default:
 				require.ErrorIs(t, err, ErrInvalidUTF8)
 			}
 		}
@@ -3513,8 +3522,10 @@ func TestBoltTextFields(t *testing.T) {
 				),
 			)
 
+			// Every text field in an invoice is copied from the
+			// invoice request, so only malformed UTF-8 fails.
 			err := validateInvoiceWrite(inv)
-			if tc.valid {
+			if tc.name != "malformed UTF-8" {
 				require.NoError(t, err)
 			} else {
 				require.ErrorIs(t, err, ErrInvalidUTF8)

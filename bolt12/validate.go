@@ -535,15 +535,15 @@ func validateInvoiceRequestWrite(ir *InvoiceRequest) error {
 	// NOT CHECKED HERE: the bits are the caller's own, and the reader
 	// rejects unknown even bits using the known bits passed to it.
 
-	// Check UTF-8 constraints and BIP 353.
-	if err := checkUTF8ForWrite(
+	// Check UTF-8 constraints and BIP 353. The offer fields are copied
+	// from someone else's offer, so they only need to be valid UTF-8. The
+	// payer note is ours, so it follows the writer rules.
+	if err := checkUTF8(
 		ir.OfferDescription, "offer_description",
 	); err != nil {
 		return err
 	}
-	if err := checkUTF8ForWrite(
-		ir.OfferIssuer, "offer_issuer",
-	); err != nil {
+	if err := checkUTF8(ir.OfferIssuer, "offer_issuer"); err != nil {
 		return err
 	}
 	err := checkUTF8ForWrite(ir.InvreqPayerNote, "invreq_payer_note")
@@ -1609,17 +1609,18 @@ func validateInvoiceWrite(inv *Invoice) error {
 		return err
 	}
 
-	if err := checkUTF8ForWrite(
+	// These text fields are copied from the invoice request, and the
+	// payer note was written by the payer, so they only need to be valid
+	// UTF-8.
+	if err := checkUTF8(
 		inv.OfferDescription, "offer_description",
 	); err != nil {
 		return err
 	}
-	if err := checkUTF8ForWrite(
-		inv.OfferIssuer, "offer_issuer",
-	); err != nil {
+	if err := checkUTF8(inv.OfferIssuer, "offer_issuer"); err != nil {
 		return err
 	}
-	if err := checkUTF8ForWrite(
+	if err := checkUTF8(
 		inv.InvreqPayerNote, "invreq_payer_note",
 	); err != nil {
 		return err

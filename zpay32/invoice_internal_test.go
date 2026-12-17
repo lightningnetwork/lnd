@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/address/v2/bech32"
@@ -410,7 +411,7 @@ func TestParseDescription(t *testing.T) {
 
 		// Received descriptions only need to be valid UTF-8.
 		text := tc.text
-		valid := tc.name != "malformed UTF-8"
+		valid := utf8.ValidString(tc.text)
 		testCase := struct {
 			data        []byte
 			valid       bool

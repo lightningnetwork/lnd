@@ -6416,12 +6416,12 @@ func calculateNodeAnnouncementTimestamp(persistedTime,
 }
 
 // resolveSelfNodeAlias applies the configured alias or reuses a valid stored
-// alias. An alias which predates the writer rules falls back to the node key.
+// alias, falling back to one derived from the node key.
 func resolveSelfNodeAlias(configured, stored string, nodePub route.Vertex) (
 	lnwire.NodeAlias, error) {
 
 	if configured != "" {
-		alias, err := lnwire.NewNodeAlias(configured)
+		alias, err := selfNodeAlias(configured)
 		if err != nil {
 			return alias, fmt.Errorf(
 				"invalid configured alias: %w", err,
@@ -6432,7 +6432,7 @@ func resolveSelfNodeAlias(configured, stored string, nodePub route.Vertex) (
 	}
 
 	if stored != "" {
-		alias, err := lnwire.NewNodeAlias(stored)
+		alias, err := selfNodeAlias(stored)
 		if err == nil {
 			return alias, nil
 		}
@@ -6442,6 +6442,27 @@ func resolveSelfNodeAlias(configured, stored string, nodePub route.Vertex) (
 	}
 
 	return lnwire.NewNodeAlias(hex.EncodeToString(nodePub[:10]))
+}
+
+// selfNodeAlias parses our own alias. An alias that breaks the BOLT 1 writer
+// rules but was accepted by earlier versions, such as one with a zero-width
+// joiner emoji, is kept with a warning so that upgrading does not stop the
+// node from starting or change its alias.
+func selfNodeAlias(s string) (lnwire.NodeAlias, error) {
+	alias, err := lnwire.NewNodeAlias(s)
+	if err == nil {
+		return alias, nil
+	}
+
+	alias, parseErr := lnwire.ParseNodeAlias(s)
+	if parseErr != nil {
+		return alias, err
+	}
+
+	srvrLog.Warnf("Node alias %q breaks the BOLT 1 text rules, other "+
+		"nodes may reject it: %v", s, err)
+
+	return alias, nil
 }
 
 // setSelfNode configures and sets the server's self node. It sets the node

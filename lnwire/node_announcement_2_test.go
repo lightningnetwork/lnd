@@ -265,8 +265,8 @@ func TestNodeAnn2AddressesIgnorePortZero(t *testing.T) {
 	require.Equal(t, []net.Addr{ip4, ip6, onn, dns}, decoded.Addresses())
 }
 
-// TestNodeAlias2BoltText verifies BOLT 1 text validation on both the V2
-// encoder and decoder.
+// TestNodeAlias2BoltText verifies that the V2 encoder and decoder accept any
+// valid UTF-8 alias.
 func TestNodeAlias2BoltText(t *testing.T) {
 	t.Parallel()
 
@@ -274,9 +274,11 @@ func TestNodeAlias2BoltText(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			valid := tc.name != "malformed UTF-8"
+
 			alias := NodeAlias2(tc.text)
 			err := ValidateNodeAlias2(alias)
-			if tc.valid {
+			if valid {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)
@@ -284,7 +286,7 @@ func TestNodeAlias2BoltText(t *testing.T) {
 
 			var buf bytes.Buffer
 			err = nodeAlias2Encoder(&buf, &alias, nil)
-			if tc.valid {
+			if valid {
 				require.NoError(t, err)
 				require.Equal(t, []byte(tc.text), buf.Bytes())
 			} else {

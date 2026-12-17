@@ -26,8 +26,8 @@ github.com/andybalholm/brotli v1.0.4/go.mod h1:fO7iG3H7G2nSZ7m0zPUDn85XEX2GTukHG
 github.com/antihax/optional v1.0.0/go.mod h1:uupD/76wgC+ih3iEmQUL+0Ugr19nfwCT1kdvxnR2qWY=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
-github.com/btcsuite/btcd v0.28.0-rc1 h1:RRZHmJ85ehEzUBebQoRhZA3PD2A7S4qJusXVX9OOUYY=
-github.com/btcsuite/btcd v0.28.0-rc1/go.mod h1:yzHl/JgTBgk0qtl1tm932fcuEpSyfq7wJ8HhYcGoLwM=
+github.com/btcsuite/btcd v0.28.0 h1:8P/NdhZn0/PMK0UstQQOOoySzfrRY3lWWDKHc5ocg0A=
+github.com/btcsuite/btcd v0.28.0/go.mod h1:hFHyL8Tjoz25eitTtLxg8LtXSTMZ5kArqMiuPke+vLA=
 github.com/btcsuite/btcd/address/v2 v2.0.1 h1:JUZpR5mFTkkOH0qYlp9Z9WEIFTVqvuLv1MrzW0JvDzo=
 github.com/btcsuite/btcd/address/v2 v2.0.1/go.mod h1:gTEw79h3lHtpojc7eZCKJRPLYs7HFmVsF6rKMzNVD+g=
 github.com/btcsuite/btcd/btcec/v2 v2.5.1 h1:zDnj4h0PTlFz69xIhoGGXYkkkYxPgTv/AfjBxQQLlnE=

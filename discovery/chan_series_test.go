@@ -1,3 +1,10 @@
+//go:build !test_db_postgres
+
+// The test below seeds the graph with a node alias that is not valid UTF-8,
+// as a node running a version before v0.22.0 could have stored it. A Postgres
+// TEXT column rejects such an alias on write, so the test cannot set up its
+// precondition there. It still runs against the bbolt and SQLite stores.
+
 package discovery
 
 import (

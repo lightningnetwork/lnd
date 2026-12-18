@@ -2273,6 +2273,125 @@ func TestSendToRouteSkipTempErrSuccess(t *testing.T) {
 	missionControl.AssertExpectations(t)
 }
 
+// TestSendToRouteBlindedShard checks that SendToRoute treats a blinded final
+// hop with a total amount as a shard. The payment is already registered, the
+// recorded value is the total and skip_temp_err is accepted.
+func TestSendToRouteBlindedShard(t *testing.T) {
+	t.Parallel()
+
+	initErrs := map[string]error{
+		"in flight": paymentsdb.ErrPaymentInFlight,
+		"exists":    paymentsdb.ErrPaymentExists,
+	}
+	for name, initErr := range initErrs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			testSendToRouteBlindedShard(t, initErr)
+		})
+	}
+}
+
+// testSendToRouteBlindedShard sends the second shard of a blinded payment
+// against a mocked payment store and switch.
+func testSendToRouteBlindedShard(t *testing.T, initErr error) {
+	var (
+		payHash  lntypes.Hash
+		payAmt   = lnwire.MilliSatoshi(10000)
+		totalAmt = 2 * payAmt
+	)
+
+	preimage := lntypes.Preimage{1}
+	testAttempt := makeSettledAttempt(t, int(payAmt), preimage)
+
+	node, err := createTestNode()
+	require.NoError(t, err)
+
+	// Create a 1-hop blinded route without an MPP record.
+	hops := []*route.Hop{
+		{
+			ChannelID:        1,
+			PubKeyBytes:      node.PubKeyBytes,
+			AmtToForward:     payAmt,
+			OutgoingTimeLock: 120,
+			EncryptedData:    []byte{1, 2, 3},
+			BlindingPoint:    genTestPubKey(),
+			TotalAmtMsat:     totalAmt,
+		},
+	}
+	rt, err := route.NewRouteFromHops(payAmt, 100, node.PubKeyBytes, hops)
+	require.NoError(t, err)
+
+	controlTower := &mockControlTower{}
+	payer := &mockPaymentAttemptDispatcher{}
+	missionControl := &mockMissionControl{}
+
+	router := &ChannelRouter{cfg: &Config{
+		Control:        controlTower,
+		Payer:          payer,
+		MissionControl: missionControl,
+		Clock:          clock.NewTestClock(time.Unix(1, 0)),
+		NextPaymentID: func() (uint64, error) {
+			return 0, nil
+		},
+		ClosedSCIDs: mockClosedSCIDs,
+		TrafficShaper: fn.Some[htlcswitch.AuxTrafficShaper](
+			&mockTrafficShaper{},
+		),
+	}}
+
+	// No first shard exists. initErr simulates a payment that a first
+	// shard already registered.
+	var info *paymentsdb.PaymentCreationInfo
+	captureInfo := mock.MatchedBy(
+		func(c *paymentsdb.PaymentCreationInfo) bool {
+			info = c
+			return true
+		},
+	)
+	controlTower.On("InitPayment", payHash, captureInfo).Return(initErr)
+
+	// The mock store does not run verifyAttempt, so the test checks the
+	// recorded value through the creation info that InitPayment captured.
+	controlTower.On("RegisterAttempt", payHash, mock.Anything).Return(nil)
+
+	// The attempt settles at once, and no receiver waits for the full
+	// total. The itest testBlindedMultiPartSendToRoute sends both shards
+	// to a real receiver.
+	controlTower.On("SettleAttempt",
+		payHash, mock.Anything, mock.Anything,
+	).Return(testAttempt, nil)
+
+	payer.On("SendHTLC",
+		mock.Anything, mock.Anything, mock.Anything,
+	).Return(nil)
+
+	// The switch returns the success result at once. Buffer it so the
+	// mock can return it without blocking.
+	resultChan := make(chan *htlcswitch.PaymentResult, 1)
+	payer.On("GetAttemptResult",
+		mock.Anything, mock.Anything, mock.Anything,
+	).Return(resultChan, nil).Run(func(_ mock.Arguments) {
+		resultChan <- &htlcswitch.PaymentResult{}
+	})
+
+	missionControl.On("ReportPaymentSuccess",
+		mock.Anything, rt,
+	).Return(nil)
+
+	attempt, err := router.SendToRouteSkipTempErr(
+		t.Context(), payHash, rt, nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, testAttempt, attempt)
+	require.NotNil(t, info)
+	require.Equal(t, totalAmt, info.Value)
+
+	controlTower.AssertExpectations(t)
+	payer.AssertExpectations(t)
+	missionControl.AssertExpectations(t)
+}
+
 // TestSendToRouteSkipTempErrNonMPP checks that an error is return when
 // skipping temp error for non-MPP.
 func TestSendToRouteSkipTempErrNonMPP(t *testing.T) {

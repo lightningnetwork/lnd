@@ -1265,18 +1265,24 @@ func (r *ChannelRouter) sendToRoute(htlcHash lntypes.Hash, rt *route.Route,
 	// Calculate amount paid to receiver.
 	amt := rt.ReceiverAmt()
 
-	// If this is meant as an MP payment shard, we set the amount for the
-	// creating info to the total amount of the payment.
+	// The final hop declares the total of a sharded payment, either in
+	// its MPP record or, for a blinded path that has no MPP record, in
+	// its total amount. A non-zero total marks this attempt as a shard,
+	// and the total is the value of the payment.
 	finalHop := rt.Hops[len(rt.Hops)-1]
-	mpp := finalHop.MPP
-	if mpp != nil {
-		amt = mpp.TotalMsat()
+	shardTotal := finalHop.TotalAmtMsat
+	if finalHop.MPP != nil {
+		shardTotal = finalHop.MPP.TotalMsat()
+	}
+	isShard := shardTotal != 0
+	if isShard {
+		amt = shardTotal
 	}
 
-	// For non-MPP, there's no such thing as temp error as there's only one
-	// HTLC attempt being made. When this HTLC is failed, the payment is
-	// failed hence cannot be retried.
-	if skipTempErr && mpp == nil {
+	// For a non-shard, there's no such thing as temp error as there's only
+	// one HTLC attempt being made. When this HTLC is failed, the payment
+	// is failed hence cannot be retried.
+	if skipTempErr && !isShard {
 		return nil, ErrSkipTempErr
 	}
 
@@ -1303,10 +1309,10 @@ func (r *ChannelRouter) sendToRoute(htlcHash lntypes.Hash, rt *route.Route,
 
 	err := r.cfg.Control.InitPayment(ctx, paymentIdentifier, info)
 	switch {
-	// If this is an MPP attempt and the hash is already registered with
-	// the database, we can go on to launch the shard.
-	case mpp != nil && errors.Is(err, paymentsdb.ErrPaymentInFlight):
-	case mpp != nil && errors.Is(err, paymentsdb.ErrPaymentExists):
+	// If this is a shard and the hash is already registered with the
+	// database, we can go on to launch the shard.
+	case isShard && errors.Is(err, paymentsdb.ErrPaymentInFlight):
+	case isShard && errors.Is(err, paymentsdb.ErrPaymentExists):
 
 	// Any other error is not tolerated.
 	case err != nil:

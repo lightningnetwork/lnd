@@ -18,6 +18,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lntest"
 	"github.com/lightningnetwork/lnd/lntest/node"
+	"github.com/lightningnetwork/lnd/lntest/wait"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/onionmessage"
 	"github.com/lightningnetwork/lnd/record"
@@ -484,7 +485,26 @@ func testBolt12CancelHeldSet(ht *lntest.HarnessTest) {
 	invoices := alice.RPC.ListInvoices(&lnrpc.ListInvoiceRequest{})
 	require.Empty(ht, invoices.Invoices)
 
-	alice.RPC.CancelInvoice(m.hash[:])
+	// The HTLC shows as locked in on Alice's commitment before the invoice
+	// registry has accepted the part, and the registry holds the set only
+	// from then on. No RPC reports that state, so we retry the cancel until
+	// the set exists. Before that, CancelInvoice finds nothing and changes
+	// nothing.
+	err := wait.NoError(func() error {
+		ctxt, cancel := context.WithTimeout(
+			context.Background(), lntest.DefaultTimeout,
+		)
+		defer cancel()
+
+		_, err := alice.RPC.Invoice.CancelInvoice(
+			ctxt, &invoicesrpc.CancelInvoiceMsg{
+				PaymentHash: m.hash[:],
+			},
+		)
+
+		return err
+	}, lntest.DefaultTimeout)
+	require.NoError(ht, err, "cancel of the held set")
 
 	select {
 	case attempt := <-bobResult:

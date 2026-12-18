@@ -90,9 +90,10 @@ const (
 
 	msgBufferSize = 50
 
-	// pendingChansLimit is the maximum number of pending channels that we
-	// can have. After this point, pending channel opens will start to be
-	// rejected.
+	// pendingChansLimit is the number of persisted pending channels after
+	// which inbound opens from peers without a confirmed channel are
+	// rejected. Peers that already have a confirmed channel with us remain
+	// bounded per peer by MaxPendingChannels.
 	pendingChansLimit = 50
 
 	// commitFeeConfTarget is the conf target we use when we need a fee
@@ -155,6 +156,10 @@ var (
 type reservationWithCtx struct {
 	reservation *lnwallet.ChannelReservation
 	peer        lnpeer.Peer
+
+	// psbtIntent is set after the peer's contribution has admitted this
+	// reservation to the PSBT wait path.
+	psbtIntent *chanfunding.PsbtIntent
 
 	chanAmt btcutil.Amount
 
@@ -1632,6 +1637,7 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		return
 	}
 
+	var hasConfirmedChan bool
 	for _, c := range channels {
 		// Pending channels that have a non-zero thaw height were also
 		// created through a canned funding shim. Those also don't
@@ -1641,6 +1647,16 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		// PSBT) on the channel so we don't need to use the thaw height.
 		if c.IsPending && c.ThawHeight == 0 {
 			numPending++
+		}
+
+		// A zero-conf channel becomes operational before its funding
+		// transaction confirms. It only establishes the on-chain cost
+		// required for this exemption after its real SCID is stored.
+		if !c.IsPending &&
+			!c.HasChanStatus(chanstate.ChanStatusRestored) &&
+			(!c.IsZeroConf() || c.ZeroConfConfirmed()) {
+
+			hasConfirmedChan = true
 		}
 	}
 
@@ -1652,24 +1668,29 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		return
 	}
 
-	// Ensure that the pendingChansLimit is respected. Reservations that
-	// aren't in the database yet count towards it too.
-	pendingChans, err := f.cfg.ChannelDB.FetchPendingChannels()
-	if err != nil {
-		f.failFundingFlow(peer, cid, err)
-		return
-	}
+	// Apply the global limit to peers without a confirmed channel. Count
+	// both persisted channels and reservations that are still in memory.
+	if !hasConfirmedChan {
+		pendingChans, err := f.cfg.ChannelDB.FetchPendingChannels()
+		if err != nil {
+			f.failFundingFlow(peer, cid, err)
+			return
+		}
 
-	totalPending := len(pendingChans)
-	f.resMtx.RLock()
-	for _, peerReservations := range f.activeReservations {
-		totalPending += len(peerReservations)
-	}
-	f.resMtx.RUnlock()
+		totalPending := len(pendingChans)
+		f.resMtx.RLock()
+		for _, peerReservations := range f.activeReservations {
+			totalPending += len(peerReservations)
+		}
+		f.resMtx.RUnlock()
 
-	if totalPending >= pendingChansLimit {
-		f.failFundingFlow(peer, cid, lnwire.ErrMaxPendingChannels)
-		return
+		if totalPending >= pendingChansLimit {
+			f.failFundingFlow(
+				peer, cid, lnwire.ErrMaxPendingChannels,
+			)
+
+			return
+		}
 	}
 
 	// Enforce BOLT-02: the receiver MUST fail the channel if it considers
@@ -2213,7 +2234,13 @@ func (f *Manager) funderProcessAcceptChannel(peer lnpeer.Peer,
 	// Update the timestamp once the fundingAcceptMsg has been handled.
 	defer resCtx.updateTimestamp()
 
-	if resCtx.reservation.State() != lnwallet.SentOpenChannel {
+	// Refreshing resCtx.lastUpdated via the deferred call above on
+	// ignored duplicate accept_channel messages does not extend PSBT
+	// zombie reservation lifetime because pruneZombieReservations
+	// unconditionally skips reservations where IsPsbt() is true.
+	if resCtx.reservation.State() != lnwallet.SentOpenChannel ||
+		resCtx.psbtIntent != nil {
+
 		return
 	}
 
@@ -2398,7 +2425,8 @@ func (f *Manager) funderProcessAcceptChannel(peer lnpeer.Peer,
 			f.failFundingFlow(peer, cid, err)
 			return
 		}
-		resCtx.updates <- &lnrpc.OpenStatusUpdate{
+		resCtx.psbtIntent = psbtErr.Intent
+		psbtUpdate := &lnrpc.OpenStatusUpdate{
 			PendingChanId: pendingChanID[:],
 			Update: &lnrpc.OpenStatusUpdate_PsbtFund{
 				PsbtFund: &lnrpc.ReadyForPsbtFunding{
@@ -2408,7 +2436,18 @@ func (f *Manager) funderProcessAcceptChannel(peer lnpeer.Peer,
 				},
 			},
 		}
-		psbtIntent = psbtErr.Intent
+
+		select {
+		case resCtx.updates <- psbtUpdate:
+		case <-f.quit:
+			log.Errorf("Unable to send PSBT funding params for "+
+				"pending_chan_id=%x: funding manager "+
+				"shutting down", pendingChanID[:])
+
+			return
+		}
+
+		psbtIntent = resCtx.psbtIntent
 	} else if err != nil {
 		log.Errorf("Unable to process contribution from %x: %v",
 			peerKeyBytes, err)
@@ -3196,15 +3235,9 @@ func (f *Manager) waitForFundingWithTimeout(
 	cancelChan := make(chan struct{})
 
 	f.wg.Add(1)
-	go f.waitForFundingConfirmation(ch, cancelChan, confChan)
-
-	// If we are not the initiator, we have no money at stake and will
-	// timeout waiting for the funding transaction to confirm after a
-	// while.
-	if !ch.IsInitiator && !ch.IsZeroConf() {
-		f.wg.Add(1)
-		go f.waitForTimeout(ch, cancelChan, timeoutChan)
-	}
+	go f.waitForFundingConfirmation(
+		ch, cancelChan, confChan, timeoutChan,
+	)
 	defer close(cancelChan)
 
 	select {
@@ -3221,6 +3254,17 @@ func (f *Manager) waitForFundingWithTimeout(
 
 	case confirmedChannel, ok := <-confChan:
 		if !ok {
+			select {
+			case err := <-timeoutChan:
+				if err != nil {
+					return nil, err
+				}
+
+				return nil, ErrConfirmationTimeout
+
+			default:
+			}
+
 			return nil, fmt.Errorf("waiting for funding " +
 				"confirmation failed")
 		}
@@ -3269,7 +3313,7 @@ func MakeFundingScript(channel *chanstate.OpenChannel) ([]byte, error) {
 // NOTE: This MUST be run as a goroutine.
 func (f *Manager) waitForFundingConfirmation(
 	completeChan *chanstate.OpenChannel, cancelChan <-chan struct{},
-	confChan chan<- *confirmedChannel) {
+	confChan chan<- *confirmedChannel, timeoutChan chan<- error) {
 
 	defer f.wg.Done()
 	defer close(confChan)
@@ -3305,11 +3349,186 @@ func (f *Manager) waitForFundingConfirmation(
 
 	log.Infof("Waiting for funding tx (%v) to reach %v confirmations",
 		txid, numConfs)
+	fundingSeen := completeChan.ConfirmationHeight != 0
+
+	var epochClient *chainntnfs.BlockEpochEvent
+	var epochChan <-chan *chainntnfs.BlockEpoch
+	defer func() {
+		if epochClient != nil {
+			epochClient.Cancel()
+		}
+	}()
+
+	waitBlocks := uint32(lncfg.DefaultMaxWaitNumBlocksFundingConf)
+	if lncfg.IsDevBuild() {
+		waitBlocks = f.cfg.Dev.MaxWaitNumBlocksFundingConf
+	}
+	maxWaitHeight := completeChan.BroadcastHeight() + waitBlocks
+
+	// handleConfirmed persists the first confirmation height and forwards a
+	// fully confirmed channel to the funding flow.
+	handleConfirmed := func(confDetails *chainntnfs.TxConfirmation) {
+		fundingSeen = true
+
+		log.Debugf("funding tx %s for ChannelPoint(%v) "+
+			"confirmed in block %d", txid,
+			completeChan.FundingOutpoint,
+			confDetails.BlockHeight)
+
+		// In the case of requiring a single confirmation, it can happen
+		// that the Confirmed channel is read from first, in which case
+		// the
+		// confirmation height will not be set. If this happens, we take
+		// the confirmation height from the Confirmed channel.
+		if completeChan.ConfirmationHeight == 0 {
+			err := completeChan.MarkConfirmationHeight(
+				confDetails.BlockHeight,
+			)
+			if err != nil {
+				log.Errorf(
+					"failed to update confirmed state for "+
+						"ChannelPoint(%v): %v",
+					completeChan.FundingOutpoint, err,
+				)
+
+				return
+			}
+		}
+
+		err := f.handleConfirmation(
+			confDetails, completeChan, confChan,
+		)
+		if err != nil {
+			log.Errorf("Error handling confirmation for "+
+				"ChannelPoint(%v), txid=%v: %v",
+				completeChan.FundingOutpoint, txid, err)
+		}
+	}
+
+	// handleUpdate persists the first confirmation height. Once the funding
+	// transaction has appeared in a block, the unconfirmed-funding timeout
+	// no
+	// longer applies while that confirmation remains on chain.
+	handleUpdate := func(updDetails chainntnfs.TxUpdateInfo) error {
+		fundingSeen = true
+
+		log.Debugf("funding tx %s received confirmation in "+
+			"block %d, %d confirmations left", txid,
+			updDetails.BlockHeight, updDetails.NumConfsLeft)
+
+		// Only update the confirmation height the first time a
+		// confirmation is received, since on subsequent confirmations
+		// the
+		// block height will remain the same.
+		if completeChan.ConfirmationHeight != 0 {
+			return nil
+		}
+
+		return completeChan.MarkConfirmationHeight(
+			updDetails.BlockHeight,
+		)
+	}
+
+	historicalDone := confNtfn.HistoricalScanDone
 
 	// Wait until the specified number of confirmations has been reached,
 	// we get a cancel signal, or the wallet signals a shutdown.
 	for {
 		select {
+		case <-historicalDone:
+			// The notifier queues a historical confirmation or
+			// update before it signals scan completion. Consume
+			// that result here so a catch-up epoch cannot race it
+			// through the timeout path.
+			select {
+			case confDetails, ok := <-confNtfn.Confirmed:
+				if !ok {
+					log.Warnf(
+						"ChainNotifier shutting down, "+
+							"cannot complete "+
+							"funding "+
+							"flow for "+
+							"ChannelPoint(%v)",
+						completeChan.FundingOutpoint,
+					)
+
+					return
+				}
+
+				handleConfirmed(confDetails)
+
+				return
+
+			default:
+			}
+
+			select {
+			case updDetails, ok := <-confNtfn.Updates:
+				if !ok {
+					log.Warnf(
+						"ChainNotifier shutting down, "+
+							"cannot process "+
+							"updates for "+
+							"ChannelPoint(%v)",
+						completeChan.FundingOutpoint,
+					)
+
+					return
+				}
+
+				if err := handleUpdate(updDetails); err != nil {
+					log.Errorf(
+						"failed to update confirmed "+
+							"state "+
+							"for channel %v: %v",
+						completeChan.FundingOutpoint,
+						err,
+					)
+
+					return
+				}
+
+			default:
+			}
+
+			// Do not clear a persisted ConfirmationHeight when
+			// HistoricalScanDone arrives without an update:
+			// TxNotifier.RegisterConf advances startHeight to an
+			// unhashed cached confirmHint (rewound only on live
+			// DisconnectTip) and skips historical scanning when
+			// startHeight > currentHeight, so an empty scan result
+			// does not prove absence over BroadcastHeight..tip.
+			//
+			// Register for deadline epochs only after the
+			// historical scan has completed. This loop remains the
+			// sole owner of both confirmation events and the
+			// terminal timeout decision, failing safe for confirmed
+			// channels if an unretried backend scan
+			// error leaves HistoricalScanDone unsignaled
+			// until restart.
+			if epochClient == nil && !completeChan.IsInitiator &&
+				!completeChan.IsZeroConf() {
+
+				epochClient, err =
+					f.cfg.Notifier.RegisterBlockEpochNtfn(
+						nil,
+					)
+				if err != nil {
+					timeoutChan <- fmt.Errorf("unable to "+
+						"register "+
+						"for epoch notification: %v",
+						err)
+
+					return
+				}
+
+				epochChan = epochClient.Epochs
+			}
+
+			// A historical scan completes only once per
+			// registration.
+			historicalDone = nil
+
 		case updDetails, ok := <-confNtfn.Updates:
 			if !ok {
 				log.Warnf("ChainNotifier shutting down, "+
@@ -3320,26 +3539,14 @@ func (f *Manager) waitForFundingConfirmation(
 				return
 			}
 
-			log.Debugf("funding tx %s received confirmation in "+
-				"block %d, %d confirmations left", txid,
-				updDetails.BlockHeight, updDetails.NumConfsLeft)
-
-			// Only update the ConfirmationHeight the first time a
-			// confirmation is received, since on subsequent
-			// confirmations the block height will remain the same.
-			if completeChan.ConfirmationHeight == 0 {
-				err := completeChan.MarkConfirmationHeight(
-					updDetails.BlockHeight,
-				)
-				if err != nil {
-					log.Errorf("failed to update "+
-						"confirmed state for "+
+			if err := handleUpdate(updDetails); err != nil {
+				log.Errorf(
+					"failed to update confirmed state for "+
 						"ChannelPoint(%v): %v",
-						completeChan.FundingOutpoint,
-						err)
+					completeChan.FundingOutpoint, err,
+				)
 
-					return
-				}
+				return
 			}
 
 		case _, ok := <-confNtfn.NegativeConf:
@@ -3357,6 +3564,7 @@ func (f *Manager) waitForFundingConfirmation(
 
 			// Reset the confirmation height to 0 because the
 			// funding transaction was reorged out.
+			fundingSeen = false
 			err := completeChan.MarkConfirmationHeight(uint32(0))
 			if err != nil {
 				log.Errorf("failed to update state for "+
@@ -3376,39 +3584,84 @@ func (f *Manager) waitForFundingConfirmation(
 				return
 			}
 
-			log.Debugf("funding tx %s for ChannelPoint(%v) "+
-				"confirmed in block %d", txid,
-				completeChan.FundingOutpoint,
-				confDetails.BlockHeight)
+			handleConfirmed(confDetails)
 
-			// In the case of requiring a single confirmation, it
-			// can happen that the `Confirmed` channel is read
-			// from first, in which case the confirmation height
-			// will not be set. If this happens, we take the
-			// confirmation height from the `Confirmed` channel.
-			if completeChan.ConfirmationHeight == 0 {
-				err := completeChan.MarkConfirmationHeight(
-					confDetails.BlockHeight,
-				)
-				if err != nil {
-					log.Errorf("failed to update "+
-						"confirmed state for "+
-						"ChannelPoint(%v): %v",
+			return
+
+		case epoch, ok := <-epochChan:
+			if !ok {
+				timeoutChan <- fmt.Errorf("epoch client " +
+					"shutting down")
+				return
+			}
+			if uint32(epoch.Height) <= maxWaitHeight {
+				continue
+			}
+
+			// The notifier enqueues confirmations and updates
+			// before it publishes the corresponding block epoch.
+			// Drain those events
+			// before making the terminal timeout decision.
+			select {
+			case confDetails, ok := <-confNtfn.Confirmed:
+				if !ok {
+					log.Warnf(
+						"ChainNotifier shutting down, "+
+							"cannot complete "+
+							"funding "+
+							"flow for "+
+							"ChannelPoint(%v)",
 						completeChan.FundingOutpoint,
-						err)
+					)
 
 					return
 				}
+
+				handleConfirmed(confDetails)
+
+				return
+
+			default:
 			}
 
-			err := f.handleConfirmation(
-				confDetails, completeChan, confChan,
-			)
-			if err != nil {
-				log.Errorf("Error handling confirmation for "+
-					"ChannelPoint(%v), txid=%v: %v",
-					completeChan.FundingOutpoint, txid, err)
+			select {
+			case updDetails, ok := <-confNtfn.Updates:
+				if !ok {
+					log.Warnf(
+						"ChainNotifier shutting down, "+
+							"cannot process "+
+							"updates for "+
+							"ChannelPoint(%v)",
+						completeChan.FundingOutpoint,
+					)
+
+					return
+				}
+
+				if err := handleUpdate(updDetails); err != nil {
+					log.Errorf(
+						"failed to update confirmed "+
+							"state "+
+							"for channel %v: %v",
+						completeChan.FundingOutpoint,
+						err,
+					)
+
+					return
+				}
+
+			default:
 			}
+
+			if fundingSeen {
+				continue
+			}
+
+			log.Warnf("Waited for funding deadline without seeing "+
+				"transaction confirmed, cancelling "+
+				"ChannelPoint(%v)",
+				completeChan.FundingOutpoint)
+			timeoutChan <- ErrConfirmationTimeout
 
 			return
 
@@ -3459,79 +3712,6 @@ func (f *Manager) handleConfirmation(confDetails *chainntnfs.TxConfirmation,
 	}
 
 	return nil
-}
-
-// waitForTimeout will close the timeout channel if MaxWaitNumBlocksFundingConf
-// has passed from the broadcast height of the given channel. In case of error,
-// the error is sent on timeoutChan. The wait can be canceled by closing the
-// cancelChan.
-//
-// NOTE: timeoutChan MUST be buffered.
-// NOTE: This MUST be run as a goroutine.
-func (f *Manager) waitForTimeout(completeChan *chanstate.OpenChannel,
-	cancelChan <-chan struct{}, timeoutChan chan<- error) {
-
-	defer f.wg.Done()
-
-	epochClient, err := f.cfg.Notifier.RegisterBlockEpochNtfn(nil)
-	if err != nil {
-		timeoutChan <- fmt.Errorf("unable to register for epoch "+
-			"notification: %v", err)
-		return
-	}
-
-	defer epochClient.Cancel()
-
-	// The value of waitBlocksForFundingConf is adjusted in a development
-	// environment to enhance test capabilities. Otherwise, it is set to
-	// DefaultMaxWaitNumBlocksFundingConf.
-	waitBlocksForFundingConf := uint32(
-		lncfg.DefaultMaxWaitNumBlocksFundingConf,
-	)
-
-	if lncfg.IsDevBuild() {
-		waitBlocksForFundingConf =
-			f.cfg.Dev.MaxWaitNumBlocksFundingConf
-	}
-
-	// On block maxHeight we will cancel the funding confirmation wait.
-	broadcastHeight := completeChan.BroadcastHeight()
-	maxHeight := broadcastHeight + waitBlocksForFundingConf
-	for {
-		select {
-		case epoch, ok := <-epochClient.Epochs:
-			if !ok {
-				timeoutChan <- fmt.Errorf("epoch client " +
-					"shutting down")
-				return
-			}
-
-			// Close the timeout channel and exit if the block is
-			// above the max height.
-			if uint32(epoch.Height) >= maxHeight {
-				log.Warnf("Waited for %v blocks without "+
-					"seeing funding transaction confirmed,"+
-					" cancelling.",
-					waitBlocksForFundingConf)
-
-				// Notify the caller of the timeout.
-				close(timeoutChan)
-				return
-			}
-
-			// TODO: If we are the channel initiator implement
-			// a method for recovering the funds from the funding
-			// transaction
-
-		case <-cancelChan:
-			return
-
-		case <-f.quit:
-			// The fundingManager is shutting down, will resume
-			// waiting for the funding transaction on startup.
-			return
-		}
-	}
 }
 
 // makeLabelForTx updates the label for the confirmed funding transaction. If
@@ -4699,13 +4879,21 @@ func (f *Manager) handleChannelReadyReceived(channel *chanstate.OpenChannel,
 		// We'll need to wait until channel_ready has been received and
 		// the peer lets us know the alias they want to use for the
 		// channel. With this information, we can then construct a
-		// ChannelUpdate for them.  If an alias does not yet exist,
-		// we'll just return, letting the next iteration of the loop
-		// check again.
-		var defaultAlias lnwire.ShortChannelID
-		chanID := lnwire.NewChanIDFromOutPoint(channel.FundingOutpoint)
-		foundAlias, _ := f.cfg.AliasManager.GetPeerAlias(chanID)
-		if foundAlias == defaultAlias {
+		// ChannelUpdate for them.
+		foundAlias, err := f.cfg.AliasManager.GetPeerAlias(chanID)
+		if err != nil || foundAlias.IsDefault() {
+			// The peer's alias isn't available yet, so we'll
+			// return without advancing the state and let the
+			// caller retry. The caller re-runs this step with no
+			// other throttle, so we wait here first: returning
+			// immediately would spin the funding goroutine at
+			// full speed for as long as the alias stays missing.
+			select {
+			case <-time.After(checkPeerChannelReadyInterval):
+			case <-f.quit:
+				return ErrFundingManagerShuttingDown
+			}
+
 			return nil
 		}
 

@@ -32,9 +32,14 @@ var (
 )
 
 type mockWitnessBeacon struct {
+	mu              sync.RWMutex
 	preImageUpdates chan lntypes.Preimage
 	newPreimages    chan []lntypes.Preimage
 	lookupPreimage  map[lntypes.Hash]lntypes.Preimage
+	streamHashes    fn.Set[lntypes.Hash]
+	streamNotify    chan struct{}
+	streamSubCh     chan struct{}
+	streamCancelCh  chan struct{}
 }
 
 func newMockWitnessBeacon() *mockWitnessBeacon {
@@ -42,6 +47,9 @@ func newMockWitnessBeacon() *mockWitnessBeacon {
 		preImageUpdates: make(chan lntypes.Preimage, 1),
 		newPreimages:    make(chan []lntypes.Preimage, 1),
 		lookupPreimage:  make(map[lntypes.Hash]lntypes.Preimage),
+		streamNotify:    make(chan struct{}, 1),
+		streamSubCh:     make(chan struct{}, 4),
+		streamCancelCh:  make(chan struct{}, 4),
 	}
 }
 
@@ -56,8 +64,43 @@ func (m *mockWitnessBeacon) SubscribeUpdates(
 	}, nil
 }
 
-func (m *mockWitnessBeacon) LookupPreimage(payhash lntypes.Hash) (lntypes.Preimage, bool) {
+func (m *mockWitnessBeacon) SubscribePreimages(
+	hashes ...lntypes.Hash) (<-chan struct{}, func()) {
+
+	m.mu.Lock()
+	m.streamHashes = fn.NewSet(hashes...)
+	m.mu.Unlock()
+
+	select {
+	case m.streamSubCh <- struct{}{}:
+	default:
+	}
+
+	var cancelOnce sync.Once
+	cancel := func() {
+		cancelOnce.Do(func() {
+			select {
+			case m.streamCancelCh <- struct{}{}:
+			default:
+			}
+		})
+	}
+
+	return m.streamNotify, cancel
+}
+
+func (m *mockWitnessBeacon) setPreimage(preimage lntypes.Preimage) {
+	m.mu.Lock()
+	m.lookupPreimage[preimage.Hash()] = preimage
+	m.mu.Unlock()
+}
+
+func (m *mockWitnessBeacon) LookupPreimage(payhash lntypes.Hash) (
+	lntypes.Preimage, bool) {
+
+	m.mu.RLock()
 	preimage, ok := m.lookupPreimage[payhash]
+	m.mu.RUnlock()
 	if !ok {
 		return lntypes.Preimage{}, false
 	}

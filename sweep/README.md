@@ -85,7 +85,12 @@ grouped, inputs in each batch are sorted based on their budgets. Inputs with an
 `ExclusiveGroup` or the `NoInputBatch` flag set are instead placed in their own
 input set. `ExclusiveGroup` models mutually exclusive alternatives, while
 `NoInputBatch` isolates an independent sweep input without excluding any other
-input. Wallet inputs may still be added to either type of set to fund its fee.
+input. When ordering sets for scarce wallet funding, `BudgetAggregator` ranks
+single-input `NoInputBatch` Stage 1 outgoing HTLC timeouts behind healthy sets
+so foreign-conflicted timeouts isolated by the sweeper do not starve uncontested
+sweeps; callers should not set `NoInputBatch` on unconflicted Stage 1 outgoing
+HTLC timeouts if they require normal deadline priority. Wallet inputs may still
+be added to either type of set to fund its fee.
 
 Once the batching is finished, an `InputSet` is returned, which is an interface
 used to decide whether a wallet UTXO is needed or not when creating the
@@ -182,6 +187,22 @@ The ending fee rate is the value from dividing the budget by the size of the
 sweeping transaction, and capped at the `--sweeper.maxfeerate`. The ending fee
 rate can be overridden by setting the `--budget` via `bumpfee` cli.
 
+When the estimated starting fee rate is capped at the ending fee rate,
+`LinearFeeFunction` initializes with a zero delta. For self-funded sweeps
+(such as revoked breach outputs that do not borrow wallet coins),
+`TxPublisher` publishes immediately at that ceiling across any remaining
+deadline instead of failing initialization, and `Increment` then returns
+`ErrMaxPosition` immediately. For wallet-funded sweeps (such as anchor CPFPs),
+`TxPublisher` still rejects a zero-delta curve with `ErrZeroFeeRateDelta` while
+`width > 1` (`confTarget > 2`) so scarce confirmed wallet UTXOs are not locked
+in an under-priced sweep transaction. When integer rounding produces a zero
+delta while the starting fee rate is still below the ending fee rate on a
+self-funded sweep, `Increment` skips intermediate flat positions to `width - 1`
+before advancing to the ending fee rate on the next call. When more than one
+block remains (`confTarget > 1`), explicit caller-supplied starting fee rates
+above the budget-derived ending fee rate are still rejected (for
+`confTarget <= 1`, the curve immediately uses the ending fee rate).
+
 For instance, suppose `lnd` is using `bitcoind` as its fee estimator, and an
 input with a deadline of 1000 blocks and a budget of 200,000 sats is being
 swept in a transaction that has a size of 500 vbytes, the fee function will be
@@ -256,4 +277,26 @@ outputs minus the sum of their budgets. By default, 50% of this value is used
 as the budget, to customize it, either use
 `--sweeper.budget.anchorcpfp` to specify sats, or use
 `--sweeper.budget.anchorcpfpratio` to specify a ratio.
+
+#### Sweeping Breached Channel Outputs
+
+When a counterparty broadcasts a revoked commitment transaction,
+`BreachArbitrator` offers each breached output directly to `UtxoSweeper` once
+the breach transaction confirms:
+
+- Our own `to_remote` output is offered as a normal sweep using the `ToLocal`
+  budget, no deadline (`DeadlineHeight: None`), `NoInputBatch: false`, and
+  `Immediate: false`. Script-enforced lease `to_remote` outputs expose their
+  CLTV maturity via `RequiredLockTime()` so `UtxoSweeper` isolates and sweeps
+  them once mature without blocking revoked penalty claims.
+- Revoked `to_local` and second-level HTLC outputs are isolated with
+  `NoInputBatch: true`, `Immediate: true`, a hard deadline one block before
+  the peer's CSV delay expires (anchored to the breach or second-level
+  confirmation height), and the `DeadlineHTLC` budget capped at the output
+  value minus the dust floor.
+- Revoked first-level HTLC outputs are isolated with `NoInputBatch: true`,
+  `Immediate: false`, a soft deadline, and the same capped `DeadlineHTLC`
+  budget. If the peer takes a first-level HTLC to the second level, the
+  converted second-level output is offered immediately with its hard deadline
+  anchored to the second-level confirmation height.
 

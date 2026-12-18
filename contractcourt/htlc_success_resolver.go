@@ -539,6 +539,17 @@ func newSuccessResolverFromReader(r io.Reader, resCfg ResolverConfig) (
 // NOTE: Part of the htlcContractResolver interface.
 func (h *htlcSuccessResolver) Supplement(htlc channeldb.HTLC) {
 	h.htlc = htlc
+
+	// Direct remote-commit resolvers are decoded before the full HTLC is
+	// supplemented, so refresh the amount that was unavailable on disk.
+	if h.htlcResolution.SignedSuccessTx == nil {
+		amount := htlc.Amt.ToSatoshis()
+
+		h.reportLock.Lock()
+		h.currentReport.Amount = amount
+		h.currentReport.LimboBalance = amount
+		h.reportLock.Unlock()
+	}
 }
 
 // HtlcPoint returns the htlc's outpoint on the commitment tx.
@@ -1095,14 +1106,18 @@ func (h *htlcSuccessResolver) resolveSuccessTxOutput(op wire.OutPoint) error {
 
 // Launch creates an input based on the details of the incoming htlc resolution
 // and offers it to the sweeper.
-func (h *htlcSuccessResolver) Launch() error {
-	if h.isLaunched() {
+func (h *htlcSuccessResolver) Launch() (err error) {
+	if !h.tryMarkLaunched() {
 		h.log.Tracef("already launched")
 		return nil
 	}
+	defer func() {
+		if err != nil {
+			h.resetLaunched()
+		}
+	}()
 
 	h.log.Debugf("launching resolver...")
-	h.markLaunched()
 
 	switch {
 	// If we're already resolved, then we can exit early.

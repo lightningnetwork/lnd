@@ -3319,8 +3319,9 @@ func fundingTxIn(chanState *chanstate.OpenChannel) wire.TxIn {
 // 2. A Dual of the updates which have not yet been committed in
 // 'whoseCommitChain's commitment chain.
 func (lc *LightningChannel) evaluateHTLCView(view *HtlcView,
-	whoseCommitChain lntypes.ChannelParty, nextHeight uint64) (*HtlcView,
-	lntypes.Dual[[]*paymentDescriptor], lntypes.Dual[int64], error) {
+	whoseCommitChain lntypes.ChannelParty, nextHeight uint64,
+	updateState bool) (*HtlcView, lntypes.Dual[[]*paymentDescriptor],
+	lntypes.Dual[int64], error) {
 
 	// We initialize the view's fee rate to the fee rate of the unfiltered
 	// view. If any fee updates are found when evaluating the view, it will
@@ -3402,6 +3403,7 @@ func (lc *LightningChannel) evaluateHTLCView(view *HtlcView,
 
 					lc.evaluateNoOpHtlc(
 						entry, party, &balanceDeltas,
+						updateState,
 					)
 
 				// If an incoming HTLC is being settled, then
@@ -3615,7 +3617,8 @@ func balanceAboveReserve(party lntypes.ChannelParty, delta int64,
 // considered effective. This depends on whether the receiver is already above
 // the channel reserve.
 func (lc *LightningChannel) evaluateNoOpHtlc(entry *paymentDescriptor,
-	party lntypes.ChannelParty, balanceDeltas *lntypes.Dual[int64]) {
+	party lntypes.ChannelParty, balanceDeltas *lntypes.Dual[int64],
+	updateState bool) {
 
 	channel := lc.channelState
 	delta := balanceDeltas.GetForParty(party)
@@ -3633,7 +3636,9 @@ func (lc *LightningChannel) evaluateNoOpHtlc(entry *paymentDescriptor,
 		// credit the amount back to the sender. Let's mark this as it
 		// may be needed later when processing the settle entry, where
 		// we won't be able to perform the above check again.
-		entry.noOpSettle = true
+		if updateState {
+			entry.noOpSettle = true
+		}
 	}
 
 	d := int64(entry.Amount)
@@ -4226,6 +4231,19 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 	buffer BufferType, predictOurAdd, predictTheirAdd *paymentDescriptor,
 	sigHashDefault bool) error {
 
+	for _, add := range []*paymentDescriptor{
+		predictOurAdd, predictTheirAdd,
+	} {
+		if add != nil &&
+			add.Timeout >= uint32(txscript.LockTimeThreshold) {
+
+			return fmt.Errorf(
+				"HTLC expiry %d is not a block height",
+				add.Timeout,
+			)
+		}
+	}
+
 	// First fetch the initial balance before applying any updates.
 	commitChain := lc.commitChains.Local
 	if whoseCommitChain.IsRemote() {
@@ -4358,13 +4376,25 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 		// commitment, and the amount in flight.
 		var numInFlight uint16
 		var amtInFlight lnwire.MilliSatoshi
+		maxInFlight := min(
+			constraints.MaxPendingAmount,
+			lnwire.NewMSatFromSatoshis(lc.channelState.Capacity),
+		)
 
 		// Go through all updates, checking that they don't violate the
 		// channel constraints.
 		for _, entry := range updates {
 			if entry.isAdd() {
 				// An HTLC is being added, this will add to the
-				// number and amount in flight.
+				// number and amount in flight. Use an
+				// overflow-checked addition so a crafted set of
+				// HTLCs cannot wrap the accumulator or exceed
+				// the
+				// effective max-in-flight limit.
+				remaining := maxInFlight - amtInFlight
+				if entry.Amount > remaining {
+					return ErrMaxPendingAmount
+				}
 				amtInFlight += entry.Amount
 				numInFlight++
 
@@ -5214,7 +5244,7 @@ func (lc *LightningChannel) computeView(view *HtlcView,
 	// updates are found in the logs, the commitment fee rate should be
 	// changed, so we'll also set the feePerKw to this new value.
 	filteredHTLCView, uncommitted, deltas, err := lc.evaluateHTLCView(
-		view, whoseCommitChain, nextHeight,
+		view, whoseCommitChain, nextHeight, updateState,
 	)
 	if err != nil {
 		return 0, 0, 0, nil, err
@@ -6601,6 +6631,20 @@ func (lc *LightningChannel) InitNextRevocation(revKey btcec.PublicKey) error {
 	return lc.channelState.InsertNextRevocation(revKey)
 }
 
+// maxHtlcCustomRecords is the authoritative channel-state retention limit.
+// The htlcswitch mirrors it only to preserve its early temporary failure.
+const maxHtlcCustomRecords = 256
+
+// validateHtlcCustomRecords bounds the map entries retained for an HTLC.
+func validateHtlcCustomRecords(htlc *lnwire.UpdateAddHTLC) error {
+	if len(htlc.CustomRecords) <= maxHtlcCustomRecords {
+		return nil
+	}
+
+	return fmt.Errorf("HTLC has too many custom records: %d exceeds %d",
+		len(htlc.CustomRecords), maxHtlcCustomRecords)
+}
+
 // AddHTLC is a wrapper of the `addHTLC` function which always enforces the
 // FeeBuffer on the local balance if being the initiator of the channel. This
 // method should be called when preparing to send an outgoing HTLC.
@@ -6629,6 +6673,10 @@ func (lc *LightningChannel) addHTLC(htlc *lnwire.UpdateAddHTLC,
 
 	lc.Lock()
 	defer lc.Unlock()
+
+	if err := validateHtlcCustomRecords(htlc); err != nil {
+		return 0, err
+	}
 
 	pd := lc.htlcAddDescriptor(htlc, openKey)
 	if err := lc.validateAddHtlc(pd, buffer); err != nil {
@@ -6880,6 +6928,9 @@ func (lc *LightningChannel) ReceiveHTLC(htlc *lnwire.UpdateAddHTLC) (uint64,
 			"expected next ID %d", htlc.ID,
 			lc.updateLogs.Remote.htlcCounter)
 	}
+	if err := validateHtlcCustomRecords(htlc); err != nil {
+		return 0, err
+	}
 
 	customRecords := htlc.CustomRecords.Copy()
 	entryType := lc.entryTypeForHtlc(
@@ -6905,8 +6956,9 @@ func (lc *LightningChannel) ReceiveHTLC(htlc *lnwire.UpdateAddHTLC) (uint64,
 	// commitment sanity.
 	// We do not enforce the FeeBuffer here because one of the reasons it
 	// was introduced is to protect against asynchronous sending of htlcs so
-	// we use it here. The current lightning protocol does not allow to
-	// reject ADDs already sent by the peer.
+	// we use it here. Apart from the admission bounds checked above, the
+	// current Lightning protocol does not allow us to reject ADDs already
+	// sent by the peer.
 	err := lc.validateCommitmentSanity(
 		lc.updateLogs.Remote.logIndex, localACKedIndex, lntypes.Local,
 		NoBuffer, nil, pd, lc.nextSigHashDefault(lntypes.Local),
@@ -7103,14 +7155,11 @@ func (lc *LightningChannel) FailHTLC(htlcIndex uint64, reason []byte,
 // commitment update. This method is intended to be called in order to cancel
 // in _incoming_ HTLC.
 //
-// The additional sourceRef specifies the location of the Add HTLC within a
-// forwarding package that this HTLC is failing. This value should never be
-// empty.
-//
-// NOTE: It is okay for sourceRef to be nil when unit testing the wallet.
+// The sourceRef, destRef, and closeKey have the same meaning as in FailHTLC.
 func (lc *LightningChannel) MalformedFailHTLC(htlcIndex uint64,
 	failCode lnwire.FailCode, shaOnionBlob [sha256.Size]byte,
-	sourceRef *channeldb.AddRef) error {
+	sourceRef *channeldb.AddRef, destRef *channeldb.SettleFailRef,
+	closeKey *models.CircuitKey) error {
 
 	lc.Lock()
 	defer lc.Unlock()
@@ -7127,15 +7176,17 @@ func (lc *LightningChannel) MalformedFailHTLC(htlcIndex uint64,
 	}
 
 	pd := &paymentDescriptor{
-		ChanID:       lc.ChannelID(),
-		Amount:       htlc.Amount,
-		RHash:        htlc.RHash,
-		ParentIndex:  htlcIndex,
-		LogIndex:     lc.updateLogs.Local.logIndex,
-		EntryType:    MalformedFail,
-		FailCode:     failCode,
-		ShaOnionBlob: shaOnionBlob,
-		SourceRef:    sourceRef,
+		ChanID:           lc.ChannelID(),
+		Amount:           htlc.Amount,
+		RHash:            htlc.RHash,
+		ParentIndex:      htlcIndex,
+		LogIndex:         lc.updateLogs.Local.logIndex,
+		EntryType:        MalformedFail,
+		FailCode:         failCode,
+		ShaOnionBlob:     shaOnionBlob,
+		SourceRef:        sourceRef,
+		DestRef:          destRef,
+		ClosedCircuitKey: closeKey,
 	}
 
 	lc.updateLogs.Local.appendUpdate(pd)
@@ -9172,11 +9223,21 @@ func WithCustomPayer(payer lntypes.ChannelParty) ChanCloseOpt {
 
 // CreateCloseProposal is used by both parties in a cooperative channel close
 // workflow to generate proposed close transactions and signatures. This method
-// should only be executed once all pending HTLCs (if any) on the channel have
-// been cleared/removed. Upon completion, the source channel will shift into
-// the "closing" state, which indicates that all incoming/outgoing HTLC
-// requests should be rejected. A signature for the closing transaction is
-// returned.
+// must only be executed once all pending HTLCs (if any) on the channel have
+// been cleared and removed.
+//
+// Pending-HTLC cleanliness is enforced at the caller
+// boundaries rather than re-checked here:
+//   - RBF cooperative close gates final balance reporting and ChannelFlushed
+//     delivery via peer.chanObserver.FinalBalances,
+//     Brontide.initRbfChanCloser, Brontide.chanFlushEventSentinel, and
+//     htlcswitch.channelLink.OnFlushedOnce.
+//   - Legacy cooperative close gates proposal signing via
+//     Brontide.handleCloseMsg and htlcswitch.channelLink.OnFlushedOnce.
+//
+// Upon completion, the source channel shifts into the "closing" state, which
+// indicates that all incoming/outgoing HTLC requests should be rejected. A
+// signature for the closing transaction is returned.
 func (lc *LightningChannel) CreateCloseProposal(proposedFee btcutil.Amount,
 	localDeliveryScript []byte, remoteDeliveryScript []byte,
 	closeOpts ...ChanCloseOpt) (input.Signature, *wire.MsgTx,
@@ -9966,8 +10027,8 @@ func (lc *LightningChannel) UpdateFee(feePerKw chainfee.SatPerKWeight) error {
 	return nil
 }
 
-// CommitFeeTotalAt applies a proposed feerate to the channel and returns the
-// commitment fee with this new feerate. It does not modify the underlying
+// CommitFeeTotalAt applies a proposed fee rate to the channel and returns the
+// projected commitment fees. It does not modify the underlying
 // LightningChannel.
 func (lc *LightningChannel) CommitFeeTotalAt(
 	feePerKw chainfee.SatPerKWeight) (btcutil.Amount, btcutil.Amount,
@@ -10598,20 +10659,57 @@ func (lc *LightningChannel) CommitFeeRate() chainfee.SatPerKWeight {
 	return chainfee.SatPerKWeight(lc.channelState.LocalCommitment.FeePerKw)
 }
 
-// WorstCaseFeeRate returns the higher feerate from either the local commitment
-// or the remote commitment.
+// WorstCaseFeeRate returns the highest fee rate that may end up on any
+// unrevoked commitment transaction. This includes both ends of the local and
+// remote commitment chains and the newest update_fee logged by the channel
+// opener. The latter may not be signed into either commitment yet, but the
+// opener is free to sign a commitment applying it at any point.
 func (lc *LightningChannel) WorstCaseFeeRate() chainfee.SatPerKWeight {
 	lc.RLock()
 	defer lc.RUnlock()
 
-	localFeeRate := lc.channelState.LocalCommitment.FeePerKw
-	remoteFeeRate := lc.channelState.RemoteCommitment.FeePerKw
+	feeRate := max(
+		lc.commitChains.Local.tail().feePerKw,
+		lc.commitChains.Local.tip().feePerKw,
+		lc.commitChains.Remote.tail().feePerKw,
+		lc.commitChains.Remote.tip().feePerKw,
+	)
 
-	if localFeeRate > remoteFeeRate {
-		return chainfee.SatPerKWeight(localFeeRate)
+	// BOLT 2 only permits the channel opener to send update_fee, so the
+	// next commitment's feerate is decided by the newest fee update in the
+	// opener's update log. This is the same fee selection that
+	// evaluateHTLCView performs, which is what actually builds the next
+	// commitment.
+	openerLog := lc.updateLogs.GetForParty(lc.channelState.Initiator())
+	for e := openerLog.Back(); e != nil; e = e.Prev() {
+		pd := e.Value
+		if pd.EntryType != FeeUpdate {
+			continue
+		}
+
+		feeRate = max(
+			feeRate,
+			chainfee.SatPerKWeight(pd.Amount.ToSatoshis()),
+		)
+
+		break
 	}
 
-	return chainfee.SatPerKWeight(remoteFeeRate)
+	return feeRate
+}
+
+// WorstCaseCommitFee returns the highest transaction fee on any currently
+// unrevoked local or remote commitment. This excludes trimmed HTLC value.
+func (lc *LightningChannel) WorstCaseCommitFee() btcutil.Amount {
+	lc.RLock()
+	defer lc.RUnlock()
+
+	return max(
+		lc.commitChains.Local.tail().fee,
+		lc.commitChains.Local.tip().fee,
+		lc.commitChains.Remote.tail().fee,
+		lc.commitChains.Remote.tip().fee,
+	)
 }
 
 // IsPending returns true if the channel's funding transaction has been fully
@@ -10913,19 +11011,35 @@ func (lc *LightningChannel) ZeroConfRealScid() fn.Option[lnwire.ShortChannelID] 
 	return fn.None[lnwire.ShortChannelID]()
 }
 
+// HasNoOpFlag returns true if the given HTLC custom records carry the NoOp
+// bit, regardless of the channel the HTLC was offered on.
+func HasNoOpFlag(records lnwire.CustomRecords) bool {
+	_, noopFlag := records[uint64(NoOpHtlcTLVEntry.TypeVal())]
+
+	return noopFlag
+}
+
+// IsNoOpHtlc returns true if an HTLC with the given custom records, offered on
+// a channel of the given type, is treated as a NoOp add by the channel state
+// machine. Settling such an HTLC can credit its amount back to the sender, so
+// callers forwarding it must make sure the forward was authorized.
+func IsNoOpHtlc(records lnwire.CustomRecords,
+	chanType channeldb.ChannelType) bool {
+
+	return HasNoOpFlag(records) && chanType.HasTapscriptRoot()
+}
+
 // entryTypeForHtlc returns the add type that should be used for adding this
 // HTLC to the channel. If the channel has a tapscript root and the HTLC carries
 // the NoOp bit in the custom records then we'll convert this to a NoOp add.
 func (lc *LightningChannel) entryTypeForHtlc(records lnwire.CustomRecords,
 	chanType channeldb.ChannelType) updateType {
 
-	noopTLV := uint64(NoOpHtlcTLVEntry.TypeVal())
-	_, noopFlag := records[noopTLV]
-	if noopFlag && chanType.HasTapscriptRoot() {
+	if IsNoOpHtlc(records, chanType) {
 		return NoOpAdd
 	}
 
-	if noopFlag && !chanType.HasTapscriptRoot() {
+	if HasNoOpFlag(records) {
 		lc.log.Warnf("Received flag for noop-add over a channel that " +
 			"doesn't have a tapscript root")
 	}

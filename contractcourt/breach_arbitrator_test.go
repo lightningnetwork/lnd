@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net"
 	"reflect"
@@ -33,7 +34,9 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/shachain"
+	"github.com/lightningnetwork/lnd/sweep"
 	"github.com/lightningnetwork/lnd/tlv"
+	testifymock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -497,6 +500,29 @@ func TestRetributionSerialization(t *testing.T) {
 	}
 }
 
+// TestRetributionSerializationLegacyDelay verifies that a retribution written
+// before the remote-delay suffix remains readable.
+func TestRetributionSerializationLegacyDelay(t *testing.T) {
+	t.Parallel()
+
+	ret := copyRetInfo(&retributions[0])
+	ret.remoteDelay = 144
+
+	var buf bytes.Buffer
+	require.NoError(t, ret.Encode(&buf))
+	encoded := buf.Bytes()
+	require.GreaterOrEqual(t, len(encoded), 4)
+
+	var restored retributionInfo
+	require.NoError(
+		t, restored.Decode(bytes.NewReader(encoded[:len(encoded)-4])),
+	)
+	require.Zero(t, restored.remoteDelay)
+
+	require.NoError(t, restored.Decode(bytes.NewReader(encoded)))
+	require.Equal(t, uint32(144), restored.remoteDelay)
+}
+
 // copyRetInfo creates a complete copy of the given retributionInfo.
 func copyRetInfo(retInfo *retributionInfo) *retributionInfo {
 	nOutputs := len(retInfo.breachedOutputs)
@@ -506,6 +532,7 @@ func copyRetInfo(retInfo *retributionInfo) *retributionInfo {
 		chainHash:       retInfo.chainHash,
 		chanPoint:       retInfo.chanPoint,
 		breachHeight:    retInfo.breachHeight,
+		remoteDelay:     retInfo.remoteDelay,
 		breachedOutputs: make([]breachedOutput, nOutputs),
 	}
 
@@ -1159,108 +1186,167 @@ func TestBreachHandoffFail(t *testing.T) {
 	assertArbiterBreach(t, brar, &chanPoint)
 }
 
-// TestBreachCreateJusticeTx tests that we create three different variants of
-// the justice tx.
-func TestBreachCreateJusticeTx(t *testing.T) {
-	brar, _, _, _, _ := initBreachedState(t)
+// testLeaseBreachOutput constructs a canonical lease-locked to_remote output.
+func testLeaseBreachOutput(t *testing.T, expiry uint32,
+	outpoint wire.OutPoint) breachedOutput {
 
-	// In this test we just want to check that the correct inputs are added
-	// to the justice tx, not that we create a valid spend, so we just set
-	// some params making the script generation succeed.
-	aliceKeyPriv, _ := btcec.PrivKeyFromBytes(
-		channels.AlicesPrivKey,
-	)
-	alicePubKey := aliceKeyPriv.PubKey()
+	t.Helper()
 
-	signDesc := &breachedOutputs[0].signDesc
-	signDesc.KeyDesc.PubKey = alicePubKey
-	signDesc.DoubleTweak = aliceKeyPriv
-
-	// We'll test all the different types of outputs we'll sweep with the
-	// justice tx.
-	outputTypes := []input.StandardWitnessType{
-		input.CommitmentNoDelay,
-		input.CommitSpendNoDelayTweakless,
-		input.CommitmentToRemoteConfirmed,
-		input.CommitmentRevoke,
-		input.HtlcAcceptedRevoke,
-		input.HtlcOfferedRevoke,
-		input.HtlcSecondLevelRevoke,
-	}
-
-	rBlob := fn.Some([]byte{0x01})
-
-	breachedOutputs := make([]breachedOutput, len(outputTypes))
-	for i, wt := range outputTypes {
-		// Create a fake breached output for each type, ensuring they
-		// have different outpoints for our logic to accept them.
-		//
-		// NOTE: although they are fake, we need to make sure the
-		// outputs are not empty values, otherwise they will be equal
-		// to `EmptyOutPoint` and `MultiPrevOutFetcher` will return an
-		// error.
-		op := breachedOutputs[0].outpoint
-		op.Index = uint32(1000 + i)
-		breachedOutputs[i] = makeBreachedOutput(
-			&op,
-			wt,
-			// Second level scripts doesn't matter in this test.
-			nil,
-			signDesc,
-			1,
-			rBlob,
-		)
-	}
-
-	// Create the justice transactions.
-	justiceTxs, err := brar.createJusticeTx(breachedOutputs)
+	priv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	key := priv.PubKey()
+	script, err := input.LeaseCommitScriptToRemoteConfirmed(key, expiry)
 	require.NoError(t, err)
-	require.NotNil(t, justiceTxs)
 
-	// The spendAll tx should be spending all the outputs. This is the
-	// "regular" justice transaction type.
-	require.Len(t, justiceTxs.spendAll.justiceTx.TxIn, len(breachedOutputs))
+	scriptHash := sha256.Sum256(script)
+	pkScript, err := txscript.NewScriptBuilder().AddOp(txscript.OP_0).
+		AddData(scriptHash[:]).Script()
+	require.NoError(t, err)
 
-	// The spendCommitOuts tx should be spending the 4 types of commit outs
-	// (note that in practice there will be at most two commit outputs per
-	// commit, but we test all 4 types here).
-	require.Len(t, justiceTxs.spendCommitOuts.justiceTx.TxIn, 4)
+	desc := breachedOutputs[0].signDesc
+	desc.KeyDesc.PubKey = key
+	desc.DoubleTweak = nil
+	desc.SingleTweak = nil
+	desc.WitnessScript = script
+	desc.Output = &wire.TxOut{
+		Value:    1_000_000,
+		PkScript: pkScript,
+	}
 
-	// Check that the spendHTLCs tx is spending the two revoked commitment
-	// level HTLC output types.
-	require.Len(t, justiceTxs.spendHTLCs.justiceTx.TxIn, 2)
-
-	// Finally, check that the spendSecondLevelHTLCs txs are spending the
-	// second level type.
-	require.Len(t, justiceTxs.spendSecondLevelHTLCs, 1)
+	return makeBreachedOutput(
+		&outpoint, input.CommitmentToRemoteConfirmed, nil, &desc, 1,
+		fn.None[tlv.Blob](),
+	)
 }
 
-type publAssertion func(*testing.T, map[wire.OutPoint]struct{},
-	chan *wire.MsgTx, chainhash.Hash) *wire.MsgTx
+// testConfirmedBreachOutput constructs an immediately final to_remote output.
+func testConfirmedBreachOutput(t *testing.T,
+	outpoint wire.OutPoint) breachedOutput {
 
-type breachTest struct {
-	name string
+	t.Helper()
 
-	// spend2ndLevel requests that second level htlcs be spent *again*, as
-	// if by a remote party or watchtower. The outpoint of the second level
-	// htlc is in effect "re-added" to the set of inputs.
-	spend2ndLevel bool
+	priv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	key := priv.PubKey()
+	script, err := input.CommitScriptToRemoteConfirmed(key)
+	require.NoError(t, err)
 
-	// sweepHtlc tests that the HTLC output is swept using the revocation
-	// path in a separate tx.
-	sweepHtlc bool
+	scriptHash := sha256.Sum256(script)
+	pkScript, err := txscript.NewScriptBuilder().AddOp(txscript.OP_0).
+		AddData(scriptHash[:]).Script()
+	require.NoError(t, err)
 
-	// sendFinalConf informs the test to send a confirmation for the justice
-	// transaction before asserting the arbiter is cleaned up.
-	sendFinalConf bool
+	desc := breachedOutputs[0].signDesc
+	desc.KeyDesc.PubKey = key
+	desc.DoubleTweak = nil
+	desc.SingleTweak = nil
+	desc.WitnessScript = script
+	desc.Output = &wire.TxOut{
+		Value:    1_000_000,
+		PkScript: pkScript,
+	}
 
-	// whenNonZeroInputs is called after spending an input but there are
-	// further inputs to spend in the test.
-	whenNonZeroInputs publAssertion
+	return makeBreachedOutput(
+		&outpoint, input.CommitmentToRemoteConfirmed, nil, &desc, 1,
+		fn.None[tlv.Blob](),
+	)
+}
 
-	// whenZeroInputs is called after spending an input but there are no
-	// further inputs to spend in the test.
-	whenZeroInputs publAssertion
+// TestLeaseBreachOutputs verifies canonical lease recognition, legacy record
+// decode upgrade, RequiredLockTime/BlocksToMaturity invariants, and direct
+// script verification for a mature single-input lease sweep transaction.
+func TestLeaseBreachOutputs(t *testing.T) {
+	t.Parallel()
+
+	// Arrange Alice's key and test canonical vs non-canonical lease scripts
+	// across boundary CLTV expiries.
+	priv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	key := priv.PubKey()
+
+	for _, expiry := range []uint32{1, 16, 17, 500_000, ^uint32(0)} {
+		script, err := input.LeaseCommitScriptToRemoteConfirmed(
+			key, expiry,
+		)
+		require.NoError(t, err)
+
+		got, ok := leaseOutputExpiry(script)
+		require.True(t, ok)
+		require.Equal(t, expiry, got)
+	}
+
+	ordinary, err := input.CommitScriptToRemoteConfirmed(key)
+	require.NoError(t, err)
+	_, ok := leaseOutputExpiry(ordinary)
+	require.False(t, ok)
+
+	leaseScript, err := input.LeaseCommitScriptToRemoteConfirmed(
+		key, 500_000,
+	)
+	require.NoError(t, err)
+	_, ok = leaseOutputExpiry(append(leaseScript, txscript.OP_TRUE))
+	require.False(t, ok)
+
+	// Construct a lease breachedOutput and verify it upgrades from
+	// CommitmentToRemoteConfirmed to LeaseCommitmentToRemoteConfirmed with
+	// RequiredLockTime and 1-block CSV maturity.
+	const expiry = 500_000
+	lease := testLeaseBreachOutput(t, expiry, breachOutPoints[0])
+	require.Equal(
+		t, input.LeaseCommitmentToRemoteConfirmed, lease.witnessType,
+	)
+	lockTime, ok := lease.RequiredLockTime()
+	require.True(t, ok)
+	require.EqualValues(t, expiry, lockTime)
+	require.EqualValues(t, 1, lease.BlocksToMaturity())
+
+	// Simulate a persisted record written by an older node before lease
+	// witness type upgrade; decoding must restore LeaseCommitmentToRemote.
+	lease.witnessType = input.CommitmentToRemoteConfirmed
+	var encoded bytes.Buffer
+	require.NoError(t, lease.Encode(&encoded))
+
+	var restored breachedOutput
+	require.NoError(t, restored.Decode(&encoded))
+	require.Equal(
+		t, input.LeaseCommitmentToRemoteConfirmed, restored.witnessType,
+	)
+	lockTime, ok = restored.RequiredLockTime()
+	require.True(t, ok)
+	require.EqualValues(t, expiry, lockTime)
+	require.EqualValues(t, 1, restored.BlocksToMaturity())
+
+	// Build a single-input sweep transaction locked at expiry with CSV
+	// sequence 1, sign it with restored.CraftInputScript, and execute the
+	// script engine to verify the witness satisfies the lease output.
+	tx := wire.NewMsgTx(2)
+	tx.LockTime = expiry
+	tx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: restored.OutPoint(),
+		Sequence:         restored.BlocksToMaturity(),
+	})
+	tx.AddTxOut(&wire.TxOut{
+		Value:    restored.signDesc.Output.Value - 1_000,
+		PkScript: restored.signDesc.Output.PkScript,
+	})
+
+	fetcher := txscript.NewCannedPrevOutputFetcher(
+		restored.signDesc.Output.PkScript,
+		restored.signDesc.Output.Value,
+	)
+	hashes := txscript.NewTxSigHashes(tx, fetcher)
+	signer := input.NewMockSigner([]*btcec.PrivateKey{priv}, nil)
+
+	inputScript, err := restored.CraftInputScript(
+		signer, tx, hashes, fetcher, 0,
+	)
+	require.NoError(t, err)
+	tx.TxIn[0].Witness = inputScript.Witness
+
+	engine, err := txscript.NewEngine(
+		restored.signDesc.Output.PkScript, tx, 0,
+		txscript.StandardVerifyFlags, nil, hashes,
+		restored.signDesc.Output.Value, fetcher,
+	)
+	require.NoError(t, err)
+	require.NoError(t, engine.Execute())
 }
 
 type spendTxs struct {
@@ -1270,6 +1356,8 @@ type spendTxs struct {
 	htlcSweep        *wire.MsgTx
 }
 
+// getSpendTransactions constructs unsigned spend transactions for the
+// commitment and HTLC outputs of a breach retribution fixture.
 func getSpendTransactions(signer input.Signer, chanPoint *wire.OutPoint,
 	retribution *lnwallet.BreachRetribution) (*spendTxs, error) {
 
@@ -1372,215 +1460,1369 @@ func getSpendTransactions(signer input.Signer, chanPoint *wire.OutPoint,
 	}, nil
 }
 
-var breachTests = []breachTest{
-	{
-		name:          "all spends",
-		spend2ndLevel: true,
-		whenNonZeroInputs: func(t *testing.T,
-			inputs map[wire.OutPoint]struct{},
-			publTx chan *wire.MsgTx, _ chainhash.Hash) *wire.MsgTx {
-
-			var tx *wire.MsgTx
-			select {
-			case tx = <-publTx:
-			case <-time.After(5 * time.Second):
-				t.Fatalf("tx was not published")
-			}
-
-			// The justice transaction should have the same number
-			// of inputs as we are tracking in the test.
-			if len(tx.TxIn) != len(inputs) {
-				t.Fatalf("expected justice txn to have %d "+
-					"inputs, found %d", len(inputs),
-					len(tx.TxIn))
-			}
-
-			// Ensure that each input exists on the justice
-			// transaction.
-			for in := range inputs {
-				findInputIndex(t, in, tx)
-			}
-
-			return tx
-		},
-		whenZeroInputs: func(t *testing.T,
-			inputs map[wire.OutPoint]struct{},
-			publTx chan *wire.MsgTx, _ chainhash.Hash) *wire.MsgTx {
-
-			// Sanity check to ensure the brar doesn't try to
-			// broadcast another sweep, since all outputs have been
-			// spent externally.
-			select {
-			case <-publTx:
-				t.Fatalf("tx published unexpectedly")
-			case <-time.After(50 * time.Millisecond):
-			}
-
-			return nil
-		},
-	},
-	{
-		name:          "commit spends, second level sweep",
-		spend2ndLevel: false,
-		sendFinalConf: true,
-		whenNonZeroInputs: func(t *testing.T,
-			inputs map[wire.OutPoint]struct{},
-			publTx chan *wire.MsgTx, _ chainhash.Hash) *wire.MsgTx {
-
-			var tx *wire.MsgTx
-			select {
-			case tx = <-publTx:
-			case <-time.After(5 * time.Second):
-				t.Fatalf("tx was not published")
-			}
-
-			// The justice transaction should have the same number
-			// of inputs as we are tracking in the test.
-			if len(tx.TxIn) != len(inputs) {
-				t.Fatalf("expected justice txn to have %d "+
-					"inputs, found %d", len(inputs),
-					len(tx.TxIn))
-			}
-
-			// Ensure that each input exists on the justice
-			// transaction.
-			for in := range inputs {
-				findInputIndex(t, in, tx)
-			}
-
-			return tx
-		},
-		whenZeroInputs: func(t *testing.T,
-			inputs map[wire.OutPoint]struct{},
-			publTx chan *wire.MsgTx,
-			htlc2ndLevlTxHash chainhash.Hash) *wire.MsgTx {
-
-			// Now a transaction attempting to spend from the second
-			// level tx should be published instead. Let this
-			// publish succeed by setting the publishing error to
-			// nil.
-			var tx *wire.MsgTx
-			select {
-			case tx = <-publTx:
-			case <-time.After(5 * time.Second):
-				t.Fatalf("tx was not published")
-			}
-
-			// The commitment outputs should be gone, and there
-			// should only be a single htlc spend.
-			if len(tx.TxIn) != 1 {
-				t.Fatalf("expect 1 htlc output, found %d "+
-					"outputs", len(tx.TxIn))
-			}
-
-			// The remaining TxIn  previously attempting to spend
-			// the HTLC outpoint should now be spending from the
-			// second level tx.
-			//
-			// NOTE: Commitment outputs and htlc sweeps are spent
-			// with a different transactions (and thus txids),
-			// ensuring we aren't mistaking this for a different
-			// output type.
-			onlyInput := tx.TxIn[0].PreviousOutPoint.Hash
-			if onlyInput != htlc2ndLevlTxHash {
-				t.Fatalf("tx not attempting to spend second "+
-					"level tx, %v", tx.TxIn[0])
-			}
-
-			return tx
-		},
-	},
-	{ // nolint: dupl
-		// Test that if the HTLC output is swept via the revoke path
-		// (by us) in a separate tx, it will be handled correctly.
-		name:      "sweep htlc",
-		sweepHtlc: true,
-		whenNonZeroInputs: func(t *testing.T,
-			inputs map[wire.OutPoint]struct{},
-			publTx chan *wire.MsgTx, _ chainhash.Hash) *wire.MsgTx {
-
-			var tx *wire.MsgTx
-			select {
-			case tx = <-publTx:
-			case <-time.After(5 * time.Second):
-				t.Fatalf("tx was not published")
-			}
-
-			// The justice transaction should have the same number
-			// of inputs as we are tracking in the test.
-			if len(tx.TxIn) != len(inputs) {
-				t.Fatalf("expected justice txn to have %d "+
-					"inputs, found %d", len(inputs),
-					len(tx.TxIn))
-			}
-
-			// Ensure that each input exists on the justice
-			// transaction.
-			for in := range inputs {
-				findInputIndex(t, in, tx)
-			}
-
-			return tx
-		},
-		whenZeroInputs: func(t *testing.T,
-			inputs map[wire.OutPoint]struct{},
-			publTx chan *wire.MsgTx, _ chainhash.Hash) *wire.MsgTx {
-
-			// Sanity check to ensure the brar doesn't try to
-			// broadcast another sweep, since all outputs have been
-			// spent externally.
-			select {
-			case <-publTx:
-				t.Fatalf("tx published unexpectedly")
-			case <-time.After(50 * time.Millisecond):
-			}
-
-			return nil
-		},
-	},
+// mockBreachSweeper is a testify-backed UtxoSweeper mock for breach tests.
+type mockBreachSweeper struct {
+	testifymock.Mock
 }
 
-// TestBreachSpends checks the behavior of the breach arbiter in response to
-// spend events on a channels outputs by asserting that it properly removes or
-// modifies the inputs from the justice txn.
-func TestBreachSpends(t *testing.T) {
-	for _, test := range breachTests {
-		tc := test
+// newMockBreachSweeper creates a mockBreachSweeper whose expectations are
+// automatically asserted when t finishes.
+func newMockBreachSweeper(t *testing.T) *mockBreachSweeper {
+	t.Helper()
+
+	m := &mockBreachSweeper{}
+	t.Cleanup(func() {
+		m.AssertExpectations(t)
+	})
+
+	return m
+}
+
+// SweepInput records the offered input and sweep parameters via testify.
+func (m *mockBreachSweeper) SweepInput(inp input.Input,
+	params sweep.Params) (chan sweep.Result, error) {
+
+	args := m.Called(inp, params)
+	res, _ := args.Get(0).(chan sweep.Result)
+
+	return res, args.Error(1)
+}
+
+// RelayFeePerKW records a relay fee query via testify.
+func (m *mockBreachSweeper) RelayFeePerKW() chainfee.SatPerKWeight {
+	args := m.Called()
+	rate, _ := args.Get(0).(chainfee.SatPerKWeight)
+
+	return rate
+}
+
+// PublishPreSignedTx records a pre-signed tx publication via testify.
+func (m *mockBreachSweeper) PublishPreSignedTx(
+	req sweep.PreSignedTxRequest) (<-chan sweep.Result, error) {
+
+	args := m.Called(req)
+	res, _ := args.Get(0).(<-chan sweep.Result)
+
+	return res, args.Error(1)
+}
+
+// UpdateParams records a sweep parameter update via testify.
+func (m *mockBreachSweeper) UpdateParams(op wire.OutPoint,
+	params sweep.Params) (chan sweep.Result, error) {
+
+	args := m.Called(op, params)
+	res, _ := args.Get(0).(chan sweep.Result)
+
+	return res, args.Error(1)
+}
+
+var _ UtxoSweeper = (*mockBreachSweeper)(nil)
+
+// mockBreachClosedChannelStore is a testify-backed ClosedChannelStore mock for
+// testing breach cleanup failures and retries.
+type mockBreachClosedChannelStore struct {
+	testifymock.Mock
+}
+
+// newMockBreachClosedChannelStore constructs a ClosedChannelStore mock with
+// automatic expectation verification at teardown.
+func newMockBreachClosedChannelStore(
+	t *testing.T) *mockBreachClosedChannelStore {
+
+	t.Helper()
+
+	m := &mockBreachClosedChannelStore{}
+	t.Cleanup(func() {
+		m.AssertExpectations(t)
+	})
+
+	return m
+}
+
+// FetchClosedChannels delegates to testify mock expectations.
+func (m *mockBreachClosedChannelStore) FetchClosedChannels(
+	pendingOnly bool) ([]*chanstate.ChannelCloseSummary, error) {
+
+	args := m.Called(pendingOnly)
+	chans, _ := args.Get(0).([]*chanstate.ChannelCloseSummary)
+
+	return chans, args.Error(1)
+}
+
+// FetchClosedChannel delegates to testify mock expectations.
+func (m *mockBreachClosedChannelStore) FetchClosedChannel(
+	chanID *wire.OutPoint) (*chanstate.ChannelCloseSummary, error) {
+
+	args := m.Called(chanID)
+	summary, _ := args.Get(0).(*chanstate.ChannelCloseSummary)
+
+	return summary, args.Error(1)
+}
+
+// FetchClosedChannelForID delegates to testify mock expectations.
+func (m *mockBreachClosedChannelStore) FetchClosedChannelForID(
+	cid lnwire.ChannelID) (*chanstate.ChannelCloseSummary, error) {
+
+	args := m.Called(cid)
+	summary, _ := args.Get(0).(*chanstate.ChannelCloseSummary)
+
+	return summary, args.Error(1)
+}
+
+// MarkChanFullyClosed delegates to testify mock expectations.
+func (m *mockBreachClosedChannelStore) MarkChanFullyClosed(
+	chanPoint *wire.OutPoint) error {
+
+	args := m.Called(chanPoint)
+
+	return args.Error(0)
+}
+
+// CloseChannel delegates to testify mock expectations.
+func (m *mockBreachClosedChannelStore) CloseChannel(
+	channel *chanstate.OpenChannel, summary *chanstate.ChannelCloseSummary,
+	statuses ...chanstate.ChannelStatus) error {
+
+	args := m.Called(channel, summary, statuses)
+
+	return args.Error(0)
+}
+
+// AbandonChannel delegates to testify mock expectations.
+func (m *mockBreachClosedChannelStore) AbandonChannel(
+	chanPoint *wire.OutPoint, bestHeight uint32) error {
+
+	args := m.Called(chanPoint, bestHeight)
+
+	return args.Error(0)
+}
+
+var _ chanstate.ClosedChannelStore = (*mockBreachClosedChannelStore)(nil)
+
+// breachSweepOffer captures the detached input and sweep parameters handed to
+// UtxoSweeper.SweepInput during a test.
+type breachSweepOffer struct {
+	inp    input.Input
+	params sweep.Params
+}
+
+// expectBreachOffer configures a single expected SweepInput call for outpoint,
+// pushing the captured offer onto offers so the test can synchronize and
+// inspect both the offered input copy and sweep parameters.
+func expectBreachOffer(sweeper *mockBreachSweeper, op wire.OutPoint,
+	offers chan<- breachSweepOffer) chan sweep.Result {
+
+	resCh := make(chan sweep.Result, 1)
+	sweeper.On(
+		"SweepInput",
+		testifymock.MatchedBy(func(inp input.Input) bool {
+			return inp.OutPoint() == op
+		}),
+		testifymock.Anything,
+	).Run(func(args testifymock.Arguments) {
+		inp, _ := args.Get(0).(input.Input)
+		params, _ := args.Get(1).(sweep.Params)
+		offers <- breachSweepOffer{
+			inp:    inp,
+			params: params,
+		}
+	}).Return(resCh, nil).Once()
+
+	return resCh
+}
+
+// waitBreachOffer waits up to defaultTimeout for the next captured offer.
+func waitBreachOffer(t *testing.T,
+	offers <-chan breachSweepOffer) breachSweepOffer {
+
+	t.Helper()
+
+	select {
+	case offer := <-offers:
+		return offer
+	case <-time.After(defaultTimeout):
+		require.FailNow(t, "timed out waiting for breach sweep offer")
+		return breachSweepOffer{}
+	}
+}
+
+// TestBreachOutputKindOf verifies that each breached witness type maps to the
+// expected sweep policy kind, with unknown types defaulting conservatively to
+// isolated revoked commitment handling.
+func TestBreachOutputKindOf(t *testing.T) {
+	t.Parallel()
+
+	// Arrange witness types covering to_remote, revoked commitment,
+	// first-level HTLC, second-level HTLC, and an unrecognized fallback.
+	testCases := []struct {
+		name        string
+		witnessType input.StandardWitnessType
+		expected    breachOutputKind
+	}{
+		{
+			name:        "commitment_no_delay",
+			witnessType: input.CommitmentNoDelay,
+			expected:    breachToRemote,
+		},
+		{
+			name:        "commitment_no_delay_tweakless",
+			witnessType: input.CommitSpendNoDelayTweakless,
+			expected:    breachToRemote,
+		},
+		{
+			name:        "commitment_to_remote_confirmed",
+			witnessType: input.CommitmentToRemoteConfirmed,
+			expected:    breachToRemote,
+		},
+		{
+			name:        "lease_commitment_to_remote_confirmed",
+			witnessType: input.LeaseCommitmentToRemoteConfirmed,
+			expected:    breachToRemote,
+		},
+		{
+			name:        "taproot_remote_commit_spend",
+			witnessType: input.TaprootRemoteCommitSpend,
+			expected:    breachToRemote,
+		},
+		{
+			name:        "taproot_remote_commit_spend_final",
+			witnessType: input.TaprootRemoteCommitSpendFinal,
+			expected:    breachToRemote,
+		},
+		{
+			name:        "commitment_revoke",
+			witnessType: input.CommitmentRevoke,
+			expected:    breachRevokedCommit,
+		},
+		{
+			name:        "taproot_commitment_revoke",
+			witnessType: input.TaprootCommitmentRevoke,
+			expected:    breachRevokedCommit,
+		},
+		{
+			name:        "taproot_commitment_revoke_final",
+			witnessType: input.TaprootCommitmentRevokeFinal,
+			expected:    breachRevokedCommit,
+		},
+		{
+			name:        "htlc_accepted_revoke",
+			witnessType: input.HtlcAcceptedRevoke,
+			expected:    breachFirstLevelHTLC,
+		},
+		{
+			name:        "htlc_offered_revoke",
+			witnessType: input.HtlcOfferedRevoke,
+			expected:    breachFirstLevelHTLC,
+		},
+		{
+			name:        "taproot_htlc_accepted_revoke",
+			witnessType: input.TaprootHtlcAcceptedRevoke,
+			expected:    breachFirstLevelHTLC,
+		},
+		{
+			name:        "taproot_htlc_offered_revoke",
+			witnessType: input.TaprootHtlcOfferedRevoke,
+			expected:    breachFirstLevelHTLC,
+		},
+		{
+			name:        "htlc_second_level_revoke",
+			witnessType: input.HtlcSecondLevelRevoke,
+			expected:    breachSecondLevelHTLC,
+		},
+		{
+			name:        "taproot_htlc_second_level_revoke",
+			witnessType: input.TaprootHtlcSecondLevelRevoke,
+			expected:    breachSecondLevelHTLC,
+		},
+		{
+			name:        "unknown_witness_fallback",
+			witnessType: input.WitnessKeyHash,
+			expected:    breachRevokedCommit,
+		},
+	}
+
+	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			testBreachSpends(t, tc)
+			t.Parallel()
+
+			// Route the witness type through the breach sweep
+			// policy classifier to verify to_remote sweeps stay
+			// batchable while revoked outputs get isolated and
+			// deadline-priced according to their race urgency.
+			got := breachOutputKindOf(tc.witnessType)
+			require.Equal(t, tc.expected, got)
 		})
 	}
 }
 
-func testBreachSpends(t *testing.T, test breachTest) {
-	brar, alice, _, bobClose, contractBreaches := initBreachedState(t)
+// TestBreachSweepBudget verifies per-kind budget calculation including ToLocal
+// reuse for to_remote, DeadlineHTLC ratio and cap for revoked outputs, and
+// dust-floor clamping including zero budget for sub-dust outputs.
+func TestBreachSweepBudget(t *testing.T) {
+	t.Parallel()
 
-	var (
-		height       = bobClose.ChanSnapshot.CommitHeight
-		forceCloseTx = bobClose.CloseTx
-		chanPoint    = alice.ChannelPoint()
-		publTx       = make(chan *wire.MsgTx)
-		publErr      error
-		publMtx      sync.Mutex
-	)
-
-	// Make PublishTransaction always return ErrDoubleSpend to begin with.
-	publErr = lnwallet.ErrDoubleSpend
-	brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
-		publMtx.Lock()
-		err := publErr
-		publMtx.Unlock()
-
-		select {
-		case publTx <- tx:
-		case <-brar.quit:
-			return fmt.Errorf("brar quit")
-		}
-
-		return err
+	defaultCfg := *DefaultBudgetConfig()
+	distinctRatioCfg := BudgetConfig{
+		ToLocalRatio:      0.2,
+		DeadlineHTLCRatio: 0.7,
 	}
 
-	// Notify the breach arbiter about the breach.
+	// Arrange budget configurations and output values covering every policy
+	// boundary. Using non-default, distinct ToLocalRatio and
+	// DeadlineHTLCRatio values on the same config proves each output kind
+	// honors its configured ratio field rather than falling back to
+	// DefaultBudgetRatio or reading the other field.
+	testCases := []struct {
+		name     string
+		cfg      BudgetConfig
+		kind     breachOutputKind
+		value    btcutil.Amount
+		expected btcutil.Amount
+	}{
+		{
+			name:     "to_remote_configured_ratio",
+			cfg:      distinctRatioCfg,
+			kind:     breachToRemote,
+			value:    100_000,
+			expected: 20_000,
+		},
+		{
+			name: "to_remote_capped_by_to_local",
+			cfg: BudgetConfig{
+				ToLocalRatio: 0.5,
+				ToLocal:      12_000,
+			},
+			kind:     breachToRemote,
+			value:    100_000,
+			expected: 12_000,
+		},
+		{
+			name:     "revoked_commit_configured_ratio",
+			cfg:      distinctRatioCfg,
+			kind:     breachRevokedCommit,
+			value:    100_000,
+			expected: 70_000,
+		},
+		{
+			name: "revoked_commit_capped_by_deadline_htlc",
+			cfg: BudgetConfig{
+				DeadlineHTLCRatio: 0.5,
+				DeadlineHTLC:      20_000,
+			},
+			kind:     breachRevokedCommit,
+			value:    100_000,
+			expected: 20_000,
+		},
+		{
+			name: "revoked_clamped_to_dust_floor",
+			cfg: BudgetConfig{
+				DeadlineHTLCRatio: 0.9,
+			},
+			kind:     breachFirstLevelHTLC,
+			value:    500,
+			expected: 500 - justiceDustLimit,
+		},
+		{
+			name:     "revoked_at_dust_limit_zero_budget",
+			cfg:      defaultCfg,
+			kind:     breachSecondLevelHTLC,
+			value:    justiceDustLimit,
+			expected: 0,
+		},
+		{
+			name:     "revoked_below_dust_limit_zero_budget",
+			cfg:      defaultCfg,
+			kind:     breachFirstLevelHTLC,
+			value:    justiceDustLimit - 1,
+			expected: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Calculate the sweeper fee budget to verify revoked
+			// claims stay within DeadlineHTLC while never burning
+			// below justiceDustLimit and to_remote reuses ToLocal.
+			got := breachSweepBudget(tc.cfg, tc.kind, tc.value)
+			require.Equal(t, tc.expected, got)
+		})
+	}
+}
+
+// TestBreachSweepDeadline verifies deadline calculation across normal CSV
+// delays, short delays, legacy zero-delay fallback, and int32 overflow
+// clamping.
+func TestBreachSweepDeadline(t *testing.T) {
+	t.Parallel()
+
+	// Arrange confirmation heights and CSV delays exercising each deadline
+	// boundary.
+	testCases := []struct {
+		name        string
+		confHeight  uint32
+		remoteDelay uint32
+		expected    int32
+	}{
+		{
+			name:        "normal_csv_delay",
+			confHeight:  100,
+			remoteDelay: 144,
+			expected:    243,
+		},
+		{
+			name:        "short_delay_equal_to_margin",
+			confHeight:  100,
+			remoteDelay: 1,
+			expected:    100,
+		},
+		{
+			name:        "legacy_zero_delay_fallback",
+			confHeight:  100,
+			remoteDelay: 0,
+			expected: 100 + legacyRemoteDelay -
+				justiceDeadlineMargin,
+		},
+		{
+			name:        "overflow_above_max_int32_clamped",
+			confHeight:  math.MaxInt32 - 5,
+			remoteDelay: 20,
+			expected:    math.MaxInt32,
+		},
+		{
+			name:        "max_uint32_conf_height_clamped",
+			confHeight:  math.MaxUint32,
+			remoteDelay: 10,
+			expected:    math.MaxInt32,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Derive the target confirmation height so revoked
+			// claims finish before the peer's CSV spend matures,
+			// legacy zero-delay records fall back cleanly, and
+			// uint32 inputs never overflow int32 sweep deadlines.
+			got := breachSweepDeadline(
+				tc.confHeight, tc.remoteDelay,
+			)
+			require.Equal(t, tc.expected, got)
+		})
+	}
+
+	// Verify a legacy retribution record with remoteDelay == 0 flows
+	// through breachSweepSession directly to breachSweepDeadline without a
+	// second normalization path.
+	legacyArb := NewBreachArbitrator(&BreachConfig{
+		Budget: *DefaultBudgetConfig(),
+	})
+	legacyOut := newTestJusticeOutput(t, 1, input.CommitmentRevoke, 50_000)
+	legacyOut.confHeight = 100
+	legacySession := newBreachSweepSession(
+		legacyArb, &retributionInfo{remoteDelay: 0}, 100,
+	)
+	legacyParams := legacySession.buildSweepParams(&legacyOut)
+	require.Equal(
+		t,
+		fn.Some(breachSweepDeadline(100, 0)),
+		legacyParams.DeadlineHeight,
+	)
+}
+
+// TestBreachRetryDelay verifies that hard-deadline claims retry every block
+// while soft or no-deadline claims use bounded 1/2/4/8/16-block backoff.
+func TestBreachRetryDelay(t *testing.T) {
+	t.Parallel()
+
+	// Arrange attempt counts for both hard-deadline and non-hard-deadline
+	// claims.
+	testCases := []struct {
+		name         string
+		hardDeadline bool
+		attempt      uint32
+		expected     uint32
+	}{
+		{
+			name:         "hard_deadline_attempt_1",
+			hardDeadline: true,
+			attempt:      1,
+			expected:     1,
+		},
+		{
+			name:         "hard_deadline_attempt_5",
+			hardDeadline: true,
+			attempt:      5,
+			expected:     1,
+		},
+		{
+			name:         "soft_deadline_attempt_1",
+			hardDeadline: false,
+			attempt:      1,
+			expected:     1,
+		},
+		{
+			name:         "soft_deadline_attempt_2",
+			hardDeadline: false,
+			attempt:      2,
+			expected:     2,
+		},
+		{
+			name:         "soft_deadline_attempt_3",
+			hardDeadline: false,
+			attempt:      3,
+			expected:     4,
+		},
+		{
+			name:         "soft_deadline_attempt_4",
+			hardDeadline: false,
+			attempt:      4,
+			expected:     8,
+		},
+		{
+			name:         "soft_deadline_attempt_5",
+			hardDeadline: false,
+			attempt:      5,
+			expected:     16,
+		},
+		{
+			name:         "soft_deadline_attempt_10_capped",
+			hardDeadline: false,
+			attempt:      10,
+			expected:     16,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Verify hard-deadline claims re-offer on every block
+			// while soft/no-deadline claims back off exponentially
+			// up to maxBreachRetryBackoff without starving sweeps.
+			got := breachRetryDelay(tc.hardDeadline, tc.attempt)
+			require.Equal(t, tc.expected, got)
+		})
+	}
+}
+
+// TestBreachedOutputDetachedCopy verifies that detachedCopy deep-copies all
+// mutable slices, Output, and resolutionBlob while preserving nil optional
+// slices and clearing transient signing state.
+func TestBreachedOutputDetachedCopy(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a populated breachedOutput with every slice and option set.
+	populated := breachedOutput{
+		amt:         50_000,
+		outpoint:    breachOutPoints[0],
+		witnessType: input.TaprootHtlcOfferedRevoke,
+		confHeight:  777,
+		signDesc: input.SignDescriptor{
+			SingleTweak:   []byte{1, 2, 3},
+			TapTweak:      []byte{4, 5, 6},
+			WitnessScript: []byte{7, 8, 9},
+			ControlBlock:  []byte{10, 11, 12},
+			Output: &wire.TxOut{
+				Value:    50_000,
+				PkScript: []byte{0x51, 0x20, 0xaa},
+			},
+			SigHashes: &txscript.TxSigHashes{},
+			PrevOutputFetcher: txscript.NewCannedPrevOutputFetcher(
+				[]byte{0x51}, 50_000,
+			),
+		},
+		secondLevelWitnessScript: []byte{13, 14, 15},
+		secondLevelTapTweak:      [32]byte{99},
+		witnessFunc: func(_ *wire.MsgTx, _ *txscript.TxSigHashes,
+			_ int) (*input.Script, error) {
+
+			return &input.Script{}, nil
+		},
+		resolutionBlob: fn.Some(tlv.Blob{21, 22, 23}),
+	}
+
+	// Copy populated, then mutate every backing slice and field on the
+	// original to confirm zero aliasing.
+	copied := populated.detachedCopy()
+
+	populated.signDesc.SingleTweak[0] ^= 0xff
+	populated.signDesc.TapTweak[0] ^= 0xff
+	populated.signDesc.WitnessScript[0] ^= 0xff
+	populated.signDesc.ControlBlock[0] ^= 0xff
+	populated.signDesc.Output.Value = 1
+	populated.signDesc.Output.PkScript[0] ^= 0xff
+	populated.secondLevelWitnessScript[0] ^= 0xff
+	populated.secondLevelTapTweak[0] ^= 0xff
+	populated.resolutionBlob.UnsafeFromSome()[0] ^= 0xff
+
+	// Assert the detached copy retained all original values and cleared
+	// transient signing caches.
+	require.Equal(t, uint32(777), copied.confHeight)
+	require.Equal(t, []byte{1, 2, 3}, copied.signDesc.SingleTweak)
+	require.Equal(t, []byte{4, 5, 6}, copied.signDesc.TapTweak)
+	require.Equal(t, []byte{7, 8, 9}, copied.signDesc.WitnessScript)
+	require.Equal(t, []byte{10, 11, 12}, copied.signDesc.ControlBlock)
+	require.NotSame(t, populated.signDesc.Output, copied.signDesc.Output)
+	require.EqualValues(t, 50_000, copied.signDesc.Output.Value)
+	require.Equal(
+		t, []byte{0x51, 0x20, 0xaa}, copied.signDesc.Output.PkScript,
+	)
+	require.Nil(t, copied.signDesc.SigHashes)
+	require.Nil(t, copied.signDesc.PrevOutputFetcher)
+	require.Nil(t, copied.witnessFunc)
+	require.Equal(
+		t, []byte{13, 14, 15}, copied.secondLevelWitnessScript,
+	)
+	require.Equal(t, [32]byte{99}, copied.secondLevelTapTweak)
+	require.Equal(
+		t, tlv.Blob{21, 22, 23}, copied.resolutionBlob.UnsafeFromSome(),
+	)
+
+	// Arrange a valid breachedOutput whose optional byte slices and
+	// resolutionBlob are nil/None and verify detachedCopy preserves nil.
+	minimal := breachedOutput{
+		amt:         10_000,
+		outpoint:    breachOutPoints[1],
+		witnessType: input.CommitmentNoDelay,
+		confHeight:  200,
+		signDesc: input.SignDescriptor{
+			Output: &wire.TxOut{
+				Value:    10_000,
+				PkScript: []byte{0x00, 0x14},
+			},
+		},
+		resolutionBlob: fn.None[tlv.Blob](),
+	}
+
+	minimalCopy := minimal.detachedCopy()
+	require.Nil(t, minimalCopy.signDesc.SingleTweak)
+	require.Nil(t, minimalCopy.signDesc.TapTweak)
+	require.Nil(t, minimalCopy.signDesc.WitnessScript)
+	require.Nil(t, minimalCopy.signDesc.ControlBlock)
+	require.Nil(t, minimalCopy.secondLevelWitnessScript)
+	require.True(t, minimalCopy.resolutionBlob.IsNone())
+	require.NotSame(t, minimal.signDesc.Output, minimalCopy.signDesc.Output)
+	require.EqualValues(t, 10_000, minimalCopy.signDesc.Output.Value)
+}
+
+// TestBreachSweepSessionOffers verifies that sweepRetribution anchors every
+// root breachedOutput to breachConfHeight and offers to_remote, revoked
+// to_local, and first-level HTLC outputs with the expected isolation, budget,
+// deadline, immediate flag, and detached confHeight.
+func TestBreachSweepSessionOffers(t *testing.T) {
+	t.Parallel()
+
+	const (
+		hintHeight       = uint32(100)
+		breachConfHeight = uint32(105)
+		tipHeight        = uint32(200)
+		remoteDelay      = uint32(20)
+		leaseExpiry      = uint32(500_000)
+	)
+
+	// Arrange an arbiter with a testify mock sweeper and a breach carrying
+	// one to_remote, one lease-locked to_remote, one revoked to_local, and
+	// one first-level HTLC output. The current chain tip is ahead of
+	// breachConfHeight to simulate a restart after confirmation.
+	sweeper := newMockBreachSweeper(t)
+	notifier := mock.MakeMockSpendNotifier()
+	cfg := *DefaultBudgetConfig()
+	brar := NewBreachArbitrator(&BreachConfig{
+		CloseLink: func(_ *wire.OutPoint, _ ChannelCloseType) {},
+		Notifier:  notifier,
+		Sweeper:   sweeper,
+		Budget:    cfg,
+	})
+	t.Cleanup(func() {
+		require.NoError(t, brar.Stop())
+	})
+
+	toRemote := testConfirmedBreachOutput(t, breachOutPoints[0])
+	leaseRemote := testLeaseBreachOutput(t, leaseExpiry, breachOutPoints[1])
+	toLocal := newTestJusticeOutput(
+		t, 1, input.CommitmentRevoke, 200_000,
+	)
+	htlc := newTestJusticeOutput(
+		t, 2, input.HtlcOfferedRevoke, 50_000,
+	)
+	breachInfo := &retributionInfo{
+		chanPoint:    breachOutPoints[0],
+		breachHeight: hintHeight,
+		remoteDelay:  remoteDelay,
+		breachedOutputs: []breachedOutput{
+			toRemote,
+			leaseRemote,
+			toLocal,
+			htlc,
+		},
+	}
+
+	offers := make(chan breachSweepOffer, 4)
+	expectBreachOffer(sweeper, toRemote.outpoint, offers)
+	expectBreachOffer(sweeper, leaseRemote.outpoint, offers)
+	expectBreachOffer(sweeper, toLocal.outpoint, offers)
+	expectBreachOffer(sweeper, htlc.outpoint, offers)
+
+	// Launch sweepRetribution, confirm the breach at breachConfHeight, and
+	// deliver the initial current-tip epoch that RegisterBlockEpochNtfn
+	// dispatches on registration.
+	confEv := &chainntnfs.ConfirmationEvent{
+		Confirmed: make(chan *chainntnfs.TxConfirmation, 1),
+	}
+	confEv.Confirmed <- &chainntnfs.TxConfirmation{
+		BlockHeight: breachConfHeight,
+	}
+	brar.wg.Add(1)
+	go brar.sweepRetribution(confEv, breachInfo)
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: int32(tipHeight)}
+
+	// Collect all four offers keyed by outpoint.
+	byOp := make(map[wire.OutPoint]breachSweepOffer, 4)
+	for range 4 {
+		offer := waitBreachOffer(t, offers)
+		byOp[offer.inp.OutPoint()] = offer
+	}
+
+	// Assert to_remote is offered as a normal batchable sweep with ToLocal
+	// budget, no deadline, Immediate=false, and anchored confHeight.
+	remoteOffer := byOp[toRemote.outpoint]
+	require.False(t, remoteOffer.params.NoInputBatch)
+	require.False(t, remoteOffer.params.Immediate)
+	require.True(t, remoteOffer.params.DeadlineHeight.IsNone())
+	require.Equal(
+		t, breachSweepBudget(cfg, breachToRemote, toRemote.Amount()),
+		remoteOffer.params.Budget,
+	)
+	require.Equal(t, breachConfHeight, remoteOffer.inp.HeightHint())
+
+	// Assert lease-locked to_remote is also classified as a normal
+	// to_remote sweep while preserving its absolute RequiredLockTime on the
+	// detached copy handed to UtxoSweeper.
+	leaseOffer := byOp[leaseRemote.outpoint]
+	require.False(t, leaseOffer.params.NoInputBatch)
+	require.False(t, leaseOffer.params.Immediate)
+	require.True(t, leaseOffer.params.DeadlineHeight.IsNone())
+	require.Equal(
+		t, breachSweepBudget(cfg, breachToRemote, leaseRemote.Amount()),
+		leaseOffer.params.Budget,
+	)
+	require.Equal(t, breachConfHeight, leaseOffer.inp.HeightHint())
+	lockTime, hasLockTime := leaseOffer.inp.RequiredLockTime()
+	require.True(t, hasLockTime)
+	require.Equal(t, leaseExpiry, lockTime)
+
+	// Assert revoked to_local is isolated with Immediate=true, hard
+	// deadline anchored to breachConfHeight, and capped DeadlineHTLC
+	// budget.
+	expectedHardDeadline := breachSweepDeadline(
+		breachConfHeight, remoteDelay,
+	)
+	localOffer := byOp[toLocal.outpoint]
+	require.True(t, localOffer.params.NoInputBatch)
+	require.True(t, localOffer.params.Immediate)
+	require.Equal(
+		t, fn.Some(expectedHardDeadline),
+		localOffer.params.DeadlineHeight,
+	)
+	require.Equal(
+		t,
+		breachSweepBudget(cfg, breachRevokedCommit, toLocal.Amount()),
+		localOffer.params.Budget,
+	)
+	require.Equal(t, breachConfHeight, localOffer.inp.HeightHint())
+
+	// Assert first-level HTLC is isolated with Immediate=false, soft
+	// deadline anchored to tipHeight rather than the historical
+	// breachConfHeight, while retaining breachConfHeight as its height
+	// hint for spend scanning.
+	expectedSoftDeadline := breachSweepDeadline(tipHeight, remoteDelay)
+	htlcOffer := byOp[htlc.outpoint]
+	require.True(t, htlcOffer.params.NoInputBatch)
+	require.False(t, htlcOffer.params.Immediate)
+	require.Equal(
+		t, fn.Some(expectedSoftDeadline),
+		htlcOffer.params.DeadlineHeight,
+	)
+	require.Equal(
+		t, breachSweepBudget(cfg, breachFirstLevelHTLC, htlc.Amount()),
+		htlcOffer.params.Budget,
+	)
+	require.Equal(t, breachConfHeight, htlcOffer.inp.HeightHint())
+
+	// Stop the arbiter before inspecting breachInfo.breachedOutputs so the
+	// spend watch has exited, and verify root confHeight was updated on
+	// every original entry as well.
+	require.NoError(t, brar.Stop())
+	for i := range breachInfo.breachedOutputs {
+		require.Equal(
+			t, breachConfHeight,
+			breachInfo.breachedOutputs[i].confHeight,
+		)
+	}
+}
+
+// TestBreachSweepSessionSecondLevel verifies that a second-level HTLC spend
+// processed after the session tip has moved past SpendingHeight immediately
+// offers the converted child claim with its hard deadline anchored to
+// SpendingHeight (not the current tip), and that a late result arriving on the
+// original parent offer channel is discarded without disrupting the child.
+func TestBreachSweepSessionSecondLevel(t *testing.T) {
+	t.Parallel()
+
+	const (
+		confHeight       = uint32(100)
+		spendingHeight   = int32(105)
+		processingHeight = int32(112)
+		remoteDelay      = uint32(12)
+	)
+
+	// Arrange a breach session with a single first-level Taproot HTLC.
+	sweeper := newMockBreachSweeper(t)
+	cfg := *DefaultBudgetConfig()
+	brar := NewBreachArbitrator(&BreachConfig{
+		Sweeper: sweeper,
+		Budget:  cfg,
+	})
+	t.Cleanup(func() {
+		require.NoError(t, brar.Stop())
+	})
+
+	htlc := newTestJusticeOutput(
+		t, 1, input.TaprootHtlcOfferedRevoke, 80_000,
+	)
+	htlc.confHeight = confHeight
+	parentOp := htlc.outpoint
+
+	breachInfo := &retributionInfo{
+		chanPoint:       breachOutPoints[0],
+		breachHeight:    confHeight,
+		remoteDelay:     remoteDelay,
+		breachedOutputs: []breachedOutput{htlc},
+	}
+
+	secondLevelTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: parentOp,
+			Witness:          wire.TxWitness{{1}, {2}, {3}},
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    75_000,
+			PkScript: bytes.Clone(htlc.signDesc.Output.PkScript),
+		}},
+	}
+	childOp := wire.OutPoint{
+		Hash:  secondLevelTx.TxHash(),
+		Index: 0,
+	}
+
+	offers := make(chan breachSweepOffer, 2)
+	parentResCh := expectBreachOffer(sweeper, parentOp, offers)
+	expectBreachOffer(sweeper, childOp, offers)
+
+	session := newBreachSweepSession(brar, breachInfo, confHeight)
+	sessionDone := make(chan struct{})
+	t.Cleanup(func() {
+		close(sessionDone)
+		session.resultWG.Wait()
+	})
+
+	// Offer the parent first-level HTLC, advance the session tip past
+	// spendingHeight, and then process the peer's historical second-level
+	// spend from spendingHeight.
+	session.offerPending(sessionDone)
+	parentOffer := waitBreachOffer(t, offers)
+	require.False(t, parentOffer.params.Immediate)
+	require.False(t, session.handleBlock(processingHeight, sessionDone))
+
+	done := session.handleSpends([]spend{{
+		index: 0,
+		detail: &chainntnfs.SpendDetail{
+			SpendingTx:        secondLevelTx,
+			SpenderInputIndex: 0,
+			SpendingHeight:    spendingHeight,
+		},
+	}}, sessionDone)
+	require.False(t, done)
+
+	// Assert the converted child is immediately offered with its hard
+	// deadline anchored to spendingHeight (105) rather than
+	// processingHeight (112).
+	childOffer := waitBreachOffer(t, offers)
+	require.True(t, childOffer.params.NoInputBatch)
+	require.True(t, childOffer.params.Immediate)
+	require.Equal(
+		t, fn.Some(breachSweepDeadline(
+			uint32(spendingHeight), remoteDelay,
+		)),
+		childOffer.params.DeadlineHeight,
+	)
+	require.Equal(t, uint32(spendingHeight), childOffer.inp.HeightHint())
+	require.Equal(
+		t, input.TaprootHtlcSecondLevelRevoke,
+		childOffer.inp.WitnessType(),
+	)
+
+	// Deliver a late terminal error on the original parent offer channel
+	// (such as a spend-registration failure forwarded by UtxoSweeper) and
+	// feed it through handleSweepResult; it must be discarded by
+	// missing-outpoint lookup and leave the child claim live in offered
+	// state.
+	parentResCh <- sweep.Result{
+		Err: errors.New("wait for spend: notifier unavailable"),
+	}
+	select {
+	case lateRes := <-session.sweepResults:
+		require.Equal(t, parentOp, lateRes.outpoint)
+		session.handleSweepResult(lateRes)
+	case <-time.After(defaultTimeout):
+		require.FailNow(t, "timed out waiting for late parent result")
+	}
+
+	require.NotContains(t, session.claims, parentOp)
+	require.Equal(t, breachClaimOffered, session.claims[childOp].state)
+
+	// Advancing blocks must not re-offer the live child claim.
+	require.False(t, session.handleBlock(processingHeight+1, sessionDone))
+}
+
+// TestBreachSweepSessionRetries verifies that hard-deadline claims retry on the
+// next block after a result-channel error, non-hard-deadline claims apply
+// backoff across blocks, and the breach remains unresolved while non-spend
+// errors persist.
+func TestBreachSweepSessionRetries(t *testing.T) {
+	t.Parallel()
+
+	const (
+		confHeight  = uint32(100)
+		remoteDelay = uint32(20)
+	)
+
+	// Arrange a breach with one hard-deadline revoked commit output and one
+	// non-hard-deadline to_remote output.
+	sweeper := newMockBreachSweeper(t)
+	brar := NewBreachArbitrator(&BreachConfig{
+		Sweeper: sweeper,
+		Budget:  *DefaultBudgetConfig(),
+	})
+	t.Cleanup(func() {
+		require.NoError(t, brar.Stop())
+	})
+
+	revoked := newTestJusticeOutput(
+		t, 1, input.CommitmentRevoke, 100_000,
+	)
+	revoked.confHeight = confHeight
+	toRemote := testConfirmedBreachOutput(t, breachOutPoints[0])
+	toRemote.confHeight = confHeight
+
+	breachInfo := &retributionInfo{
+		chanPoint:       breachOutPoints[0],
+		breachHeight:    confHeight,
+		remoteDelay:     remoteDelay,
+		breachedOutputs: []breachedOutput{revoked, toRemote},
+	}
+
+	// Expect initial offers for both outputs, then 2 consecutive next-block
+	// retries for revoked (at 101 and 102) and backoff retries for
+	// to_remote (attempt 1 fails at 100 -> retries at 101; attempt 2 fails
+	// at 101 -> skips 102 and retries at 103).
+	offers := make(chan breachSweepOffer, 6)
+	revokedRes1 := expectBreachOffer(sweeper, revoked.outpoint, offers)
+	remoteRes1 := expectBreachOffer(sweeper, toRemote.outpoint, offers)
+	revokedRes2 := expectBreachOffer(sweeper, revoked.outpoint, offers)
+	remoteRes2 := expectBreachOffer(sweeper, toRemote.outpoint, offers)
+	expectBreachOffer(sweeper, revoked.outpoint, offers)
+	expectBreachOffer(sweeper, toRemote.outpoint, offers)
+
+	session := newBreachSweepSession(brar, breachInfo, confHeight)
+	sessionDone := make(chan struct{})
+	t.Cleanup(func() {
+		close(sessionDone)
+		session.resultWG.Wait()
+	})
+
+	drainResult := func() {
+		t.Helper()
+		select {
+		case res := <-session.sweepResults:
+			session.handleSweepResult(res)
+		case <-time.After(defaultTimeout):
+			require.FailNow(t, "timed out waiting for sweep result")
+		}
+	}
+
+	// Perform initial offers at height 100 and fail both with a terminal
+	// sweeper error (such as spend-registration failure forwarded via
+	// markInputFatal).
+	terminalErr := errors.New("wait for spend: notifier unavailable")
+	session.offerPending(sessionDone)
+	waitBreachOffer(t, offers)
+	waitBreachOffer(t, offers)
+
+	revokedRes1 <- sweep.Result{Err: terminalErr}
+	drainResult()
+	remoteRes1 <- sweep.Result{Err: terminalErr}
+	drainResult()
+
+	// At height 101 both claims retry (attempt 1 delay is 1 block for
+	// both); fail both again.
+	require.False(t, session.handleBlock(101, sessionDone))
+	waitBreachOffer(t, offers)
+	waitBreachOffer(t, offers)
+
+	revokedRes2 <- sweep.Result{Err: terminalErr}
+	drainResult()
+	remoteRes2 <- sweep.Result{Err: terminalErr}
+	drainResult()
+
+	// At height 102 only the hard-deadline revoked output retries;
+	// to_remote backs off by 2 blocks until height 103.
+	require.False(t, session.handleBlock(102, sessionDone))
+	retryAt102 := waitBreachOffer(t, offers)
+	require.Equal(t, revoked.outpoint, retryAt102.inp.OutPoint())
+	require.Empty(t, offers)
+
+	// At height 103 to_remote becomes eligible again while the breach
+	// remains unresolved with both outputs still present.
+	require.False(t, session.handleBlock(103, sessionDone))
+	retryAt103 := waitBreachOffer(t, offers)
+	require.Equal(t, toRemote.outpoint, retryAt103.inp.OutPoint())
+	require.Len(t, breachInfo.breachedOutputs, 2)
+}
+
+// TestBreachSweepSessionSweeperShutdown verifies that a synchronous
+// sweep.ErrSweeperShuttingDown immediately halts further offers in the current
+// pass and across subsequent blocks.
+func TestBreachSweepSessionSweeperShutdown(t *testing.T) {
+	t.Parallel()
+
+	// Arrange two pending outputs where the first SweepInput call returns
+	// sweep.ErrSweeperShuttingDown; the second output must never be
+	// offered.
+	sweeper := newMockBreachSweeper(t)
+	brar := NewBreachArbitrator(&BreachConfig{
+		Sweeper: sweeper,
+		Budget:  *DefaultBudgetConfig(),
+	})
+	t.Cleanup(func() {
+		require.NoError(t, brar.Stop())
+	})
+
+	first := newTestJusticeOutput(t, 1, input.CommitmentRevoke, 100_000)
+	second := testConfirmedBreachOutput(t, breachOutPoints[0])
+	breachInfo := &retributionInfo{
+		chanPoint:       breachOutPoints[0],
+		breachHeight:    100,
+		remoteDelay:     10,
+		breachedOutputs: []breachedOutput{first, second},
+	}
+
+	sweeper.On(
+		"SweepInput",
+		testifymock.MatchedBy(func(inp input.Input) bool {
+			return inp.OutPoint() == first.outpoint
+		}),
+		testifymock.Anything,
+	).Return((chan sweep.Result)(nil), sweep.ErrSweeperShuttingDown).Once()
+
+	session := newBreachSweepSession(brar, breachInfo, 100)
+	sessionDone := make(chan struct{})
+	t.Cleanup(func() {
+		close(sessionDone)
+		session.resultWG.Wait()
+	})
+
+	// Offer pending outputs and advance a block; sweeper.AssertExpectations
+	// proves SweepInput was never called a second time.
+	session.offerPending(sessionDone)
+	require.True(t, session.sweeperDown)
+	require.False(t, session.handleBlock(101, sessionDone))
+}
+
+// TestBreachSweepSessionCleanupRetry verifies that a transient cleanupBreach
+// error keeps the breach persisted, retries MarkChanFullyClosed on the next
+// block, and removes the retribution record only after cleanup succeeds.
+func TestBreachSweepSessionCleanupRetry(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a breach store, a testify mock ClosedChannelStore that fails
+	// the first MarkChanFullyClosed call and succeeds on the second, and a
+	// completion subscriber.
+	store := newMockRetributionStore()
+	closedDB := newMockBreachClosedChannelStore(t)
+	sweeper := newMockBreachSweeper(t)
+
+	chanPoint := breachOutPoints[0]
+	revoked := newTestJusticeOutput(t, 1, input.CommitmentRevoke, 100_000)
+	revoked.confHeight = 100
+	breachInfo := &retributionInfo{
+		chanPoint:       chanPoint,
+		breachHeight:    100,
+		remoteDelay:     10,
+		breachedOutputs: []breachedOutput{revoked},
+	}
+	require.NoError(t, store.Add(breachInfo))
+
+	closedDB.On("MarkChanFullyClosed", &chanPoint).Return(
+		errors.New("transient db error"),
+	).Once()
+	closedDB.On("MarkChanFullyClosed", &chanPoint).Return(nil).Once()
+
+	brar := NewBreachArbitrator(&BreachConfig{
+		DB:      closedDB,
+		Store:   store,
+		Sweeper: sweeper,
+		Budget:  *DefaultBudgetConfig(),
+	})
+	t.Cleanup(func() {
+		require.NoError(t, brar.Stop())
+	})
+
+	completeChan := make(chan struct{})
+	alreadyDone, err := brar.SubscribeBreachComplete(
+		&chanPoint, completeChan,
+	)
+	require.NoError(t, err)
+	require.False(t, alreadyDone)
+
+	session := newBreachSweepSession(brar, breachInfo, 100)
+	sessionDone := make(chan struct{})
+	t.Cleanup(func() {
+		close(sessionDone)
+		session.resultWG.Wait()
+	})
+
+	// Spend the sole breached output; the first cleanup fails so the
+	// retribution record stays in the store and completeChan stays open.
+	done := session.handleSpends([]spend{{
+		index: 0,
+		detail: &chainntnfs.SpendDetail{
+			SpendingTx:        &wire.MsgTx{TxIn: []*wire.TxIn{{}}},
+			SpenderInputIndex: 0,
+		},
+	}}, sessionDone)
+	require.False(t, done)
+
+	isBreached, err := store.IsBreached(&chanPoint)
+	require.NoError(t, err)
+	require.True(t, isBreached)
+
+	select {
+	case <-completeChan:
+		require.FailNow(t, "breach completed before cleanup succeeded")
+	default:
+	}
+
+	// On the next block epoch, cleanup retries and succeeds, removing the
+	// store record and closing completeChan.
+	require.True(t, session.handleBlock(101, sessionDone))
+
+	isBreached, err = store.IsBreached(&chanPoint)
+	require.NoError(t, err)
+	require.False(t, isBreached)
+
+	select {
+	case <-completeChan:
+	case <-time.After(defaultTimeout):
+		require.FailNow(t, "timed out waiting for breach completion")
+	}
+}
+
+// TestBreachSweepSessionSpendRegistrationFailure verifies that a transient
+// RegisterSpendNtfn error on one output does not stall or discard spends on
+// already-registered outputs, retries only the missing registration on the
+// next block epoch, and cleans up once all spends arrive.
+func TestBreachSweepSessionSpendRegistrationFailure(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an arbiter with two breached outputs: the first output's
+	// RegisterSpendNtfn succeeds with an already-buffered spend event,
+	// while the second output fails registration both initially and on the
+	// post-spend watch pass before succeeding on the next-block retry.
+	store := newMockRetributionStore()
+	closedDB := newMockBreachClosedChannelStore(t)
+	sweeper := newMockBreachSweeper(t)
+	notifier := &chainntnfs.MockChainNotifier{}
+	t.Cleanup(func() {
+		notifier.AssertExpectations(t)
+	})
+
+	epochChan := make(chan *chainntnfs.BlockEpoch, 2)
+	notifier.On("RegisterBlockEpochNtfn", (*chainntnfs.BlockEpoch)(nil)).
+		Return(&chainntnfs.BlockEpochEvent{
+			Epochs: epochChan,
+			Cancel: func() {},
+		}, nil).Once()
+
+	chanPoint := breachOutPoints[0]
+	alreadySpent := newTestJusticeOutput(
+		t, 1, input.CommitmentRevoke, 100_000,
+	)
+	revoked := testConfirmedBreachOutput(t, breachOutPoints[1])
+	breachInfo := &retributionInfo{
+		chanPoint:       chanPoint,
+		breachHeight:    100,
+		remoteDelay:     10,
+		breachedOutputs: []breachedOutput{alreadySpent, revoked},
+	}
+	require.NoError(t, store.Add(breachInfo))
+
+	alreadySpentTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: alreadySpent.outpoint,
+		}},
+		TxOut: []*wire.TxOut{{Value: 90_000}},
+	}
+	alreadySpentHash := alreadySpentTx.TxHash()
+	alreadySpentEv := chainntnfs.NewSpendEvent(func() {})
+	alreadySpentEv.Spend <- &chainntnfs.SpendDetail{
+		SpentOutPoint:  &alreadySpent.outpoint,
+		SpenderTxHash:  &alreadySpentHash,
+		SpendingTx:     alreadySpentTx,
+		SpendingHeight: 100,
+	}
+
+	notifier.On(
+		"RegisterSpendNtfn", &alreadySpent.outpoint,
+		alreadySpent.signDesc.Output.PkScript, uint32(100),
+	).Return(alreadySpentEv, nil).Once()
+
+	regFailed := make(chan struct{}, 2)
+	notifier.On(
+		"RegisterSpendNtfn", &revoked.outpoint,
+		revoked.signDesc.Output.PkScript, uint32(100),
+	).Run(func(_ testifymock.Arguments) {
+		regFailed <- struct{}{}
+	}).Return((*chainntnfs.SpendEvent)(nil), errors.New("notifier busy")).
+		Twice()
+
+	revokedEv := chainntnfs.NewSpendEvent(func() {})
+	regSucceeded := make(chan struct{}, 1)
+	notifier.On(
+		"RegisterSpendNtfn", &revoked.outpoint,
+		revoked.signDesc.Output.PkScript, uint32(100),
+	).Run(func(_ testifymock.Arguments) {
+		regSucceeded <- struct{}{}
+	}).Return(revokedEv, nil).Once()
+
+	offers := make(chan breachSweepOffer, 2)
+	expectBreachOffer(sweeper, alreadySpent.outpoint, offers)
+	expectBreachOffer(sweeper, revoked.outpoint, offers)
+	closedDB.On("MarkChanFullyClosed", &chanPoint).Return(nil).Once()
+
+	brar := NewBreachArbitrator(&BreachConfig{
+		CloseLink: func(_ *wire.OutPoint, _ ChannelCloseType) {},
+		DB:        closedDB,
+		Store:     store,
+		Notifier:  notifier,
+		Sweeper:   sweeper,
+		Budget:    *DefaultBudgetConfig(),
+	})
+	t.Cleanup(func() {
+		require.NoError(t, brar.Stop())
+	})
+
+	completeChan := make(chan struct{})
+	alreadyDone, err := brar.SubscribeBreachComplete(
+		&chanPoint, completeChan,
+	)
+	require.NoError(t, err)
+	require.False(t, alreadyDone)
+
+	// Confirm the breach and send the initial current-tip epoch; the
+	// healthy alreadySpent output must still consume and reconcile its
+	// spend immediately even while revoked's registration is failing.
+	confEv := &chainntnfs.ConfirmationEvent{
+		Confirmed: make(chan *chainntnfs.TxConfirmation, 1),
+	}
+	confEv.Confirmed <- &chainntnfs.TxConfirmation{BlockHeight: 100}
+	brar.wg.Add(1)
+	go brar.sweepRetribution(confEv, breachInfo)
+	epochChan <- &chainntnfs.BlockEpoch{Height: 100}
+
+	for range 2 {
+		waitBreachOffer(t, offers)
+	}
+
+	// Both the initial watch pass and the post-spend watch pass (after
+	// alreadySpent is removed) attempt to register revoked and fail,
+	// proving alreadySpent progressed without waiting for a block retry.
+	for range 2 {
+		select {
+		case <-regFailed:
+		case <-time.After(defaultTimeout):
+			require.FailNow(
+				t, "timed out waiting for spend reg failure",
+			)
+		}
+	}
+
+	require.Empty(t, alreadySpentEv.Spend)
+	isBreached, err := store.IsBreached(&chanPoint)
+	require.NoError(t, err)
+	require.True(t, isBreached)
+
+	// Advance one block so retryMissing re-attempts only revoked's missing
+	// registration, then deliver revoked's spend so cleanup completes.
+	epochChan <- &chainntnfs.BlockEpoch{Height: 101}
+	select {
+	case <-regSucceeded:
+	case <-time.After(defaultTimeout):
+		require.FailNow(t, "timed out waiting for spend reg retry")
+	}
+
+	revokedTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: revoked.outpoint,
+		}},
+		TxOut: []*wire.TxOut{{Value: 90_000}},
+	}
+	revokedHash := revokedTx.TxHash()
+	revokedEv.Spend <- &chainntnfs.SpendDetail{
+		SpentOutPoint:  &revoked.outpoint,
+		SpenderTxHash:  &revokedHash,
+		SpendingTx:     revokedTx,
+		SpendingHeight: 102,
+	}
+
+	select {
+	case <-completeChan:
+	case <-time.After(defaultTimeout):
+		require.FailNow(t, "timed out waiting for breach resolution")
+	}
+}
+
+// breachSpendFixture holds a confirmed breach arbiter test fixture prepared for
+// spend-delivery assertions.
+type breachSpendFixture struct {
+	brar      *BreachArbitrator
+	alice     *lnwallet.LightningChannel
+	chanPoint wire.OutPoint
+	notifier  *mock.SpendNotifier
+	offers    chan breachSweepOffer
+	spendTxs  *spendTxs
+	localOp   wire.OutPoint
+	remoteOp  wire.OutPoint
+	htlcOp    wire.OutPoint
+}
+
+// setupBreachSpendFixture creates a breached channel, registers sweeper
+// expectations for the initial commitment outputs plus any extraOutpoints,
+// hands off the breach, and confirms it.
+func setupBreachSpendFixture(t *testing.T,
+	extraOutpoints ...func(*spendTxs) wire.OutPoint) *breachSpendFixture {
+
+	t.Helper()
+
+	brar, alice, _, bobClose, contractBreaches := initBreachedState(t)
+
+	height := bobClose.ChanSnapshot.CommitHeight
+	forceCloseTx := bobClose.CloseTx
+	chanPoint := alice.ChannelPoint()
+
 	retribution, err := lnwallet.NewBreachRetribution(
 		alice.State(), height, 1, forceCloseTx,
 		fn.Some[lnwallet.AuxLeafStore](&lnwallet.MockAuxLeafStore{}),
@@ -1591,32 +2833,39 @@ func testBreachSpends(t *testing.T, test breachTest) {
 	)
 	require.NoError(t, err, "unable to create breach retribution")
 
-	processACK := make(chan error)
-	breach := &ContractBreachEvent{
+	aliceKeyPriv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	signer := input.NewMockSigner([]*btcec.PrivateKey{aliceKeyPriv}, nil)
+	spendTxs, err := getSpendTransactions(signer, &chanPoint, retribution)
+	require.NoError(t, err)
+
+	localOp := retribution.LocalOutpoint
+	remoteOp := retribution.RemoteOutpoint
+	htlcOp := retribution.HtlcRetributions[0].OutPoint
+
+	// Expect the three commitment outputs plus any follow-up outpoints.
+	sweeper, ok := brar.cfg.Sweeper.(*mockBreachSweeper)
+	require.True(t, ok)
+	offers := make(chan breachSweepOffer, 3+len(extraOutpoints))
+	expectBreachOffer(sweeper, localOp, offers)
+	expectBreachOffer(sweeper, remoteOp, offers)
+	expectBreachOffer(sweeper, htlcOp, offers)
+	for _, extraOp := range extraOutpoints {
+		expectBreachOffer(sweeper, extraOp(spendTxs), offers)
+	}
+
+	// Hand off the breach event and mark the channel pending-closed.
+	processACK := make(chan error, 1)
+	contractBreaches <- &ContractBreachEvent{
 		ChanPoint: chanPoint,
 		ProcessACK: func(brarErr error) {
 			processACK <- brarErr
 		},
 		BreachRetribution: retribution,
 	}
-	select {
-	case contractBreaches <- breach:
-	case <-time.After(15 * time.Second):
-		t.Fatalf("breach not delivered")
-	}
-
-	// We'll also wait to consume the ACK back from the breach arbiter.
-	select {
-	case err := <-processACK:
-		if err != nil {
-			t.Fatalf("handoff failed: %v", err)
-		}
-	case <-time.After(time.Second * 15):
-		t.Fatalf("breach arbiter didn't send ack back")
-	}
+	require.NoError(t, <-processACK)
 
 	state := alice.State()
-	err = state.CloseChannel(&channeldb.ChannelCloseSummary{
+	require.NoError(t, state.CloseChannel(&channeldb.ChannelCloseSummary{
 		ChanPoint:               state.FundingOutpoint,
 		ChainHash:               state.ChainHash,
 		RemotePub:               state.IdentityPub,
@@ -1627,213 +2876,123 @@ func testBreachSpends(t *testing.T, test breachTest) {
 		RemoteCurrentRevocation: state.RemoteCurrentRevocation,
 		RemoteNextRevocation:    state.RemoteNextRevocation,
 		LocalChanConfig:         state.LocalChanCfg,
-	})
-	require.NoError(t, err, "unable to close channel")
-
-	// After exiting, the breach arbiter should have persisted the
-	// retribution information and the channel should be shown as pending
-	// force closed.
+	}))
 	assertArbiterBreach(t, brar, &chanPoint)
-
-	// Assert that the database sees the channel as pending close, otherwise
-	// the breach arbiter won't be able to fully close it.
 	assertPendingClosed(t, alice)
 
-	// Notify that the breaching transaction is confirmed, to trigger the
-	// retribution logic.
-	notifier := brar.cfg.Notifier.(*mock.SpendNotifier)
-
-	select {
-	case notifier.ConfChan <- &chainntnfs.TxConfirmation{}:
-	case <-time.After(15 * time.Second):
-		t.Fatalf("conf not delivered")
+	// Confirm the breach transaction, deliver the initial current-tip
+	// epoch, and wait for all three initial offers.
+	notifier, ok := brar.cfg.Notifier.(*mock.SpendNotifier)
+	require.True(t, ok)
+	notifier.ConfChan <- &chainntnfs.TxConfirmation{BlockHeight: 10}
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: 10}
+	for range 3 {
+		waitBreachOffer(t, offers)
 	}
 
-	// The breach arbiter should attempt to sweep all outputs on the
-	// breached commitment. We'll pretend that the HTLC output has been
-	// spent by the channel counter party's second level tx already.
-	var tx *wire.MsgTx
-	select {
-	case tx = <-publTx:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("tx was not published")
+	return &breachSpendFixture{
+		brar:      brar,
+		alice:     alice,
+		chanPoint: chanPoint,
+		notifier:  notifier,
+		offers:    offers,
+		spendTxs:  spendTxs,
+		localOp:   localOp,
+		remoteOp:  remoteOp,
+		htlcOp:    htlcOp,
 	}
-
-	// All outputs should initially spend from the force closed txn.
-	forceTxID := forceCloseTx.TxHash()
-	for _, txIn := range tx.TxIn {
-		if txIn.PreviousOutPoint.Hash != forceTxID {
-			t.Fatalf("og justice tx not spending commitment")
-		}
-	}
-
-	localOutpoint := retribution.LocalOutpoint
-	remoteOutpoint := retribution.RemoteOutpoint
-	htlcOutpoint := retribution.HtlcRetributions[0].OutPoint
-
-	spendTxs, err := getSpendTransactions(
-		brar.cfg.Signer, &chanPoint, retribution,
-	)
-	require.NoError(t, err)
-
-	// Construct a map from outpoint on the force close to the transaction
-	// we want it to be spent by. As the test progresses, this map will be
-	// updated to contain only the set of commitment or second level
-	// outpoints that remain to be spent.
-	spentBy := map[wire.OutPoint]*wire.MsgTx{
-		htlcOutpoint:   spendTxs.htlc2ndLevlTx,
-		localOutpoint:  spendTxs.commitSpendTx,
-		remoteOutpoint: spendTxs.commitSpendTx,
-	}
-
-	// We also keep a map of those remaining outputs we expect the
-	// BreachArbitrator to try and sweep.
-	inputsToSweep := map[wire.OutPoint]struct{}{
-		htlcOutpoint:   {},
-		localOutpoint:  {},
-		remoteOutpoint: {},
-	}
-
-	htlc2ndLevlTx := spendTxs.htlc2ndLevlTx
-	htlcSpendTx := spendTxs.htlc2ndLevlSpend
-
-	// If the test is checking sweep of the HTLC directly without the
-	// second level, insert the sweep tx instead.
-	if test.sweepHtlc {
-		spentBy[htlcOutpoint] = spendTxs.htlcSweep
-	}
-
-	// Until no more inputs to spend remain, deliver the spend events and
-	// process the assertions prescribed by the test case.
-	var justiceTx *wire.MsgTx
-	for len(spentBy) > 0 {
-		var (
-			op      wire.OutPoint
-			spendTx *wire.MsgTx
-		)
-
-		// Pick an outpoint at random from the set of inputs.
-		for op, spendTx = range spentBy {
-			delete(spentBy, op)
-			break
-		}
-
-		// Deliver the spend notification for the chosen transaction.
-		notifier.Spend(&op, 2, spendTx)
-
-		// Since the remote just swept this input, we expect our next
-		// justice transaction to not include them.
-		delete(inputsToSweep, op)
-
-		// If this is the second-level spend, we must add the new
-		// outpoint to our expected sweeps.
-		spendTxID := spendTx.TxHash()
-		if spendTxID == htlc2ndLevlTx.TxHash() {
-			// Create the second level outpoint that will
-			// be spent, the index is always zero for these
-			// 1-in-1-out txns.
-			spendOp := wire.OutPoint{Hash: spendTxID}
-			inputsToSweep[spendOp] = struct{}{}
-
-			// When the second layer transfer is detected, add back
-			// the outpoint of the second layer tx so that we can
-			// spend it again. Only do so if the test requests this
-			// behavior.
-			if test.spend2ndLevel {
-				spentBy[spendOp] = htlcSpendTx
-			}
-		}
-
-		if len(spentBy) > 0 {
-			justiceTx = test.whenNonZeroInputs(t, inputsToSweep, publTx, htlc2ndLevlTx.TxHash())
-		} else {
-			// Reset the publishing error so that any publication,
-			// made by the breach arbiter, if any, will succeed.
-			publMtx.Lock()
-			publErr = nil
-			publMtx.Unlock()
-			justiceTx = test.whenZeroInputs(t, inputsToSweep, publTx, htlc2ndLevlTx.TxHash())
-		}
-	}
-
-	// Deliver confirmation of sweep if the test expects it. Since we are
-	// looking for the final justice tx to confirme, we deliver a spend of
-	// all its inputs.
-	if test.sendFinalConf {
-		for _, txin := range justiceTx.TxIn {
-			op := txin.PreviousOutPoint
-			notifier.Spend(&op, 3, justiceTx)
-		}
-	}
-
-	// Assert that the channel is fully resolved.
-	assertBrarCleanup(
-		t, brar, &chanPoint, testChannelStateDB(t, alice.State()),
-	)
 }
 
-// TestBreachDelayedJusticeConfirmation tests that the breach arbiter will
-// "split" the justice tx in case the first justice tx doesn't confirm within
-// a reasonable time.
-func TestBreachDelayedJusticeConfirmation(t *testing.T) {
-	brar, alice, _, bobClose, contractBreaches := initBreachedState(t)
+// TestBreachSpends checks that BreachArbitrator offers all breached outputs to
+// UtxoSweeper, handles direct HTLC revocation spends as well as second-level
+// HTLC transitions, and cleans up the channel once all outputs are spent.
+func TestBreachSpends(t *testing.T) {
+	t.Run("direct_htlc_revocation_spend", func(t *testing.T) {
+		// Arrange a confirmed breach with three initial sweeper offers.
+		f := setupBreachSpendFixture(t)
 
-	var (
-		height       = bobClose.ChanSnapshot.CommitHeight
-		blockHeight  = int32(10)
-		forceCloseTx = bobClose.CloseTx
-		chanPoint    = alice.ChannelPoint()
-		publTx       = make(chan *wire.MsgTx)
-	)
+		// Deliver confirmed commitment spends and a direct revocation
+		// spend of the HTLC output.
+		f.notifier.Spend(&f.localOp, 11, f.spendTxs.commitSpendTx)
+		f.notifier.Spend(&f.remoteOp, 11, f.spendTxs.commitSpendTx)
+		f.notifier.Spend(&f.htlcOp, 11, f.spendTxs.htlcSweep)
 
-	// Make PublishTransaction always return succeed.
-	brar.cfg.PublishTransaction = func(tx *wire.MsgTx, _ string) error {
-		select {
-		case publTx <- tx:
-		case <-brar.quit:
-			return fmt.Errorf("brar quit")
+		// Assert the channel is cleaned up without extra offers.
+		assertBrarCleanup(
+			t, f.brar, &f.chanPoint,
+			testChannelStateDB(t, f.alice.State()),
+		)
+	})
+
+	t.Run("second_level_htlc_conversion", func(t *testing.T) {
+		// Arrange a confirmed breach expecting an immediate follow-up
+		// offer for the second-level HTLC child outpoint.
+		secondLevelOp := func(st *spendTxs) wire.OutPoint {
+			return wire.OutPoint{
+				Hash:  st.htlc2ndLevlTx.TxHash(),
+				Index: 0,
+			}
 		}
-		return nil
-	}
+		f := setupBreachSpendFixture(t, secondLevelOp)
+		childOp := secondLevelOp(f.spendTxs)
 
-	// Notify the breach arbiter about the breach.
+		// Deliver commitment spends and the peer's second-level HTLC
+		// spend, then verify the child is offered immediately before
+		// delivering its spend.
+		f.notifier.Spend(&f.localOp, 11, f.spendTxs.commitSpendTx)
+		f.notifier.Spend(&f.remoteOp, 11, f.spendTxs.commitSpendTx)
+		f.notifier.Spend(&f.htlcOp, 11, f.spendTxs.htlc2ndLevlTx)
+
+		childOffer := waitBreachOffer(t, f.offers)
+		require.Equal(t, childOp, childOffer.inp.OutPoint())
+		require.True(t, childOffer.params.Immediate)
+		require.True(t, childOffer.params.NoInputBatch)
+
+		f.notifier.Spend(&childOp, 12, f.spendTxs.htlc2ndLevlSpend)
+
+		// Assert the channel is fully resolved after the child spends.
+		assertBrarCleanup(
+			t, f.brar, &f.chanPoint,
+			testChannelStateDB(t, f.alice.State()),
+		)
+	})
+}
+
+// TestBreachJusticeRestart verifies that a restarted BreachArbitrator loads
+// persisted retributions on startup, re-offers all outputs to UtxoSweeper once
+// the breach confirms, and completes cleanup after the outputs spend.
+func TestBreachJusticeRestart(t *testing.T) {
+	brar, alice, _, bobClose, contractBreaches := initBreachedState(t)
+	channelDB := testChannelStateDB(t, alice.State()).GetParentDB()
+
+	height := bobClose.ChanSnapshot.CommitHeight
+	forceCloseTx := bobClose.CloseTx
+	chanPoint := alice.ChannelPoint()
+
 	retribution, err := lnwallet.NewBreachRetribution(
-		alice.State(), height, uint32(blockHeight), forceCloseTx,
+		alice.State(), height, 1, forceCloseTx,
 		fn.Some[lnwallet.AuxLeafStore](&lnwallet.MockAuxLeafStore{}),
 		fn.Some[lnwallet.AuxContractResolver](
 			&lnwallet.MockAuxContractResolver{},
 		),
 		fn.None[lnwallet.AuxSigner](),
 	)
-	require.NoError(t, err, "unable to create breach retribution")
+	require.NoError(t, err)
 
+	// Persist the breach and mark the channel pending-closed, then stop
+	// the original arbiter before the breach confirms.
 	processACK := make(chan error, 1)
-	breach := &ContractBreachEvent{
+	contractBreaches <- &ContractBreachEvent{
 		ChanPoint: chanPoint,
 		ProcessACK: func(brarErr error) {
 			processACK <- brarErr
 		},
 		BreachRetribution: retribution,
 	}
-
-	select {
-	case contractBreaches <- breach:
-	case <-time.After(defaultTimeout):
-		t.Fatalf("breach not delivered")
-	}
-
-	// We'll also wait to consume the ACK back from the breach arbiter.
-	select {
-	case err := <-processACK:
-		if err != nil {
-			t.Fatalf("handoff failed: %v", err)
-		}
-	case <-time.After(defaultTimeout):
-		t.Fatalf("breach arbiter didn't send ack back")
-	}
+	require.NoError(t, <-processACK)
 
 	state := alice.State()
-	err = state.CloseChannel(&channeldb.ChannelCloseSummary{
+	require.NoError(t, state.CloseChannel(&channeldb.ChannelCloseSummary{
 		ChanPoint:               state.FundingOutpoint,
 		ChainHash:               state.ChainHash,
 		RemotePub:               state.IdentityPub,
@@ -1844,158 +3003,48 @@ func TestBreachDelayedJusticeConfirmation(t *testing.T) {
 		RemoteCurrentRevocation: state.RemoteCurrentRevocation,
 		RemoteNextRevocation:    state.RemoteNextRevocation,
 		LocalChanConfig:         state.LocalChanCfg,
-	})
-	require.NoError(t, err, "unable to close channel")
+	}))
+	require.NoError(t, brar.Stop())
 
-	// After exiting, the breach arbiter should have persisted the
-	// retribution information and the channel should be shown as pending
-	// force closed.
-	assertArbiterBreach(t, brar, &chanPoint)
-
-	// Assert that the database sees the channel as pending close, otherwise
-	// the breach arbiter won't be able to fully close it.
-	assertPendingClosed(t, alice)
-
-	// Notify that the breaching transaction is confirmed, to trigger the
-	// retribution logic.
-	notifier := brar.cfg.Notifier.(*mock.SpendNotifier)
-
-	select {
-	case notifier.ConfChan <- &chainntnfs.TxConfirmation{}:
-	case <-time.After(defaultTimeout):
-		t.Fatalf("conf not delivered")
-	}
-
-	// The breach arbiter should attempt to sweep all outputs on the
-	// breached commitment.
-	var justiceTx *wire.MsgTx
-	select {
-	case justiceTx = <-publTx:
-	case <-time.After(defaultTimeout):
-		t.Fatalf("tx was not published")
-	}
-
-	require.Len(t, justiceTx.TxIn, 3)
-
-	// All outputs should initially spend from the force closed txn.
-	forceTxID := forceCloseTx.TxHash()
-	for _, txIn := range justiceTx.TxIn {
-		if txIn.PreviousOutPoint.Hash != forceTxID {
-			t.Fatalf("og justice tx not spending commitment")
-		}
-	}
-
-	// Now we'll pretend some blocks pass without the justice tx
-	// confirming.
-	const pollInterval = 500 * time.Millisecond
-	for i := int32(0); i <= 3; i++ {
-		notifier.EpochChan <- &chainntnfs.BlockEpoch{
-			Height: blockHeight + i,
-		}
-
-		// On every epoch, check that no new tx is published.
-		select {
-		case <-publTx:
-			t.Fatalf("tx was published")
-		case <-time.After(pollInterval):
-		}
-	}
-
-	// Now mine another block without the justice tx confirming. This
-	// should lead to the BreachArbitrator publishing the split justice tx
-	// variants.
-	notifier.EpochChan <- &chainntnfs.BlockEpoch{
-		Height: blockHeight + 4,
-	}
-
-	var (
-		splits   []*wire.MsgTx
-		spending = make(map[wire.OutPoint]struct{})
-		maxIndex = uint32(len(forceCloseTx.TxOut)) - 1
+	// Restart a fresh BreachArbitrator on the same DB and expect all three
+	// persisted outputs to be offered once the breach confirms.
+	restarted, err := createTestArbiter(
+		t, make(chan *ContractBreachEvent), channelDB,
 	)
-	for i := 0; i < 2; i++ {
-		var tx *wire.MsgTx
-		select {
-		case tx = <-publTx:
-			splits = append(splits, tx)
+	require.NoError(t, err)
 
-		case <-time.After(defaultTimeout):
-			t.Fatalf("tx not published")
-		}
+	localOp := retribution.LocalOutpoint
+	remoteOp := retribution.RemoteOutpoint
+	htlcOp := retribution.HtlcRetributions[0].OutPoint
 
-		// Check that every input is from the breached tx and that
-		// there are no duplicates.
-		for _, in := range tx.TxIn {
-			op := in.PreviousOutPoint
-			_, ok := spending[op]
-			if ok {
-				t.Fatal("already spent")
-			}
+	sweeper, ok := restarted.cfg.Sweeper.(*mockBreachSweeper)
+	require.True(t, ok)
+	offers := make(chan breachSweepOffer, 3)
+	expectBreachOffer(sweeper, localOp, offers)
+	expectBreachOffer(sweeper, remoteOp, offers)
+	expectBreachOffer(sweeper, htlcOp, offers)
 
-			if op.Hash != forceTxID || op.Index > maxIndex {
-				t.Fatalf("not spending breach")
-			}
-
-			spending[op] = struct{}{}
-		}
+	notifier, ok := restarted.cfg.Notifier.(*mock.SpendNotifier)
+	require.True(t, ok)
+	notifier.ConfChan <- &chainntnfs.TxConfirmation{BlockHeight: 20}
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{Height: 20}
+	for range 3 {
+		waitBreachOffer(t, offers)
 	}
 
-	// All the inputs from the original justice transaction should have
-	// been spent by the 2 splits.
-	require.Len(t, spending, len(justiceTx.TxIn))
-	require.Len(t, splits, 2)
+	// Deliver spends for all three outputs and confirm full cleanup.
+	aliceKeyPriv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
+	signer := input.NewMockSigner([]*btcec.PrivateKey{aliceKeyPriv}, nil)
+	spendTxs, err := getSpendTransactions(signer, &chanPoint, retribution)
+	require.NoError(t, err)
 
-	// Notify that the first split confirm, making the breach arbiter
-	// publish another TX with the remaining inputs.
-	for _, in := range splits[0].TxIn {
-		op := &in.PreviousOutPoint
-		notifier.Spend(op, blockHeight+5, splits[0])
-	}
+	notifier.Spend(&localOp, 21, spendTxs.commitSpendTx)
+	notifier.Spend(&remoteOp, 21, spendTxs.commitSpendTx)
+	notifier.Spend(&htlcOp, 21, spendTxs.htlcSweep)
 
-	select {
-	// The published tx should spend the same inputs as our second split.
-	case tx := <-publTx:
-		require.Len(t, tx.TxIn, len(splits[1].TxIn))
-		for i := range tx.TxIn {
-			require.Equal(
-				t, tx.TxIn[i].PreviousOutPoint,
-				splits[1].TxIn[i].PreviousOutPoint,
-			)
-		}
-
-	case <-time.After(defaultTimeout):
-		t.Fatalf("tx not published")
-	}
-
-	// Finally notify that the second split confirms, making the breach
-	// arbiter clean up since all inputs have been swept.
-	for _, in := range splits[1].TxIn {
-		op := &in.PreviousOutPoint
-		notifier.Spend(op, blockHeight+6, splits[1])
-	}
-
-	// Assert that the channel is fully resolved.
 	assertBrarCleanup(
-		t, brar, &chanPoint, testChannelStateDB(t, alice.State()),
+		t, restarted, &chanPoint, testChannelStateDB(t, alice.State()),
 	)
-}
-
-// findInputIndex returns the index of the input that spends from the given
-// outpoint. This method fails if the outpoint is not found.
-func findInputIndex(t *testing.T, op wire.OutPoint, tx *wire.MsgTx) int {
-	t.Helper()
-
-	inputIdx := -1
-	for i, txIn := range tx.TxIn {
-		if txIn.PreviousOutPoint == op {
-			inputIdx = i
-		}
-	}
-	if inputIdx == -1 {
-		t.Fatalf("input %v in not found", op)
-	}
-
-	return inputIdx
 }
 
 // assertArbiterBreach checks that the breach arbiter has persisted the breach
@@ -2122,7 +3171,8 @@ func assertNotPendingClosed(t *testing.T, c *lnwallet.LightningChannel) {
 }
 
 // createTestArbiter instantiates a breach arbiter with a failing retribution
-// store, so that controlled failures can be tested.
+// store and a testify-backed mock sweeper whose expectations are verified at
+// test teardown.
 func createTestArbiter(t *testing.T, contractBreaches chan *ContractBreachEvent,
 	db *channeldb.DB) (*BreachArbitrator, error) {
 
@@ -2131,25 +3181,16 @@ func createTestArbiter(t *testing.T, contractBreaches chan *ContractBreachEvent,
 		return NewRetributionStore(db)
 	})
 
-	aliceKeyPriv, _ := btcec.PrivKeyFromBytes(channels.AlicesPrivKey)
-	signer := input.NewMockSigner([]*btcec.PrivateKey{aliceKeyPriv}, nil)
-
-	// Assemble our test arbiter.
+	sweeper := newMockBreachSweeper(t)
 	notifier := mock.MakeMockSpendNotifier()
 	ba := NewBreachArbitrator(&BreachConfig{
-		CloseLink: func(_ *wire.OutPoint, _ ChannelCloseType) {},
-		DB:        db.ChannelStateDB(),
-		Estimator: chainfee.NewStaticEstimator(12500, 0),
-		GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
-			return fn.Ok(lnwallet.AddrWithKey{})
-		},
+		CloseLink:        func(_ *wire.OutPoint, _ ChannelCloseType) {},
+		DB:               db.ChannelStateDB(),
 		ContractBreaches: contractBreaches,
-		Signer:           signer,
 		Notifier:         notifier,
-		PublishTransaction: func(_ *wire.MsgTx, _ string) error {
-			return nil
-		},
-		Store: store,
+		Store:            store,
+		Sweeper:          sweeper,
+		Budget:           *DefaultBudgetConfig(),
 	})
 
 	if err := ba.Start(); err != nil {
@@ -2471,6 +3512,34 @@ func testTaprootBreachSignDesc(t *testing.T) *input.SignDescriptor {
 	}
 }
 
+// testBreachTxHash is the hash of the breach transaction whose outputs
+// newTestJusticeOutput creates.
+var testBreachTxHash = chainhash.Hash{1}
+
+// newTestJusticeOutput creates a taproot breached output. Its tap tweaks and
+// second-level witness script are derived from its index, so that every output
+// of a breach has its own.
+func newTestJusticeOutput(t *testing.T, index uint32,
+	witnessType input.StandardWitnessType,
+	value btcutil.Amount) breachedOutput {
+
+	signDesc := testTaprootBreachSignDesc(t)
+	signDesc.Output.Value = int64(value)
+	signDesc.TapTweak = []byte{byte(index)}
+
+	return breachedOutput{
+		amt: value,
+		outpoint: wire.OutPoint{
+			Hash:  testBreachTxHash,
+			Index: index,
+		},
+		witnessType:              witnessType,
+		signDesc:                 *signDesc,
+		secondLevelWitnessScript: []byte{byte(index)},
+		secondLevelTapTweak:      [32]byte{byte(index)},
+	}
+}
+
 // TestNewRetributionInfoTaprootFinalWitnessTypes verifies that final taproot
 // breaches use the final witness enums for the settled commitment outputs and
 // preserve their auxiliary resolution blobs.
@@ -2666,4 +3735,276 @@ func TestUpdateBreachInfoCountsFinalTaprootRevokedFunds(t *testing.T) {
 	require.Equal(t, revokedAmt, total)
 	require.Equal(t, revokedAmt, revoked)
 	require.Empty(t, breachInfo.breachedOutputs)
+}
+
+// TestUpdateBreachInfoSecondLevelConversionNoAlias verifies that converting an
+// HTLC to its second-level output neither modifies the HTLC's original output
+// nor leaves the new sign descriptor pointing into the outputs slice, which is
+// compacted when other outputs are resolved.
+func TestUpdateBreachInfoSecondLevelConversionNoAlias(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a taproot breach with a revoked to_local output and
+	// two HTLCs whose second-level outputs use distinct tap tweaks.
+	toLocal := newTestJusticeOutput(
+		t, 0, input.TaprootCommitmentRevoke, 1000,
+	)
+	htlc1 := newTestJusticeOutput(
+		t, 1, input.TaprootHtlcOfferedRevoke, 1000,
+	)
+	htlc2 := newTestJusticeOutput(
+		t, 2, input.TaprootHtlcAcceptedRevoke, 1000,
+	)
+	require.NotEqual(
+		t, htlc1.secondLevelTapTweak, htlc2.secondLevelTapTweak,
+	)
+
+	originalOutput := htlc1.signDesc.Output
+	breachInfo := &retributionInfo{
+		breachedOutputs: []breachedOutput{toLocal, htlc1, htlc2},
+	}
+
+	// Act: The cheater takes the first HTLC to the second level. Then our
+	// spend of the to_local output confirms, which compacts the outputs
+	// slice and moves the second HTLC into the slot of the first one.
+	secondLevelScript := bytes.Clone(originalOutput.PkScript)
+	secondLevelTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			Witness: wire.TxWitness{{1}, {2}, {3}},
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    900,
+			PkScript: secondLevelScript,
+		}},
+	}
+	updateBreachInfo(breachInfo, []spend{{
+		index: 1,
+		detail: &chainntnfs.SpendDetail{
+			SpendingTx:        secondLevelTx,
+			SpenderInputIndex: 0,
+			SpendingHeight:    42,
+		},
+	}})
+
+	updateBreachInfo(breachInfo, []spend{{
+		index: 0,
+		detail: &chainntnfs.SpendDetail{
+			SpendingTx:        &wire.MsgTx{TxIn: []*wire.TxIn{{}}},
+			SpenderInputIndex: 0,
+		},
+	}})
+
+	// Assert: The converted output keeps its own second-level tweak and
+	// output, while the original HTLC output remains untouched.
+	require.Len(t, breachInfo.breachedOutputs, 2)
+
+	converted := breachInfo.breachedOutputs[0]
+	require.Equal(
+		t, input.TaprootHtlcSecondLevelRevoke, converted.witnessType,
+	)
+	require.Equal(t, secondLevelTx.TxHash(), converted.outpoint.Hash)
+	require.Equal(
+		t, htlc1.secondLevelTapTweak[:], converted.signDesc.TapTweak,
+	)
+	require.EqualValues(t, 900, converted.amt)
+	require.EqualValues(t, 900, converted.signDesc.Output.Value)
+	require.Equal(t, uint32(42), converted.confHeight)
+	require.NotSame(t, originalOutput, converted.signDesc.Output)
+
+	require.EqualValues(t, 1000, originalOutput.Value)
+
+	// The new output must not share its script with the spending
+	// transaction either.
+	secondLevelScript[0] ^= 0xff
+	require.NotEqual(
+		t, secondLevelScript, converted.signDesc.Output.PkScript,
+	)
+
+	require.Equal(t, htlc2.outpoint, breachInfo.breachedOutputs[1].outpoint)
+}
+
+// TestUpdateBreachInfoSecondLevelRevokeSig verifies that the revocation
+// signature for a converted HTLC's second-level output is valid after an
+// earlier output has been removed, whether the removal is processed in the
+// same update as the conversion or in a later one. Each HTLC's second-level
+// output commits to its own auxiliary leaf, as in custom channels, so signing
+// with the tap tweak of another HTLC would produce an invalid signature.
+func TestUpdateBreachInfoSecondLevelRevokeSig(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		witnessType input.StandardWitnessType
+		sameUpdate  bool
+	}{{
+		name:        "offered htlc, removal in the same update",
+		witnessType: input.TaprootHtlcOfferedRevoke,
+		sameUpdate:  true,
+	}, {
+		name:        "offered htlc, removal in a later update",
+		witnessType: input.TaprootHtlcOfferedRevoke,
+	}, {
+		name:        "accepted htlc, removal in the same update",
+		witnessType: input.TaprootHtlcAcceptedRevoke,
+		sameUpdate:  true,
+	}, {
+		name:        "accepted htlc, removal in a later update",
+		witnessType: input.TaprootHtlcAcceptedRevoke,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			testSecondLevelRevokeSig(
+				t, tc.witnessType, tc.sameUpdate,
+			)
+		})
+	}
+}
+
+// testSecondLevelRevokeSig builds a taproot breach with a revoked to_local
+// output followed by two HTLCs. The cheater takes the first HTLC to the second
+// level and the to_local output is resolved. The revocation witness for the
+// converted output is then checked with the script engine.
+func testSecondLevelRevokeSig(t *testing.T,
+	witnessType input.StandardWitnessType, sameUpdate bool) {
+
+	// Arrange: Derive the revocation key from a revocation base point and
+	// a commitment secret, as the breach retribution does.
+	revokeBasePriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	commitSecret, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	delayPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	revokeKey := input.DeriveRevocationPubkey(
+		revokeBasePriv.PubKey(), commitSecret.PubKey(),
+	)
+
+	// newHtlc creates a taproot HTLC whose second-level output commits to
+	// an auxiliary leaf derived from the HTLC's index. Any distinct leaf
+	// gives the second-level outputs different taproot roots. It also
+	// returns the pkScript of the second-level output.
+	newHtlc := func(index uint32,
+		htlcType input.StandardWitnessType) (breachedOutput, []byte) {
+
+		auxLeaf := txscript.NewBaseTapLeaf([]byte{
+			txscript.OP_RETURN, txscript.OP_DATA_1, byte(index),
+		})
+		tree, err := input.TaprootSecondLevelScriptTree(
+			revokeKey, delayPriv.PubKey(), 144, fn.Some(auxLeaf),
+		)
+		require.NoError(t, err)
+
+		witnessScript, err := tree.WitnessScriptForPath(
+			input.ScriptPathSuccess,
+		)
+		require.NoError(t, err)
+
+		pkScript, err := input.PayToTaprootScript(tree.TaprootKey)
+		require.NoError(t, err)
+
+		htlc := newTestJusticeOutput(t, index, htlcType, 1000)
+		htlc.signDesc.KeyDesc.PubKey = revokeBasePriv.PubKey()
+		htlc.signDesc.DoubleTweak = commitSecret
+		htlc.signDesc.SignMethod = input.TaprootKeySpendSignMethod
+		htlc.signDesc.HashType = txscript.SigHashDefault
+		htlc.secondLevelWitnessScript = witnessScript
+		copy(htlc.secondLevelTapTweak[:], tree.TapTweak())
+
+		return htlc, pkScript
+	}
+
+	toLocal := newTestJusticeOutput(
+		t, 0, input.TaprootCommitmentRevoke, 1000,
+	)
+	htlc1, secondLevelPkScript := newHtlc(1, witnessType)
+	htlc2, _ := newHtlc(2, input.TaprootHtlcAcceptedRevoke)
+	require.NotEqual(
+		t, htlc1.secondLevelTapTweak, htlc2.secondLevelTapTweak,
+	)
+
+	breachInfo := &retributionInfo{
+		breachedOutputs: []breachedOutput{toLocal, htlc1, htlc2},
+	}
+
+	// Act: The cheater takes the first HTLC to the second level, and our
+	// spend of the to_local output confirms. Both spends are processed in
+	// one update, or the to_local spend in a later one.
+	secondLevelTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: htlc1.outpoint,
+			Witness:          wire.TxWitness{{1}, {2}, {3}},
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    900,
+			PkScript: secondLevelPkScript,
+		}},
+	}
+	conversion := spend{
+		index: 1,
+		detail: &chainntnfs.SpendDetail{
+			SpendingTx:        secondLevelTx,
+			SpenderInputIndex: 0,
+		},
+	}
+	removal := spend{
+		index: 0,
+		detail: &chainntnfs.SpendDetail{
+			SpendingTx:        &wire.MsgTx{TxIn: []*wire.TxIn{{}}},
+			SpenderInputIndex: 0,
+		},
+	}
+
+	if sameUpdate {
+		updateBreachInfo(breachInfo, []spend{conversion, removal})
+	} else {
+		updateBreachInfo(breachInfo, []spend{conversion})
+		updateBreachInfo(breachInfo, []spend{removal})
+	}
+
+	// Assert: Sign a justice transaction that spends the converted output,
+	// and run the witness through the script engine against the actual
+	// second-level output.
+	require.Len(t, breachInfo.breachedOutputs, 2)
+
+	converted := &breachInfo.breachedOutputs[0]
+	require.Equal(
+		t, input.TaprootHtlcSecondLevelRevoke, converted.witnessType,
+	)
+
+	prevOut := secondLevelTx.TxOut[0]
+	justiceTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: converted.outpoint,
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    800,
+			PkScript: toLocal.signDesc.Output.PkScript,
+		}},
+	}
+	prevOutFetcher := txscript.NewCannedPrevOutputFetcher(
+		prevOut.PkScript, prevOut.Value,
+	)
+	hashCache := txscript.NewTxSigHashes(justiceTx, prevOutFetcher)
+
+	signer := &input.MockSigner{
+		Privkeys: []*btcec.PrivateKey{revokeBasePriv},
+	}
+	inputScript, err := converted.CraftInputScript(
+		signer, justiceTx, hashCache, prevOutFetcher, 0,
+	)
+	require.NoError(t, err)
+	justiceTx.TxIn[0].Witness = inputScript.Witness
+
+	vm, err := txscript.NewEngine(
+		prevOut.PkScript, justiceTx, 0, txscript.StandardVerifyFlags,
+		nil, hashCache, prevOut.Value, prevOutFetcher,
+	)
+	require.NoError(t, err)
+	require.NoError(t, vm.Execute())
 }

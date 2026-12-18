@@ -800,6 +800,75 @@ func TestRetireChanCloserReleasesRbfResources(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestRbfCloserWithoutLink verifies that a dirty channel without a link does
+// not create a closer that cannot receive a flush event. A clean channel can
+// still initialize a closer for restart.
+func TestRbfCloserWithoutLink(t *testing.T) {
+	markDirty := func(a, b *chanstate.OpenChannel) {
+		channels := []*chanstate.OpenChannel{a, b}
+		for _, c := range channels {
+			htlc := chanstate.HTLC{
+				Amt:           1_000_000,
+				RefundTimeout: 1000,
+				OutputIndex:   2,
+			}
+			local := &c.LocalCommitment
+			local.Htlcs = []chanstate.HTLC{htlc}
+			remote := &c.RemoteCommitment
+			remote.Htlcs = []chanstate.HTLC{htlc}
+		}
+	}
+
+	for _, dirty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dirty=%v", dirty), func(t *testing.T) {
+			update := noUpdate
+			if dirty {
+				update = markDirty
+			}
+
+			harness, err := createTestPeerWithChannel(t, update)
+			require.NoError(t, err)
+			p := harness.peer
+			channel := harness.channel
+			chanID := lnwire.NewChanIDFromOutPoint(
+				channel.ChannelPoint(),
+			)
+			require.Empty(t, harness.mockSwitch.links)
+			require.Equal(t, !dirty, channel.IsChannelClean())
+			useTestCloseRouter(t, p)
+
+			closer, err := p.initRbfChanCloser(channel)
+			if dirty {
+				require.ErrorContains(
+					t, err, "dirty channel without a link",
+				)
+				require.Nil(t, closer)
+				_, found := p.activeChanCloses.Load(chanID)
+				require.False(t, found)
+				err = routeMsg(t, p, msgmux.PeerMsg{
+					PeerPub: *p.IdentityKey(),
+					Message: lnwire.NewShutdown(
+						chanID,
+						genScript(t, p2wshAddress),
+					),
+				})
+				require.ErrorIs(
+					t, err, msgmux.ErrUnableToRouteMsg,
+				)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, closer)
+			require.True(t, closer.IsRunning())
+			_, found := p.activeChanCloses.Load(chanID)
+			require.True(t, found)
+			p.deleteActiveChanCloser(chanID, channel.ChannelPoint())
+		})
+	}
+}
+
 // initTestRbfCloser constructs the production RBF closer with negotiated
 // features.
 func initTestRbfCloser(t *testing.T, p *Brontide,
@@ -2308,13 +2377,31 @@ func (m *mockQueueWriteConn) SetWriteDeadline(deadline time.Time) error {
 
 // WriteMessage lets each test control when a serialized message is accepted.
 func (m *mockQueueWriteConn) WriteMessage(msg []byte) error {
-	return m.Called(msg).Error(0)
+	// Testify retains arguments for later assertions. The caller can
+	// recycle the write buffer as soon as WriteMessage returns.
+	return m.Called(bytes.Clone(msg)).Error(0)
 }
 
 // Flush records the final wire flush and returns its configured outcome.
 func (m *mockQueueWriteConn) Flush() (int, error) {
 	args := m.Called()
 	return args.Int(0), args.Error(1)
+}
+
+// TestQueueWriteConnSnapshotsMessage verifies that later mock assertions
+// see the bytes sent even after the caller reuses its write buffer.
+func TestQueueWriteConnSnapshotsMessage(t *testing.T) {
+	t.Parallel()
+
+	conn := &mockQueueWriteConn{}
+	conn.On("WriteMessage", mock.Anything).Return(nil).Once()
+	msg := []byte{1, 2, 3}
+
+	require.NoError(t, conn.WriteMessage(msg))
+	clear(msg)
+
+	conn.AssertCalled(t, "WriteMessage", []byte{1, 2, 3})
+	conn.AssertExpectations(t)
 }
 
 // TestMsgQueueRejectsOverflowWithoutRetention verifies that prospective limit

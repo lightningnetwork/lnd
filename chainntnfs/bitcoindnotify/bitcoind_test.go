@@ -5,10 +5,17 @@ package bitcoindnotify
 
 import (
 	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
@@ -366,6 +373,209 @@ func testHistoricalConfDetailsNoTxIndex(t *testing.T, rpcpolling bool) {
 		t.Fatal("should have found the transaction by manually " +
 			"scanning the chain, but did not")
 	}
+}
+
+// TestStrictLookupStaleMempoolCache verifies that LookupMempoolSpendsErr fails
+// closed when a spender still cached in the local mempool index has already
+// confirmed according to getrawtransaction verbose metadata.
+func TestStrictLookupStaleMempoolCache(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: build a test spend tx and an HTTP JSON-RPC stub mimicking a
+	// pre-v24 bitcoind node whose local mempool cache still retains the
+	// spender even after confirmation.
+	outpoint := wire.OutPoint{
+		Hash:  chainhash.Hash{1, 2, 3},
+		Index: 0,
+	}
+	spendTx := &wire.MsgTx{
+		Version: 2,
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: outpoint,
+		}},
+		TxOut: []*wire.TxOut{{
+			Value:    1_000,
+			PkScript: testScript,
+		}},
+	}
+	var rawBuf bytes.Buffer
+	require.NoError(t, spendTx.Serialize(&rawBuf))
+	spendHex := hex.EncodeToString(rawBuf.Bytes())
+	spendHash := spendTx.TxHash().String()
+	blockHash := chainhash.Hash{9, 9, 9}.String()
+	genesisHash := unittest.NetParams.GenesisHash.String()
+
+	const (
+		txBlockHashOnly     int32 = 1
+		txConfirmationsOnly int32 = 2
+	)
+	var staleMode atomic.Int32
+	respondRPC := func(method string, params []json.RawMessage) (any,
+		*btcjson.RPCError) {
+
+		switch method {
+		case "getinfo":
+			return nil, btcjson.ErrRPCMethodNotFound
+		case "getblockhash":
+			return genesisHash, nil
+		case "getblockchaininfo":
+			return map[string]any{
+				"chain":         "regtest",
+				"blocks":        100,
+				"bestblockhash": genesisHash,
+				"pruned":        false,
+			}, nil
+		case "getnetworkinfo":
+			return map[string]any{
+				"version": 230000,
+			}, nil
+		case "getrawmempool":
+			return []string{spendHash}, nil
+		case "gettxout":
+			return nil, nil
+		case "getrawtransaction":
+			verbose := false
+			if len(params) > 1 {
+				var v any
+				_ = json.Unmarshal(params[1], &v)
+				switch val := v.(type) {
+				case bool:
+					verbose = val
+				case float64:
+					verbose = val != 0
+				}
+			}
+			if !verbose {
+				return spendHex, nil
+			}
+			res := btcjson.TxRawResult{
+				Hex:  spendHex,
+				Txid: spendHash,
+			}
+			switch staleMode.Load() {
+			case txBlockHashOnly:
+				res.BlockHash = blockHash
+			case txConfirmationsOnly:
+				res.Confirmations = 1
+			}
+
+			return res, nil
+		default:
+			return nil, &btcjson.RPCError{
+				Code:    btcjson.ErrRPCMethodNotFound.Code,
+				Message: fmt.Sprintf("unexpected %s", method),
+			}
+		}
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			var body json.RawMessage
+			require.NoError(
+				t, json.NewDecoder(r.Body).Decode(&body),
+			)
+
+			handleOne := func(raw json.RawMessage) map[string]any {
+				var req struct {
+					ID     any               `json:"id"`
+					Method string            `json:"method"`
+					Params []json.RawMessage `json:"params"`
+				}
+				err := json.Unmarshal(raw, &req)
+				require.NoError(t, err)
+				res, rpcErr := respondRPC(
+					req.Method, req.Params,
+				)
+				resp := map[string]any{
+					"id":     req.ID,
+					"result": res,
+				}
+				if rpcErr != nil {
+					resp["error"] = rpcErr
+				}
+
+				return resp
+			}
+
+			trimmed := bytes.TrimSpace(body)
+			if len(trimmed) > 0 && trimmed[0] == '[' {
+				var batch []json.RawMessage
+				err := json.Unmarshal(trimmed, &batch)
+				require.NoError(t, err)
+				out := make([]map[string]any, 0, len(batch))
+				for _, item := range batch {
+					out = append(out, handleOne(item))
+				}
+				require.NoError(
+					t, json.NewEncoder(w).Encode(out),
+				)
+
+				return
+			}
+
+			resp := handleOne(trimmed)
+			require.NoError(t, json.NewEncoder(w).Encode(resp))
+		},
+	))
+	t.Cleanup(server.Close)
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	conn, err := chain.NewBitcoindConn(&chain.BitcoindConfig{
+		ChainParams: unittest.NetParams,
+		Host:        host,
+		User:        "user",
+		Pass:        "pass",
+		PollingConfig: &chain.PollingConfig{
+			BlockPollingInterval: time.Hour,
+			TxPollingInterval:    time.Hour,
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, conn.Start())
+	t.Cleanup(conn.Stop)
+
+	hintCache := initHintCache(t)
+	blockCache := blockcache.NewBlockCache(100)
+	notifier, err := New(
+		conn, unittest.NetParams, hintCache, hintCache, blockCache,
+	)
+	require.NoError(t, err)
+
+	// Wait for the initial LoadMempool goroutine to cache outpoint.
+	require.Eventually(t, func() bool {
+		spends, lookupErr := notifier.LookupMempoolSpendsErr(
+			[]wire.OutPoint{outpoint},
+		)
+		if lookupErr != nil {
+			return false
+		}
+		found, ok := spends[outpoint]
+
+		return ok && found.TxHash() == spendTx.TxHash()
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Act: mark the cached spender with only BlockHash set (zero
+	// confirmations) on getrawtransaction verbose and re-query.
+	staleMode.Store(txBlockHashOnly)
+	spends, err := notifier.LookupMempoolSpendsErr([]wire.OutPoint{
+		outpoint,
+	})
+
+	// Assert: BlockHash alone rejects the stale cache hit fail-closed.
+	require.ErrorIs(t, err, errTxNotInMempool)
+	require.Nil(t, spends)
+
+	// Act: mark the cached spender with only Confirmations > 0 (empty
+	// BlockHash) on getrawtransaction verbose and re-query.
+	staleMode.Store(txConfirmationsOnly)
+	spends, err = notifier.LookupMempoolSpendsErr([]wire.OutPoint{
+		outpoint,
+	})
+
+	// Assert: positive Confirmations alone rejects the stale cache hit
+	// fail-closed.
+	require.ErrorIs(t, err, errTxNotInMempool)
+	require.Nil(t, spends)
 }
 
 // TestHistoricalScriptScansAscendingOrder verifies that bitcoind manual scans

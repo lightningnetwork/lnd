@@ -2,6 +2,7 @@ package btcwallet
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -1191,6 +1192,12 @@ func TestSignAndFinalizePsbtIdempotency(t *testing.T) {
 // witnesses and no leftover partial signatures.
 func TestFinalizePsbtWalletOwnedInput(t *testing.T) {
 	w, miner := newTestWallet(t, netParams, seedBytes)
+
+	// A confirmed UTXO can be visible during initial sync. Wait for
+	// the wallet to accept funding requests before exercising FundPsbt.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	require.NoError(t, w.WaitForSync(ctx))
 
 	addrTypes := []struct {
 		name     string

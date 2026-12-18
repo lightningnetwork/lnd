@@ -8,9 +8,9 @@ import (
 )
 
 var (
-	// spendHintBucket is the name of the bucket which houses the height
-	// hint for outpoints. Each height hint represents the earliest height
-	// at which its corresponding outpoint could have been spent within.
+	// spendHintBucket is the name of the bucket which houses height hints
+	// for spend requests. Each hint represents the earliest height at
+	// which its outpoint and script could have been spent.
 	spendHintBucket = []byte("spend-hints")
 
 	// confirmHintBucket is the name of the bucket which houses the height
@@ -353,20 +353,23 @@ func confHintKey(r *chainntnfs.ConfRequest) ([]byte, error) {
 	return key.Bytes(), nil
 }
 
-// spendHintKey returns the key that will be used to index the spend request's
-// hint within the height hint cache.
+// spendHintKey returns the key that indexes a spend request's hint.
+// Outpoint-based requests include the normalized script so a mismatched
+// request cannot advance the hint for the same outpoint.
+// Legacy outpoint-only hints cannot be trusted because they lack the script.
+// On upgrade, a cache miss falls back to the caller's height hint.
 func spendHintKey(r *chainntnfs.SpendRequest) ([]byte, error) {
 	if r.OutPoint == chainntnfs.ZeroOutPoint {
 		return r.PkScript.Script(), nil
 	}
 
-	var outpoint bytes.Buffer
-	err := WriteElement(&outpoint, r.OutPoint)
-	if err != nil {
+	var key bytes.Buffer
+	if err := WriteElement(&key, r.OutPoint); err != nil {
 		return nil, err
 	}
+	key.Write(r.PkScript.Script())
 
-	return outpoint.Bytes(), nil
+	return key.Bytes(), nil
 }
 
 // encodeHeightHint serializes a hint as its height followed by its origin.

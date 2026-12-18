@@ -1,6 +1,8 @@
 package peer
 
 import (
+	"errors"
+
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -61,20 +63,24 @@ type linkNetworkController interface {
 // chanObserver implements the chancloser.ChanObserver interface for the
 // existing LightningChannel struct/instance.
 type chanObserver struct {
-	chanView    channelView
-	link        linkController
-	linkNetwork linkNetworkController
+	chanView          channelView
+	link              linkController
+	linkNetwork       linkNetworkController
+	fetchShutdownInfo func() (fn.Option[channeldb.ShutdownInfo], error)
 }
 
 // newChanObserver creates a new instance of a chanObserver from an active
 // channelView.
 func newChanObserver(chanView channelView,
-	link linkController, linkNetwork linkNetworkController) *chanObserver {
+	link linkController, linkNetwork linkNetworkController,
+	fetchShutdownInfo func() (fn.Option[channeldb.ShutdownInfo], error),
+) *chanObserver {
 
 	return &chanObserver{
-		chanView:    chanView,
-		link:        link,
-		linkNetwork: linkNetwork,
+		chanView:          chanView,
+		link:              link,
+		linkNetwork:       linkNetwork,
+		fetchShutdownInfo: fetchShutdownInfo,
 	}
 }
 
@@ -132,9 +138,27 @@ func (l *chanObserver) MarkCoopBroadcasted(tx *wire.MsgTx, local bool) error {
 // us and so should be re-sent on re-establish.
 func (l *chanObserver) MarkShutdownSent(deliveryAddr []byte,
 	isInitiator bool) error {
+	// A reconnect replays a remotely initiated close through a local
+	// SendShutdown event. Preserve the original closer while still storing
+	// the latest script selected for the current simple-close attempt.
+	if l.fetchShutdownInfo != nil {
+		shutdownInfo, err := l.fetchShutdownInfo()
+		switch {
+		case err == nil:
+			shutdownInfo.WhenSome(
+				func(info channeldb.ShutdownInfo) {
+					isInitiator = info.LocalInitiator.Val
+				},
+			)
+
+		case !errors.Is(err, channeldb.ErrNoShutdownInfo):
+			return err
+		}
+	}
 
 	shutdownInfo := channeldb.NewShutdownInfo(deliveryAddr, isInitiator)
 	shutdownInfo.Rbf.Val = true
+
 	return l.chanView.MarkShutdownSent(shutdownInfo)
 }
 
@@ -152,9 +176,9 @@ func (l *chanObserver) FinalBalances() fn.Option[chancloser.ShutdownBalances] {
 
 		fallthrough
 
-	// If we don't have a link, then this is a restart case, so the
-	// balances are final.
-	case l.link == nil:
+	// A missing link can also result from a failure or force close, so
+	// it is not sufficient evidence that the channel has been flushed.
+	case l.link == nil && chanClean:
 		snapshot := l.chanView.StateSnapshot()
 
 		return fn.Some(chancloser.ShutdownBalances{
@@ -162,8 +186,8 @@ func (l *chanObserver) FinalBalances() fn.Option[chancloser.ShutdownBalances] {
 			RemoteBalance: snapshot.RemoteBalance,
 		})
 
-	// Otherwise, the link is still active and not flushed, so the balances
-	// aren't yet final.
+	// A dirty channel or an active link that has not flushed cannot report
+	// final balances.
 	default:
 		return fn.None[chancloser.ShutdownBalances]()
 	}

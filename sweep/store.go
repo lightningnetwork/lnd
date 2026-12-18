@@ -51,7 +51,8 @@ type TxRecord struct {
 	// Fee is the fee of the sweeping tx, unit is sat.
 	Fee uint64
 
-	// Published indicates whether the tx has been published.
+	// Published distinguishes a completed publication result from a durable
+	// pre-publication intent.
 	Published bool
 }
 
@@ -117,13 +118,20 @@ func deserializeTxRecord(r io.Reader) (*TxRecord, error) {
 	return &tx, nil
 }
 
-// SweeperStore stores published txes.
+// SweeperStore stores published txes and pre-publication sweep tx intents.
+// Records keep only the four core fields (~53 bytes/entry with key) and omit
+// superseded-row pruning TLVs: replaced txids remain in the store so
+// late confirmations stay recognized as ours via IsOurTx, WalletKit.ListSweeps
+// intersects ListSweeps with Wallet.ListTransactionDetails across any
+// StartHeight, and removeConflictSweepDescendants skips txids where
+// Wallet.FetchTx returns (nil, nil). Strict ownership callers query GetTx so
+// missing rows return ErrTxNotFound and database errors fail closed.
 type SweeperStore interface {
 	// IsOurTx determines whether a tx is published by us, based on its
 	// hash.
 	IsOurTx(hash chainhash.Hash) bool
 
-	// StoreTx stores a tx hash we are about to publish.
+	// StoreTx stores a sweep transaction intent or completed publication.
 	StoreTx(*TxRecord) error
 
 	// ListSweeps lists all the sweeps we have successfully published.
@@ -257,7 +265,25 @@ func migrateTxHashes(tx kvdb.RwTx, txHashesBucket kvdb.RwBucket,
 	return nil
 }
 
-// StoreTx stores that we are about to publish a tx.
+// decodeStoredTxRecord decodes stored bucket bytes into a TxRecord, mapping
+// legacy empty values to a Published record.
+func decodeStoredTxRecord(txBytes []byte) (*TxRecord, error) {
+	// For old records, we'd get an empty byte slice here. We can assume
+	// it's already been published. Although it's possible to calculate the
+	// fees and fee rate used here, we skip it as it's unlikely we'd perform
+	// RBF on these old sweeping txns.
+	//
+	// TODO(yy): remove this check once migration is added.
+	if len(txBytes) == 0 {
+		return &TxRecord{Published: true}, nil
+	}
+
+	return deserializeTxRecord(bytes.NewReader(txBytes))
+}
+
+// StoreTx stores that we are about to publish a tx. When writing a
+// pre-publication record (Published == false), any existing Published == true
+// state on that txid is preserved without mutating the caller's record.
 func (s *sweeperStore) StoreTx(tr *TxRecord) error {
 	return kvdb.Update(s.db, func(tx kvdb.RwTx) error {
 		txHashesBucket := tx.ReadWriteBucket(txHashesBucketKey)
@@ -265,14 +291,34 @@ func (s *sweeperStore) StoreTx(tr *TxRecord) error {
 			return errNoTxHashesBucket
 		}
 
+		// Copy the record locally and preserve any existing
+		// Published=true state inside the same kvdb.Update transaction
+		// so repeat pre-publication writes are serialized against
+		// publication without mutating the caller's struct.
+		record := *tr
+		if !record.Published {
+			existingBytes := txHashesBucket.Get(record.Txid[:])
+			if existingBytes != nil {
+				existing, err := decodeStoredTxRecord(
+					existingBytes,
+				)
+				if err != nil {
+					return err
+				}
+				if existing.Published {
+					record.Published = true
+				}
+			}
+		}
+
 		// Serialize tx record.
 		var b bytes.Buffer
-		err := serializeTxRecord(&b, tr)
+		err := serializeTxRecord(&b, &record)
 		if err != nil {
 			return err
 		}
 
-		return txHashesBucket.Put(tr.Txid[:], b.Bytes())
+		return txHashesBucket.Put(record.Txid[:], b.Bytes())
 	}, func() {})
 }
 
@@ -349,24 +395,9 @@ func (s *sweeperStore) GetTx(txid chainhash.Hash) (*TxRecord, error) {
 			return ErrTxNotFound
 		}
 
-		// For old records, we'd get an empty byte slice here. We can
-		// assume it's already been published. Although it's possible
-		// to calculate the fees and fee rate used here, we skip it as
-		// it's unlikely we'd perform RBF on these old sweeping
-		// transactions.
-		//
-		// TODO(yy): remove this check once migration is added.
-		if len(txBytes) == 0 {
-			tr.Published = true
-			return nil
-		}
+		tr, err = decodeStoredTxRecord(txBytes)
 
-		tr, err = deserializeTxRecord(bytes.NewReader(txBytes))
-		if err != nil {
-			return err
-		}
-
-		return nil
+		return err
 	}, func() {
 		tr = &TxRecord{}
 	})

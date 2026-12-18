@@ -391,8 +391,41 @@ func (b *readWriteBucket) DeleteNestedBucket(key []byte) error {
 	return nil
 }
 
+// newPutStatement builds the upsert once per table. All keys, values and
+// parent ids are bound parameters, so every bucket can reuse the same SQL.
+func newPutStatement(table string, root, lockRow bool) string {
+	// Select the partial unique index for this bucket. A nil bucket
+	// id binds to SQL NULL for a top-level key.
+	parent := "parent_id=$3"
+	conflict := "(key, parent_id) WHERE parent_id IS NOT NULL"
+	if root {
+		parent = "parent_id IS NULL"
+		conflict = "(key) WHERE parent_id IS NULL"
+	}
+
+	// Under REPEATABLE READ, a concurrent delete can commit after our
+	// snapshot. The unique index then allows a fresh insert even though
+	// we can still read the old row. Lock the snapshot row as part of
+	// the insert so Postgres reports a retryable serialization failure
+	// if that row was deleted.
+	//
+	// A missing row allows the insert. A NULL value identifies a bucket
+	// and suppresses the write, just like the ON CONFLICT filter below.
+	source := "VALUES($1, $2, $3)"
+	if lockRow {
+		source = "SELECT $1, $2, $3 WHERE COALESCE((" +
+			"SELECT value IS NOT NULL FROM " + table +
+			" WHERE key=$1 AND " + parent +
+			" FOR NO KEY UPDATE), TRUE)"
+	}
+
+	return "INSERT INTO " + table + " (key, value, parent_id) " +
+		source + " ON CONFLICT " + conflict +
+		" DO UPDATE SET value=$2 WHERE " + table + ".value IS NOT NULL"
+}
+
 // Put updates the value for the passed key.
-// Returns ErrKeyRequired if te passed key is empty.
+// It returns ErrKeyRequired if the passed key is empty.
 func (b *readWriteBucket) Put(key, value []byte) error {
 	if len(key) == 0 {
 		return walletdb.ErrKeyRequired
@@ -403,40 +436,13 @@ func (b *readWriteBucket) Put(key, value []byte) error {
 		value = []byte{}
 	}
 
-	var (
-		result sql.Result
-		err    error
-	)
-
-	// We are putting a value in a bucket in this table. Try to insert the
-	// key first. If the key already exists (ON CONFLICT), update the key.
-	// Do not update a NULL value, because this indicates that the key
-	// contains a sub-bucket. This case will be caught via RowsAffected
-	// below.
+	d := b.tx.db
+	stmt := d.put
 	if b.id == nil {
-		// ON CONFLICT requires the WHERE parent_id IS NULL hint to let
-		// Postgres find the NULL-parent_id unique index (<table>_unp).
-		result, err = b.tx.Exec(
-			"INSERT INTO "+b.table+" (key, value) VALUES($1, $2) "+
-				"ON CONFLICT (key) WHERE parent_id IS NULL "+
-				"DO UPDATE SET value=$2 "+
-				"WHERE "+b.table+".value IS NOT NULL",
-			key, value,
-		)
-	} else {
-		// ON CONFLICT requires the WHERE parent_id NOT IS NULL hint to
-		// let Postgres find the non-NULL-parent_id unique index
-		// (<table>_up).
-		result, err = b.tx.Exec(
-			"INSERT INTO "+b.table+" (key, value, parent_id) "+
-				"VALUES($1, $2, $3) "+
-				"ON CONFLICT (key, parent_id) "+
-				"WHERE parent_id IS NOT NULL "+
-				"DO UPDATE SET value=$2 "+
-				"WHERE "+b.table+".value IS NOT NULL",
-			key, value, b.id,
-		)
+		stmt = d.putRoot
 	}
+
+	result, err := b.tx.Exec(stmt, key, value, b.id)
 	if err != nil {
 		return mapParentBucketDeleteErr(err)
 	}

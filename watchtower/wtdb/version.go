@@ -39,7 +39,11 @@ type version struct {
 // towerDBVersions stores all versions and migrations of the tower database.
 // This list will be used when opening the database to determine if any
 // migrations must be applied.
-var towerDBVersions = []version{}
+var towerDBVersions = []version{
+	{
+		txMigration: migrateTowerSessionReservations,
+	},
+}
 
 // clientDBVersions stores all versions and migrations of the client database.
 // This list will be used when opening the database to determine if any

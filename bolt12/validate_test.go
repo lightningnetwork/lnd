@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -3401,8 +3402,9 @@ func boltTextCases() []struct {
 	}
 }
 
-// TestBoltTextFields verifies strict text validation on offers, invoice
-// requests and invoices in both directions.
+// TestBoltTextFields verifies text validation on offers, invoice requests and
+// invoices. We author only text that meets the BOLT 1 writer rules, and accept
+// any valid UTF-8 from others.
 func TestBoltTextFields(t *testing.T) {
 	t.Parallel()
 
@@ -3433,7 +3435,7 @@ func TestBoltTextFields(t *testing.T) {
 				o, time.Unix(1_700_000_000, 0),
 				bitcoinMainnetGenesisHash, nil,
 			)
-			if tc.valid {
+			if utf8.ValidString(tc.text) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorIs(t, err, ErrInvalidUTF8)
@@ -3446,16 +3448,8 @@ func TestBoltTextFields(t *testing.T) {
 
 		for _, tc := range boltTextCases() {
 			ir := validInvoiceRequest(t)
-			ir.OfferDescription = tlv.SomeRecordT(
-				tlv.NewPrimitiveRecord[tlv.TlvType10](
-					tlv.Blob(tc.text),
-				),
-			)
-			ir.OfferIssuer = tlv.SomeRecordT(
-				tlv.NewPrimitiveRecord[tlv.TlvType18](
-					tlv.Blob(tc.text),
-				),
-			)
+			// Keep the offer valid to isolate the locally authored
+			// payer note from the copied text fields.
 			ir.InvreqPayerNote = tlv.SomeRecordT(
 				tlv.NewPrimitiveRecord[tlv.TlvType89](
 					tlv.Blob(tc.text),
@@ -3472,7 +3466,13 @@ func TestBoltTextFields(t *testing.T) {
 			err = ValidateInvoiceRequestRead(
 				ir, bitcoinMainnetGenesisHash, nil,
 			)
-			if tc.valid {
+			switch {
+			// The fixture already has a signature. Changing the
+			// note invalidates it, but the reader accepts the text.
+			case !tc.valid && utf8.ValidString(tc.text):
+				require.ErrorIs(t, err, ErrInvalidSignature)
+
+			case tc.valid:
 				priv, _ := bobKey()
 				sig, signErr := SignInvoiceRequest(ir, priv)
 				require.NoError(t, signErr)
@@ -3485,7 +3485,8 @@ func TestBoltTextFields(t *testing.T) {
 					ir, bitcoinMainnetGenesisHash, nil,
 				)
 				require.NoError(t, err)
-			} else {
+
+			default:
 				require.ErrorIs(t, err, ErrInvalidUTF8)
 			}
 		}
@@ -3512,8 +3513,10 @@ func TestBoltTextFields(t *testing.T) {
 				),
 			)
 
+			// Every text field in an invoice is copied from the
+			// invoice request, so only malformed UTF-8 fails.
 			err := validateInvoiceWrite(inv)
-			if tc.valid {
+			if utf8.ValidString(tc.text) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorIs(t, err, ErrInvalidUTF8)
@@ -3523,7 +3526,7 @@ func TestBoltTextFields(t *testing.T) {
 				inv, bitcoinMainnetGenesisHash,
 				InvoiceKnownFeatures{},
 			)
-			if tc.valid {
+			if utf8.ValidString(tc.text) {
 				priv, _ := bobKey()
 				sig, signErr := SignInvoice(inv, priv)
 				require.NoError(t, signErr)
@@ -3542,6 +3545,60 @@ func TestBoltTextFields(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestInvoiceRequestCopiedText checks that signing a request for a legacy
+// offer only applies the writer rules to our own payer note.
+func TestInvoiceRequestCopiedText(t *testing.T) {
+	t.Parallel()
+
+	priv, _ := bobKey()
+	for _, tc := range []struct {
+		name        string
+		description string
+		issuer      string
+		wantErr     error
+	}{
+		{"legacy offer", "dev 👩‍💻", "shop\u200b", nil},
+		{"malformed description", "dev\xff", "shop", ErrInvalidUTF8},
+		{"malformed issuer", "dev", "shop\xff", ErrInvalidUTF8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ir := validInvoiceRequest(t)
+			ir.OfferDescription = tlv.SomeRecordT(
+				tlv.NewPrimitiveRecord[tlv.TlvType10](
+					tlv.Blob(tc.description),
+				),
+			)
+			ir.OfferIssuer = tlv.SomeRecordT(
+				tlv.NewPrimitiveRecord[tlv.TlvType18](
+					tlv.Blob(tc.issuer),
+				),
+			)
+			ir.InvreqPayerNote = tlv.SomeRecordT(
+				tlv.NewPrimitiveRecord[tlv.TlvType89](
+					tlv.Blob("thanks"),
+				),
+			)
+
+			sig, err := SignInvoiceRequest(ir, priv)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			ir.Signature = tlv.SomeRecordT(
+				tlv.NewPrimitiveRecord[tlv.TlvType240](sig),
+			)
+			encoded, err := ir.EncodeSigned()
+			require.NoError(t, err)
+			decoded, err := DecodeInvoiceRequest(encoded)
+			require.NoError(t, err)
+			require.NoError(t, ValidateInvoiceRequestRead(
+				decoded, bitcoinMainnetGenesisHash, nil,
+			))
+		})
+	}
 }
 
 // TestValidateOfferReadVectors parses and evaluates all test vectors in

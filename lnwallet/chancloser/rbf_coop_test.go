@@ -350,18 +350,18 @@ func (r *rbfCloserTestHarness) expectShutdownEvents(expect shutdownExpect) {
 		r.chanObserver.On("DisableIncomingAdds").Return(nil)
 	}
 
-	// If a close is in progress, this is an RBF iteration, the link has
-	// already been cleaned up, so we don't expect any assertions, other
-	// than to check the closing state.
+	r.chanObserver.On(
+		"MarkShutdownSent", mock.Anything, expect.isInitiator,
+	).Return(nil)
+
+	// If a close is in progress, this is an RBF iteration, so the link and
+	// graph have already been cleaned up. Persisting the selected script is
+	// still required before the shutdown can be sent.
 	if expect.finalBalances.IsSome() {
 		return
 	}
 
 	r.chanObserver.On("DisableOutgoingAdds").Return(nil)
-
-	r.chanObserver.On(
-		"MarkShutdownSent", mock.Anything, expect.isInitiator,
-	).Return(nil)
 
 	r.chanObserver.On("DisableChannel").Return(nil)
 }
@@ -1401,21 +1401,69 @@ func TestRbfChannelActiveTransitions(t *testing.T) {
 		closeHarness.assertStateTransitions(&CloseFin{})
 	})
 
-	// If we send in a local shutdown event, but fail to get an addr, the
-	// state machine should terminate.
+	// If we send in a local shutdown event without an upfront or explicit
+	// delivery script, channel disablement runs first and a wallet
+	// derivation failure aborts before mutating link adds, persisting
+	// ShutdownInfo, or sending any wire message.
 	t.Run("local_initiated_close_addr_fail", func(t *testing.T) {
+		// Arrange: create a closer with no preset delivery script whose
+		// channel still requires disablement, and configure wallet
+		// script derivation to fail.
 		closeHarness := newCloser(t, &harnessCfg{})
 		defer closeHarness.stopAndAssert()
 
+		closeHarness.chanObserver.On("FinalBalances").Return(
+			fn.None[ShutdownBalances](),
+		).Once()
+		closeHarness.chanObserver.On("DisableChannel").Return(
+			nil,
+		).Once()
 		closeHarness.failNewAddrFunc()
 
-		// We don't specify an upfront shutdown addr, and don't specify
-		// on here in the vent, so we should call new addr, but then
-		// fail.
+		// Act: initiate a local cooperative close so sendShutdownEvents
+		// attempts wallet script derivation after DisableChannel.
+		closeHarness.sendEventAndExpectFailure(
+			ctx, &SendShutdown{}, errfailAddr,
+		)
+
+		// Assert: the closer reported errfailAddr and remained in
+		// ChannelActive without disabling outgoing adds, persisting
+		// ShutdownInfo, or sending messages.
+		closeHarness.assertNoStateTransitions()
+		closeHarness.chanObserver.AssertNotCalled(
+			t, "DisableOutgoingAdds",
+		)
+		closeHarness.chanObserver.AssertNotCalled(
+			t, "MarkShutdownSent", mock.Anything, mock.Anything,
+		)
+		closeHarness.daemonAdapters.AssertNotCalled(
+			t, "SendMessages", mock.Anything, mock.Anything,
+		)
+	})
+
+	// A clean channel without a link can report final balances before its
+	// first shutdown. A persistence failure must prevent the send event
+	// from being emitted even on that fast path.
+	t.Run("local_initiated_close_persist_fail", func(t *testing.T) {
+		closeHarness := newCloser(t, &harnessCfg{
+			localUpfrontAddr: fn.Some(localAddr),
+		})
+		defer closeHarness.stopAndAssert()
+
+		closeHarness.chanObserver.On("FinalBalances").Return(
+			fn.Some(ShutdownBalances{}),
+		)
+		closeHarness.chanObserver.On(
+			"MarkShutdownSent", mock.Anything, true,
+		).Return(errfailAddr)
+
 		closeHarness.sendEventAndExpectFailure(
 			ctx, &SendShutdown{}, errfailAddr,
 		)
 		closeHarness.assertNoStateTransitions()
+		closeHarness.daemonAdapters.AssertNotCalled(
+			t, "SendMessages", mock.Anything, mock.Anything,
+		)
 	})
 
 	// Initiating the shutdown should have us transition to the shutdown
@@ -1600,6 +1648,62 @@ func TestRbfChannelActiveTransitions(t *testing.T) {
 			ctx, shutdownEvent, ErrTaprootShutdownNonceMissing,
 		)
 		closeHarness.assertNoStateTransitions()
+	})
+
+	// If the remote party initiates a shutdown while DisableChannel fails
+	// (for example, before the channel edge exists in the graph), the
+	// failure is logged and the close continues: the state machine derives
+	// and persists one delivery script and moves to ShutdownPending without
+	// reporting an error to the peer.
+	t.Run("remote_initiated_disable_channel_fail", func(t *testing.T) {
+		// Arrange: create a closer with no local upfront shutdown
+		// script so the delivery script is derived, and configure
+		// DisableChannel to fail. The error reporter mock has no
+		// ReportError expectation, so reporting the failure would
+		// fail the test.
+		closeHarness := newCloser(t, &harnessCfg{})
+		defer closeHarness.stopAndAssert()
+
+		closeHarness.chanObserver.On("FinalBalances").Return(
+			fn.None[ShutdownBalances](),
+		)
+		closeHarness.chanObserver.On("NoDanglingUpdates").Return(
+			false,
+		).Maybe()
+		closeHarness.chanObserver.On("DisableChannel").Return(
+			errors.New("edge not found"),
+		).Once()
+		closeHarness.chanObserver.On("DisableOutgoingAdds").Return(
+			nil,
+		).Once()
+		closeHarness.chanObserver.On("DisableIncomingAdds").Return(
+			nil,
+		).Once()
+		closeHarness.chanObserver.On(
+			"MarkShutdownSent", mock.Anything, false,
+		).Return(nil).Once()
+
+		// Act: deliver a valid inbound ShutdownReceived event from the
+		// remote peer.
+		validRemoteAddr := lnwire.DeliveryAddress(append(
+			[]byte{txscript.OP_0, txscript.OP_DATA_20},
+			bytes.Repeat([]byte{0x02}, 20)...,
+		))
+		closeHarness.chanCloser.SendEvent(ctx, &ShutdownReceived{
+			ShutdownScript: validRemoteAddr,
+		})
+
+		// Assert: the closer reached ShutdownPending with the remote
+		// script, and the derived local script was persisted once.
+		closeHarness.assertStateTransitions(&ShutdownPending{})
+		currentState := assertStateT[*ShutdownPending](closeHarness)
+		require.Equal(
+			t, validRemoteAddr,
+			currentState.ShutdownScripts.RemoteDeliveryScript,
+		)
+		closeHarness.chanObserver.AssertNumberOfCalls(
+			t, "MarkShutdownSent", 1,
+		)
 	})
 
 	// Any other event should be ignored.

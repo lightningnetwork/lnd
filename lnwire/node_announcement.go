@@ -55,7 +55,7 @@ func NewNodeAlias(s string) (NodeAlias, error) {
 }
 
 // ParseNodeAlias reconstructs an unpadded alias from wire or stored data,
-// applying the BOLT 1 reader rules.
+// requiring valid UTF-8 without NUL characters.
 func ParseNodeAlias(s string) (NodeAlias, error) {
 	var n NodeAlias
 
@@ -64,8 +64,8 @@ func ParseNodeAlias(s string) (NodeAlias, error) {
 			len(s))
 	}
 
-	if err := ValidateBoltText([]byte(s)); err != nil {
-		return n, &ErrInvalidNodeAlias{cause: err}
+	if err := validateAliasText([]byte(s)); err != nil {
+		return n, err
 	}
 
 	copy(n[:], []byte(s))

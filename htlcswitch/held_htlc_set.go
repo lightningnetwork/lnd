@@ -61,6 +61,11 @@ type offChainHeld struct {
 	// autoFailHeight is the block height at which the held off-chain HTLC
 	// must be failed back to avoid forcing the incoming channel closed.
 	autoFailHeight uint32
+
+	// requiresAuth is true if the forward may only be resumed by an
+	// explicit interceptor resolution. Such entries are never released on
+	// an optional interceptor disconnect.
+	requiresAuth bool
 }
 
 // Assert that offChainHeld implements heldEntry.
@@ -68,7 +73,9 @@ var _ heldEntry = (*offChainHeld)(nil)
 
 // newOffChainHeld creates a held off-chain HTLC entry and validates that it has
 // a positive auto-fail height.
-func newOffChainHeld(fwd InterceptedForward) (*offChainHeld, error) {
+func newOffChainHeld(fwd InterceptedForward,
+	requiresAuth bool) (*offChainHeld, error) {
+
 	if fwd == nil {
 		return nil, errNilHeldForward
 	}
@@ -88,6 +95,7 @@ func newOffChainHeld(fwd InterceptedForward) (*offChainHeld, error) {
 	return &offChainHeld{
 		fwd:            fwd,
 		autoFailHeight: uint32(autoFailHeight),
+		requiresAuth:   requiresAuth,
 	}, nil
 }
 
@@ -254,13 +262,15 @@ func (h *heldHtlcSet) forEach(cb func(InterceptedForward)) {
 // releaseAllOffChainHeld releases off-chain entries when the optional
 // interceptor disconnects. On-chain entries are kept because there is no link
 // flow to resume, preserving the replay/settle handle while contractcourt waits
-// for the preimage or on-chain expiry.
+// for the preimage or on-chain expiry. Off-chain entries that require explicit
+// authorization are kept as well, until the interceptor reconnects and
+// resolves them or they expire.
 func (h *heldHtlcSet) releaseAllOffChainHeld() []heldHtlcReleaseError {
 	var errs []heldHtlcReleaseError
 
 	for key, entry := range h.set {
 		offChain, ok := entry.(*offChainHeld)
-		if !ok {
+		if !ok || offChain.requiresAuth {
 			continue
 		}
 
@@ -345,6 +355,21 @@ func (h *heldHtlcSet) exists(key models.CircuitKey) bool {
 // exists, the duplicate is ignored because callers should have handled it
 // before insertion.
 func (h *heldHtlcSet) addOffChain(fwd InterceptedForward) error {
+	return h.addOffChainEntry(fwd, false)
+}
+
+// addAuthRequiredOffChain adds an off-chain forward to the set that may only be
+// resumed by an explicit interceptor resolution. It is kept when an optional
+// interceptor disconnects instead of being released into the switch.
+func (h *heldHtlcSet) addAuthRequiredOffChain(fwd InterceptedForward) error {
+	return h.addOffChainEntry(fwd, true)
+}
+
+// addOffChainEntry adds an off-chain forward to the set, recording whether it
+// requires explicit authorization.
+func (h *heldHtlcSet) addOffChainEntry(fwd InterceptedForward,
+	requiresAuth bool) error {
+
 	if fwd == nil {
 		return errNilHeldForward
 	}
@@ -356,7 +381,7 @@ func (h *heldHtlcSet) addOffChain(fwd InterceptedForward) error {
 		return nil
 	}
 
-	entry, err := newOffChainHeld(fwd)
+	entry, err := newOffChainHeld(fwd, requiresAuth)
 	if err != nil {
 		return err
 	}

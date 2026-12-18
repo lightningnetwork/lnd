@@ -5,6 +5,8 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/input"
@@ -555,6 +557,67 @@ func TestVerifyConstraintsHtlcCapacity(t *testing.T) {
 			}
 
 			require.ErrorContains(t, err, test.err)
+		})
+	}
+}
+
+// TestLeaseReservationExpiryIsBlockHeight verifies that NewChannelReservation
+// accepts block-height expiries for script-enforced lease channels and rejects
+// missing expiries or locktimes at or above the timestamp threshold.
+func TestLeaseReservationExpiryIsBlockHeight(t *testing.T) {
+	t.Parallel()
+
+	const threshold = uint32(txscript.LockTimeThreshold)
+
+	tests := []struct {
+		name   string
+		expiry uint32
+		err    string
+	}{
+		{
+			name: "missing expiry",
+			err:  "missing absolute expiration",
+		},
+		{
+			name:   "largest block height",
+			expiry: threshold - 1,
+		},
+		{
+			name:   "timestamp threshold",
+			expiry: threshold,
+			err:    "is not a block height",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a script-enforced lease reservation request
+			// with the test case's expiry value.
+			const capacity = btcutil.Amount(100_000)
+			req := &InitFundingReserveMsg{
+				CommitType: CommitmentTypeScriptEnforcedLease,
+			}
+
+			// Act by constructing the channel reservation with the
+			// configured lease expiry.
+			reservation, err := NewChannelReservation(
+				capacity, capacity, &LightningWallet{}, 0,
+				&chainhash.Hash{}, test.expiry, req,
+			)
+
+			// Assert invalid expiries return the expected error and
+			// valid block heights are recorded on the reservation.
+			if test.err != "" {
+				require.ErrorContains(t, err, test.err)
+				require.Nil(t, reservation)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, test.expiry, reservation.LeaseExpiry())
 		})
 	}
 }

@@ -1332,3 +1332,60 @@ func requireSettleResolution(t *testing.T, resolution HtlcResolution,
 	require.True(t, ok)
 	require.Equal(t, expected, settleResolution.Outcome)
 }
+
+// TestUpdateLegacyRejectsBlindedInvoice checks that an HTLC that reaches the
+// legacy update path for a blinded invoice is rejected. A blinded invoice only
+// advertises an optional payment address, so the payment address check cannot
+// stand in for the path ID carried by a blinded payment; without the invoice
+// type guard any HTLC that knows the payment hash would settle it.
+func TestUpdateLegacyRejectsBlindedInvoice(t *testing.T) {
+	t.Parallel()
+
+	ctx, invoice := newLegacyUpdateTestContext(t, ContractOpen)
+
+	// A blinded invoice sets the blinded paths feature bit, and the RPC
+	// server only advertises an optional payment address for it because
+	// the address travels inside the blinded path instead.
+	invoice.Terms.PaymentAddr = [32]byte{9}
+	invoice.Terms.Features = lnwire.NewFeatureVector(
+		lnwire.NewRawFeatureVector(
+			lnwire.TLVOnionPayloadRequired,
+			lnwire.PaymentAddrOptional,
+			lnwire.Bolt11BlindedPathsRequired,
+		),
+		lnwire.Features,
+	)
+	require.True(t, invoice.IsBlinded())
+
+	// The HTLC carries neither an MPP record nor a path ID, which is what
+	// routes it to the legacy update path.
+	require.Nil(t, ctx.mpp)
+	require.Nil(t, ctx.pathID)
+
+	update, resolution, err := updateInvoice(ctx, invoice)
+	require.NoError(t, err)
+	require.Nil(t, update)
+	requireFailResolution(t, resolution, ResultHtlcInvoiceTypeMismatch)
+}
+
+// TestUpdateLegacyAcceptsUnblindedLegacyInvoice checks that the blinded-invoice
+// guard in the legacy update path does not affect the invoices that path exists
+// to serve: an invoice created before the payment address was required, or a
+// plain keysend payment.
+func TestUpdateLegacyAcceptsUnblindedLegacyInvoice(t *testing.T) {
+	t.Parallel()
+
+	ctx, invoice := newLegacyUpdateTestContext(t, ContractOpen)
+
+	// Pin the payment address check to a value the HTLC does not carry, so
+	// only the invoice type guard can let this payment through. The invoice
+	// has no feature bits set, so no payment address is required of the
+	// payer.
+	invoice.Terms.PaymentAddr = [32]byte{9}
+	require.False(t, invoice.IsBlinded())
+
+	update, resolution, err := updateInvoice(ctx, invoice)
+	require.NoError(t, err)
+	require.NotNil(t, update)
+	requireSettleResolution(t, resolution, ResultSettled)
+}

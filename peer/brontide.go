@@ -3840,6 +3840,49 @@ func (p *Brontide) ChannelSnapshots() []*channeldb.ChannelSnapshot {
 	return snapshots
 }
 
+// rbfDeliveryScript returns the script the RBF coop close state machine
+// should put in the shutdown message it sends for the target channel.
+//
+// The script we last sent is persisted by MarkShutdownSent as the channel's
+// ShutdownInfo. Reusing it when no explicit script is provided keeps a peer
+// from driving an unbounded number of fresh wallet addresses: the closer is
+// re-initialized after every protocol error, so a delivery script that always
+// asked the wallet for a new address would advance the address index once per
+// peer-initiated shutdown. A large enough gap makes a seed-only restore miss
+// the channel's outputs.
+func (p *Brontide) rbfDeliveryScript(
+	channel *lnwallet.LightningChannel) (lnwire.DeliveryAddress, error) {
+
+	shutdownInfo, err := channel.State().ShutdownInfo()
+	switch {
+	// We've already sent a shutdown for this channel, so reuse the script
+	// that one carried when no explicit or upfront script takes precedence.
+	case err == nil:
+		var deliveryScript lnwire.DeliveryAddress
+		shutdownInfo.WhenSome(func(info channeldb.ShutdownInfo) {
+			deliveryScript = info.DeliveryScript.Val
+		})
+
+		if len(deliveryScript) == 0 {
+			return nil, fmt.Errorf(
+				"stored shutdown script is empty",
+			)
+		}
+
+		return deliveryScript, nil
+
+	// An error other than "no shutdown info" is a real failure.
+	case !errors.Is(err, channeldb.ErrNoShutdownInfo):
+		return nil, fmt.Errorf("unable to fetch shutdown info: %w",
+			err)
+
+	// We haven't sent a shutdown for this channel yet, so this is the
+	// first script we derive for it.
+	default:
+		return p.genDeliveryScript()
+	}
+}
+
 // genDeliveryScript returns a new script to be used to send our funds to in
 // the case of a cooperative channel close negotiation.
 func (p *Brontide) genDeliveryScript() ([]byte, error) {
@@ -4289,9 +4332,9 @@ func (p *Brontide) restartCoopClose(lnChan *lnwallet.LightningChannel) (
 	// tx exists, fall through and re-drive the close negotiation via
 	// ShutdownInfo or LocalUpfrontShutdownScript.
 	//
-	// BOLT#2 requires that we retransmit Shutdown exactly, but doing so
-	// would mean persisting the RPC-provided close script.  Instead use
-	// the LocalUpfrontShutdownScript or generate a script.
+	// Prefer the persisted script on restart. If one does not exist, the
+	// RBF state machine selects and persists its script before sending. The
+	// legacy closer instead uses the upfront script or derives one below.
 	c := lnChan.State()
 	_, err := c.BroadcastedCooperative()
 
@@ -4333,17 +4376,10 @@ func (p *Brontide) restartCoopClose(lnChan *lnwallet.LightningChannel) (
 		})
 
 	case errors.Is(err, channeldb.ErrNoShutdownInfo):
-		deliveryScript = c.LocalShutdownScript
-		if len(deliveryScript) == 0 {
-			var err error
-			deliveryScript, err = p.genDeliveryScript()
-			if err != nil {
-				p.log.Errorf("unable to gen delivery script: "+
-					"%v", err)
+	}
 
-				return nil, fmt.Errorf("close addr unavailable")
-			}
-		}
+	if err == nil && len(deliveryScript) == 0 {
+		return nil, fmt.Errorf("stored shutdown script is empty")
 	}
 
 	// If the new RBF co-op close is negotiated and usable for this
@@ -4365,6 +4401,25 @@ func (p *Brontide) restartCoopClose(lnChan *lnwallet.LightningChannel) (
 		)
 
 		return nil, err
+	}
+
+	// The legacy closer needs its delivery script before it is created.
+	// Keep this fallback below the RBF branch so a restart without stored
+	// shutdown info does not derive and discard an address before the RBF
+	// state machine derives the one it will actually send.
+	if len(deliveryScript) == 0 {
+		deliveryScript = c.LocalShutdownScript
+		if len(deliveryScript) == 0 {
+			deliveryScript, err = p.genDeliveryScript()
+			if err != nil {
+				p.log.Errorf(
+					"unable to gen delivery script: %v",
+					err,
+				)
+
+				return nil, fmt.Errorf("close addr unavailable")
+			}
+		}
 	}
 
 	// Compute an ideal fee.
@@ -4961,6 +5016,16 @@ func (p *Brontide) initRbfChanCloser(
 
 	link := p.fetchLinkFromKeyAndCid(chanID)
 
+	// Without a link, a dirty channel cannot report final balances or
+	// receive a flush event. Refuse to create a closer that would stall.
+	if link == nil && !channel.IsChannelClean() {
+		return nil, fmt.Errorf(
+			"ChannelPoint(%v): cannot initialize RBF "+
+				"closer for dirty channel without a link",
+			channel.ChannelPoint(),
+		)
+	}
+
 	_, startingHeight, err := p.cfg.ChainIO.GetBestBlock()
 	if err != nil {
 		return nil, fmt.Errorf("cannot obtain best block: %w", err)
@@ -5017,7 +5082,7 @@ func (p *Brontide) initRbfChanCloser(
 			channel.LocalUpfrontShutdownScript(),
 		),
 		NewDeliveryScript: func() (lnwire.DeliveryAddress, error) {
-			return p.genDeliveryScript()
+			return p.rbfDeliveryScript(channel)
 		},
 		FeeEstimator:            &chancloser.SimpleCoopFeeEstimator{},
 		AuxCloser:               p.cfg.AuxChanCloser,
@@ -5026,6 +5091,7 @@ func (p *Brontide) initRbfChanCloser(
 		CloseSigner:             channel,
 		ChanObserver: newChanObserver(
 			channel, link, p.cfg.ChanStatusMgr,
+			channel.State().ShutdownInfo,
 		),
 	}
 

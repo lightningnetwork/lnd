@@ -78,6 +78,14 @@ func TestValidatePeerAlias(t *testing.T) {
 		{name: "lookup failure",
 			err:   errors.New("database unavailable"),
 			alias: alias, wantErr: true},
+		{name: "zero alias", alias: lnwire.ShortChannelID{},
+			wantErr: true},
+		{name: "zero alias on a known edge",
+			point: channelPoint, alias: lnwire.ShortChannelID{},
+			wantErr: true},
+		{name: "zero alias with a failing lookup",
+			err:   errors.New("database unavailable"),
+			alias: lnwire.ShortChannelID{}, wantErr: true},
 	}
 
 	for _, test := range tests {
@@ -576,6 +584,18 @@ func TestResolveSelfNodeAlias(t *testing.T) {
 		},
 		{
 			name: "legacy stored alias", stored: "my\tnode",
+			want: "my\tnode",
+		},
+		{
+			name: "configured legacy alias", configured: "👨‍💻",
+			want: "👨‍💻",
+		},
+		{
+			name: "stored alias with NUL", stored: "a\x00b",
+			want: defaultAlias,
+		},
+		{
+			name: "invalid stored alias", stored: "my\xffnode",
 			want: defaultAlias,
 		},
 		{
@@ -592,8 +612,10 @@ func TestResolveSelfNodeAlias(t *testing.T) {
 		})
 	}
 
-	_, err := resolveSelfNodeAlias("invalid\talias", "valid", vertex)
-	require.ErrorContains(t, err, "invalid configured alias")
+	for _, alias := range []string{"invalid\xffalias", "a\x00b"} {
+		_, err := resolveSelfNodeAlias(alias, "valid", vertex)
+		require.ErrorContains(t, err, "invalid configured alias")
+	}
 }
 
 func TestPrunePersistentPeerConnection(t *testing.T) {

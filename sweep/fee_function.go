@@ -15,7 +15,8 @@ var (
 	// the fee function while it's already at its max.
 	ErrMaxPosition = errors.New("position already at max")
 
-	// ErrZeroFeeRateDelta is returned when the fee rate delta is zero.
+	// ErrZeroFeeRateDelta is returned when a wallet-funded sweep cannot
+	// form an increasing linear fee curve across a multi-block deadline.
 	ErrZeroFeeRateDelta = errors.New("fee rate delta is zero")
 
 	// errStartingFeeRateTooHigh indicates the initial rate exceeds the
@@ -172,22 +173,12 @@ func NewLinearFeeFunction(maxFeeRate chainfee.SatPerKWeight,
 	end := l.endingFeeRate
 
 	// The starting and ending fee rates are in sat/kw, so we need to
-	// convert them to msat/kw by multiplying by 1000.
+	// convert them to msat/kw by multiplying by 1000. When the estimated
+	// starting fee rate is capped at endingFeeRate (or the per-block step
+	// truncates to zero), deltaFeeRate is zero and the sweep still starts
+	// immediately instead of deferring until the deadline block.
 	delta := btcutil.Amount(end - start).MulF64(1000 / float64(l.width))
 	l.deltaFeeRate = mSatPerKWeight(delta)
-
-	// We only allow the delta to be zero if the width is one - when the
-	// delta is zero, it means the starting and ending fee rates are the
-	// same, which means there's nothing to increase, so any width greater
-	// than 1 doesn't provide any utility. This could happen when the
-	// budget is too small.
-	if l.deltaFeeRate == 0 && l.width != 1 {
-		log.Errorf("Failed to init fee function: startingFeeRate=%v, "+
-			"endingFeeRate=%v, width=%v, delta=%v", start, end,
-			l.width, l.deltaFeeRate)
-
-		return nil, ErrZeroFeeRateDelta
-	}
 
 	// Attach the calculated values to the fee function.
 	l.startingFeeRate = start
@@ -217,7 +208,26 @@ func (l *LinearFeeFunction) FeeRate() chainfee.SatPerKWeight {
 //
 // NOTE: part of the FeeFunction interface.
 func (l *LinearFeeFunction) Increment() (bool, error) {
-	return l.increaseFeeRate(l.position + 1)
+	// If the fee rate has already reached the ending fee rate, advance
+	// directly to the terminal position so callers do not step across
+	// redundant flat positions.
+	if l.currentFeeRate >= l.endingFeeRate {
+		l.position = l.width
+
+		return false, ErrMaxPosition
+	}
+
+	nextPosition := l.position + 1
+
+	// When integer truncation produces a zero per-block delta while the
+	// current fee rate is still below endingFeeRate, every position before
+	// width yields startingFeeRate. Skip intermediate flat positions to
+	// width-1 so the final step advances to endingFeeRate on the next call.
+	if l.deltaFeeRate == 0 && nextPosition < l.width {
+		nextPosition = l.width - 1
+	}
+
+	return l.increaseFeeRate(nextPosition)
 }
 
 // IncreaseFeeRate calculate a new position using the given conf target, and

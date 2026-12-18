@@ -2,6 +2,7 @@ package bitcoindnotify
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/chainntnfs"
+	"github.com/lightningnetwork/lnd/chainntnfs/internal/rescan"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/queue"
 )
@@ -30,6 +32,10 @@ const (
 	// interface.
 	notifierTypeRPCPolling = "bitcoind-rpc-polling"
 )
+
+// errTxNotInMempool indicates that a cached mempool spender is already
+// confirmed and therefore no longer present in the live mempool.
+var errTxNotInMempool = errors.New("tx not in mempool")
 
 // TODO(roasbeef): generalize struct below:
 //  * move chans to config
@@ -84,7 +90,7 @@ var _ chainntnfs.ChainNotifier = (*BitcoindNotifier)(nil)
 
 // Ensure BitcoindNotifier implements the MempoolWatcher interface at compile
 // time.
-var _ chainntnfs.MempoolWatcher = (*BitcoindNotifier)(nil)
+var _ chainntnfs.MempoolWatcherWithError = (*BitcoindNotifier)(nil)
 
 // New returns a new BitcoindNotifier instance. This function assumes the
 // bitcoind node detailed in the passed configuration is already running, and
@@ -851,17 +857,19 @@ func (b *BitcoindNotifier) RegisterSpendNtfn(outpoint *wire.OutPoint,
 			return nil, err
 		}
 
-		spentHeight := uint32(blockHeight)
-		chainntnfs.Log.Debugf("Outpoint(%v) has spent at height %v",
-			outpoint, spentHeight)
+		creationHeight := uint32(blockHeight)
+		chainntnfs.Log.Debugf("Outpoint(%v) was created at height %v",
+			outpoint, creationHeight)
 
-		// Since the tx has already been spent at spentHeight, the
-		// heightHint specified by the caller is no longer relevant. We
-		// now update the starting height to be the spent height to make
-		// sure we won't miss it in the rescan.
-		if spentHeight != ntfn.HistoricalDispatch.StartHeight {
-			ntfn.HistoricalDispatch.StartHeight = spentHeight
-		}
+		// The index only says when the outpoint was created, so we may
+		// only adopt that height when the outpoint is the output we
+		// are watching. A caller watching a script that the outpoint
+		// does not pay to keeps its own height hint.
+		ntfn.HistoricalDispatch.StartHeight =
+			rescan.SpendStartHeight(
+				ntfn.HistoricalDispatch.StartHeight,
+				creationHeight, tx, outpoint, pkScript,
+			)
 	}
 
 	// Now that we've determined the starting point of our rescan, we can
@@ -1131,18 +1139,95 @@ func (b *BitcoindNotifier) CancelMempoolSpendEvent(
 func (b *BitcoindNotifier) LookupInputMempoolSpend(
 	op wire.OutPoint) fn.Option[wire.MsgTx] {
 
-	// Find the spending txid.
 	txid, found := b.chainConn.LookupInputMempoolSpend(op)
 	if !found {
 		return fn.None[wire.MsgTx]()
 	}
 
-	// Query the spending tx using the id.
 	tx, err := b.chainConn.GetRawTransaction(&txid)
 	if err != nil {
-		// TODO(yy): enable logging errors in this package.
 		return fn.None[wire.MsgTx]()
 	}
 
 	return fn.Some(*tx.MsgTx().Copy())
+}
+
+// LookupMempoolSpendsErr queries each known outpoint against the backend and
+// returns its current mempool spender. A non-nil gettxout result proves the
+// output is currently unspent. Otherwise the notifier's mempool index must
+// identify a spender; an absent index entry is inconclusive and fails closed.
+//
+// NOTE: part of the MempoolWatcherWithError interface.
+func (b *BitcoindNotifier) LookupMempoolSpendsErr(
+	outpoints []wire.OutPoint) (map[wire.OutPoint]wire.MsgTx, error) {
+
+	spends := make(map[wire.OutPoint]wire.MsgTx)
+	transactions := make(map[chainhash.Hash]wire.MsgTx)
+	for _, outpoint := range outpoints {
+		utxo, err := b.chainConn.GetTxOut(
+			&outpoint.Hash, outpoint.Index, true,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if utxo != nil {
+			continue
+		}
+
+		spendHash, found := b.chainConn.LookupInputMempoolSpend(
+			outpoint,
+		)
+		if !found {
+			return nil, fmt.Errorf(
+				"spender lookup inconclusive for %v", outpoint,
+			)
+		}
+
+		spend, ok := transactions[spendHash]
+		if !ok {
+			rawTx, err := b.chainConn.GetRawTransactionVerbose(
+				&spendHash,
+			)
+			if err != nil {
+				return nil, err
+			}
+
+			// Fail closed if the spender already confirmed while a
+			// stale entry still lingers in the event cache.
+			if rawTx.BlockHash != "" || rawTx.Confirmations > 0 {
+				return nil, fmt.Errorf("%w: tx %v is confirmed",
+					errTxNotInMempool, spendHash)
+			}
+
+			rawBytes, err := hex.DecodeString(rawTx.Hex)
+			if err != nil {
+				return nil, err
+			}
+
+			parsedTx, err := btcutil.NewTxFromBytes(rawBytes)
+			if err != nil {
+				return nil, err
+			}
+
+			spend = *parsedTx.MsgTx().Copy()
+			transactions[spendHash] = spend
+		}
+
+		found = false
+		for _, txIn := range spend.TxIn {
+			if txIn.PreviousOutPoint == outpoint {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf(
+				"transaction %v does not spend %v", spendHash,
+				outpoint,
+			)
+		}
+		spends[outpoint] = spend
+	}
+
+	return spends, nil
 }

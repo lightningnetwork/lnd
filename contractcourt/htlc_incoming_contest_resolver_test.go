@@ -5,9 +5,11 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/chainntnfs"
@@ -24,6 +26,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
+	"github.com/lightningnetwork/lnd/sweep"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
@@ -107,6 +110,7 @@ func TestHtlcIncomingResolverFwdContestedTimeout(t *testing.T) {
 	})
 
 	ctx.waitForResult(false)
+	require.Zero(t, ctx.registry.expiryCalls.Load())
 }
 
 // TestHtlcIncomingResolverFwdTimeout tests resolution of a forwarded htlc that
@@ -115,11 +119,444 @@ func TestHtlcIncomingResolverFwdTimeout(t *testing.T) {
 	t.Parallel()
 	defer timeout()()
 
-	ctx := newIncomingResolverTestContext(t, true)
-	ctx.witnessBeacon.lookupPreimage[testResHash] = testResPreimage
+	ctx := newIncomingResolverTestContext(t, false)
 	ctx.resolver.htlcExpiry = 90
 	ctx.resolve()
 	ctx.waitForResult(false)
+	require.Zero(t, ctx.registry.notifyCalls.Load())
+	require.Zero(t, ctx.registry.expiryCalls.Load())
+}
+
+// TestHtlcIncomingResolverLaunchResolveRace asserts that a Resolve call which
+// passed its initial ownership check cannot abandon the HTLC after a concurrent
+// Launch applies the preimage.
+func TestHtlcIncomingResolverLaunchResolveRace(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		isExit   bool
+		preimage lntypes.Preimage
+		setup    func(*incomingResolverTestContext)
+	}{
+		{
+			name:     "forwarded expired",
+			preimage: testResPreimage,
+			setup: func(ctx *incomingResolverTestContext) {
+				ctx.resolver.htlcExpiry = 90
+			},
+		},
+		{
+			name:     "forwarded zero preimage expired",
+			preimage: lntypes.Preimage{},
+			setup: func(ctx *incomingResolverTestContext) {
+				ctx.resolver.htlcExpiry = 90
+			},
+		},
+		{
+			name:     "exit registry failure",
+			isExit:   true,
+			preimage: testResPreimage,
+			setup: func(ctx *incomingResolverTestContext) {
+				ctx.registry.notifyResolution =
+					invoices.NewFailResolution(
+						testResCircuitKey,
+						testAcceptHeight,
+						invoices.ResultExpiryTooSoon,
+					)
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			defer timeout()()
+
+			ctx := newIncomingResolverTestContext(
+				t, testCase.isExit,
+			)
+			epochRegistered := make(chan struct{}, 1)
+			ctx.resolver.Notifier = &epochRegistrationNotifier{
+				ChainNotifier: ctx.notifier,
+				registered:    epochRegistered,
+			}
+			ctx.resolver.htlc.RHash = testCase.preimage.Hash()
+			hash := ctx.resolver.htlc.RHash
+			ctx.witnessBeacon.lookupPreimage[hash] =
+				testCase.preimage
+			testCase.setup(ctx)
+
+			successTx := &wire.MsgTx{
+				TxIn: []*wire.TxIn{{
+					Witness: wire.TxWitness{
+						nil, nil, nil, nil, nil,
+					},
+				}},
+				TxOut: []*wire.TxOut{{Value: 100_000}},
+			}
+			ctx.resolver.htlcResolution.SignedSuccessTx = successTx
+			signDetails := &input.SignDetails{
+				SignDesc: input.SignDescriptor{
+					Output: &wire.TxOut{Value: 100_000},
+				},
+			}
+			ctx.resolver.htlcResolution.SignDetails = signDetails
+			ctx.resolver.htlc.RefundTimeout = testHtlcExpiry
+
+			type resolveResult struct {
+				next ContractResolver
+				err  error
+			}
+			resultChan := make(chan resolveResult, 1)
+			go func() {
+				next, err := ctx.resolver.Resolve()
+				resultChan <- resolveResult{next: next,
+					err: err}
+			}()
+
+			// The epoch registration proves Resolve has passed its
+			// initial
+			// ownership check before Launch applies the preimage.
+			select {
+			case <-epochRegistered:
+			case <-time.After(time.Second):
+				t.Fatal(
+					"Resolve did not register for block " +
+						"epochs",
+				)
+			}
+
+			require.NoError(t, ctx.resolver.Launch())
+			ctx.notifyEpoch(testInitialBlockHeight)
+
+			var result resolveResult
+			select {
+			case result = <-resultChan:
+			case <-time.After(time.Second):
+				t.Fatal(
+					"Resolve did not return after the " +
+						"epoch",
+				)
+			}
+
+			require.NoError(t, result.err)
+			nextResolver := result.next
+			require.NotNil(t, nextResolver)
+			require.Same(
+				t, ctx.resolver.htlcSuccessResolver,
+				nextResolver,
+			)
+			require.True(
+				t, testCase.preimage ==
+					ctx.resolver.htlcResolution.Preimage,
+			)
+			require.Equal(
+				t, testCase.preimage[:],
+				successTx.TxIn[0].Witness[3],
+			)
+
+			require.IsType(
+				t, (*mockSweeper)(nil), ctx.resolver.Sweeper,
+			)
+			sweeper, _ := ctx.resolver.Sweeper.(*mockSweeper)
+			require.Len(t, sweeper.sweptInputs, 1)
+			require.False(t, ctx.resolver.IsResolved())
+		})
+	}
+}
+
+// TestHtlcIncomingResolverLaunchError asserts that an embedded success launch
+// error cannot return the HTLC to the contest resolver's abandonment path.
+func TestHtlcIncomingResolverLaunchError(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	ctx := newIncomingResolverTestContext(t, false)
+	ctx.resolver.htlcExpiry = 90
+	ctx.witnessBeacon.lookupPreimage[testResHash] = testResPreimage
+
+	launchErr := errors.New("sweep input failed")
+	sweeper := &sweepInputErrorSweeper{
+		mockSweeper: newMockSweeper(),
+		err:         launchErr,
+	}
+	ctx.resolver.Sweeper = sweeper
+
+	require.ErrorIs(t, ctx.resolver.Launch(), launchErr)
+	require.Empty(t, sweeper.sweptInputs)
+	ctx.notifyEpoch(testInitialBlockHeight)
+
+	nextResolver, err := ctx.resolver.Resolve()
+	require.NoError(t, err)
+	require.NotNil(t, nextResolver)
+	require.Same(t, ctx.resolver.htlcSuccessResolver, nextResolver)
+	require.False(t, ctx.resolver.IsResolved())
+
+	// Once the transient error clears, launching the swapped-in success
+	// resolver must retry and offer the input to the sweeper.
+	sweeper.err = nil
+	require.NoError(t, nextResolver.Launch())
+	require.Len(t, sweeper.sweptInputs, 1)
+}
+
+// TestHtlcIncomingResolverZeroPreimageRestart asserts that restart recognizes
+// a serialized all-zero preimage applied to a second-level success tx before
+// Resolve can abandon the restored contest resolver.
+func TestHtlcIncomingResolverZeroPreimageRestart(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	ctx := newIncomingResolverTestContext(t, false)
+	preimage := lntypes.Preimage{}
+	ctx.resolver.htlc.RHash = preimage.Hash()
+	ctx.resolver.htlcExpiry = 90
+	ctx.resolver.htlcResolution.SignedSuccessTx = &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			Witness: wire.TxWitness{nil, nil, nil, nil, nil},
+		}},
+		TxOut: []*wire.TxOut{{Value: 100_000}},
+	}
+	ctx.witnessBeacon.lookupPreimage[preimage.Hash()] = preimage
+
+	applied, err := ctx.resolver.applyPreimage(preimage)
+	require.NoError(t, err)
+	require.True(t, applied)
+
+	var state bytes.Buffer
+	require.NoError(t, ctx.resolver.Encode(&state))
+
+	restored, err := newIncomingContestResolverFromReader(
+		&state, ctx.resolver.ResolverConfig,
+	)
+	require.NoError(t, err)
+	restored.Supplement(ctx.resolver.htlc)
+	require.True(t, restored.successHasOwnership())
+	require.Equal(
+		t, preimage[:],
+		restored.htlcResolution.SignedSuccessTx.TxIn[0].Witness[3],
+	)
+
+	require.NoError(t, restored.Launch())
+	ctx.notifyEpoch(testInitialBlockHeight)
+
+	nextResolver, err := restored.Resolve()
+	require.NoError(t, err)
+	require.NotNil(t, nextResolver)
+	require.Same(t, restored.htlcSuccessResolver, nextResolver)
+	require.True(t, restored.successHasOwnership())
+	require.True(t, preimage == restored.htlcResolution.Preimage)
+	require.False(t, restored.IsResolved())
+}
+
+// TestHtlcIncomingResolverZeroPreimageUnappliedRestart asserts that an
+// un-applied contest resolver whose hash is sha256(0^32) does not falsely gain
+// success ownership on restart: an unsettled exit-hop HTLC still goes through
+// expiry resolution, and a settled legacy second-level HTLC still patches its
+// empty witness slot on Launch.
+func TestHtlcIncomingResolverZeroPreimageUnappliedRestart(t *testing.T) {
+	t.Parallel()
+
+	preimage := lntypes.Preimage{}
+	hash := preimage.Hash()
+
+	acceptedHtlcs := map[models.CircuitKey]*invoices.InvoiceHTLC{
+		testResCircuitKey: {
+			State: invoices.HtlcStateAccepted,
+		},
+	}
+	pendingHtlcs := map[models.CircuitKey]*invoices.InvoiceHTLC{
+		testResCircuitKey: {
+			State: invoices.HtlcStatePendingSettle,
+		},
+	}
+	newEmptySuccessTx := func() *wire.MsgTx {
+		return &wire.MsgTx{
+			TxIn: []*wire.TxIn{{
+				Witness: wire.TxWitness{
+					nil, nil, nil, nil, nil,
+				},
+			}},
+			TxOut: []*wire.TxOut{{Value: 100_000}},
+		}
+	}
+
+	t.Run("unsettled hold exit htlc", func(t *testing.T) {
+		t.Parallel()
+		defer timeout()()
+
+		for _, secondLevel := range []bool{false, true} {
+			ctx := newIncomingResolverTestContext(t, true)
+			ctx.resolver.htlc.RHash = hash
+			ctx.resolver.htlcExpiry = testInitialBlockHeight
+			if secondLevel {
+				ctx.resolver.htlcResolution.SignedSuccessTx =
+					newEmptySuccessTx()
+			}
+			inv := invoices.Invoice{
+				State: invoices.ContractAccepted,
+				Htlcs: acceptedHtlcs,
+			}
+			ctx.registry.invoices =
+				map[lntypes.Hash]invoices.Invoice{
+					hash: inv,
+				}
+
+			var state bytes.Buffer
+			require.NoError(t, ctx.resolver.Encode(&state))
+
+			restored, err := newIncomingContestResolverFromReader(
+				&state, ctx.resolver.ResolverConfig,
+			)
+			require.NoError(t, err)
+			restored.Supplement(ctx.resolver.htlc)
+			require.False(t, restored.successHasOwnership())
+
+			require.NoError(t, restored.Launch())
+			require.False(t, restored.successHasOwnership())
+
+			ctx.notifyEpoch(testInitialBlockHeight)
+			nextResolver, err := restored.Resolve()
+			require.NoError(t, err)
+			require.Nil(t, nextResolver)
+			require.True(t, restored.IsResolved())
+			require.EqualValues(
+				t, 1, ctx.registry.expiryCalls.Load(),
+			)
+		}
+	})
+
+	t.Run("settled legacy witness patched", func(t *testing.T) {
+		t.Parallel()
+		defer timeout()()
+
+		ctx := newIncomingResolverTestContext(t, true)
+		ctx.resolver.htlc.RHash = hash
+		ctx.resolver.htlcExpiry = testHtlcExpiry
+		ctx.resolver.htlcResolution.SignedSuccessTx =
+			newEmptySuccessTx()
+		ctx.registry.invoices = map[lntypes.Hash]invoices.Invoice{
+			hash: {
+				Terms: invoices.ContractTerm{
+					PaymentPreimage: &preimage,
+				},
+				Htlcs: pendingHtlcs,
+			},
+		}
+
+		var state bytes.Buffer
+		require.NoError(t, ctx.resolver.Encode(&state))
+
+		restored, err := newIncomingContestResolverFromReader(
+			&state, ctx.resolver.ResolverConfig,
+		)
+		require.NoError(t, err)
+		restored.Supplement(ctx.resolver.htlc)
+		require.False(t, restored.successHasOwnership())
+
+		wit := restored.htlcResolution.SignedSuccessTx.TxIn[0].Witness
+		require.Empty(t, wit[3])
+
+		require.NoError(t, restored.Launch())
+		require.True(t, restored.successHasOwnership())
+		require.Equal(t, preimage[:], wit[3])
+
+		ctx.notifyEpoch(testInitialBlockHeight)
+		nextResolver, err := restored.Resolve()
+		require.NoError(t, err)
+		require.Same(t, restored.htlcSuccessResolver, nextResolver)
+	})
+}
+
+// TestHtlcIncomingResolverInvoicePreimageRestart asserts that restart recovers
+// an ordinary exit-hop preimage released by the invoice registry before
+// current invalid-final policy can abandon the contest resolver.
+func TestHtlcIncomingResolverInvoicePreimageRestart(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		preimage      lntypes.Preimage
+		cachePreimage bool
+	}{
+		{
+			name:     "nonzero preimage",
+			preimage: testResPreimage,
+		},
+		{
+			name:          "cached nonzero preimage",
+			preimage:      testResPreimage,
+			cachePreimage: true,
+		},
+		{
+			name:     "all-zero preimage",
+			preimage: lntypes.Preimage{},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			defer timeout()()
+
+			ctx := newIncomingResolverTestContext(t, true)
+			preimage := testCase.preimage
+			hash := preimage.Hash()
+			ctx.resolver.htlc.RHash = hash
+			ctx.resolver.htlc.RefundTimeout = testHtlcExpiry
+			ctx.onionProcessor.forwardAmount = testHtlcAmount + 1
+			ctx.onionProcessor.outgoingCltv = testHtlcExpiry
+			htlcs := map[models.CircuitKey]*invoices.InvoiceHTLC{
+				testResCircuitKey: {
+					State: invoices.HtlcStatePendingSettle,
+				},
+			}
+			records := map[lntypes.Hash]invoices.Invoice{
+				hash: {
+					Terms: invoices.ContractTerm{
+						PaymentPreimage: &preimage,
+					},
+					Htlcs: htlcs,
+				},
+			}
+			ctx.registry.invoices = records
+			if testCase.cachePreimage {
+				ctx.witnessBeacon.lookupPreimage[hash] =
+					preimage
+			}
+			_, cached := ctx.witnessBeacon.LookupPreimage(hash)
+			require.Equal(t, testCase.cachePreimage, cached)
+
+			var state bytes.Buffer
+			require.NoError(t, ctx.resolver.Encode(&state))
+
+			restored, err := newIncomingContestResolverFromReader(
+				&state, ctx.resolver.ResolverConfig,
+			)
+			require.NoError(t, err)
+			restored.Supplement(ctx.resolver.htlc)
+
+			require.False(t, restored.successHasOwnership())
+
+			ctx.notifyEpoch(testInitialBlockHeight)
+			require.NoError(t, restored.Launch())
+
+			nextResolver, err := restored.Resolve()
+			require.NoError(t, err)
+			require.NotNil(t, nextResolver)
+			require.Same(
+				t, restored.htlcSuccessResolver, nextResolver,
+			)
+			require.True(t, restored.successHasOwnership())
+			require.True(
+				t, preimage == restored.htlcResolution.Preimage,
+			)
+			require.Zero(t, ctx.registry.notifyCalls.Load())
+			require.False(t, restored.IsResolved())
+
+			require.IsType(t, (*mockSweeper)(nil), restored.Sweeper)
+			sweeper, _ := restored.Sweeper.(*mockSweeper)
+			require.Len(t, sweeper.sweptInputs, 1)
+		})
+	}
 }
 
 // TestHtlcIncomingResolverLaunchReadOnly asserts that Launch doesn't process
@@ -134,6 +571,7 @@ func TestHtlcIncomingResolverLaunchReadOnly(t *testing.T) {
 	require.NoError(t, ctx.resolver.Launch())
 	require.NoError(t, ctx.resolver.Launch())
 	require.Zero(t, ctx.registry.notifyCalls.Load())
+	require.Zero(t, ctx.registry.expiryCalls.Load())
 	require.EqualValues(
 		t, lntypes.ZeroHash, ctx.resolver.htlcResolution.Preimage,
 	)
@@ -250,23 +688,11 @@ func TestHtlcIncomingResolverLaunchRecordedSettlement(t *testing.T) {
 				require.True(t, ctx.resolver.isLaunched())
 				require.Len(t, ctx.sweeper.sweptInputs, 1)
 
-				// Subsequent Resolve replays through the
-				// registry and hands back the already-launched
-				// success resolver without re-sweeping.
-				res := invoices.NewSettleResolution(
-					preimage, testResCircuitKey,
-					testAcceptHeight,
-					invoices.ResultReplayToSettled,
-				)
-				ctx.registry.notifyResolution = res
+				// Resolve returns the resolver that owns
+				// this HTLC without replaying the invoice.
 				ctx.resolve()
-
-				data := <-ctx.registry.notifyChan
-				require.EqualValues(
-					t, testInitialBlockHeight,
-					data.currentHeight,
-				)
 				ctx.waitForResult(true)
+				require.Zero(t, ctx.registry.notifyCalls.Load())
 				require.IsType(
 					t, &htlcSuccessResolver{},
 					ctx.nextResolver,
@@ -389,42 +815,43 @@ func TestHtlcIncomingResolverLaunchRecordedSettlement(t *testing.T) {
 	})
 }
 
-// TestHtlcIncomingResolverExitSettleExpired tests that a recorded settlement
-// is recovered from the invoice registry even when the resolver starts at the
-// HTLC's expiry height and before the preimage reaches the witness beacon.
+// TestHtlcIncomingResolverExitSettleExpired tests that a released ordinary
+// invoice preimage is recovered without an expiry mutation when the resolver
+// starts at the HTLC's expiry height.
 func TestHtlcIncomingResolverExitSettleExpired(t *testing.T) {
 	t.Parallel()
 	defer timeout()()
 
 	ctx := newIncomingResolverTestContext(t, true)
 	ctx.resolver.htlcExpiry = testInitialBlockHeight
-	ctx.registry.notifyResolution = invoices.NewSettleResolution(
-		testResPreimage, testResCircuitKey, testAcceptHeight,
-		invoices.ResultReplayToSettled,
-	)
+	ctx.registry.invoices = map[lntypes.Hash]invoices.Invoice{
+		testResHash: {
+			Terms: invoices.ContractTerm{
+				PaymentPreimage: &testResPreimage,
+			},
+			Htlcs: map[models.CircuitKey]*invoices.InvoiceHTLC{
+				testResCircuitKey: {
+					State: invoices.HtlcStatePendingSettle,
+				},
+			},
+		},
+	}
 
 	ctx.resolve()
-
-	data := <-ctx.registry.notifyChan
-	require.Equal(t, int32(testInitialBlockHeight), data.currentHeight)
-	require.EqualValues(t, 1, ctx.registry.notifyCalls.Load())
-
 	ctx.waitForResult(true)
+	require.Zero(t, ctx.registry.expiryCalls.Load())
+	require.Zero(t, ctx.registry.notifyCalls.Load())
 }
 
 // TestHtlcIncomingResolverExitRejectExpired tests that an unseen expired HTLC
-// is processed with the actual current height and that the registry's expiry
-// rejection isn't reclassified as a resolver timeout.
+// is abandoned only after the atomic registry operation reports that it did
+// not release a preimage.
 func TestHtlcIncomingResolverExitRejectExpired(t *testing.T) {
 	t.Parallel()
 	defer timeout()()
 
 	ctx := newIncomingResolverTestContext(t, true)
 	ctx.resolver.htlcExpiry = testInitialBlockHeight
-	ctx.registry.notifyResolution = invoices.NewFailResolution(
-		testResCircuitKey, testInitialBlockHeight,
-		invoices.ResultExpiryTooSoon,
-	)
 	reportChan := make(chan *channeldb.ResolverReport)
 	ctx.resolver.Checkpoint = func(_ ContractResolver,
 		reports ...*channeldb.ResolverReport) error {
@@ -437,30 +864,63 @@ func TestHtlcIncomingResolverExitRejectExpired(t *testing.T) {
 	}
 
 	ctx.resolve()
-
-	data := <-ctx.registry.notifyChan
-	require.Equal(t, int32(testInitialBlockHeight), data.currentHeight)
-	require.EqualValues(t, 1, ctx.registry.notifyCalls.Load())
-	htlcAmt := lnwire.MilliSatoshi(testHtlcAmount).ToSatoshis()
 	assertResolverReport(t, reportChan, &channeldb.ResolverReport{
-		Amount:          htlcAmt,
+		Amount: lnwire.MilliSatoshi(testHtlcAmount).
+			ToSatoshis(),
 		ResolverType:    channeldb.ResolverTypeIncomingHtlc,
-		ResolverOutcome: channeldb.ResolverOutcomeAbandoned,
+		ResolverOutcome: channeldb.ResolverOutcomeTimeout,
 	})
 
 	ctx.waitForResult(false)
+	require.EqualValues(t, 1, ctx.registry.expiryCalls.Load())
+	require.Zero(t, ctx.registry.notifyCalls.Load())
 }
 
-// TestHtlcIncomingResolverExitSettleAMP tests that a settled AMP HTLC is
-// claimed with its child preimage from the invoice registry, even if the
-// registry would reject the HTLC as a new payment at the current height.
-func TestHtlcIncomingResolverExitSettleAMP(t *testing.T) {
+// TestHtlcIncomingResolverExitExpiryResolutionError tests that an atomic
+// expiry-resolution error remains retryable. Abandoning the HTLC would be
+// unsafe because the registry could already have released its preimage.
+func TestHtlcIncomingResolverExitExpiryResolutionError(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	resolveErr := errors.New("expiry resolution failed")
+	ctx := newIncomingResolverTestContext(t, true)
+	ctx.resolver.htlcExpiry = testInitialBlockHeight
+	ctx.registry.expiryResolveErr = resolveErr
+
+	ctx.resolve()
+	require.ErrorIs(t, <-ctx.resolveErr, resolveErr)
+	require.False(t, ctx.resolver.IsResolved())
+	require.EqualValues(t, 1, ctx.registry.expiryCalls.Load())
+	require.Zero(t, ctx.registry.notifyCalls.Load())
+}
+
+// TestHtlcIncomingResolverNotifyErrorCleansQueue verifies that a registry
+// error after the hold queue starts still unregisters and stops the queue.
+func TestHtlcIncomingResolverNotifyErrorCleansQueue(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	ctx := newIncomingResolverTestContext(t, true)
+	notifyErr := errors.New("registry lookup failed")
+	ctx.registry.notifyErr = notifyErr
+
+	ctx.resolve()
+	require.ErrorIs(t, <-ctx.resolveErr, notifyErr)
+	require.EqualValues(t, 1, ctx.registry.unsubscribeCalls.Load())
+}
+
+// TestHtlcIncomingResolverExitSettleAMPRestart tests that restart claims a
+// settled AMP HTLC with its child preimage, even if the registry would reject
+// the HTLC as a new payment at the current height.
+func TestHtlcIncomingResolverExitSettleAMPRestart(t *testing.T) {
 	t.Parallel()
 	defer timeout()()
 
 	setID := [32]byte{1}
 
 	ctx := newIncomingResolverTestContext(t, true)
+	ctx.onionProcessor.forwardAmount = testHtlcAmount + 1
 	ctx.onionProcessor.amp = record.NewAMP([32]byte{2}, setID, 0)
 	ctx.registry.ampPreimages = map[[32]byte][]lntypes.Preimage{
 		setID: {testResPreimage},
@@ -471,10 +931,80 @@ func TestHtlcIncomingResolverExitSettleAMP(t *testing.T) {
 		testResCircuitKey, testAcceptHeight, invoices.ResultAmpError,
 	)
 
+	var state bytes.Buffer
+	require.NoError(t, ctx.resolver.Encode(&state))
+
+	restored, err := newIncomingContestResolverFromReader(
+		&state, ctx.resolver.ResolverConfig,
+	)
+	require.NoError(t, err)
+	restored.Supplement(ctx.resolver.htlc)
+	ctx.resolver = restored
+
 	ctx.resolve()
 	ctx.waitForResult(true)
 
 	require.Zero(t, ctx.registry.notifyCalls.Load())
+}
+
+// TestHtlcIncomingResolverExitSettleAMPAtExpiry tests that a resolver starting
+// at the expiry of an AMP HTLC claims it with the child preimage released for
+// its set.
+func TestHtlcIncomingResolverExitSettleAMPAtExpiry(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	setID := [32]byte{1}
+	ctx := newIncomingResolverTestContext(t, true)
+	ctx.resolver.htlcExpiry = testInitialBlockHeight
+	ctx.onionProcessor.amp = record.NewAMP([32]byte{2}, setID, 0)
+	ctx.registry.ampPreimages = map[[32]byte][]lntypes.Preimage{
+		setID: {testResPreimage},
+	}
+
+	ctx.resolve()
+	ctx.waitForResult(true)
+	// Launch already recovered the AMP child preimage, so Resolve must hand
+	// off without making a second terminal expiry decision.
+	require.Zero(t, ctx.registry.expiryCalls.Load())
+	require.Zero(t, ctx.registry.notifyCalls.Load())
+}
+
+// TestLookupInvoicePreimageRequiresRelease verifies that an unpublished
+// invoice secret is not considered available for on-chain recovery.
+func TestLookupInvoicePreimageRequiresRelease(t *testing.T) {
+	t.Parallel()
+
+	invoiceHtlc := &invoices.InvoiceHTLC{
+		State: invoices.HtlcStateAccepted,
+	}
+	htlcs := map[models.CircuitKey]*invoices.InvoiceHTLC{
+		testResCircuitKey: invoiceHtlc,
+	}
+	registry := &mockRegistry{
+		invoices: map[lntypes.Hash]invoices.Invoice{
+			testResHash: {
+				Terms: invoices.ContractTerm{
+					PaymentPreimage: &testResPreimage,
+				},
+				Htlcs: htlcs,
+			},
+		},
+	}
+
+	_, ok, err := lookupInvoicePreimage(
+		registry, testResHash, testResCircuitKey,
+	)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	invoiceHtlc.State = invoices.HtlcStatePendingSettle
+	preimage, ok, err := lookupInvoicePreimage(
+		registry, testResHash, testResCircuitKey,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, testResPreimage, preimage)
 }
 
 // TestHtlcIncomingResolverAMPSettlesAfterLaunch asserts that Resolve retries
@@ -649,6 +1179,66 @@ func TestHtlcIncomingResolverExitTimeoutHodl(t *testing.T) {
 	})
 
 	ctx.waitForResult(false)
+	require.EqualValues(t, 1, ctx.registry.expiryCalls.Load())
+}
+
+// TestHtlcIncomingResolverExitHodlSettledAtExpiryEpoch tests that a running
+// resolver claims a hold-invoice HTLC when the registry released its preimage
+// before the expiry block, even if the block is selected before the queued
+// settle resolution.
+func TestHtlcIncomingResolverExitHodlSettledAtExpiryEpoch(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	ctx := newIncomingResolverTestContext(t, true)
+	ctx.resolve()
+	<-ctx.registry.notifyChan
+
+	ctx.registry.invoices = map[lntypes.Hash]invoices.Invoice{
+		testResHash: {
+			Terms: invoices.ContractTerm{
+				PaymentPreimage: &testResPreimage,
+			},
+			Htlcs: map[models.CircuitKey]*invoices.InvoiceHTLC{
+				testResCircuitKey: {
+					State: invoices.HtlcStatePendingSettle,
+				},
+			},
+		},
+	}
+	ctx.notifyEpoch(testHtlcExpiry)
+
+	ctx.waitForResult(true)
+	require.EqualValues(t, 1, ctx.registry.expiryCalls.Load())
+	require.False(t, ctx.finalHtlcOutcomeStored)
+}
+
+// TestHtlcIncomingResolverExitExpiryEpochError tests that a running resolver
+// remains unresolved when the atomic registry operation fails at expiry.
+func TestHtlcIncomingResolverExitExpiryEpochError(t *testing.T) {
+	t.Parallel()
+	defer timeout()()
+
+	ctx := newIncomingResolverTestContext(t, true)
+	resolveErr := errors.New("expiry resolution failed")
+	ctx.registry.expiryResolveErr = resolveErr
+
+	ctx.resolve()
+	<-ctx.registry.notifyChan
+	ctx.notifyEpoch(testHtlcExpiry)
+
+	require.ErrorIs(t, <-ctx.resolveErr, resolveErr)
+	require.Nil(t, ctx.nextResolver)
+	require.False(t, ctx.resolver.IsResolved())
+	require.False(t, ctx.finalHtlcOutcomeStored)
+	require.EqualValues(t, 1, ctx.registry.expiryCalls.Load())
+
+	select {
+	case <-ctx.checkpointChan:
+		t.Fatal("unexpected resolver checkpoint")
+
+	default:
+	}
 }
 
 // TestHtlcIncomingResolverExitCancelHodl tests resolution of an exit hop htlc
@@ -752,6 +1342,121 @@ func TestHtlcIncomingResolverInvalidFinalHtlc(t *testing.T) {
 			)
 		})
 	}
+}
+
+// TestHtlcIncomingResolverInvalidFinalResolvesAtomically asserts that an
+// exit-hop HTLC abandoned by invalidFinalHtlc (for example a legacy unexpired
+// timestamp-expiry hold HTLC) first invokes ResolveExitHopHtlcAtExpiry so an
+// accepted HTLC is canceled atomically and a released preimage is claimed.
+func TestHtlcIncomingResolverInvalidFinalResolvesAtomically(t *testing.T) {
+	t.Parallel()
+
+	acceptedHtlcs := map[models.CircuitKey]*invoices.InvoiceHTLC{
+		testResCircuitKey: {
+			State: invoices.HtlcStateAccepted,
+		},
+	}
+	pendingHtlcs := map[models.CircuitKey]*invoices.InvoiceHTLC{
+		testResCircuitKey: {
+			State: invoices.HtlcStatePendingSettle,
+		},
+	}
+
+	t.Run("unsettled timestamp hold htlc", func(t *testing.T) {
+		t.Parallel()
+		defer timeout()()
+
+		ctx := newIncomingResolverTestContext(t, true)
+		ctx.resolver.htlcExpiry = txscript.LockTimeThreshold + 10
+		ctx.registry.invoices = map[lntypes.Hash]invoices.Invoice{
+			testResHash: {
+				State: invoices.ContractAccepted,
+				Htlcs: acceptedHtlcs,
+			},
+		}
+
+		ctx.resolve()
+		ctx.waitForResult(false)
+
+		require.EqualValues(t, 1, ctx.registry.expiryCalls.Load())
+		require.Zero(t, ctx.registry.notifyCalls.Load())
+	})
+
+	t.Run("released preimage after launch is claimed", func(t *testing.T) {
+		t.Parallel()
+		defer timeout()()
+
+		ctx := newIncomingResolverTestContext(t, true)
+		ctx.onionProcessor.forwardAmount = testHtlcAmount + 1
+		require.NoError(t, ctx.resolver.Launch())
+		require.False(t, ctx.resolver.successHasOwnership())
+
+		ctx.registry.invoices = map[lntypes.Hash]invoices.Invoice{
+			testResHash: {
+				Terms: invoices.ContractTerm{
+					PaymentPreimage: &testResPreimage,
+				},
+				Htlcs: pendingHtlcs,
+			},
+		}
+
+		ctx.notifyEpoch(testInitialBlockHeight)
+		nextResolver, err := ctx.resolver.Resolve()
+		require.NoError(t, err)
+		require.Same(t, ctx.resolver.htlcSuccessResolver, nextResolver)
+		require.EqualValues(t, 1, ctx.registry.expiryCalls.Load())
+		require.Zero(t, ctx.registry.notifyCalls.Load())
+	})
+}
+
+// TestHtlcIncomingResolverFwdExpiryChecksCache asserts that forwarded HTLC
+// expiry paths perform a final non-blocking preimage cache check before
+// abandoning.
+func TestHtlcIncomingResolverFwdExpiryChecksCache(t *testing.T) {
+	t.Parallel()
+
+	t.Run("startup expired after launch", func(t *testing.T) {
+		t.Parallel()
+		defer timeout()()
+
+		ctx := newIncomingResolverTestContext(t, false)
+		ctx.resolver.htlcExpiry = testInitialBlockHeight
+
+		// Launch runs before the preimage reaches the cache.
+		require.NoError(t, ctx.resolver.Launch())
+		require.False(t, ctx.resolver.successHasOwnership())
+
+		// Preimage arrives in the cache before Resolve reaches expiry.
+		ctx.witnessBeacon.lookupPreimage[testResHash] = testResPreimage
+		ctx.notifyEpoch(testInitialBlockHeight)
+
+		nextResolver, err := ctx.resolver.Resolve()
+		require.NoError(t, err)
+		require.Same(t, ctx.resolver.htlcSuccessResolver, nextResolver)
+		require.False(t, ctx.resolver.IsResolved())
+	})
+
+	t.Run("live expiry epoch", func(t *testing.T) {
+		t.Parallel()
+		defer timeout()()
+
+		ctx := newIncomingResolverTestContext(t, false)
+		ctx.resolve()
+
+		// Deliver two non-expiring blocks so Resolve has completed
+		// Launch and its initial cache lookup and is waiting in the
+		// epoch loop before we populate the mock beacon map.
+		ctx.notifyEpoch(testInitialBlockHeight + 1)
+		ctx.notifyEpoch(testInitialBlockHeight + 2)
+
+		// Populate the cache directly without delivering on
+		// WitnessUpdates, then advance to expiry.
+		ctx.witnessBeacon.lookupPreimage[testResHash] = testResPreimage
+		ctx.notifyEpoch(testHtlcExpiry)
+
+		ctx.waitForResult(true)
+		require.False(t, ctx.resolver.IsResolved())
+	})
 }
 
 // TestHtlcIncomingResolverCustomHtlc asserts that a custom HTLC bypasses the
@@ -904,6 +1609,39 @@ func (m mockCustomHtlcChecker) IsCustomHTLC(lnwire.CustomRecords) bool {
 	return true
 }
 
+type epochRegistrationNotifier struct {
+	*mock.ChainNotifier
+
+	registered chan<- struct{}
+}
+
+func (e *epochRegistrationNotifier) RegisterBlockEpochNtfn(
+	epoch *chainntnfs.BlockEpoch) (*chainntnfs.BlockEpochEvent, error) {
+
+	select {
+	case e.registered <- struct{}{}:
+	default:
+	}
+
+	return e.ChainNotifier.RegisterBlockEpochNtfn(epoch)
+}
+
+type sweepInputErrorSweeper struct {
+	*mockSweeper
+
+	err error
+}
+
+func (s *sweepInputErrorSweeper) SweepInput(inp input.Input,
+	params sweep.Params) (chan sweep.Result, error) {
+
+	if s.err != nil {
+		return nil, s.err
+	}
+
+	return s.mockSweeper.SweepInput(inp, params)
+}
+
 type incomingResolverTestContext struct {
 	sweeper                *mockSweeper
 	registry               *mockRegistry
@@ -920,7 +1658,11 @@ type incomingResolverTestContext struct {
 
 func newIncomingResolverTestContext(t *testing.T, isExit bool) *incomingResolverTestContext {
 	notifier := &mock.ChainNotifier{
-		EpochChan: make(chan *chainntnfs.BlockEpoch),
+		// Resolve can return immediately after Launch applies a
+		// preimage. Queue the mock's initial tip so the test helper
+		// does not require
+		// every resolver path to register an epoch subscription first.
+		EpochChan: make(chan *chainntnfs.BlockEpoch, 1),
 		SpendChan: make(chan *chainntnfs.SpendDetail),
 		ConfChan:  make(chan *chainntnfs.TxConfirmation),
 	}

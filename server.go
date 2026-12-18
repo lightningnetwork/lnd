@@ -1501,6 +1501,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		Estimator:  cc.FeeEstimator,
 		Notifier:   cc.ChainNotifier,
 		AuxSweeper: s.implCfg.AuxSweeper,
+		Store:      sweeperStore,
 	})
 
 	s.sweeper = sweep.New(&sweep.UtxoSweeperConfig{
@@ -1566,20 +1567,15 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 	s.breachArbitrator = contractcourt.NewBreachArbitrator(
 		&contractcourt.BreachConfig{
-			CloseLink: closeLink,
-			DB:        s.chanStateDB,
-			Estimator: s.cc.FeeEstimator,
-			GenSweepScript: newSweepPkScriptGen(
-				cc.Wallet, s.cfg.ActiveNetParams.Params,
-			),
-			Notifier:           cc.ChainNotifier,
-			PublishTransaction: cc.Wallet.PublishTransaction,
-			ContractBreaches:   contractBreaches,
-			Signer:             cc.Wallet.Cfg.Signer,
+			CloseLink:        closeLink,
+			DB:               s.chanStateDB,
+			Notifier:         cc.ChainNotifier,
+			ContractBreaches: contractBreaches,
 			Store: contractcourt.NewRetributionStore(
 				dbs.ChanStateDB,
 			),
-			AuxSweeper: s.implCfg.AuxSweeper,
+			Sweeper: s.sweeper,
+			Budget:  *s.cfg.Sweeper.Budget,
 		},
 	)
 
@@ -6059,6 +6055,15 @@ func validatePeerAlias(outpoint wire.OutPoint,
 	alias lnwire.ShortChannelID, lookup chanAliasLookup,
 ) error {
 
+	// The all-zero SCID is not a channel ID at all, so a peer naming it
+	// gets nothing from us. It is also the value we use internally to mean
+	// "no peer alias", so accepting it would store a sentinel that a later
+	// lookup reports as missing and that the zero-conf funding flow would
+	// then wait on forever.
+	if alias.IsDefault() {
+		return fmt.Errorf("peer alias is the zero scid")
+	}
+
 	// Aliases inside the reserved alias range are always accepted: each
 	// node allocates its own aliases from that range independently, so
 	// two peers can legitimately use the same alias SCID. Only a collision
@@ -6411,12 +6416,12 @@ func calculateNodeAnnouncementTimestamp(persistedTime,
 }
 
 // resolveSelfNodeAlias applies the configured alias or reuses a valid stored
-// alias. An alias which predates the writer rules falls back to the node key.
+// alias, falling back to one derived from the node key.
 func resolveSelfNodeAlias(configured, stored string, nodePub route.Vertex) (
 	lnwire.NodeAlias, error) {
 
 	if configured != "" {
-		alias, err := lnwire.NewNodeAlias(configured)
+		alias, err := selfNodeAlias(configured)
 		if err != nil {
 			return alias, fmt.Errorf(
 				"invalid configured alias: %w", err,
@@ -6427,7 +6432,7 @@ func resolveSelfNodeAlias(configured, stored string, nodePub route.Vertex) (
 	}
 
 	if stored != "" {
-		alias, err := lnwire.NewNodeAlias(stored)
+		alias, err := selfNodeAlias(stored)
 		if err == nil {
 			return alias, nil
 		}
@@ -6437,6 +6442,27 @@ func resolveSelfNodeAlias(configured, stored string, nodePub route.Vertex) (
 	}
 
 	return lnwire.NewNodeAlias(hex.EncodeToString(nodePub[:10]))
+}
+
+// selfNodeAlias parses our own alias. An alias that breaks the BOLT 1 writer
+// rules but was accepted by earlier versions, such as one with a zero-width
+// joiner emoji, is kept with a warning so that upgrading does not stop the
+// node from starting or change its alias.
+func selfNodeAlias(s string) (lnwire.NodeAlias, error) {
+	alias, err := lnwire.NewNodeAlias(s)
+	if err == nil {
+		return alias, nil
+	}
+
+	alias, parseErr := lnwire.ParseNodeAlias(s)
+	if parseErr != nil {
+		return alias, err
+	}
+
+	srvrLog.Warnf("Node alias %q breaks the BOLT 1 text rules, other "+
+		"nodes may reject it: %v", s, err)
+
+	return alias, nil
 }
 
 // setSelfNode configures and sets the server's self node. It sets the node

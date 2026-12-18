@@ -51,14 +51,30 @@ func TestStartingFeeRateTooHighIsRetryable(t *testing.T) {
 }
 
 func TestLinearFeeFunctionRelayAboveBudget(t *testing.T) {
+	// Arrange a fee estimator whose relay fee exceeds the budget-derived
+	// max fee rate at MaxBlockTarget.
 	estimator := &chainfee.MockEstimator{}
+	t.Cleanup(func() {
+		estimator.AssertExpectations(t)
+	})
 	estimator.On("RelayFeePerKW").Return(
 		chainfee.SatPerKWeight(1000),
 	).Once()
-	_, err := NewLinearFeeFunction(
-		500, chainfee.MaxBlockTarget, estimator,
+
+	// Initialize the linear fee function; estimateFeeRate caps the relay
+	// floor at maxFeeRate so initialization succeeds at the budget ceiling.
+	maxRate := chainfee.SatPerKWeight(500)
+	f, err := NewLinearFeeFunction(
+		maxRate, chainfee.MaxBlockTarget, estimator,
 		fn.None[chainfee.SatPerKWeight](),
 	)
-	require.ErrorIs(t, err, ErrZeroFeeRateDelta)
-	estimator.AssertExpectations(t)
+
+	// Assert the curve starts capped at maxRate with zero delta so the
+	// relay floor never blocks initialization below budget.
+	require.NoError(t, err)
+	require.NotNil(t, f)
+	require.Equal(t, maxRate, f.FeeRate())
+	require.Equal(t, maxRate, f.startingFeeRate)
+	require.Equal(t, maxRate, f.endingFeeRate)
+	require.Zero(t, f.deltaFeeRate)
 }

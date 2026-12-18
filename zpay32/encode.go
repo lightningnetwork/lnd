@@ -16,6 +16,27 @@ import (
 // Encode takes the given MessageSigner and returns a string encoding this
 // invoice signed by the node key of the signer.
 func (invoice *Invoice) Encode(signer MessageSigner) (string, error) {
+	encoded, err := invoice.encode(signer)
+	if err != nil {
+		return "", err
+	}
+
+	// Refuse to issue an invoice that our decoder cannot interpret
+	// unambiguously. This keeps invoice creation and payment acceptance on
+	// the same side of the signature-boundary check.
+	_, err = Decode(encoded, invoice.Net)
+	if err != nil {
+		return "", fmt.Errorf(
+			"encoded invoice failed validation: %w", err,
+		)
+	}
+
+	return encoded, nil
+}
+
+// encode creates an invoice without checking that the completed encoding can
+// be decoded unambiguously. Production callers must use Encode.
+func (invoice *Invoice) encode(signer MessageSigner) (string, error) {
 	// First check that this invoice is valid before starting the encoding.
 	if err := validateInvoiceForWrite(invoice); err != nil {
 		return "", err

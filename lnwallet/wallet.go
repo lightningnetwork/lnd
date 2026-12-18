@@ -1665,6 +1665,16 @@ func (l *LightningWallet) handleContributionMsg(req *addContributionMsg) {
 		}
 	}
 
+	// A shim-funded output already commits to the remote funding key. Bind
+	// the peer's contribution to that key before recording it.
+	if err := validateShimRemoteKey(
+		pendingReservation.fundingIntent,
+		req.contribution.MultiSigKey.PubKey,
+	); err != nil {
+		req.err <- err
+		return
+	}
+
 	// Some temporary variables to cut down on the resolution verbosity.
 	pendingReservation.theirContribution = req.contribution
 	theirContribution := req.contribution
@@ -2122,6 +2132,16 @@ func (l *LightningWallet) handleSingleContribution(req *addSingleContributionMsg
 			req.err <- fmt.Errorf("invalid shutdown script")
 			return
 		}
+	}
+
+	// A shim-funded output already commits to the remote funding key. Bind
+	// the peer's contribution to that key before recording it.
+	if err := validateShimRemoteKey(
+		pendingReservation.fundingIntent,
+		req.contribution.MultiSigKey.PubKey,
+	); err != nil {
+		req.err <- err
+		return
 	}
 
 	// Simply record the counterparty's contribution into the pending
@@ -2821,6 +2841,37 @@ func (c *CoinSource) CoinFromOutPoint(op wire.OutPoint) (*wallet.Coin, error) {
 		},
 		OutPoint: inputInfo.OutPoint,
 	}, nil
+}
+
+// validateShimRemoteKey checks that a shim-funded output and the peer's
+// contribution commit to the same remote funding key.
+func validateShimRemoteKey(intent chanfunding.Intent,
+	remoteKey *btcec.PublicKey) error {
+
+	shimIntent, ok := intent.(*chanfunding.ShimIntent)
+	if !ok {
+		// Only pointer *chanfunding.ShimIntent canned shims commit to
+		// an externally pre-constructed 2-of-2 or MuSig2 script.
+		// PsbtIntent and FullIntent embed ShimIntent by value and
+		// construct the funding output script directly from the
+		// peer's contribution, and duplicate
+		// accept_channel re-entry during PSBT wait is ignored by
+		// funderProcessAcceptChannel.
+		return nil
+	}
+
+	shimKeys, err := shimIntent.MultiSigKeys()
+	if err != nil {
+		return fmt.Errorf("unable to obtain funding shim keys: %w", err)
+	}
+
+	if remoteKey == nil || !shimKeys.RemoteKey.IsEqual(remoteKey) {
+		return ReservationError{errors.New(
+			"remote funding key does not match funding shim",
+		)}
+	}
+
+	return nil
 }
 
 // shimKeyRing is a wrapper struct that's used to provide the proper multi-sig

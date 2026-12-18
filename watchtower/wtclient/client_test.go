@@ -3060,24 +3060,39 @@ var clientTests = []clientTest{
 
 			// Now we want to assert that this update was definitely
 			// not sent on the terminated session but was instead
-			// sent in a new session.
+			// sent in a new session. The hint above is already on
+			// the server from the first session, so seeing it does
+			// not mean that the new session has had its update
+			// acked. We therefore wait for the acked counts in the
+			// client DB themselves.
 			var (
-				updateCounts = make(map[wtdb.SessionID]uint16)
+				updateCounts map[wtdb.SessionID]uint16
 				totalUpdates uint16
+				numSessions  int
 			)
-			sessions, err := h.clientDB.ListClientSessions(nil,
-				wtdb.WithPerNumAckedUpdates(
-					func(s *wtdb.ClientSession,
-						_ lnwire.ChannelID,
-						num uint16) {
+			err = wait.Predicate(func() bool {
+				updateCounts = make(map[wtdb.SessionID]uint16)
+				totalUpdates = 0
 
-						updateCounts[s.ID] += num
-						totalUpdates += num
-					},
-				),
-			)
+				addAcked := func(s *wtdb.ClientSession,
+					_ lnwire.ChannelID, num uint16) {
+
+					updateCounts[s.ID] += num
+					totalUpdates += num
+				}
+
+				opt := wtdb.WithPerNumAckedUpdates(addAcked)
+				sessions, err := h.clientDB.ListClientSessions(
+					nil, opt,
+				)
+				require.NoError(h.t, err)
+				numSessions = len(sessions)
+
+				return totalUpdates == 2
+			}, waitTime)
 			require.NoError(h.t, err)
-			require.Len(h.t, sessions, 2)
+
+			require.Equal(h.t, 2, numSessions)
 			require.EqualValues(h.t, 1, updateCounts[sessID])
 			require.EqualValues(h.t, 2, totalUpdates)
 		},

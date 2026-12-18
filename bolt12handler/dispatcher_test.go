@@ -439,6 +439,49 @@ func TestHandlerDispatch(t *testing.T) {
 		})
 	})
 
+	t.Run("limits each peer", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			const (
+				peerBurst = 2
+				burst     = 4
+			)
+
+			// No bucket refills. The flooding peer gets only its
+			// own burst, and its dropped requests leave the rest
+			// of the node-wide burst to the other peer.
+			d := newDispatchTest(t, burst+2, func(h *Handler) {
+				h.requestLimiter = rate.NewLimiter(0, burst)
+				h.peerRate = 0
+				h.peerBurst = peerBurst
+			})
+
+			flood := *d.request
+			flood.Peer = [33]byte{1}
+			honest := *d.request
+			honest.Peer = [33]byte{2}
+
+			for range burst * 2 {
+				d.send(&flood)
+			}
+			for range peerBurst {
+				<-d.replies
+			}
+			d.requireNoReply()
+
+			for range peerBurst {
+				d.send(&honest)
+			}
+			for range peerBurst {
+				<-d.replies
+			}
+
+			d.requireNoReply()
+			d.stop()
+		})
+	})
+
 	t.Run("frees a slot", func(t *testing.T) {
 		t.Parallel()
 

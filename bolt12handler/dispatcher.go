@@ -10,6 +10,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/onionmessage"
 	"github.com/lightningnetwork/lnd/subscribe"
+	"golang.org/x/time/rate"
 )
 
 // maxInflightRequests is the number of invoice requests that the node
@@ -26,6 +27,20 @@ const (
 	// requestBurst is the number of invoice requests that the node answers
 	// at once before requestRate applies.
 	requestBurst = 20
+
+	// peerRequestRate is the number of invoice requests per second that
+	// the node answers from one incoming peer. It is below requestRate,
+	// so that one peer cannot take the whole node-wide budget from the
+	// payers that reach this node through other peers.
+	peerRequestRate = requestRate / 2
+
+	// peerRequestBurst is the number of invoice requests from one incoming
+	// peer that the node answers at once before peerRequestRate applies.
+	peerRequestBurst = requestBurst / 2
+
+	// maxPeerLimiters is the number of per-peer limiters above which the
+	// dispatch removes the limiters of the peers that are idle.
+	maxPeerLimiters = 1024
 )
 
 // OnionMessageSubscriber gives a stream of incoming onion message updates.
@@ -98,9 +113,9 @@ func (h *Handler) Stop() {
 
 // dispatch answers each invoice request from client until Stop, the end of
 // ctx, or the end of the subscription. It drops a request above the request
-// rate, or when maxInflight requests already run, so that the subscriber
-// queue does not grow. The context of a running request ends when the dispatch
-// ends.
+// rate of its incoming peer or of the node, or when maxInflight requests
+// already run, so that the subscriber queue does not grow. The context of a
+// running request ends when the dispatch ends.
 func (h *Handler) dispatch(ctx context.Context, client *subscribe.Client) {
 	defer client.Cancel()
 
@@ -115,6 +130,17 @@ func (h *Handler) dispatch(ctx context.Context, client *subscribe.Client) {
 
 			req, ok := invoiceRequest(update)
 			if !ok {
+				continue
+			}
+
+			// The peer limit goes first, so that the requests
+			// that a flooding peer sends above its share do not
+			// use up the node-wide budget.
+			if !h.allowPeer(req.peer) {
+				log.Debugf("Dropping invoice request: peer " +
+					"rate limit reached")
+				h.warnDrop()
+
 				continue
 			}
 
@@ -160,6 +186,9 @@ func (h *Handler) dispatch(ctx context.Context, client *subscribe.Client) {
 
 // incomingRequest is an invoice request that arrived in an onion message.
 type incomingRequest struct {
+	// peer is the peer that sent the onion message to this node.
+	peer [33]byte
+
 	// invreq is the encoded invoice request.
 	invreq []byte
 
@@ -210,11 +239,40 @@ func invoiceRequest(update any) (*incomingRequest, bool) {
 	}
 
 	return &incomingRequest{
+		peer:      msg.Peer,
 		invreq:    invreq,
 		replyPath: msg.ReplyPath,
 		pathKey:   pathKey,
 		pathID:    msg.PathID,
 	}, true
+}
+
+// allowPeer reports whether the request limit of the incoming peer allows one
+// more invoice request. Only the dispatch calls it, so the limiters need no
+// lock.
+func (h *Handler) allowPeer(peer [33]byte) bool {
+	limiter, ok := h.peerLimiters[peer]
+	if !ok {
+		if len(h.peerLimiters) >= maxPeerLimiters {
+			h.prunePeerLimiters()
+		}
+
+		limiter = rate.NewLimiter(h.peerRate, h.peerBurst)
+		h.peerLimiters[peer] = limiter
+	}
+
+	return limiter.Allow()
+}
+
+// prunePeerLimiters removes the limiters whose bucket is full again. A new
+// limiter for such a peer starts with the same full bucket, so the removal
+// does not give the peer more requests.
+func (h *Handler) prunePeerLimiters() {
+	for peer, limiter := range h.peerLimiters {
+		if limiter.Tokens() >= float64(limiter.Burst()) {
+			delete(h.peerLimiters, peer)
+		}
+	}
 }
 
 // acquireSlot takes a slot from slots without blocking. It returns false
@@ -272,7 +330,7 @@ func (h *Handler) answerInvoiceRequest(ctx context.Context,
 // A payer whose request is dropped gets no invoice.
 func (h *Handler) warnDrop() {
 	h.dropWarning.Do(func() {
-		log.Warnf("Dropping invoice requests above the node-wide " +
-			"limit, so some payers get no invoice")
+		log.Warnf("Dropping invoice requests above the peer or " +
+			"node-wide limit, so some payers get no invoice")
 	})
 }

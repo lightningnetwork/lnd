@@ -97,9 +97,22 @@ func NextAvailablePort() int {
 		panic(fmt.Errorf("error parsing port: %w", err))
 	}
 
-	// We take the next one.
-	lastPort++
-	for lastPort < 65535 {
+	// We take the next one, scanning the whole range at most once.
+	for range 65535 - defaultNodePort {
+		lastPort++
+
+		// Start from the beginning if we reached the end of the port
+		// range. We need to do this because the lock file now is
+		// persistent across runs on the same machine during the same
+		// boot/uptime cycle. So in order to make this work on
+		// developer's machines, we need to reset the port to the
+		// default value when we reach the end of the range. We wrap
+		// before trying the port, so a port file holding the last port
+		// of the range doesn't end the scan before it starts.
+		if lastPort >= 65535 {
+			lastPort = defaultNodePort
+		}
+
 		// If there are no errors while attempting to listen on this
 		// port, close the socket and return it as available. While it
 		// could be the case that some other process picks up this port
@@ -124,20 +137,9 @@ func NextAvailablePort() int {
 				return lastPort
 			}
 		}
-		lastPort++
-
-		// Start from the beginning if we reached the end of the port
-		// range. We need to do this because the lock file now is
-		// persistent across runs on the same machine during the same
-		// boot/uptime cycle. So in order to make this work on
-		// developer's machines, we need to reset the port to the
-		// default value when we reach the end of the range.
-		if lastPort == 65535 {
-			lastPort = defaultNodePort
-		}
 	}
 
-	// No ports available? Must be a mistake.
+	// Every port in the range is in use.
 	panic("no ports available for listening")
 }
 

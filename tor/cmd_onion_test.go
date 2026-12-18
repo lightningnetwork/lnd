@@ -219,6 +219,26 @@ func TestPrepareAddOnion(t *testing.T) {
 			expectedErr: nil,
 		},
 		{
+			name:            "specified IPv6 target IP and ports",
+			targetIPAddress: "fd08::5",
+			cfg: AddOnionConfig{
+				VirtualPort: 9735,
+				TargetPorts: []int{18000, 18001},
+			},
+			expectedCmd: "ADD_ONION NEW:ED25519-V3 " +
+				"Port=9735,[fd08::5]:18000 " +
+				"Port=9735,[fd08::5]:18001 ",
+			expectedErr: nil,
+		},
+		{
+			name:            "specified bracketed IPv6 target IP",
+			targetIPAddress: "[fd08::5]",
+			cfg:             AddOnionConfig{VirtualPort: 9735},
+			expectedCmd: "ADD_ONION NEW:ED25519-V3 " +
+				"Port=9735,[fd08::5]:9735 ",
+			expectedErr: nil,
+		},
+		{
 			name:            "specified private key from store",
 			targetIPAddress: "",
 			cfg: AddOnionConfig{

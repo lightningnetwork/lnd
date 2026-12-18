@@ -48,6 +48,14 @@ type Handler struct {
 	// requestLimiter limits the rate of the answered invoice requests.
 	requestLimiter *rate.Limiter
 
+	// peerLimiters limits the rate of the answered invoice requests per
+	// incoming peer. Only the dispatch uses it.
+	peerLimiters map[[33]byte]*rate.Limiter
+
+	// peerRate and peerBurst set the limiter of each incoming peer.
+	peerRate  rate.Limit
+	peerBurst int
+
 	// dropWarning limits the warnings about dropped invoice requests, so
 	// that a flood of requests does not flood the log.
 	dropWarning rate.Sometimes
@@ -115,6 +123,9 @@ func NewHandler(offerStore offers.Store, replier OnionReplier,
 		finalCLTVDelta:     finalCLTVDelta,
 		maxInflight:        maxInflightRequests,
 		requestLimiter:     rate.NewLimiter(requestRate, requestBurst),
+		peerLimiters:       make(map[[33]byte]*rate.Limiter),
+		peerRate:           peerRequestRate,
+		peerBurst:          peerRequestBurst,
 		dropWarning:        rate.Sometimes{Interval: time.Minute},
 		gm:                 fn.NewGoroutineManager(),
 	}, nil

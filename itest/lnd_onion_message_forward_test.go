@@ -17,6 +17,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// onionMsgAttemptTimeout is how long we wait for Carol to receive a single
+// onion message before we send a new one.
+const onionMsgAttemptTimeout = 3 * time.Second
+
 // onionMessageTestCase defines a test case for onion message forwarding.
 type onionMessageTestCase struct {
 	name string
@@ -99,6 +103,30 @@ func testOnionMessageForwarding(ht *lntest.HarnessTest) {
 		},
 	}
 
+	// Subscribe Carol to onion messages once, before any test case sends.
+	// The subscription RPC returns on the client before the node has
+	// registered the subscriber, so a stream that is opened right before
+	// a send can miss the message. A single stream that outlives the test
+	// cases also means that a stream being torn down at the end of one
+	// case cannot take the message of the next.
+	msgClient, cancel := carol.RPC.SubscribeOnionMessages()
+	defer cancel()
+
+	messages := make(chan *lnrpc.OnionMessageUpdate)
+	go func() {
+		for {
+			msg, err := msgClient.Recv()
+			if err != nil {
+				return
+			}
+			select {
+			case messages <- msg:
+			case <-ht.Context().Done():
+				return
+			}
+		}
+	}()
+
 	for _, tc := range testCases {
 		success := ht.Run(tc.name, func(t *testing.T) {
 			// Run optional setup.
@@ -106,63 +134,62 @@ func testOnionMessageForwarding(ht *lntest.HarnessTest) {
 				tc.setup(ht, alice, bob, carol)
 			}
 
-			// Build the blinded path for this test case.
-			blindedPath, finalPayloads, firstHop, expectedPeer :=
-				tc.buildPath(ht, alice, bob, carol)
-
-			// Build the onion message.
-			onionMsg, _ := onionmessage.BuildOnionMessage(
-				ht.T, blindedPath, finalPayloads,
+			// The subscription RPC returns on the client before the
+			// node has registered the subscriber, and the node
+			// drops a message that arrives before that. Nothing
+			// reports that the subscriber is registered, so we send
+			// a fresh message until one arrives. Each attempt
+			// builds a new blinded path with its own session key,
+			// so a retry cannot be mistaken for a replay.
+			var (
+				msg           *lnrpc.OnionMessageUpdate
+				finalPayloads []*lnwire.FinalHopTLV
+				expectedPeer  []byte
 			)
+			deadline := time.After(lntest.DefaultTimeout)
+			for msg == nil {
+				// Build the blinded path for this test case.
+				blindedPath, payloads, firstHop, peerKey :=
+					tc.buildPath(ht, alice, bob, carol)
+				finalPayloads, expectedPeer = payloads, peerKey
 
-			// Subscribe to onion messages on Carol before sending.
-			msgClient, cancel := carol.RPC.SubscribeOnionMessages()
-			defer cancel()
-
-			messages := make(chan *lnrpc.OnionMessageUpdate)
-			go func() {
-				for {
-					msg, err := msgClient.Recv()
-					if err != nil {
-						return
-					}
-					select {
-					case messages <- msg:
-					case <-ht.Context().Done():
-						return
-					}
-				}
-			}()
-
-			// Send the message from Alice to the first hop.
-			pathKey := blindedPath.SessionKey.PubKey().
-				SerializeCompressed()
-			aliceMsg := &lnrpc.SendOnionMessageRequest{
-				Peer:    firstHop.PubKey[:],
-				PathKey: pathKey,
-				Onion:   onionMsg.OnionBlob,
-			}
-			alice.RPC.SendOnionMessage(aliceMsg)
-
-			// Wait for Carol to receive the message.
-			select {
-			case msg := <-messages:
-				require.Equal(
-					ht, expectedPeer, msg.Peer,
-					"unexpected peer",
+				// Build the onion message.
+				onionMsg, _ := onionmessage.BuildOnionMessage(
+					ht.T, blindedPath, finalPayloads,
 				)
 
-				// Verify final payload if provided.
-				for _, fp := range finalPayloads {
-					tlvType := uint64(fp.TLVType)
-					require.Equal(
-						ht, fp.Value,
-						msg.CustomRecords[tlvType],
-					)
-				}
+				// Send the message from Alice to the first
+				// hop.
+				pathKey := blindedPath.SessionKey.PubKey().
+					SerializeCompressed()
+				alice.RPC.SendOnionMessage(
+					&lnrpc.SendOnionMessageRequest{
+						Peer:    firstHop.PubKey[:],
+						PathKey: pathKey,
+						Onion:   onionMsg.OnionBlob,
+					},
+				)
 
-			case <-time.After(lntest.DefaultTimeout):
-				ht.Fatalf("carol did not receive onion message")
+				// Wait for Carol to receive the message.
+				select {
+				case msg = <-messages:
+
+				case <-time.After(onionMsgAttemptTimeout):
+
+				case <-deadline:
+					ht.Fatalf("carol did not receive " +
+						"onion message")
+				}
+			}
+
+			require.Equal(
+				ht, expectedPeer, msg.Peer, "unexpected peer",
+			)
+
+			// Verify final payload if provided.
+			for _, fp := range finalPayloads {
+				got := msg.CustomRecords[uint64(fp.TLVType)]
+				require.Equal(ht, fp.Value, got)
 			}
 		})
 		if !success {

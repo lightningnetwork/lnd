@@ -679,6 +679,12 @@ type BlindedPathRestrictions struct {
 	// via channel id) starting from a channel which points to the receiver
 	// node.
 	IncomingChainedChannels []uint64
+
+	// LastPeers is the set of peers that may be the last hop before our
+	// node in a path. A path whose last peer is not in the set is dropped,
+	// for example a peer that is not online. A nil set allows any peer. A
+	// path that starts at our node has no last peer and is always allowed.
+	LastPeers fn.Set[route.Vertex]
 }
 
 // blindedHopsToRoutes converts raw blindedHop paths into route.Route objects.
@@ -753,6 +759,21 @@ func (r *ChannelRouter) FindBlindedPaths(destination route.Vertex,
 	scored := make([]*routeWithProbability, 0, len(allRoutes))
 	for i, r := range allRoutes {
 		path := paths[i]
+
+		// Filter before the rank, because the rank does not know our
+		// channel balances.
+		if restrictions.LastPeers != nil && len(path) > 1 {
+			lastPeer := path[len(path)-2].vertex
+			if !restrictions.LastPeers.Contains(lastPeer) {
+				log.Debugf("Not using route (%v) as a blinded "+
+					"path since its last peer %v is not "+
+					"allowed", route.ChanIDString(r),
+					lastPeer)
+
+				continue
+			}
+		}
+
 		prevNode := r.SourcePubKey
 		totalProb := float64(1)
 

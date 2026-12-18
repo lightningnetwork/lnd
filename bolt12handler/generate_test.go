@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/routing"
+	"github.com/lightningnetwork/lnd/routing/blindedpath"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
@@ -370,6 +372,72 @@ func TestGenerateInvoicePathBuilder(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestGenerateInvoiceInsufficientInbound verifies that GenerateInvoice returns
+// the error of a builder without usable inbound for the amount, and does not
+// use the single-hop path.
+func TestGenerateInvoiceInsufficientInbound(t *testing.T) {
+	t.Parallel()
+
+	nodeKey := testKey(t)
+	offer := testOffer(t, nodeKey, 10000)
+
+	var payerSeed [32]byte
+	payerSeed[0] = 0xFF
+	payerKey, _ := btcec.PrivKeyFromBytes(payerSeed[:])
+
+	ir := testInvoiceRequest(t, offer, payerKey, 0)
+
+	cfg := testInvoiceConfig(nodeKey)
+	cfg.PathBuilder = &fakePathBuilder{
+		err: fmt.Errorf("%w for 10000 mSAT",
+			blindedpath.ErrInsufficientInbound),
+	}
+
+	result, err := GenerateInvoice(
+		t.Context(), cfg, ir, [32]byte{}, fn.None[KeyRef](),
+	)
+	require.ErrorIs(t, err, blindedpath.ErrInsufficientInbound)
+	require.Nil(t, result)
+}
+
+// TestGenerateInvoiceSummedInbound verifies that a builder that fails with
+// ErrNoSingleChannelInbound keeps the single-hop path, so the payer can split
+// the amount over our channels.
+func TestGenerateInvoiceSummedInbound(t *testing.T) {
+	t.Parallel()
+
+	nodeKey := testKey(t)
+	offer := testOffer(t, nodeKey, 10000)
+
+	var payerSeed [32]byte
+	payerSeed[0] = 0xFF
+	payerKey, _ := btcec.PrivKeyFromBytes(payerSeed[:])
+
+	ir := testInvoiceRequest(t, offer, payerKey, 0)
+
+	// ErrNoSingleChannelInbound means that our active channels together
+	// cover the amount. The offer names our node, so the single-hop path
+	// is allowed, and the payer can split the amount over our channels.
+	cfg := testInvoiceConfig(nodeKey)
+	cfg.PathBuilder = &fakePathBuilder{
+		err: fmt.Errorf("%w for 10000 mSAT",
+			blindedpath.ErrNoSingleChannelInbound),
+	}
+
+	result, err := GenerateInvoice(
+		t.Context(), cfg, ir, [32]byte{}, fn.None[KeyRef](),
+	)
+	require.NoError(t, err)
+
+	// The only path is the single-hop path, which starts at our node.
+	paths := result.Invoice.InvoicePaths.UnwrapOrFailV(t)
+	require.Len(t, paths.Paths, 1)
+	require.Equal(
+		t, nodeKey.PubKey().SerializeCompressed(),
+		paths.Paths[0].IntroductionNode.Bytes(),
+	)
 }
 
 // TestGenerateInvoiceIssuerID verifies the identity that signs the invoice of

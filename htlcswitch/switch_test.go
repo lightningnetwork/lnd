@@ -6393,6 +6393,14 @@ func TestSwitchOrphanCleanup(t *testing.T) {
 				)
 				_, err = s.circuits.CommitCircuits(circuit)
 				require.NoError(t, err, "commit failed")
+
+				inKey := CircuitKey{
+					ChanID: hop.Source,
+					HtlcID: attemptID,
+				}
+				require.NotNil(
+					t, s.circuits.LookupCircuit(inKey),
+				)
 			},
 		},
 	}
@@ -6453,6 +6461,29 @@ func TestSwitchOrphanCleanup(t *testing.T) {
 			// We expect a FailTemporaryNodeFailure.
 			_, ok = reason.(*lnwire.FailTemporaryNodeFailure)
 			require.True(t, ok, "expected temp node failure")
+
+			// Verify no orphan circuit remains in memory and that
+			// the failed attempt can be deleted cleanly.
+			inKey := CircuitKey{
+				ChanID: hop.Source,
+				HtlcID: attemptID,
+			}
+			require.Nil(t, s2.circuits.LookupCircuit(inKey))
+
+			delRes, err := s2.attemptStore.DeleteAttempts(
+				[]uint64{attemptID},
+			)
+			require.NoError(t, err)
+			require.Equal(t, DeletionOK, delRes[attemptID])
+
+			// Query switch after deletion: a surviving half-open
+			// circuit could still affect lookup, so
+			// ErrPaymentIDNotFound confirms cleanup.
+			_, getErr := s2.GetAttemptResult(
+				attemptID, lntypes.Hash{},
+				newMockDeobfuscator(),
+			)
+			require.ErrorIs(t, getErr, ErrPaymentIDNotFound)
 		})
 	}
 }

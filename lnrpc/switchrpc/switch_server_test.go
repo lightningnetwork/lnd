@@ -14,11 +14,80 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/routing"
 	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/lightningnetwork/lnd/tlv"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// strictAttemptStoreMock asserts expected AttemptStore mutations via testify
+// mock expectations.
+type strictAttemptStoreMock struct {
+	mock.Mock
+	htlcswitch.AttemptStore
+}
+
+// InitAttempt delegates attempt initialization to mock.Mock so tests can verify
+// exact call expectations.
+func (m *strictAttemptStoreMock) InitAttempt(attemptID uint64) error {
+	args := m.Called(attemptID)
+
+	return args.Error(0)
+}
+
+// FailPendingAttempt delegates pending-attempt rollback to mock.Mock so tests
+// can verify pre-initialization failures never mutate the store.
+func (m *strictAttemptStoreMock) FailPendingAttempt(attemptID uint64,
+	reason *htlcswitch.LinkError) error {
+
+	args := m.Called(attemptID, reason)
+
+	return args.Error(0)
+}
+
+// HasAttempt delegates attempt existence checks to mock.Mock.
+func (m *strictAttemptStoreMock) HasAttempt(attemptID uint64) (bool, error) {
+	args := m.Called(attemptID)
+
+	return args.Bool(0), args.Error(1)
+}
+
+// strictHtlcDispatcherMock asserts exact arguments on PaymentAttemptDispatcher
+// calls.
+type strictHtlcDispatcherMock struct {
+	mock.Mock
+	routing.PaymentAttemptDispatcher
+}
+
+// SendHTLC delegates HTLC dispatch to mock.Mock so tests can verify whether
+// an HTLC was dispatched.
+func (m *strictHtlcDispatcherMock) SendHTLC(firstHop lnwire.ShortChannelID,
+	attemptID uint64, htlcAdd *lnwire.UpdateAddHTLC) error {
+
+	args := m.Called(firstHop, attemptID, htlcAdd)
+
+	return args.Error(0)
+}
+
+// mockChannelInfoAccessor asserts expected ChannelInfoAccessor lookups via
+// testify mock expectations.
+type mockChannelInfoAccessor struct {
+	mock.Mock
+}
+
+// GetLinksByPubkey delegates link lookups to mock.Mock so tests can verify the
+// queried peer key and return configured links or errors.
+func (m *mockChannelInfoAccessor) GetLinksByPubkey(
+	pubKey [33]byte) ([]htlcswitch.ChannelInfoProvider, error) {
+
+	args := m.Called(pubKey)
+	links, _ := args.Get(0).([]htlcswitch.ChannelInfoProvider)
+
+	return links, args.Error(1)
+}
 
 // TestSendOnion is a unit test that rigorously verifies the behavior of the
 // SendOnion RPC handler in isolation. It ensures that the server correctly
@@ -100,15 +169,6 @@ func TestSendOnion(t *testing.T) {
 			expectedErrCode: codes.InvalidArgument,
 		},
 		{
-			name: "zero amount",
-			setup: func(t *testing.T, s *Server,
-				req *SendOnionRequest) {
-
-				req.Amount = 0
-			},
-			expectedErrCode: codes.InvalidArgument,
-		},
-		{
 			name: "dispatcher internal error",
 			setup: func(t *testing.T, s *Server,
 				req *SendOnionRequest) {
@@ -139,7 +199,8 @@ func TestSendOnion(t *testing.T) {
 
 				// Mock a duplicate error from the attempt
 				// store.
-				store, ok := s.cfg.AttemptStore.(*mockAttemptStore)
+				attemptStore := s.cfg.AttemptStore
+				store, ok := attemptStore.(*mockAttemptStore)
 				require.True(t, ok)
 				store.initErr = htlcswitch.ErrPaymentIDAlreadyExists
 			},
@@ -168,7 +229,8 @@ func TestSendOnion(t *testing.T) {
 			setup: func(t *testing.T, s *Server,
 				req *SendOnionRequest) {
 
-				store, ok := s.cfg.AttemptStore.(*mockAttemptStore)
+				attemptStore := s.cfg.AttemptStore
+				store, ok := attemptStore.(*mockAttemptStore)
 				require.True(t, ok)
 				store.initErr = htlcswitch.ErrAmbiguousAttemptInit
 			},
@@ -192,7 +254,8 @@ func TestSendOnion(t *testing.T) {
 				// Mock a generic, unexpected error from
 				// InitAttempt to test the defensive fallback
 				// error path.
-				store, ok := s.cfg.AttemptStore.(*mockAttemptStore)
+				attemptStore := s.cfg.AttemptStore
+				store, ok := attemptStore.(*mockAttemptStore)
 				require.True(t, ok)
 				store.initErr = errors.New("unexpected DB error")
 			},
@@ -246,10 +309,16 @@ func TestSendOnion(t *testing.T) {
 			t.Parallel()
 
 			// Create a new server for each test case to ensure
-			// isolation.
+			// isolation. The outer mockAttemptStore supplies each
+			// case's init and failure behavior, while the embedded
+			// strictAttemptStoreMock verifies one HasAttempt lookup
+			// for the request ID after case setup.
+			lookupStore := &strictAttemptStoreMock{}
 			server, _, err := New(&Config{
 				HtlcDispatcher: &mockPayer{},
-				AttemptStore:   &mockAttemptStore{},
+				AttemptStore: &mockAttemptStore{
+					AttemptStore: lookupStore,
+				},
 			})
 			require.NoError(t, err)
 
@@ -259,6 +328,11 @@ func TestSendOnion(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(t, server, req)
 			}
+
+			lookupStore.On("HasAttempt", req.AttemptId).Return(
+				false, nil,
+			).Once()
+			t.Cleanup(func() { lookupStore.AssertExpectations(t) })
 
 			resp, err := server.SendOnion(t.Context(), req)
 
@@ -1527,4 +1601,276 @@ func TestGetSendOnionFailureDetails(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSendOnionStatelessValidationSkipsInitAttempt verifies that stateless
+// SendOnionRequest validation rejects malformed amounts, malformed TLV data,
+// and oversized wire payloads before calling InitAttempt or FailPendingAttempt.
+func TestSendOnionStatelessValidationSkipsInitAttempt(t *testing.T) {
+	t.Parallel()
+
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	blindingRec := tlv.NewPrimitiveRecord[lnwire.BlindingPointTlvType](
+		privKey.PubKey(),
+	)
+	var collidingExtra lnwire.ExtraOpaqueData
+	require.NoError(t, collidingExtra.PackRecords(&blindingRec))
+
+	testCases := []struct {
+		name          string
+		amount        int64
+		blindingPoint []byte
+		extraData     []byte
+		customRecords map[uint64][]byte
+	}{
+		{
+			name:   "zero amount",
+			amount: 0,
+		},
+		{
+			name:          "colliding blinding point in extra data",
+			amount:        1000,
+			blindingPoint: privKey.PubKey().SerializeCompressed(),
+			extraData:     collidingExtra,
+		},
+		{
+			name:   "oversized custom record payload",
+			amount: 1000,
+			customRecords: map[uint64][]byte{
+				lnwire.MinCustomRecordsTlvType: make(
+					[]byte, lnwire.MaxMsgBody,
+				),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: build a server whose attempt store reports
+			// no prior attempt and expects no InitAttempt or
+			// FailPendingAttempt calls, paired with invalid
+			// stateless fields.
+			store := &strictAttemptStoreMock{}
+			store.On("HasAttempt", uint64(55)).Return(
+				false, nil,
+			).Once()
+			server, _, err := New(&Config{
+				AttemptStore: store,
+			})
+			require.NoError(t, err)
+
+			onionBlob := make([]byte, lnwire.OnionPacketSize)
+			req := &SendOnionRequest{
+				OnionBlob:      onionBlob,
+				PaymentHash:    make([]byte, 32),
+				AttemptId:      55,
+				Amount:         tc.amount,
+				FirstHopChanId: 12345,
+				BlindingPoint:  tc.blindingPoint,
+				ExtraData:      tc.extraData,
+				CustomRecords:  tc.customRecords,
+			}
+
+			// Act: invoke SendOnion with the invalid request.
+			resp, err := server.SendOnion(t.Context(), req)
+
+			// Assert: SendOnion returns InvalidArgument after
+			// checking HasAttempt without calling InitAttempt or
+			// FailPendingAttempt.
+			require.Nil(t, resp)
+			require.Equal(
+				t, codes.InvalidArgument, status.Code(err),
+			)
+			store.AssertExpectations(t)
+		})
+	}
+}
+
+// TestSendOnionAttemptLookupError verifies that SendOnion runs HasAttempt
+// before stateless request validation and wraps database read errors as an
+// ambiguous initiation failure.
+func TestSendOnionAttemptLookupError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure an attempt store whose HasAttempt lookup fails,
+	// paired with a zero-amount request so we prove lookup precedes
+	// stateless validation.
+	const attemptID = uint64(54)
+	store := &strictAttemptStoreMock{}
+	store.On("HasAttempt", attemptID).Return(
+		false, errors.New("db read err"),
+	).Once()
+
+	server, _, err := New(&Config{
+		AttemptStore: store,
+	})
+	require.NoError(t, err)
+
+	req := &SendOnionRequest{
+		OnionBlob:      make([]byte, lnwire.OnionPacketSize),
+		PaymentHash:    make([]byte, 32),
+		AttemptId:      attemptID,
+		Amount:         0,
+		FirstHopChanId: 12345,
+	}
+
+	// Act: invoke SendOnion with a failing HasAttempt lookup.
+	resp, err := server.SendOnion(t.Context(), req)
+
+	// Assert: SendOnion returns Unavailable with HTLC_INIT_FAILED before
+	// stateless validation or any attempt-store mutation.
+	require.Nil(t, resp)
+	details := requireSendOnionFailureDetails(t, err, codes.Unavailable)
+	indefinite := details.GetIndefiniteFailure()
+	require.NotNil(t, indefinite)
+	require.Equal(
+		t, IndefiniteFailureCode_HTLC_INIT_FAILED, indefinite.Reason,
+	)
+	require.Contains(t, details.ErrorMessage, "db read err")
+	store.AssertExpectations(t)
+}
+
+// TestSendOnionDuplicateAttemptPrecedesValidation verifies that SendOnion
+// checks HasAttempt before stateless request validation so retries of
+// previously dispatched attempts return AlreadyExists even when request
+// validation fails.
+func TestSendOnionDuplicateAttemptPrecedesValidation(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: build a server whose attempt store reports attempt 55
+	// already exists and expects no InitAttempt or FailPendingAttempt
+	// calls, paired with an invalid zero-amount request.
+	const attemptID = uint64(55)
+	store := &strictAttemptStoreMock{}
+	store.On("HasAttempt", attemptID).Return(true, nil).Once()
+
+	server, _, err := New(&Config{
+		AttemptStore: store,
+	})
+	require.NoError(t, err)
+
+	req := &SendOnionRequest{
+		OnionBlob:      make([]byte, lnwire.OnionPacketSize),
+		PaymentHash:    make([]byte, 32),
+		AttemptId:      attemptID,
+		Amount:         0,
+		FirstHopChanId: 12345,
+	}
+
+	// Act: retry the existing attempt ID with a request that would fail
+	// stateless validation.
+	resp, err := server.SendOnion(t.Context(), req)
+
+	// Assert: SendOnion returns AlreadyExists before running validation or
+	// calling InitAttempt or FailPendingAttempt.
+	require.Nil(t, resp)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	store.AssertExpectations(t)
+}
+
+// TestSendOnionFirstHopSelectionFailureFailsAttempt verifies that when no
+// channel to first_hop_pubkey can carry the HTLC, SendOnion fails the attempt
+// it already initialized and does not dispatch an HTLC.
+func TestSendOnionFirstHopSelectionFailureFailsAttempt(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: a server whose first hop peer lookup returns no channel
+	// links, an attempt store that accepts the attempt and rolls it back,
+	// and a dispatcher that expects no SendHTLC calls.
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	compressedPubKey := privKey.PubKey().SerializeCompressed()
+	var peerKey [33]byte
+	copy(peerKey[:], compressedPubKey)
+
+	const attemptID = uint64(56)
+	store := &strictAttemptStoreMock{}
+	store.On("HasAttempt", attemptID).Return(false, nil).Once()
+	store.On("InitAttempt", attemptID).Return(nil).Once()
+	store.On(
+		"FailPendingAttempt", attemptID, mock.Anything,
+	).Return(nil).Once()
+
+	dispatcher := &strictHtlcDispatcherMock{}
+
+	linksAccessor := &mockChannelInfoAccessor{}
+	linksAccessor.On("GetLinksByPubkey", peerKey).Return(
+		[]htlcswitch.ChannelInfoProvider(nil),
+		htlcswitch.ErrNoLinksFound,
+	).Once()
+
+	server, _, err := New(&Config{
+		HtlcDispatcher:      dispatcher,
+		AttemptStore:        store,
+		ChannelInfoAccessor: linksAccessor,
+	})
+	require.NoError(t, err)
+
+	req := &SendOnionRequest{
+		OnionBlob:      make([]byte, lnwire.OnionPacketSize),
+		PaymentHash:    make([]byte, 32),
+		AttemptId:      attemptID,
+		Amount:         1000,
+		FirstHopPubkey: compressedPubKey,
+	}
+
+	// Act: invoke SendOnion with a first hop that has no eligible link.
+	resp, err := server.SendOnion(t.Context(), req)
+
+	// Assert: SendOnion returns FailedPrecondition, fails the pending
+	// attempt exactly once, queries the requested peer, and dispatches no
+	// HTLC.
+	require.Nil(t, resp)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	store.AssertExpectations(t)
+	dispatcher.AssertExpectations(t)
+	linksAccessor.AssertExpectations(t)
+}
+
+// TestSendOnionRemoteRouterDisabled verifies that SendOnion rejects new
+// attempts with FailedPrecondition without dispatching an HTLC when
+// InitAttempt returns ErrRemoteRouterDisabled.
+func TestSendOnionRemoteRouterDisabled(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure an attempt store that reports no prior attempt
+	// and rejects InitAttempt with ErrRemoteRouterDisabled, paired with a
+	// dispatcher that expects no SendHTLC calls.
+	const attemptID = uint64(57)
+	store := &strictAttemptStoreMock{}
+	store.On("HasAttempt", attemptID).Return(false, nil).Once()
+	store.On("InitAttempt", attemptID).Return(
+		htlcswitch.ErrRemoteRouterDisabled,
+	).Once()
+
+	dispatcher := &strictHtlcDispatcherMock{}
+
+	server, _, err := New(&Config{
+		HtlcDispatcher: dispatcher,
+		AttemptStore:   store,
+	})
+	require.NoError(t, err)
+
+	req := &SendOnionRequest{
+		OnionBlob:      make([]byte, lnwire.OnionPacketSize),
+		PaymentHash:    make([]byte, 32),
+		AttemptId:      attemptID,
+		Amount:         1000,
+		FirstHopChanId: 12345,
+	}
+
+	// Act: invoke SendOnion after DisableRemoteRouter has been called.
+	resp, err := server.SendOnion(t.Context(), req)
+
+	// Assert: SendOnion returns FailedPrecondition and never rolls back
+	// an uninitialized attempt or dispatches an HTLC.
+	require.Nil(t, resp)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	store.AssertExpectations(t)
+	dispatcher.AssertExpectations(t)
 }

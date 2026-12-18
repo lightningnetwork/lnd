@@ -68,3 +68,15 @@ func (h *HarnessRPC) DeleteAttempts(
 
 	return resp
 }
+
+// DisableRemoteRouter makes an RPC call to DisableRemoteRouter and asserts
+// success.
+func (h *HarnessRPC) DisableRemoteRouter() {
+	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
+	defer cancel()
+
+	_, err := h.Switch.DisableRemoteRouter(
+		ctxt, &switchrpc.DisableRemoteRouterRequest{},
+	)
+	h.NoError(err, "DisableRemoteRouter")
+}

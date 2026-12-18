@@ -692,6 +692,10 @@ type AttemptStore interface {
 	// created by InitAttempt.
 	SubscribeResult(attemptID uint64) (<-chan *networkResult, error)
 
+	// HasAttempt reports whether any attempt record (pending or terminal)
+	// already exists in the store for the given attempt ID.
+	HasAttempt(attemptID uint64) (bool, error)
+
 	// CleanStore removes all attempt results from the store except for
 	// those listed in the keepPids map. This allows for a "delete all
 	// except" approach to cleanup.

@@ -2490,10 +2490,26 @@ func (s *Switch) updateLinkAliases(link ChannelLink) {
 
 	aliases := link.getAliases()
 	if link.isZeroConf() {
+		// A custom alias can be deleted. Drop this link's old
+		// mappings before writing the current set, or the deleted
+		// alias keeps resolving. The confirmed SCID mapping is
+		// restored below.
+		for alias, mapped := range s.baseIndex {
+			if mapped == linkScid {
+				delete(s.baseIndex, alias)
+			}
+		}
+
 		if link.zeroConfConfirmed() {
 			// Since the zero-conf channel has confirmed, we can
 			// populate the aliasToReal mapping.
 			confirmedScid := link.confirmedScid()
+
+			for alias, mapped := range s.aliasToReal {
+				if mapped == confirmedScid {
+					delete(s.aliasToReal, alias)
+				}
+			}
 
 			for _, alias := range aliases {
 				s.aliasToReal[alias] = confirmedScid

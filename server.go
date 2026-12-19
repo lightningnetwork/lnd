@@ -854,6 +854,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		NoExperimentalAccountability: cfg.ProtocolOptions.NoExpAccountability(),
 		NoQuiescence:                 cfg.ProtocolOptions.NoQuiescence(),
 		NoRbfCoopClose:               !cfg.ProtocolOptions.RbfCoopClose,
+		NoPeerStorage:                !cfg.ProtocolOptions.PeerStorageEnabled(),
 	})
 	if err != nil {
 		return nil, err
@@ -2975,6 +2976,12 @@ func (s *server) Start(ctx context.Context) error {
 		if err := s.chanSubSwapper.Start(); err != nil {
 			startErr = err
 			return
+		}
+
+		// Old peer storage blobs only take disk space, so failing to
+		// remove them is no reason to stop the node.
+		if err := s.prunePeerStorage(); err != nil {
+			srvrLog.Errorf("Unable to prune peer storage: %v", err)
 		}
 
 		if s.torController != nil {
@@ -5184,6 +5191,10 @@ func (s *server) peerConnected(conn net.Conn, connReq *connmgr.ConnReq,
 			return !s.cfg.ProtocolOptions.NoExpAccountability()
 		},
 		NoDisconnectOnPongFailure: s.cfg.NoDisconnectOnPongFailure,
+	}
+
+	if s.cfg.ProtocolOptions.PeerStorageEnabled() {
+		pCfg.PeerStorage = s.miscDB
 	}
 
 	copy(pCfg.PubKeyBytes[:], peerAddr.IdentityKey.SerializeCompressed())

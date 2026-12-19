@@ -181,6 +181,16 @@ const (
 	// quiescence protocol.
 	QuiescenceOptional FeatureBit = 35
 
+	// ProvideStorageRequired is a required feature bit that signals that
+	// the node stores a small blob on behalf of its peers and gives it
+	// back on reconnection, as defined by option_provide_storage.
+	ProvideStorageRequired FeatureBit = 42
+
+	// ProvideStorageOptional is an optional feature bit that signals that
+	// the node stores a small blob on behalf of its peers and gives it
+	// back on reconnection, as defined by option_provide_storage.
+	ProvideStorageOptional FeatureBit = 43
+
 	// ExplicitChannelTypeRequired is a required bit that denotes that a
 	// connection established with this node is to use explicit channel
 	// commitment types for negotiation instead of the existing implicit
@@ -377,6 +387,8 @@ var Features = map[FeatureBit]string{
 	AMPOptional:                          "amp",
 	QuiescenceRequired:                   "quiescence",
 	QuiescenceOptional:                   "quiescence",
+	ProvideStorageRequired:               "provide-storage",
+	ProvideStorageOptional:               "provide-storage",
 	PaymentMetadataOptional:              "payment-metadata",
 	PaymentMetadataRequired:              "payment-metadata",
 	ExplicitChannelTypeOptional:          "explicit-commitment-type",

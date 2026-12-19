@@ -1990,6 +1990,64 @@ func (s *Shutdown) RandTestMessage(t *rapid.T) Message {
 	}
 }
 
+// randPeerStorageBlob returns random extra data and a random blob that fit
+// together in a single peer storage message.
+func randPeerStorageBlob(t *rapid.T) ([]byte, ExtraOpaqueData) {
+	extraData := RandExtraOpaqueData(t, nil)
+
+	// The blob and its 2-byte length prefix share the message body with
+	// the extra data.
+	maxBlobLen := MaxPeerStorageBlobSize - len(extraData)
+	blobLen := rapid.IntRange(0, maxBlobLen).Draw(t, "blobLen")
+
+	var blob []byte
+	if blobLen > 0 {
+		blob = rapid.SliceOfN(rapid.Byte(), blobLen, blobLen).Draw(
+			t, "blob",
+		)
+	}
+
+	if len(extraData) == 0 {
+		extraData = nil
+	}
+
+	return blob, extraData
+}
+
+// A compile time check to ensure PeerStorage implements the
+// lnwire.TestMessage interface.
+var _ TestMessage = (*PeerStorage)(nil)
+
+// RandTestMessage populates the message with random data suitable for testing.
+// It uses the rapid testing framework to generate random values.
+//
+// This is part of the TestMessage interface.
+func (p *PeerStorage) RandTestMessage(t *rapid.T) Message {
+	blob, extraData := randPeerStorageBlob(t)
+
+	return &PeerStorage{
+		Blob:      blob,
+		ExtraData: extraData,
+	}
+}
+
+// A compile time check to ensure PeerStorageRetrieval implements the
+// lnwire.TestMessage interface.
+var _ TestMessage = (*PeerStorageRetrieval)(nil)
+
+// RandTestMessage populates the message with random data suitable for testing.
+// It uses the rapid testing framework to generate random values.
+//
+// This is part of the TestMessage interface.
+func (p *PeerStorageRetrieval) RandTestMessage(t *rapid.T) Message {
+	blob, extraData := randPeerStorageBlob(t)
+
+	return &PeerStorageRetrieval{
+		Blob:      blob,
+		ExtraData: extraData,
+	}
+}
+
 // A compile time check to ensure Stfu implements the lnwire.TestMessage
 // interface.
 var _ TestMessage = (*Stfu)(nil)

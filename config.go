@@ -1259,6 +1259,10 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 		}
 	}
 
+	if err := validatePeerStorage(cfg.ProtocolOptions); err != nil {
+		return nil, mkErr("%s", err)
+	}
+
 	// Ensure that --maxchansize is properly handled when set by user.
 	// For non-Wumbo channels this limit remains 16777215 satoshis by default
 	// as specified in BOLT-02. For wumbo channels this limit is 1,000,000,000.
@@ -2662,6 +2666,25 @@ func logWarningsForDeprecation(cfg Config) {
 	for k := range deprecated {
 		ltndLog.Warnf("Config '%s' is deprecated, please remove it", k)
 	}
+}
+
+// validatePeerStorage refuses to turn on peer storage while the peer storage
+// messages are also handed to the custom message API. lnd would then handle
+// them itself and the custom message clients would never see them.
+func validatePeerStorage(opts *lncfg.ProtocolOptions) error {
+	if !opts.PeerStorageEnabled() {
+		return nil
+	}
+
+	for _, msgType := range opts.CustomMessageOverrides() {
+		switch lnwire.MessageType(msgType) {
+		case lnwire.MsgPeerStorage, lnwire.MsgPeerStorageRetrieval:
+			return fmt.Errorf("protocol.peer-storage can't be "+
+				"used with protocol.custom-message=%d", msgType)
+		}
+	}
+
+	return nil
 }
 
 // validateBolt12Offers makes sure that the node can run BOLT 12 offers. The

@@ -134,6 +134,10 @@ type ProtocolOptions struct {
 	// and answers invoice requests for its own offers.
 	Bolt12Offers bool `long:"bolt12-offers" description:"receive BOLT 12 payments to offers of this node. Needs db.use-native-sql, onion messages and route blinding"`
 
+	// PeerStorage turns on option_provide_storage. We then keep the latest
+	// blob each channel peer sends us and give it back on reconnection.
+	PeerStorage bool `long:"peer-storage" description:"store a backup blob of up to 64 KB for each peer we have an open channel with, and send it back when the peer reconnects (option_provide_storage)"`
+
 	// NoExperimentalAccountabilityOption disables experimental accountability.
 	NoExperimentalAccountabilityOption bool `long:"no-experimental-accountability" description:"do not forward experimental accountability signals"`
 
@@ -210,6 +214,11 @@ func (l *ProtocolOptions) NoOnionMessages() bool {
 // Bolt12OffersEnabled reports whether BOLT 12 offers are enabled.
 func (l *ProtocolOptions) Bolt12OffersEnabled() bool {
 	return l.Bolt12Offers
+}
+
+// PeerStorageEnabled returns true if we store blobs for our peers.
+func (l *ProtocolOptions) PeerStorageEnabled() bool {
+	return l.PeerStorage
 }
 
 // NoExpAccountability returns true if experimental accountability should be

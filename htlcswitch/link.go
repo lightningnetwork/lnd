@@ -70,6 +70,12 @@ const (
 	// a channel's commitment fee to be of its balance. This only applies to
 	// the initiator of the channel.
 	DefaultMaxLinkFeeAllocation float64 = 0.5
+
+	// defaultFwdPkgGCBatchSize is the maximum number of completed
+	// forwarding packages removed per database write transaction. Bounding
+	// each write transaction yields both the channel lock and the database
+	// write lock between batches so live commitment updates can interleave.
+	defaultFwdPkgGCBatchSize = 100
 )
 
 // ExpectedFee computes the expected fee for a given htlc amount. The value
@@ -221,6 +227,12 @@ type ChannelLinkConfig struct {
 	// time-based approach, as opposed to block epochs, as to not hinder
 	// syncing.
 	FwdPkgGCTicker ticker.Ticker
+
+	// FwdPkgGCInitialDelay is an optional delay waited before running the
+	// first periodic garbage-collection pass and starting FwdPkgGCTicker.
+	// Staggering this delay across links prevents links started together
+	// from running GC simultaneously.
+	FwdPkgGCInitialDelay time.Duration
 
 	// PendingCommitTicker is a ticker that allows the link to determine if
 	// a locally initiated commitment dance gets stuck waiting for the
@@ -1185,9 +1197,35 @@ func (l *channelLink) resolveFwdPkgs(ctx context.Context) error {
 
 	l.log.Debugf("loaded %d fwd pks", len(fwdPkgs))
 
+	var completedHeights []uint64
 	for _, fwdPkg := range fwdPkgs {
+		if fwdPkg.State == channeldb.FwdStateCompleted {
+			completedHeights = append(
+				completedHeights, fwdPkg.Height,
+			)
+			continue
+		}
+
 		if err := l.resolveFwdPkg(fwdPkg); err != nil {
 			return err
+		}
+	}
+
+	if len(completedHeights) > 0 {
+		start := time.Now()
+		removed, batches, err := l.removeFwdPkgsBatched(
+			completedHeights, defaultFwdPkgGCBatchSize,
+		)
+		if err != nil {
+			l.log.Errorf("unable to remove %d completed fwd "+
+				"pkgs: %v", len(completedHeights), err)
+			return err
+		}
+
+		if removed > 0 {
+			l.log.Debugf("Pruned %d completed fwd pkgs on "+
+				"startup in %d batches (elapsed=%v)", removed,
+				batches, time.Since(start))
 		}
 	}
 
@@ -1200,24 +1238,14 @@ func (l *channelLink) resolveFwdPkgs(ctx context.Context) error {
 	return nil
 }
 
-// resolveFwdPkg interprets the FwdState of the provided package, either
-// reprocesses any outstanding htlcs in the package, or performs garbage
-// collection on the package.
+// resolveFwdPkg interprets the FwdState of the provided package and
+// reprocesses any outstanding htlcs in the package.
 func (l *channelLink) resolveFwdPkg(fwdPkg *channeldb.FwdPkg) error {
-	// Remove any completed packages to clear up space.
 	if fwdPkg.State == channeldb.FwdStateCompleted {
-		l.log.Debugf("removing completed fwd pkg for height=%d",
-			fwdPkg.Height)
-
-		err := l.channel.RemoveFwdPkgs(fwdPkg.Height)
-		if err != nil {
-			l.log.Errorf("unable to remove fwd pkg for height=%d: "+
-				"%v", fwdPkg.Height, err)
-			return err
-		}
+		return nil
 	}
 
-	// Otherwise this is either a new package or one has gone through
+	// This is either a new package or one that has gone through
 	// processing, but contains htlcs that need to be restored in memory.
 	// We replay this forwarding package to make sure our local mem state
 	// is resurrected, we mimic any original responses back to the remote
@@ -1248,21 +1276,35 @@ func (l *channelLink) resolveFwdPkg(fwdPkg *channeldb.FwdPkg) error {
 	return nil
 }
 
-// fwdPkgGarbager periodically reads all forwarding packages from disk and
-// removes those that can be discarded. It is safe to do this entirely in the
-// background, since all state is coordinated on disk. This also ensures the
+// fwdPkgGarbager periodically scans for completed forwarding packages on disk
+// and removes them in bounded write batches. It is safe to do this entirely in
+// the background, since all state is coordinated on disk. This also ensures the
 // link can continue to process messages and interleave database accesses.
 //
 // NOTE: This MUST be run as a goroutine.
 func (l *channelLink) fwdPkgGarbager() {
 	defer l.cg.WgDone()
 
+	// If an initial delay is configured, wait before starting the periodic
+	// ticker so links started together do not run GC in lockstep. Any
+	// packages already completed at link startup were removed by
+	// resolveFwdPkgs before this goroutine was spawned.
+	if l.cfg.FwdPkgGCInitialDelay > 0 {
+		timer := time.NewTimer(l.cfg.FwdPkgGCInitialDelay)
+		select {
+		case <-timer.C:
+		case <-l.cg.Done():
+			timer.Stop()
+			return
+		}
+
+		if err := l.loadAndRemove(); err != nil {
+			l.log.Warnf("unable to remove fwd pkgs: %v", err)
+		}
+	}
+
 	l.cfg.FwdPkgGCTicker.Resume()
 	defer l.cfg.FwdPkgGCTicker.Stop()
-
-	if err := l.loadAndRemove(); err != nil {
-		l.log.Warnf("unable to run initial fwd pkgs gc: %v", err)
-	}
 
 	for {
 		select {
@@ -1278,22 +1320,14 @@ func (l *channelLink) fwdPkgGarbager() {
 	}
 }
 
-// loadAndRemove loads all the channels forwarding packages and determines if
-// they can be removed. It is called once before the FwdPkgGCTicker ticks so that
-// a longer tick interval can be used.
+// loadAndRemove scans for completed forwarding packages on disk using filter
+// metadata only and deletes them in bounded write batches.
 func (l *channelLink) loadAndRemove() error {
-	fwdPkgs, err := l.channel.LoadFwdPkgs()
+	start := time.Now()
+
+	removeHeights, err := l.channel.LoadCompletedFwdPkgHeights()
 	if err != nil {
 		return err
-	}
-
-	var removeHeights []uint64
-	for _, fwdPkg := range fwdPkgs {
-		if fwdPkg.State != channeldb.FwdStateCompleted {
-			continue
-		}
-
-		removeHeights = append(removeHeights, fwdPkg.Height)
 	}
 
 	// If removeHeights is empty, return early so we don't use a db
@@ -1302,7 +1336,59 @@ func (l *channelLink) loadAndRemove() error {
 		return nil
 	}
 
-	return l.channel.RemoveFwdPkgs(removeHeights...)
+	removed, batches, err := l.removeFwdPkgsBatched(
+		removeHeights, defaultFwdPkgGCBatchSize,
+	)
+	if err != nil {
+		return err
+	}
+
+	if removed > 0 {
+		l.log.Debugf("Pruned %d completed fwd pkgs in %d batches "+
+			"(elapsed=%v)", removed, batches, time.Since(start))
+	}
+
+	return nil
+}
+
+// removeFwdPkgsBatched removes the provided forwarding package heights in
+// write transactions of at most batchSize entries each, yielding the channel
+// and database write locks between batches and stopping early if the link is
+// shutting down.
+func (l *channelLink) removeFwdPkgsBatched(heights []uint64,
+	batchSize int) (int, int, error) {
+
+	if len(heights) == 0 {
+		return 0, 0, nil
+	}
+
+	if batchSize <= 0 {
+		batchSize = defaultFwdPkgGCBatchSize
+	}
+
+	var (
+		removed int
+		batches int
+	)
+	for start := 0; start < len(heights); start += batchSize {
+		select {
+		case <-l.cg.Done():
+			return removed, batches, nil
+		default:
+		}
+
+		end := min(start+batchSize, len(heights))
+		batch := heights[start:end]
+
+		if err := l.channel.RemoveFwdPkgs(batch...); err != nil {
+			return removed, batches, err
+		}
+
+		removed += len(batch)
+		batches++
+	}
+
+	return removed, batches, nil
 }
 
 // handleChanSyncErr performs the error handling logic in the case where we

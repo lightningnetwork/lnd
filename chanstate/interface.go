@@ -307,6 +307,10 @@ type OpenChannelFwdPkgStore interface {
 	// loading their contents.
 	CountFwdPkgs(channel *OpenChannel) (int, error)
 
+	// LoadCompletedFwdPkgHeights returns the remote commitment heights of
+	// completed forwarding packages without loading HTLC payloads.
+	LoadCompletedFwdPkgHeights(channel *OpenChannel) ([]uint64, error)
+
 	// AckAddHtlcs marks add HTLCs in forwarding packages as resolved.
 	AckAddHtlcs(channel *OpenChannel, addRefs ...AddRef) error
 

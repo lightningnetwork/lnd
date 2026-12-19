@@ -240,9 +240,18 @@ type FwdPackager interface {
 	// channel without loading their contents.
 	CountFwdPkgs(tx kvdb.RTx) (int, error)
 
+	// LoadCompletedFwdPkgHeights returns the remote commitment heights of
+	// all forwarding packages owned by this channel that have reached
+	// FwdStateCompleted, without reading or deserializing HTLC payloads.
+	LoadCompletedFwdPkgHeights(tx kvdb.RTx) ([]uint64, error)
+
 	// RemovePkg deletes a forwarding package owned by this channel at
 	// the provided remote `height`.
 	RemovePkg(tx kvdb.RwTx, height uint64) error
+
+	// RemovePkgs deletes the forwarding packages owned by this channel at
+	// the provided remote `heights`.
+	RemovePkgs(tx kvdb.RwTx, heights ...uint64) error
 
 	// Wipe deletes all the forwarding packages owned by this channel.
 	Wipe(tx kvdb.RwTx) error
@@ -409,6 +418,116 @@ func (p *ChannelPackager) CountFwdPkgs(tx kvdb.RTx) (int, error) {
 	}
 
 	return count, nil
+}
+
+// LoadCompletedFwdPkgHeights returns the remote commitment heights of all
+// forwarding packages owned by this channel that have reached
+// FwdStateCompleted, without reading or deserializing HTLC payloads.
+func (p *ChannelPackager) LoadCompletedFwdPkgHeights(
+	tx kvdb.RTx) ([]uint64, error) {
+
+	fwdPkgBkt := tx.ReadBucket(fwdPackagesKey)
+	if fwdPkgBkt == nil {
+		return nil, nil
+	}
+
+	sourceKey := forwardingLogKey(p.source.ToUint64())
+	sourceBkt := fwdPkgBkt.NestedReadBucket(sourceKey[:])
+	if sourceBkt == nil {
+		return nil, nil
+	}
+
+	var heights []uint64
+	err := kvdb.ForAll(sourceBkt, func(k, v []byte) error {
+		if len(k) != 8 || v != nil {
+			return ErrCorruptedFwdPkg
+		}
+
+		heights = append(heights, byteOrder.Uint64(k))
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var completed []uint64
+	for _, height := range heights {
+		ok, err := isFwdPkgCompleted(sourceBkt, height)
+		if err != nil {
+			return nil, err
+		}
+
+		if ok {
+			completed = append(completed, height)
+		}
+	}
+
+	return completed, nil
+}
+
+// isFwdPkgCompleted inspects only the filter metadata of the forwarding
+// package at height to determine whether it has reached FwdStateCompleted,
+// avoiding any reads or deserialization of the add/settle-fail HTLC buckets.
+func isFwdPkgCompleted(sourceBkt kvdb.RBucket, height uint64) (bool, error) {
+	heightKey := forwardingLogKey(height)
+	heightBkt := sourceBkt.NestedReadBucket(heightKey[:])
+	if heightBkt == nil {
+		return false, ErrCorruptedFwdPkg
+	}
+
+	var (
+		hasFwdFilter         bool
+		hasAckFilter         bool
+		hasSettleFailFilter  bool
+		ackFilterFull        bool
+		settleFailFilterFull bool
+	)
+
+	// Read all direct entries in heightBkt in a single pass so SQL
+	// backends fetch the three filter keys in one query while skipping the
+	// nested HTLC buckets (whose values are nil).
+	err := kvdb.ForAll(heightBkt, func(k, v []byte) error {
+		if v == nil {
+			return nil
+		}
+
+		switch {
+		case bytes.Equal(k, fwdFilterKey):
+			hasFwdFilter = true
+
+		case bytes.Equal(k, ackFilterKey):
+			hasAckFilter = true
+
+			var filter PkgFilter
+			err := filter.Decode(bytes.NewReader(v))
+			if err != nil {
+				return err
+			}
+			ackFilterFull = filter.IsFull()
+
+		case bytes.Equal(k, settleFailFilterKey):
+			hasSettleFailFilter = true
+
+			var filter PkgFilter
+			err := filter.Decode(bytes.NewReader(v))
+			if err != nil {
+				return err
+			}
+			settleFailFilterFull = filter.IsFull()
+		}
+
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+
+	if !hasAckFilter || !hasSettleFailFilter {
+		return false, ErrCorruptedFwdPkg
+	}
+
+	return hasFwdFilter && ackFilterFull && settleFailFilterFull, nil
 }
 
 // loadChannelFwdPkgs loads all forwarding packages owned by `source`.
@@ -876,6 +995,17 @@ func ackSettleFailsAtHeight(destBkt kvdb.RwBucket, height uint64,
 // RemovePkg deletes the forwarding package at the given height from the
 // packager's source bucket.
 func (p *ChannelPackager) RemovePkg(tx kvdb.RwTx, height uint64) error {
+	return p.RemovePkgs(tx, height)
+}
+
+// RemovePkgs deletes the forwarding packages at the given heights from the
+// packager's source bucket, resolving the root and channel buckets once for
+// the entire batch.
+func (p *ChannelPackager) RemovePkgs(tx kvdb.RwTx, heights ...uint64) error {
+	if len(heights) == 0 {
+		return nil
+	}
+
 	fwdPkgBkt := tx.ReadWriteBucket(fwdPackagesKey)
 	if fwdPkgBkt == nil {
 		return nil
@@ -887,9 +1017,15 @@ func (p *ChannelPackager) RemovePkg(tx kvdb.RwTx, height uint64) error {
 		return ErrCorruptedFwdPkg
 	}
 
-	heightKey := forwardingLogKey(height)
+	for _, height := range heights {
+		heightKey := forwardingLogKey(height)
+		err := sourceBkt.DeleteNestedBucket(heightKey[:])
+		if err != nil {
+			return err
+		}
+	}
 
-	return sourceBkt.DeleteNestedBucket(heightKey[:])
+	return nil
 }
 
 // Wipe deletes all the channel's forwarding packages, if any.

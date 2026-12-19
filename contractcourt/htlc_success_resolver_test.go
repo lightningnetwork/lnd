@@ -965,11 +965,16 @@ func TestHtlcSuccessSecondStageResolution(t *testing.T) {
 			incubating: true,
 		},
 		{
-			// It will then wait for the Nursery to spend the
-			// output. We send a spend notification for our output
-			// to resolve our htlc.
+			// It will then wait for the success tx to confirm,
+			// which makes the htlc outcome final, and for the
+			// Nursery to spend the output. We send a spend
+			// notification for our output to resolve our htlc.
 			preCheckpoint: func(ctx *htlcResolverTestContext,
 				_ bool) error {
+
+				ctx.notifier.ConfChan <- &chainntnfs.TxConfirmation{
+					Tx: signedSuccessTx,
+				}
 
 				ctx.notifier.SpendChan <- &chainntnfs.SpendDetail{
 					SpendingTx:    sweepTx,
@@ -1033,11 +1038,13 @@ func TestHtlcSuccessCheckpointClaim(t *testing.T) {
 		return nil
 	}
 
+	require.NoError(t, resolver.recordSettled())
 	require.NoError(t, resolver.checkpointClaim(
 		secondLevelOutpoint, &spendTxID,
 	))
 	require.True(t, resolver.IsResolved())
 	require.True(t, ctx.finalHtlcOutcomeStored)
+	require.True(t, ctx.finalHtlcSettled)
 	require.Equal(t, []*channeldb.ResolverReport{
 		{
 			OutPoint: secondLevelOutpoint,
@@ -1191,8 +1198,13 @@ func TestHtlcSuccessSecondStageResolutionSweeper(t *testing.T) {
 				return nil
 			},
 			// incubating=true is used to signal that the
-			// second-level transaction was confirmed.
-			incubating: true,
+			// second-level transaction was confirmed. The remote
+			// party can no longer reclaim the htlc from here on,
+			// so the settled outcome must already be stored
+			// before the CSV-delayed output is swept.
+			incubating:       true,
+			finalHtlcStored:  true,
+			finalHtlcSettled: true,
 		},
 		{
 			// The resolver will wait for the second-level's CSV

@@ -80,6 +80,22 @@ func TestParseTorVersion(t *testing.T) {
 			version: "0.0.6.3",
 			valid:   false,
 		},
+		{
+			version: "0.10.0.0",
+			valid:   true,
+		},
+		{
+			version: "0.3.10.0",
+			valid:   true,
+		},
+		{
+			version: "0.3.3.10",
+			valid:   true,
+		},
+		{
+			version: "0.3.3.10-rc",
+			valid:   true,
+		},
 	}
 
 	for i, test := range tests {
@@ -698,22 +714,4 @@ func nextAvailablePort() int {
 
 	// No ports available? Must be a mistake.
 	panic("no ports available for listening")
-}
-
-func TestSupportsV3MultiDigitComponents(t *testing.T) {
-	t.Parallel()
-
-	versions := []string{
-		"0.10.0.0",
-		"0.3.10.0",
-		"0.3.3.10",
-		"0.3.3.10-rc",
-	}
-
-	for _, version := range versions {
-		if err := supportsV3(version); err != nil {
-			t.Fatalf("expected version %s to support v3, got error: %v",
-				version, err)
-		}
-	}
 }

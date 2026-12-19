@@ -80,6 +80,22 @@ func TestParseTorVersion(t *testing.T) {
 			version: "0.0.6.3",
 			valid:   false,
 		},
+		{
+			version: "0.10.0.0",
+			valid:   true,
+		},
+		{
+			version: "0.3.10.0",
+			valid:   true,
+		},
+		{
+			version: "0.3.3.10",
+			valid:   true,
+		},
+		{
+			version: "0.3.3.10-rc",
+			valid:   true,
+		},
 	}
 
 	for i, test := range tests {

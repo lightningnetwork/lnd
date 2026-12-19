@@ -11,6 +11,7 @@ import (
 	"net/textproto"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -629,17 +630,15 @@ func computeHMAC256(key, message []byte) []byte {
 	return mac.Sum(nil)
 }
 
-// supportsV3 is a helper function that parses the current version of the Tor
-// server and determines whether it supports creating v3 onion services through
-// Tor's control port. The version string should be of the format:
-//
-//	major.minor.revision.build
-func supportsV3(version string) error {
-	// We'll split the minimum Tor version that's supported and the given
-	// version in order to individually compare each number.
+// parseTorVersion parses a Tor version string of the format
+// major.minor.revision.build (with an optional pre-release suffix on the
+// build component) into its four numeric components.
+func parseTorVersion(version string) ([4]int, error) {
+	var parsed [4]int
+
 	parts := strings.Split(version, ".")
 	if len(parts) != 4 {
-		return errors.New("version string is not of the format " +
+		return parsed, errors.New("version string is not of the format " +
 			"major.minor.revision.build")
 	}
 
@@ -650,18 +649,37 @@ func supportsV3(version string) error {
 	parts[len(parts)-1] = build[0]
 
 	// Ensure that each part of the version string corresponds to a number.
-	for _, part := range parts {
-		if _, err := strconv.Atoi(part); err != nil {
-			return err
+	for i, part := range parts {
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return parsed, err
 		}
+		parsed[i] = n
 	}
 
-	// Once we've determined we have a proper version string of the format
-	// major.minor.revision.build, we can just do a string comparison to
-	// determine if it satisfies the minimum version supported.
-	if version < MinTorVersion {
-		return fmt.Errorf("version %v below minimum version supported "+
-			"%v", version, MinTorVersion)
+	return parsed, nil
+}
+
+// supportsV3 is a helper function that parses the current version of the Tor
+// server and determines whether it supports creating v3 onion services through
+// Tor's control port. The version string should be of the format:
+//
+//	major.minor.revision.build
+func supportsV3(version string) error {
+	// We'll split the minimum Tor version that's supported and the given
+	// version in order to individually compare each number.
+	verParts, err := parseTorVersion(version)
+	if err != nil {
+		return err
+	}
+	minParts, err := parseTorVersion(MinTorVersion)
+	if err != nil {
+		return err
+	}
+
+	if slices.Compare(verParts[:], minParts[:]) < 0 {
+		return fmt.Errorf("version %v below minimum version "+
+			"supported %v", version, MinTorVersion)
 	}
 
 	return nil

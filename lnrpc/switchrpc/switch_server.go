@@ -69,10 +69,6 @@ var (
 			Entity: "offchain",
 			Action: "write",
 		}},
-		"/switchrpc.Switch/DisableRemoteRouter": {{
-			Entity: "offchain",
-			Action: "write",
-		}},
 	}
 
 	// DefaultSwitchMacFilename is the default name of the switch macaroon
@@ -246,8 +242,9 @@ func (r *ServerShell) CreateSubServer(
 // to forward a payment through this lnd instance.
 //
 // To safely handle network failures, a client can and should retry this RPC
-// after a timeout or disconnection. Retries MUST use the exact same
-// attempt id to allow the server to correctly detect duplicate requests.
+// after a timeout or disconnection. Retries MUST use the exact same request,
+// named by the same attempt key, to allow the server to correctly detect
+// duplicate requests.
 //
 // The server guarantees safety against duplicate attempts by following a
 // "write-ahead" style approach. Upon receiving a request, it first writes a
@@ -257,122 +254,261 @@ func (r *ServerShell) CreateSubServer(
 // transitions the PENDING record to a final FAILED state, ensuring attempts are
 // not "orphaned" in an initialized but not actually dispatched state.
 //
-// A client interacting with this RPC must handle four distinct categories of
-// outcomes, determined by the gRPC status code:
+// The outcome is carried in the response body, as exactly one of:
 //
-// 1. SUCCESS (gRPC code OK): A definitive confirmation that the HTLC has been
-// successfully dispatched and is now in-flight. The client can proceed to track
-// the payment's final result via the TrackOnion RPC.
+// 1. Accepted: the switch owns the attempt, either freshly dispatched or held
+// from an earlier call (already_registered). The client tracks the result
+// with TrackOnion.
 //
-// 2. DUPLICATE ACKNOWLEDGMENT (gRPC code AlreadyExists): This is not a
-// payment-level failure. It is a definitive acknowledgment that a request with
-// the same attempt id has already been successfully processed. A retrying
-// client should interpret this as a success and proceed to tracking the
-// payment's result.
+// 2. Rejected: the switch declined the HTLC before taking ownership of it, so
+// it provably never left this node. The wire failure is always present and
+// decodable. The client may fail the attempt and try another route.
 //
-// 3. INDEFINITE FAILURE (gRPC code Unavailable or DeadlineExceeded): The state
-// of the HTLC dispatch is unknown. This is returned if the server fails during
-// the critical initial step of writing the PENDING record, or if the server is
-// shutting down. The client MUST retry the *exact same request* with the
-// original attempt id to resolve this ambiguity. A client MUST NOT treat this
-// as a definitive failure and move on to a new attempt ID; doing so risks a
-// duplicate in-flight HTLC.
+// 3. Ambiguous: the server cannot say whether the switch took ownership. The
+// client MUST retry the exact same request and MUST NOT record a terminal
+// outcome in the meantime.
 //
-// 4. DEFINITIVE FAILURE (gRPC code FailedPrecondition, InvalidArgument, etc.):
-// The HTLC was not and will not be dispatched. The client should fail the
-// attempt and may retry with a new route. To prevent orphaned records, the
-// server transitions the PENDING attempt to a FAILED state.
+// 4. Mismatch: the attempt key is registered for a request with different
+// HTLC-defining fields. Nothing is dispatched and the registered attempt is
+// untouched. The client MUST stop and alert rather than fail the attempt.
 //
-// In the case of a FailedPrecondition or Unavailable failure, the gRPC error
-// may include a SendOnionFailureDetails message with additional context for
-// logging and pathfinding.
+// A gRPC error means the call failed rather than the HTLC: a malformed request,
+// an auth failure, a transport problem, or a server not running this
+// sub-server.
 func (s *Server) SendOnion(_ context.Context,
 	req *SendOnionRequest) (*SendOnionResponse, error) {
 
 	// First, we initialize the attempt in our persistent store. This serves
-	// as a durable record of our intent to send and gates the attempt id
+	// as a durable record of our intent to send and gates the attempt key
 	// for concurrent callers, allowing them to safely retry.
 	//
-	// NOTE: This durable write MUST happen before any dynamic validation
-	// (e.g., liquidity, peer connectivity). This ordering guarantees that a
-	// client's retry of a timed-out request will receive a stable acknowle-
-	// dgement as duplicate, rather than a new, misleading transient error.
-	// This prevents the client from incorrectly concluding the original
-	// attempt failed, which would risk a duplicate attempt.
-	attemptID := req.AttemptId
-	initErr := s.cfg.AttemptStore.InitAttempt(attemptID)
-	if initErr != nil {
-		// A record for this attempt ID already exists. This indicates a
-		// client-side retry of a request that was already successfully
-		// registered. We return a distinct error to signal that the
-		// dispatch request is acknowledged and that the caller can
-		// safely proceed to track the result.
-		if errors.Is(initErr, htlcswitch.ErrPaymentIDAlreadyExists) {
-			log.Debugf("Attempt id=%v already exists", attemptID)
+	// NOTE: This durable write MUST happen before any validation, static
+	// or dynamic, other than the attempt key check below. A retry must be
+	// answered from the record its attempt key names, so that a faithful
+	// retry is acknowledged as a duplicate whatever the node's state.
+	// Dynamic checks (liquidity, peer connectivity) can answer a retry
+	// differently than the original call, and a Rejected outcome would
+	// tell the client that a dispatched HTLC was never sent. Static
+	// checks on the request can also fail a retry that the original
+	// passed, if lnd was upgraded in between. The client would then get
+	// an error instead of the acknowledgement it needs to track the HTLC.
+	//
+	// The client names the attempt with its own idempotency key. We map
+	// that key to an internal attempt ID from our own sequencer, and use
+	// the internal ID for everything inside the switch.
+	//
+	// The key is validated before the idempotency lookup, since a request
+	// without a valid key has nothing to record a failure under. It is
+	// rejected without touching the store.
+	key, err := attemptKey(req)
+	if err != nil {
+		return nil, err
+	}
 
-			return nil, status.Errorf(codes.AlreadyExists,
-				"payment with attempt ID %d already exists",
-				attemptID)
+	attemptID, initErr := s.cfg.ExternalAttemptStore.InitAttempt(
+		key, requestFingerprint(req), s.cfg.NextAttemptID,
+	)
+	if initErr != nil {
+		// The key is already registered with the same fingerprint, so
+		// a prior SendOnion was already registered. This is an
+		// acknowledgement rather than a failure: the caller should stop
+		// retrying and track the attempt.
+		if errors.Is(initErr, htlcswitch.ErrPaymentIDAlreadyExists) {
+			log.Debugf("Attempt key=%x already exists as internal "+
+				"attempt %d", key, attemptID)
+
+			return acknowledged(), nil
 		}
 
-		// If we receive an initialization error, we'll return the error
-		// directly to the caller so they can handle the ambiguity.
-		log.Errorf("Unable to initialize attempt id=%d: %v", attemptID,
-			initErr)
+		// The key is registered for a different request. The original
+		// attempt may be in flight, so this must neither read as a
+		// verdict on it nor dispatch anything.
+		mismatch := htlcswitch.ErrAttemptFingerprintMismatch
+		if errors.Is(initErr, mismatch) {
+			log.Errorf("Attempt key=%x for payment=%x is "+
+				"registered for a different request",
+				key, req.PaymentHash)
 
-		return nil, marshallDispatchFailure(initErr)
+			return keyMismatch(), nil
+		}
+
+		// We cannot tell whether the record was written, so the caller
+		// must retry to resolve it.
+		log.Errorf("Unable to initialize attempt key=%x: %v",
+			key, initErr)
+
+		return ambiguous(initErr), nil
 	}
 
-	// Perform all RPC-level pre-dispatch checks.
-	chanID, htlcAdd, validationErr := s.validateAndPrepareOnion(req)
-
-	// If request validation fails, we transition the attempt from an
-	// initialized to a terminally failed state to prevent an orphaned
-	// attempt. An orphaned PENDING record would cause any subsequent
-	// TrackOnion call for this attempt to hang indefinitely.
+	// Perform the pre-dispatch checks. A malformed request is an RPC error,
+	// while a request we simply cannot serve right now is a rejection: it
+	// is well formed, provably undispatched, and the caller can act on it.
+	//
+	// Either way the attempt moves to a terminal state. An orphaned PENDING
+	// record would cause any subsequent TrackOnion call for this attempt to
+	// hang indefinitely.
+	chanID, htlcAdd, rejection, validationErr := s.validateAndPrepareOnion(
+		req,
+	)
 	if validationErr != nil {
 		log.Warnf("Validation failed for attempt %d: %v. Failing "+
-			"pending attempt.", req.AttemptId, validationErr)
+			"pending attempt.", attemptID, validationErr)
 
-		s.failPendingAttempt(req.AttemptId, "validation failure")
+		s.failPendingAttempt(attemptID, "validation failure")
 
-		// Return the original, more specific validation error to the
-		// client.
 		return nil, validationErr
 	}
+	if rejection != nil {
+		log.Warnf("Cannot serve attempt %d: %v. Failing pending "+
+			"attempt.", attemptID, rejection)
 
-	log.Debugf("Dispatching HTLC attempt(id=%v, amt=%v) for payment=%x "+
-		"via channel=%s", req.AttemptId, req.Amount,
+		s.failPendingAttempt(attemptID, "pre-dispatch rejection")
+
+		return rejected(rejection), nil
+	}
+
+	log.Debugf("Dispatching HTLC attempt(id=%v, key=%x, amt=%v) for "+
+		"payment=%x via channel=%s", attemptID, key, req.Amount,
 		htlcAdd.PaymentHash, chanID)
 
 	// With the attempt initialized, we now dispatch the HTLC.
 	dispatchErr := s.cfg.HtlcDispatcher.SendHTLC(chanID, attemptID, htlcAdd)
 	if dispatchErr != nil {
-		// If the dispatcher returns ErrDuplicateAdd, we treat it as an
-		// acknowledgment of a prior successful dispatch, not an error.
+		// If the dispatcher returns ErrDuplicateAdd, the switch already
+		// holds a circuit under this internal ID. This call registered
+		// the key just now, so that circuit belongs to some other HTLC,
+		// and this call did not dispatch anything. Answering Accepted
+		// would claim it had, so it is reported as ambiguous instead.
+		//
+		// The record is left untouched: failing it would store a
+		// result under an ID the other HTLC still owns. A retry of this
+		// key is answered from the index and tracks that ID, so the
+		// key may still end up with the other HTLC's result. The
+		// internal ID comes from the sequencer lnd's own router uses,
+		// so this is only reached when the store and the circuit map
+		// are already out of step. Log it loudly, since it should not
+		// happen in correct operation.
 		if errors.Is(dispatchErr, htlcswitch.ErrDuplicateAdd) {
-			log.Debugf("Duplicate dispatch for attempt id=%v",
-				attemptID)
+			log.Errorf("Circuit already exists for freshly "+
+				"registered attempt id=%v", attemptID)
 
-			return nil, status.Errorf(codes.AlreadyExists,
-				"payment with attempt ID %d already exists",
-				attemptID)
+			return ambiguous(dispatchErr), nil
 		}
 
-		// For any other dispatch error, we transition the attempt to a
-		// failed state to prevent an orphaned record.
+		// Any other error from SendHTLC means this call queued
+		// nothing on the link, so we record the attempt as failed. A
+		// retry is then acknowledged and TrackOnion returns the
+		// failure rather than waiting.
 		log.Warnf("Dispatch failed for attempt %d: %v. Failing "+
-			"pending attempt.", req.AttemptId, dispatchErr)
+			"pending attempt.", attemptID, dispatchErr)
 
-		s.failPendingAttempt(req.AttemptId, "dispatch failure")
+		s.failPendingAttempt(attemptID, "dispatch failure")
 
-		// Translate the internal dispatch error into a gRPC status
-		// with rich details for the client.
-		return nil, marshallDispatchFailure(dispatchErr)
+		return marshallDispatchOutcome(dispatchErr), nil
 	}
 
-	// The onion attempt was successfully dispatched.
-	return &SendOnionResponse{}, nil
+	// The switch has taken ownership of the attempt.
+	return dispatched(), nil
+}
+
+// dispatched reports that the switch has taken ownership of a freshly
+// dispatched attempt.
+func dispatched() *SendOnionResponse {
+	return &SendOnionResponse{
+		Outcome: &SendOnionResponse_Accepted{
+			Accepted: &Accepted{},
+		},
+	}
+}
+
+// acknowledged reports that the switch already held this attempt, so the
+// caller should stop retrying and track it.
+func acknowledged() *SendOnionResponse {
+	return &SendOnionResponse{
+		Outcome: &SendOnionResponse_Accepted{
+			Accepted: &Accepted{
+				AlreadyRegistered: true,
+			},
+		},
+	}
+}
+
+// keyMismatch reports that the attempt key is registered for a different
+// request. Nothing was dispatched, and the registered attempt is untouched.
+func keyMismatch() *SendOnionResponse {
+	return &SendOnionResponse{
+		Outcome: &SendOnionResponse_Mismatch{
+			Mismatch: &Mismatch{},
+		},
+	}
+}
+
+// ambiguous reports that we cannot tell whether the switch took ownership.
+func ambiguous(err error) *SendOnionResponse {
+	return &SendOnionResponse{
+		Outcome: &SendOnionResponse_Ambiguous{
+			Ambiguous: &Ambiguous{Reason: err.Error()},
+		},
+	}
+}
+
+// rejected reports that the switch declined the HTLC before taking ownership
+// of it, carrying the wire failure that explains why.
+//
+// A rejection we cannot describe is reported as ambiguous instead: a definite
+// verdict the caller cannot act on is worse than admitting uncertainty, since
+// it has nothing to hand its router and nothing to penalise with. Reporting
+// ambiguity costs one retry, which the caller resolves by tracking the
+// terminal state recorded for the attempt.
+func rejected(failure lnwire.FailureMessage) *SendOnionResponse {
+	// A rejection without a wire failure cannot be described, and would
+	// panic the encode below.
+	if failure == nil {
+		err := errors.New("rejection carried no wire failure")
+		log.Errorf("%v, reporting as ambiguous", err)
+
+		return ambiguous(err)
+	}
+
+	var buf bytes.Buffer
+	err := lnwire.EncodeFailure(&buf, failure, 0)
+	if err != nil {
+		log.Errorf("Failed to encode wire failure, reporting as "+
+			"ambiguous so the caller can resolve it by "+
+			"tracking: %v", err)
+
+		return ambiguous(err)
+	}
+
+	return &SendOnionResponse{
+		Outcome: &SendOnionResponse_Rejected{
+			Rejected: &Rejected{
+				WireFailure: buf.Bytes(),
+			},
+		},
+	}
+}
+
+// marshallDispatchOutcome converts a non-duplicate SendHTLC error into the
+// outcome the caller receives.
+//
+// A ClearTextError is raised before the switch commits a circuit for the
+// attempt, so no HTLC for it exists at all and the caller may try another
+// route. That is a rejection. Any other error is reported as ambiguous. The
+// attempt is still recorded as failed by the caller of this function, so a
+// retry is acknowledged and tracking resolves it to that recorded failure.
+//
+// NOTE: lnd's router reads a SendHTLC error with the same predicate, in
+// handleSwitchErr (routing/payment_lifecycle.go). Both rely on the switch
+// returning a ClearTextError only before it commits a circuit, so a change to
+// that guarantee affects both.
+func marshallDispatchOutcome(err error) *SendOnionResponse {
+	var clearTextErr htlcswitch.ClearTextError
+	if errors.As(err, &clearTextErr) {
+		return rejected(clearTextErr.WireMessage())
+	}
+
+	return ambiguous(err)
 }
 
 // failPendingAttempt is a helper which transitions the given attempt from an
@@ -396,11 +532,16 @@ func (s *Server) failPendingAttempt(attemptID uint64, context string) {
 }
 
 // validateAndPrepareOnion performs the pre-checks and preparation for a
-// SendOnion request. It returns the channel ID, the HTLC to be sent, and any
-// validation error. All returned errors are gRPC status errors suitable for
-// returning directly to the caller.
+// SendOnion request. It returns the channel ID, the HTLC to be sent, an
+// optional rejection, and any validation error. All returned errors are gRPC
+// status errors suitable for returning directly to the caller.
+//
+// It returns a rejection when the request is well formed but cannot be served
+// from this node's current state, which is a domain outcome rather than an RPC
+// error, and an error only when the request itself is unusable.
 func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
-	lnwire.ShortChannelID, *lnwire.UpdateAddHTLC, error) {
+	lnwire.ShortChannelID, *lnwire.UpdateAddHTLC, lnwire.FailureMessage,
+	error) {
 
 	var (
 		chanID  lnwire.ShortChannelID
@@ -415,14 +556,14 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 			len(req.OnionBlob), lnwire.OnionPacketSize,
 		)
 
-		return chanID, htlcAdd, err
+		return chanID, htlcAdd, nil, err
 	}
 
 	if len(req.PaymentHash) == 0 {
 		err = status.Error(
 			codes.InvalidArgument, "payment hash is required")
 
-		return chanID, htlcAdd, err
+		return chanID, htlcAdd, nil, err
 	}
 
 	if req.Amount <= 0 {
@@ -430,7 +571,7 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 			"amount must be greater than zero",
 		)
 
-		return chanID, htlcAdd, err
+		return chanID, htlcAdd, nil, err
 	}
 
 	var (
@@ -447,7 +588,7 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 				"first_hop_chan_id",
 		)
 
-		return chanID, htlcAdd, err
+		return chanID, htlcAdd, nil, err
 
 	case channelIDSet:
 		// Case 1: The caller provided the first hop chan id directly.
@@ -462,18 +603,21 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 				"invalid first hop pubkey=%x: %v",
 				req.FirstHopPubkey, parseErr)
 
-			return chanID, htlcAdd, err
+			return chanID, htlcAdd, nil, err
 		}
 
 		// Find an eligible channel ID for the given first-hop pubkey.
 		chanID, err = s.findEligibleChannelID(firstHop, amount)
 		if err != nil {
-			err = status.Errorf(codes.FailedPrecondition,
-				"unable to find eligible channel for "+
-					"pubkey=%x: %v",
+			// Well formed, but we have no channel to this peer.
+			// Nothing was dispatched, and the caller can act on
+			// that, so report it as a rejection carrying the wire
+			// failure a hop would have sent.
+			log.Debugf("No channel for pubkey=%x: %v",
 				firstHop.SerializeCompressed(), err)
 
-			return chanID, htlcAdd, err
+			return chanID, htlcAdd, &lnwire.FailUnknownNextPeer{},
+				nil
 		}
 	}
 
@@ -483,7 +627,7 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 			"invalid payment_hash=%x: %v", req.PaymentHash,
 			parseErr)
 
-		return chanID, htlcAdd, err
+		return chanID, htlcAdd, nil, err
 	}
 
 	var blindingPoint lnwire.BlindingPointRecord
@@ -493,7 +637,7 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 			err = status.Errorf(codes.InvalidArgument,
 				"invalid blinding point: %v", parseErr)
 
-			return chanID, htlcAdd, err
+			return chanID, htlcAdd, nil, err
 		}
 
 		blindingPoint = tlv.SomeRecordT(
@@ -516,12 +660,15 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 		ExtraData:     lnwire.ExtraOpaqueData(req.ExtraData),
 	}
 
-	return chanID, htlcAdd, err
+	return chanID, htlcAdd, nil, err
 }
 
-// findEligibleChannelID attempts to find an eligible channel based on the
-// provided public key and the amount to be sent. It returns a channel ID that
-// can carry the given payment amount.
+// findEligibleChannelID picks a channel to the peer with the given public key
+// for an HTLC of the given amount. It prefers a channel that can carry the
+// amount. If the peer has channels but none can, it still returns one, so that
+// the switch reports the precise failure for that channel, such as a temporary
+// channel failure, rather than this server inventing one. It returns an error
+// only when there is no channel to the peer at all.
 func (s *Server) findEligibleChannelID(pubKey *btcec.PublicKey,
 	amount lnwire.MilliSatoshi) (lnwire.ShortChannelID, error) {
 
@@ -534,6 +681,17 @@ func (s *Server) findEligibleChannelID(pubKey *btcec.PublicKey,
 			fmt.Errorf("failed to retrieve channels: %w", err)
 	}
 
+	if len(links) == 0 {
+		return lnwire.ShortChannelID{},
+			fmt.Errorf("no channel to peer %x", pubKeyArray)
+	}
+
+	// fallback is the channel to hand the switch when none can carry the
+	// amount: the eligible channel with the most bandwidth, or any channel
+	// if none is eligible.
+	fallback := links[0]
+	fallbackEligible := fallback.EligibleToForward()
+
 	for _, link := range links {
 		log.Tracef("Considering channel link scid=%v",
 			link.ShortChanID())
@@ -541,6 +699,13 @@ func (s *Server) findEligibleChannelID(pubKey *btcec.PublicKey,
 		// Ensure the link is eligible to forward payments.
 		if !link.EligibleToForward() {
 			continue
+		}
+
+		if !fallbackEligible ||
+			link.Bandwidth() > fallback.Bandwidth() {
+
+			fallback = link
+			fallbackEligible = true
 		}
 
 		// Check if the channel has sufficient bandwidth.
@@ -552,33 +717,40 @@ func (s *Server) findEligibleChannelID(pubKey *btcec.PublicKey,
 		}
 	}
 
-	return lnwire.ShortChannelID{},
-		fmt.Errorf("no suitable channel found for amount: %d msat",
-			amount)
+	log.Debugf("No channel to peer %x can carry %v, handing scid=%v to "+
+		"the switch to report why", pubKeyArray, amount,
+		fallback.ShortChanID())
+
+	return fallback.ShortChanID(), nil
 }
 
 // TrackOnion provides callers the means to query whether or not a payment
 // dispatched via SendOnion succeeded or failed.
 //
 // This is a unary, long-polling RPC which blocks until a definitive result
-// (success with preimage or a terminal failure) for the specified attempt ID
+// (success with preimage or a terminal failure) for the specified attempt key
 // is available.
 //
 // Clients must be aware of this blocking nature and should typically use a
 // `context` with a timeout. If the RPC call is interrupted (e.g., due to a
 // timeout or network error) before a result is returned, the client is left
 // in an ambiguous state regarding the HTLC's status. In such cases, the
-// client must safely retry the *same* request with the original `paymentHash`
-// and `attemptID`. The server will either return the final result if it has
+// client must safely retry the *same* request with the original attempt key
+// and payment hash. The server will either return the final result if it has
 // become available or resume waiting.
 //
 // NOTE: It is crucial that clients **do not** interpret an ambiguous error as a
 // definitive failure. Doing so may cause the client to incorrectly mark the
 // attempt as failed and proceed to retry the payment with a new, distinct
-// `attempt_id`, which risks a duplicate payment if the original attempt
+// attempt key, which risks a duplicate payment if the original attempt
 // eventually succeeds.
 func (s *Server) TrackOnion(ctx context.Context,
 	req *TrackOnionRequest) (*TrackOnionResponse, error) {
+
+	key, err := attemptKey(req)
+	if err != nil {
+		return nil, err
+	}
 
 	hash, err := lntypes.MakeHash(req.PaymentHash)
 	if err != nil {
@@ -586,8 +758,8 @@ func (s *Server) TrackOnion(ctx context.Context,
 			"invalid payment_hash=%x: %v", req.PaymentHash, err)
 	}
 
-	log.Debugf("Looking up status of onion attempt_id=%d for payment=%v",
-		req.AttemptId, hash)
+	log.Debugf("Looking up status of onion attempt key=%x for payment=%v",
+		key, hash)
 
 	// Attempt to build the error decryptor with the provided session key
 	// and hop public keys.
@@ -604,19 +776,31 @@ func (s *Server) TrackOnion(ctx context.Context,
 			"provided. Will defer error handling to caller")
 	}
 
+	// Resolve the client's key to the internal attempt ID. A key we have
+	// never registered is reported as not found, the same as an attempt
+	// the switch does not know.
+	attemptID, err := s.cfg.ExternalAttemptStore.LookupAttempt(key)
+	if errors.Is(err, htlcswitch.ErrPaymentIDNotFound) {
+		return nil, status.Errorf(codes.NotFound,
+			"attempt with key %x not found", key)
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal,
+			"unable to look up attempt: %v", err)
+	}
+
 	// Query the switch for the result of the payment attempt via onion.
 	resultChan, err := s.cfg.HtlcDispatcher.GetAttemptResult(
-		req.AttemptId, hash, errorDecryptor,
+		attemptID, hash, errorDecryptor,
 	)
 	if err != nil {
-		log.Errorf("GetAttemptResult failed for attempt_id=%d of "+
-			" payment=%x: %v", req.AttemptId, hash, err)
+		log.Errorf("GetAttemptResult failed for attempt %d (key=%x) "+
+			"of payment=%v: %v", attemptID, key, hash, err)
 
 		// If the payment ID is not found, we return a NotFound error.
 		if errors.Is(err, htlcswitch.ErrPaymentIDNotFound) {
 			return nil, status.Errorf(codes.NotFound,
-				"payment with attempt ID %d not found",
-				req.AttemptId)
+				"attempt with key %x not found", key)
 		}
 
 		// For other errors, we return an internal error.
@@ -649,8 +833,8 @@ func (s *Server) TrackOnion(ctx context.Context,
 	// The attempt result arrived so the HTLC is no longer in-flight. If
 	// the payment failed, we build a structured response for the client.
 	if result.Error != nil {
-		log.Debugf("HTLC attempt %d failed for payment=%v: %v",
-			req.AttemptId, hash, result.Error)
+		log.Debugf("HTLC attempt %d (key=%x) failed for payment=%v: "+
+			"%v", attemptID, key, hash, result.Error)
 
 		details := marshallFailureDetails(result.Error)
 
@@ -664,8 +848,8 @@ func (s *Server) TrackOnion(ctx context.Context,
 	// If no decryption keys were provided, the raw onion-encrypted error
 	// is returned as-is, deferring decryption to the client.
 	if len(result.EncryptedError) > 0 {
-		log.Debugf("HTLC attempt %d failed for payment=%v with "+
-			"encrypted error", req.AttemptId, hash)
+		log.Debugf("HTLC attempt %d (key=%x) failed for payment=%v "+
+			"with encrypted error", attemptID, key, hash)
 
 		details := &FailureDetails{
 			ErrorMessage: "payment attempt failed with encrypted " +
@@ -685,15 +869,15 @@ func (s *Server) TrackOnion(ctx context.Context,
 	// If we have reached this point, we expect a valid preimage for a
 	// successful payment.
 	if result.Preimage == (lntypes.Preimage{}) {
-		log.Errorf("Payment %v completed without a valid preimage "+
-			"or error", hash)
+		log.Errorf("Payment %v attempt %d (key=%x) completed without "+
+			"a valid preimage or error", hash, attemptID, key)
 
 		return nil, status.Error(codes.Internal,
 			ErrAmbiguousPaymentState.Error())
 	}
 
-	log.Debugf("Received preimage via onion attempt_id=%d for payment=%v",
-		req.AttemptId, hash)
+	log.Debugf("Received preimage via onion attempt %d (key=%x) for "+
+		"payment=%v", attemptID, key, hash)
 
 	return &TrackOnionResponse{
 		Result: &TrackOnionResponse_Preimage{
@@ -852,27 +1036,33 @@ func (s *Server) BuildOnion(_ context.Context,
 // from the server's attempt store. This enables remote clients to perform
 // online garbage collection of completed attempt data.
 //
-// The server processes each attempt ID independently and reports per-ID
+// The server processes each attempt key independently and reports per-key
 // results. Pending (in-flight) attempts are never deleted. The overall RPC
 // succeeds (gRPC OK) as long as the request could be processed.
 func (s *Server) DeleteAttempts(_ context.Context,
 	req *DeleteAttemptsRequest) (*DeleteAttemptsResponse, error) {
 
-	log.Debugf("DeleteAttempts called for %d attempt(s)",
-		len(req.AttemptIds))
+	log.Debugf("DeleteAttempts called for %d attempt(s)", len(req.Keys))
 
-	// Deduplicate attempt IDs, preserving request order.
-	seen := make(map[uint64]struct{}, len(req.AttemptIds))
-	uniqueIDs := make([]uint64, 0, len(req.AttemptIds))
-	for _, id := range req.AttemptIds {
-		if _, ok := seen[id]; ok {
+	// Deduplicate attempts by key, preserving request order.
+	var (
+		seen = make(map[string]struct{}, len(req.Keys))
+		keys = make([][]byte, 0, len(req.Keys))
+	)
+	for _, k := range req.Keys {
+		key, err := validateAttemptKey(k)
+		if err != nil {
+			return nil, err
+		}
+
+		if _, ok := seen[string(key)]; ok {
 			continue
 		}
-		seen[id] = struct{}{}
-		uniqueIDs = append(uniqueIDs, id)
+		seen[string(key)] = struct{}{}
+		keys = append(keys, key)
 	}
 
-	storeResults, err := s.cfg.AttemptStore.DeleteAttempts(uniqueIDs)
+	statuses, err := s.cfg.ExternalAttemptStore.DeleteAttempts(keys)
 	if err != nil {
 		log.Errorf("DeleteAttempts failed: %v", err)
 
@@ -882,13 +1072,11 @@ func (s *Server) DeleteAttempts(_ context.Context,
 
 	// Convert the store-level results into proto results, preserving the
 	// request order.
-	results := make([]*AttemptDeletionResult, 0, len(uniqueIDs))
-	for _, id := range uniqueIDs {
-		protoStatus := deletionStatusToProto(storeResults[id])
-
+	results := make([]*AttemptDeletionResult, 0, len(keys))
+	for i, key := range keys {
 		results = append(results, &AttemptDeletionResult{
-			AttemptId: id,
-			Status:    protoStatus,
+			Key:    &AttemptKey{Id: key},
+			Status: deletionStatusToProto(statuses[i]),
 		})
 	}
 
@@ -912,147 +1100,6 @@ func deletionStatusToProto(
 	default:
 		return AttemptDeletionStatus_DELETION_NOT_FOUND
 	}
-}
-
-// DisableRemoteRouter disables the remote router, allowing a migration back to
-// the embedded router.
-func (s *Server) DisableRemoteRouter(ctx context.Context,
-	req *DisableRemoteRouterRequest) (*DisableRemoteRouterResponse, error) {
-
-	err := s.cfg.RemoteRouterController.DisableRemoteRouter()
-	if err != nil {
-		if errors.Is(err, htlcswitch.ErrAttemptEntriesExist) {
-			return nil, status.Errorf(
-				codes.FailedPrecondition,
-				"unable to disable remote router: %v",
-				err,
-			)
-		}
-
-		return nil, status.Errorf(
-			codes.Internal,
-			"unable to disable remote router: %v", err,
-		)
-	}
-
-	return &DisableRemoteRouterResponse{}, nil
-}
-
-// marshallDispatchFailure translates an error from the underlying HTLC switch
-// into a gRPC status error with rich, structurally-classified details.
-func marshallDispatchFailure(err error) error {
-	details := &SendOnionFailureDetails{
-		ErrorMessage: err.Error(),
-	}
-
-	var (
-		rpcCode        codes.Code
-		clearTextErr   htlcswitch.ClearTextError
-		indefiniteFail *IndefiniteFailure
-		definiteFail   *DefiniteFailure
-	)
-
-	switch {
-	// Handle definite failures.
-	case errors.As(err, &clearTextErr):
-		rpcCode = codes.FailedPrecondition
-
-		var buf bytes.Buffer
-		encodeErr := lnwire.EncodeFailure(
-			&buf, clearTextErr.WireMessage(), 0,
-		)
-		if encodeErr != nil {
-			// The failure is still definite — the switch rejected
-			// the HTLC — we just can't serialize the specific
-			// wire-level reason. We return a DefiniteFailure
-			// so the client can fail the attempt rather than
-			// retrying indefinitely.
-			log.Errorf("Failed to encode ClearTextError wire "+
-				"message: %v", encodeErr)
-
-			definiteFail = &DefiniteFailure{}
-
-			break
-		}
-
-		definiteFail = &DefiniteFailure{
-			LocalFailure: &LocalFailure{
-				WireMessage: buf.Bytes(),
-			},
-		}
-
-	// Handle indefinite failures with specific reasons. These errors
-	// cannot provide acknowledgement on whether or not an htlc for the
-	// given attempt ID has been processed by the server. We signal this
-	// with a specific failure reasons and a top-level gRPC status of
-	// Unavailable. The client MUST retry to resolve the ambiguity.
-	case errors.Is(err, htlcswitch.ErrSwitchExiting):
-		rpcCode = codes.Unavailable
-		indefiniteFail = &IndefiniteFailure{
-			Reason: IndefiniteFailureCode_SWITCH_EXITING,
-		}
-
-	case errors.Is(err, htlcswitch.ErrAmbiguousAttemptInit):
-		rpcCode = codes.Unavailable
-		indefiniteFail = &IndefiniteFailure{
-			Reason: IndefiniteFailureCode_HTLC_INIT_FAILED,
-		}
-
-	// Consider unclassified errors as indefinite for safety.
-	default:
-		rpcCode = codes.Unavailable
-		indefiniteFail = &IndefiniteFailure{
-			Reason: IndefiniteFailureCode_REASON_UNKNOWN,
-		}
-	}
-
-	// Classify the failure as either definite or indefinite.
-	if definiteFail != nil {
-		details.FailureClass =
-			&SendOnionFailureDetails_DefiniteFailure{
-				DefiniteFailure: definiteFail,
-			}
-	} else {
-		details.FailureClass =
-			&SendOnionFailureDetails_IndefiniteFailure{
-				IndefiniteFailure: indefiniteFail,
-			}
-	}
-
-	// Create the gRPC status and attach the structured details.
-	st := status.New(rpcCode, err.Error())
-	stWithDetails, attachErr := st.WithDetails(details)
-	if attachErr != nil {
-		log.Warnf("Unable to attach details to SendOnion error: %v",
-			attachErr)
-
-		return st.Err()
-	}
-
-	return stWithDetails.Err()
-}
-
-// GetSendOnionFailureDetails inspects a gRPC error from a SendOnion call and
-// extracts the rich failure details, if present. It returns the details struct
-// directly, allowing the caller to inspect all fields. It returns nil if no
-// such details are found.
-func GetSendOnionFailureDetails(rpcErr error) *SendOnionFailureDetails {
-	st, ok := status.FromError(rpcErr)
-	if !ok {
-		// Not a gRPC status error.
-		return nil
-	}
-
-	// Search for the specific failure details message within the status.
-	for _, detail := range st.Details() {
-		if failure, ok := detail.(*SendOnionFailureDetails); ok {
-			// We found the details, return them directly.
-			return failure
-		}
-	}
-
-	// No details were found.
-	return nil
 }
 
 // marshallFailureDetails creates the FailureDetails message for the

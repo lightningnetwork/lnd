@@ -11,6 +11,7 @@ import (
 	"net/textproto"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -629,11 +630,9 @@ func computeHMAC256(key, message []byte) []byte {
 	return mac.Sum(nil)
 }
 
-// supportsV3 is a helper function that parses the current version of the Tor
-// server and determines whether it supports creating v3 onion services through
-// Tor's control port. The version string should be of the format:
-//
-//	major.minor.revision.build
+// parseTorVersion parses a Tor version string of the format
+// major.minor.revision.build (with an optional pre-release suffix on the
+// build component) into its four numeric components.
 func parseTorVersion(version string) ([4]int, error) {
 	var parsed [4]int
 
@@ -661,6 +660,11 @@ func parseTorVersion(version string) ([4]int, error) {
 	return parsed, nil
 }
 
+// supportsV3 is a helper function that parses the current version of the Tor
+// server and determines whether it supports creating v3 onion services through
+// Tor's control port. The version string should be of the format:
+//
+//	major.minor.revision.build
 func supportsV3(version string) error {
 	// We'll split the minimum Tor version that's supported and the given
 	// version in order to individually compare each number.
@@ -673,14 +677,9 @@ func supportsV3(version string) error {
 		return err
 	}
 
-	for i := range verParts {
-		if verParts[i] > minParts[i] {
-			return nil
-		}
-		if verParts[i] < minParts[i] {
-			return fmt.Errorf("version %v below minimum version "+
-				"supported %v", version, MinTorVersion)
-		}
+	if slices.Compare(verParts[:], minParts[:]) < 0 {
+		return fmt.Errorf("version %v below minimum version "+
+			"supported %v", version, MinTorVersion)
 	}
 
 	return nil

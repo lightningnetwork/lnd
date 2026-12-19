@@ -19,6 +19,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/routing"
+	"github.com/lightningnetwork/lnd/routing/blindedpath"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
@@ -249,6 +250,13 @@ type fakePathBuilder struct {
 	result *PaymentPathResult
 	err    error
 
+	// inbound is the result of TotalInbound. If it is unset, the
+	// inbound has no limit.
+	inbound fn.Option[lnwire.MilliSatoshi]
+
+	// inboundErr is returned by TotalInbound in place of the inbound.
+	inboundErr error
+
 	gotCtxValue any
 	gotAmount   uint64
 	gotPathID   []byte
@@ -266,6 +274,11 @@ func (f *fakePathBuilder) BuildPaymentPaths(ctx context.Context,
 	f.gotEnvelope = invoiceEnvelope
 
 	return f.result, f.err
+}
+
+// TotalInbound returns the inbound, or the maximum when unset, and inboundErr.
+func (f *fakePathBuilder) TotalInbound() (lnwire.MilliSatoshi, error) {
+	return f.inbound.UnwrapOr(lnwire.MaxMilliSatoshi), f.inboundErr
 }
 
 // TestGenerateInvoicePathBuilder verifies that GenerateInvoice uses the paths
@@ -508,8 +521,12 @@ func TestGenerateInvoiceIssuerID(t *testing.T) {
 
 			cfg := testInvoiceConfig(nodeKey)
 			if !tc.noBuilder {
+				// A hidden node never checks the inbound,
+				// so zero inbound changes no result.
+				noInbound := fn.Some(lnwire.MilliSatoshi(0))
 				cfg.PathBuilder = &fakePathBuilder{
-					result: pathResult,
+					result:  pathResult,
+					inbound: noInbound,
 				}
 			}
 
@@ -679,6 +696,90 @@ func TestGenerateInvoiceFallbackEnvelope(t *testing.T) {
 		t, builder.gotEnvelope,
 		routeData.InvoiceEnvelope.UnwrapOrFailV(t),
 	)
+}
+
+// TestGenerateInvoiceFallbackInbound verifies that the single-hop fallback of a
+// public node refuses an amount above our usable inbound. The payer must get
+// no reject sentinel for that refusal.
+func TestGenerateInvoiceFallbackInbound(t *testing.T) {
+	t.Parallel()
+
+	errInbound := errors.New("no channels")
+
+	tests := []struct {
+		name       string
+		inbound    lnwire.MilliSatoshi
+		inboundErr error
+		wantErr    error
+	}{
+		{
+			name:    "inbound below amount",
+			inbound: 9_999,
+			wantErr: blindedpath.ErrNotEnoughInbound,
+		},
+		{
+			name:    "inbound equals amount",
+			inbound: 10_000,
+		},
+		{
+			name:       "inbound error",
+			inbound:    10_000,
+			inboundErr: errInbound,
+			wantErr:    errInbound,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			nodeKey := testKey(t)
+			offer := testOffer(t, nodeKey, 10000)
+			payerKey, _ := btcec.PrivKeyFromBytes([]byte{0xFF})
+			ir := testInvoiceRequest(t, offer, payerKey, 10000)
+
+			cfg := testInvoiceConfig(nodeKey)
+
+			// The builder finds no path, so GenerateInvoice falls
+			// back to the single-hop path of the public node.
+			cfg.PathBuilder = &fakePathBuilder{
+				err:        errors.New("no route"),
+				inbound:    fn.Some(tc.inbound),
+				inboundErr: tc.inboundErr,
+			}
+
+			result, err := GenerateInvoice(
+				t.Context(), cfg, ir, [32]byte{},
+				fn.None[KeyRef](),
+			)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.NotContains(
+					t, err.Error(), tc.inbound.String(),
+				)
+				requireNoRejectSentinel(t, err)
+
+				return
+			}
+			require.NoError(t, err)
+
+			infos := result.Invoice.InvoiceBlindedPay.UnwrapOrFailV(
+				t,
+			).Infos
+			require.Len(t, infos, 1)
+			require.EqualValues(t, 10000, infos[0].HtlcMaximumMsat)
+		})
+	}
+}
+
+// requireNoRejectSentinel checks that err wraps none of the reject sentinels,
+// so the payer learns nothing from it.
+func requireNoRejectSentinel(t *testing.T, err error) {
+	t.Helper()
+
+	for _, sentinel := range generateRejectErrors {
+		require.NotErrorIs(t, err, sentinel)
+	}
 }
 
 // TestGenerateInvoiceZeroPathIDKey verifies that GenerateInvoice refuses a

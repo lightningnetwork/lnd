@@ -211,6 +211,11 @@ func (h *htlcSuccessResolver) resolveRemoteCommitOutput() error {
 	// TODO(yy): should also update the `RecoveredBalance` and
 	// `LimboBalance` like other paths?
 
+	// The confirmed preimage spend is the final outcome of the htlc.
+	if err := h.recordSettled(); err != nil {
+		return err
+	}
+
 	// Checkpoint the resolver, and write the outcome to disk.
 	return h.checkpointClaim(
 		h.htlcResolution.ClaimOutpoint,
@@ -273,12 +278,15 @@ func (h *htlcSuccessResolver) isTaprootPreimageSpend(
 	)
 }
 
-// checkpointClaim checkpoints a successful HTLC claim. claimOutpoint is the
-// output recovered in the final stage, and spendTxID identifies the transaction
-// that spent it. A two-stage claim writes reports for both stages.
-func (h *htlcSuccessResolver) checkpointClaim(claimOutpoint wire.OutPoint,
-	spendTxID *chainhash.Hash) error {
-
+// recordSettled stores the settled final outcome of the HTLC and notifies
+// subscribers about it. It must be called once the preimage spend of the HTLC
+// output on the commitment has confirmed: from then on the remote party can no
+// longer reclaim the HTLC, even if the funds still sit in a CSV-delayed
+// second-level output that we have yet to sweep.
+//
+// Storing the outcome is idempotent, so it is safe to call this again when the
+// resolver is resumed after a restart.
+func (h *htlcSuccessResolver) recordSettled() error {
 	// Mark the htlc as final settled.
 	err := h.ChainArbitratorConfig.PutFinalHtlcOutcome(
 		h.ChannelArbitratorConfig.ShortChanID, h.htlc.HtlcIndex, true,
@@ -298,6 +306,16 @@ func (h *htlcSuccessResolver) checkpointClaim(claimOutpoint wire.OutPoint,
 			Offchain: false,
 		},
 	)
+
+	return nil
+}
+
+// checkpointClaim checkpoints a successful HTLC claim. claimOutpoint is the
+// output recovered in the final stage, and spendTxID identifies the transaction
+// that spent it. A two-stage claim writes reports for both stages. The settled
+// final outcome of the HTLC must already have been stored via recordSettled.
+func (h *htlcSuccessResolver) checkpointClaim(claimOutpoint wire.OutPoint,
+	spendTxID *chainhash.Hash) error {
 
 	// Create a resolver report for claiming of the htlc itself.
 	amt := btcutil.Amount(h.htlcResolution.SweepSignDesc.Output.Value)
@@ -995,7 +1013,7 @@ func (h *htlcSuccessResolver) resolveLegacySuccessTx() error {
 	// Fast-forward to resolve the output from the success tx if the it has
 	// already been sent to the UtxoNursery.
 	if h.outputIncubating {
-		return h.resolveSuccessTxOutput(h.htlcResolution.ClaimOutpoint)
+		return h.resolveLegacySuccessTxOutput()
 	}
 
 	h.log.Infof("incubating incoming htlc output")
@@ -1018,7 +1036,56 @@ func (h *htlcSuccessResolver) resolveLegacySuccessTx() error {
 	}
 
 	// Move to resolve the output.
+	return h.resolveLegacySuccessTxOutput()
+}
+
+// resolveLegacySuccessTxOutput waits for the legacy second-level success tx to
+// confirm, records the HTLC as settled, and then waits for the nursery to
+// sweep the output of the success tx.
+func (h *htlcSuccessResolver) resolveLegacySuccessTxOutput() error {
+	if err := h.waitForLegacySuccessTx(); err != nil {
+		return err
+	}
+
+	// The HTLC has been claimed with the preimage, so its outcome is final
+	// without waiting for the CSV delay of the second-level output.
+	if err := h.recordSettled(); err != nil {
+		return err
+	}
+
 	return h.resolveSuccessTxOutput(h.htlcResolution.ClaimOutpoint)
+}
+
+// waitForLegacySuccessTx blocks until the legacy second-level success tx has
+// confirmed. The legacy success tx cannot be re-signed, so its txid is fixed
+// and we can wait for its confirmation directly.
+func (h *htlcSuccessResolver) waitForLegacySuccessTx() error {
+	successTx := h.htlcResolution.SignedSuccessTx
+	successTxID := successTx.TxHash()
+
+	h.log.Infof("waiting for legacy 2nd-level HTLC success tx=%v to "+
+		"confirm", successTxID)
+
+	confNtfn, err := h.Notifier.RegisterConfirmationsNtfn(
+		&successTxID, successTx.TxOut[0].PkScript, 1,
+		h.broadcastHeight,
+	)
+	if err != nil {
+		return err
+	}
+	defer confNtfn.Cancel()
+
+	select {
+	case _, ok := <-confNtfn.Confirmed:
+		if !ok {
+			return errResolverShuttingDown
+		}
+
+		return nil
+
+	case <-h.quit:
+		return errResolverShuttingDown
+	}
 }
 
 // resolveSuccessTx waits for the commitment HTLC spend. If it creates the
@@ -1052,6 +1119,16 @@ func (h *htlcSuccessResolver) resolveSuccessTx() error {
 	spendTxID := commitSpend.SpendingTx.TxHash()
 	if !matches {
 		return h.checkpointForeignSpend(spendTxID)
+	}
+
+	// The confirmed success tx claimed the HTLC with the preimage, so the
+	// remote party can no longer take it back and the outcome is final.
+	// Record it now instead of after the CSV-delayed sweep of the
+	// second-level output, which only moves funds that are already ours.
+	// This also runs when resuming from a checkpoint, as the checkpoint
+	// may have been written before the outcome was recorded at this point.
+	if err := h.recordSettled(); err != nil {
+		return err
 	}
 
 	// If the 2nd-stage sweeping has already been started, we can

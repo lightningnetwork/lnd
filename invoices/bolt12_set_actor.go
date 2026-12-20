@@ -208,8 +208,8 @@ const (
 	// bolt12MsgAdd asks whether a new invoice may take the hash.
 	bolt12MsgAdd
 
-	// bolt12MsgSpontaneous asks whether a spontaneous invoice may take
-	// the hash.
+	// bolt12MsgSpontaneous asks whether a spontaneous AMP HTLC under
+	// the hash must fail because a memory set holds the hash.
 	bolt12MsgSpontaneous
 
 	// bolt12MsgForeign reports a row of another invoice under the hash,
@@ -265,8 +265,8 @@ type bolt12SetReply struct {
 	// err is the error the states returned to the caller.
 	err error
 
-	// refused reports that a new or spontaneous invoice may not take the
-	// hash.
+	// refused reports that a new invoice may not take the hash, or that a
+	// spontaneous AMP HTLC under the hash must fail.
 	refused bool
 
 	// dropped reports that the request deleted the memory set.

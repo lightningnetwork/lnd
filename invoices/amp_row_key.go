@@ -30,3 +30,12 @@ func AMPRowKey(payAddr [32]byte) lntypes.Hash {
 
 	return key
 }
+
+// isSpontaneousAMP reports whether inv is an invoice that the registry created
+// for a spontaneous AMP payment: an AMP invoice with a payment address and no
+// payment request. An AMP invoice that was added over RPC always has a payment
+// request.
+func isSpontaneousAMP(inv *Invoice) bool {
+	return inv.IsAMP() && len(inv.PaymentRequest) == 0 &&
+		inv.Terms.PaymentAddr != BlankPayAddr
+}

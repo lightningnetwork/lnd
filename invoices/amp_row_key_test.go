@@ -3,8 +3,14 @@ package invoices_test
 import (
 	"encoding/hex"
 	"testing"
+	"time"
 
+	"github.com/lightningnetwork/lnd/amp"
+	"github.com/lightningnetwork/lnd/clock"
 	invpkg "github.com/lightningnetwork/lnd/invoices"
+	"github.com/lightningnetwork/lnd/lntypes"
+	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/record"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,4 +56,292 @@ func TestAMPRowKeyKnownAnswer(t *testing.T) {
 	require.NotEqual(
 		t, invpkg.AMPRowKey([32]byte{}), invpkg.AMPRowKey(counting),
 	)
+}
+
+// sendAMPShard sends one spontaneous AMP HTLC of amt to the registry of ctx
+// and returns its resolution and hodl channel.
+func sendAMPShard(t *testing.T, ctx *testContext, hash lntypes.Hash,
+	amt, total lnwire.MilliSatoshi, payAddr, setID [32]byte,
+	share [32]byte, childIndex uint32, htlcID uint64) (
+	invpkg.HtlcResolution, chan interface{}) {
+
+	t.Helper()
+
+	hodlChan := make(chan interface{}, 1)
+	resolution, err := ctx.registry.NotifyExitHopHtlc(
+		hash, amt, uint32(testCurrentHeight+20), testCurrentHeight,
+		getCircuitKey(htlcID), hodlChan, nil, &mockPayload{
+			mpp: record.NewMPP(total, payAddr),
+			amp: record.NewAMP(share, setID, childIndex),
+		},
+	)
+	require.NoError(t, err)
+
+	return resolution, hodlChan
+}
+
+// newAMPRowKeyContext returns a registry test context that accepts
+// spontaneous AMP payments.
+func newAMPRowKeyContext(t *testing.T,
+	makeDB func(t *testing.T) (invpkg.InvoiceDB,
+		*clock.TestClock)) *testContext {
+
+	t.Helper()
+
+	cfg := defaultRegistryConfig()
+	cfg.AcceptAMP = true
+
+	return newTestContext(t, &cfg, makeDB)
+}
+
+// requireNoSingleUpdate asserts that sub receives no update for a short while.
+func requireNoSingleUpdate(t *testing.T,
+	sub *invpkg.SingleInvoiceSubscription) {
+
+	t.Helper()
+
+	select {
+	case inv := <-sub.Updates:
+		t.Fatalf("unexpected update for invoice in state %v",
+			inv.State)
+
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// receiveSingleUpdate returns the next update that sub receives.
+func receiveSingleUpdate(t *testing.T,
+	sub *invpkg.SingleInvoiceSubscription) *invpkg.Invoice {
+
+	t.Helper()
+
+	select {
+	case inv := <-sub.Updates:
+		return inv
+
+	case <-time.After(testTimeout):
+		t.Fatal("no invoice update")
+
+		return nil
+	}
+}
+
+// testAMPRowKeySettles checks that an honest spontaneous AMP payment of three
+// shards settles with its invoice stored under the AMP row key of its payment
+// address and under no HTLC hash, and that single invoice subscribers of the
+// row key, not of an HTLC hash, receive its events.
+func testAMPRowKeySettles(t *testing.T,
+	makeDB func(t *testing.T) (invpkg.InvoiceDB, *clock.TestClock)) {
+
+	t.Parallel()
+
+	ctx := newAMPRowKeyContext(t, makeDB)
+	ctxb := t.Context()
+
+	const numShards = 3
+	total := lnwire.MilliSatoshi(numShards * 1000)
+	payAddr := [32]byte{0xab}
+	setID := [32]byte{0xcd}
+	rowKey := invpkg.AMPRowKey(payAddr)
+
+	var sharer amp.Sharer
+	sharer, err := amp.NewSeedSharer()
+	require.NoError(t, err)
+
+	children := make([]*amp.Child, numShards)
+	for i := range numShards {
+		child := sharer.Child(uint32(i))
+		if i < numShards-1 {
+			var left amp.Sharer
+			left, sharer, err = sharer.Split()
+			require.NoError(t, err)
+			child = left.Child(uint32(i))
+		}
+		children[i] = child
+	}
+
+	keySub, err := ctx.registry.SubscribeSingleInvoice(ctxb, rowKey)
+	require.NoError(t, err)
+	t.Cleanup(keySub.Cancel)
+	hashSub, err := ctx.registry.SubscribeSingleInvoice(
+		ctxb, children[0].Hash,
+	)
+	require.NoError(t, err)
+	t.Cleanup(hashSub.Cancel)
+
+	var (
+		hodlChans []chan interface{}
+		last      invpkg.HtlcResolution
+	)
+	for i, child := range children {
+		res, hodlChan := sendAMPShard(
+			t, ctx, child.Hash, total/numShards, total, payAddr,
+			setID, child.Share, uint32(i), uint64(10+i),
+		)
+		if i < numShards-1 {
+			require.Nil(t, res)
+			hodlChans = append(hodlChans, hodlChan)
+
+			continue
+		}
+		last = res
+	}
+
+	checkSettleResolution(t, last, children[numShards-1].Preimage)
+	for i, ch := range hodlChans {
+		checkSettleResolution(
+			t, receiveResolution(t, ch), children[i].Preimage,
+		)
+	}
+
+	// The subscriber of the row key sees the new invoice and the settled
+	// set. The subscriber of the first HTLC hash sees nothing.
+	added := receiveSingleUpdate(t, keySub)
+	require.True(t, added.IsAMP())
+	require.Equal(t, payAddr, added.Terms.PaymentAddr)
+
+	settled := receiveSingleUpdate(t, keySub)
+	require.Equal(t, invpkg.HtlcStateSettled, settled.AMPState[setID].State)
+	requireNoSingleUpdate(t, hashSub)
+
+	byKey, err := ctx.idb.LookupInvoice(
+		ctxb, invpkg.InvoiceRefByHash(rowKey),
+	)
+	require.NoError(t, err)
+	require.True(t, byKey.IsAMP())
+	require.Equal(t, invpkg.HtlcStateSettled, byKey.AMPState[setID].State)
+
+	byAddr, err := ctx.idb.LookupInvoice(
+		ctxb, invpkg.InvoiceRefByAddr(payAddr),
+	)
+	require.NoError(t, err)
+	require.Equal(t, byKey.AddIndex, byAddr.AddIndex)
+
+	// No HTLC hash names the invoice.
+	for _, child := range children {
+		_, err := ctx.idb.LookupInvoice(
+			ctxb, invpkg.InvoiceRefByHash(child.Hash),
+		)
+		require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
+	}
+}
+
+// testAMPRowKeyHashStaysFree checks that a spontaneous AMP payment leaves the
+// payment hash of its first HTLC free for an invoice that we add later, and
+// that both invoices keep their identity. In the other order, an AMP payment
+// whose HTLC hash names an existing invoice still fails without creating an
+// AMP invoice.
+func testAMPRowKeyHashStaysFree(t *testing.T,
+	makeDB func(t *testing.T) (invpkg.InvoiceDB, *clock.TestClock)) {
+
+	t.Parallel()
+
+	ctx := newAMPRowKeyContext(t, makeDB)
+	ctxb := t.Context()
+
+	preimage := lntypes.Preimage{0x61}
+	hash := preimage.Hash()
+	ampAddr := [32]byte{0xee}
+
+	// One AMP part under hash is held.
+	sharer, err := amp.NewSeedSharer()
+	require.NoError(t, err)
+	res, _ := sendAMPShard(
+		t, ctx, hash, testInvoiceAmount/2, testInvoiceAmount,
+		ampAddr, [32]byte{0xef}, sharer.Child(0).Share, 0, 100,
+	)
+	require.Nil(t, res)
+
+	// An invoice under the same hash can be added.
+	inv := newInvoice(t, false, false)
+	inv.Terms.PaymentPreimage = &preimage
+	inv.Terms.PaymentAddr = [32]byte{0x01}
+	_, err = ctx.registry.AddInvoice(ctxb, inv, hash)
+	require.NoError(t, err)
+
+	byHash, err := ctx.registry.LookupInvoice(ctxb, hash)
+	require.NoError(t, err)
+	require.False(t, byHash.IsAMP())
+	require.Equal(t, inv.Terms.PaymentAddr, byHash.Terms.PaymentAddr)
+
+	byAddr, err := ctx.idb.LookupInvoice(
+		ctxb, invpkg.InvoiceRefByAddr(ampAddr),
+	)
+	require.NoError(t, err)
+	require.True(t, byAddr.IsAMP())
+	require.Len(t, byAddr.Htlcs, 1)
+
+	// The other order: an AMP part under the hash of the invoice above,
+	// for a new payment address, fails and creates no invoice.
+	otherAddr := [32]byte{0xed}
+	res, _ = sendAMPShard(
+		t, ctx, hash, testInvoiceAmount/2, testInvoiceAmount,
+		otherAddr, [32]byte{0xec}, sharer.Child(1).Share, 1, 101,
+	)
+	checkFailResolution(t, res, invpkg.ResultInvoiceNotFound)
+
+	_, err = ctx.idb.LookupInvoice(
+		ctxb, invpkg.InvoiceRefByAddr(otherAddr),
+	)
+	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
+	_, err = ctx.idb.LookupInvoice(
+		ctxb, invpkg.InvoiceRefByHash(invpkg.AMPRowKey(otherAddr)),
+	)
+	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
+}
+
+// testAMPRowKeyExpiry checks that the expiry of a spontaneous AMP invoice
+// cancels that invoice and not an invoice that holds the payment hash of the
+// AMP payment's first HTLC. The registry adds the expiry entry of the new AMP
+// invoice, and the expiry watcher cancels by hash, so the entry must name the
+// AMP row key. Keyed by the HTLC hash, the one hour AMP expiry cancels the
+// other invoice, whose own expiry is two days, and leaves the AMP invoice
+// open.
+func testAMPRowKeyExpiry(t *testing.T,
+	makeDB func(t *testing.T) (invpkg.InvoiceDB, *clock.TestClock)) {
+
+	t.Parallel()
+
+	ctx := newAMPRowKeyContext(t, makeDB)
+	ctxb := t.Context()
+
+	preimage := lntypes.Preimage{0x77}
+	hash := preimage.Hash()
+	ampAddr := [32]byte{0xee}
+
+	// One AMP part under hash is held. Its invoice expires after the
+	// default hour.
+	sharer, err := amp.NewSeedSharer()
+	require.NoError(t, err)
+	res, _ := sendAMPShard(
+		t, ctx, hash, testInvoiceAmount/2, testInvoiceAmount,
+		ampAddr, [32]byte{0xef}, sharer.Child(0).Share, 0, 100,
+	)
+	require.Nil(t, res)
+
+	// An invoice under hash that expires in two days.
+	inv := newInvoice(t, false, false)
+	inv.CreationDate = ctx.clock.Now()
+	inv.Terms.Expiry = 48 * time.Hour
+	inv.Terms.PaymentPreimage = &preimage
+	inv.Terms.PaymentAddr = [32]byte{0x01}
+	_, err = ctx.registry.AddInvoice(ctxb, inv, hash)
+	require.NoError(t, err)
+
+	ctx.clock.SetTime(ctx.clock.Now().Add(2 * time.Hour))
+
+	// The AMP invoice is canceled at its expiry.
+	require.Eventually(t, func() bool {
+		ampInv, err := ctx.idb.LookupInvoice(
+			ctxb, invpkg.InvoiceRefByAddr(ampAddr),
+		)
+
+		return err == nil && ampInv.State == invpkg.ContractCanceled
+	}, testTimeout, 10*time.Millisecond)
+
+	// The invoice under the HTLC hash is still open.
+	got, err := ctx.registry.LookupInvoice(ctxb, hash)
+	require.NoError(t, err)
+	require.False(t, got.IsAMP())
+	require.Equal(t, invpkg.ContractOpen, got.State)
 }

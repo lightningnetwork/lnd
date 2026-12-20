@@ -25,9 +25,9 @@ import (
 
 // This file runs the same traces through the registry, over a SQLite store
 // with the world's faults injected, and through the pure core driven by
-// fsmworld, in lockstep, and compares what each link, the store row, the
-// memory set and the callers of cancels and timers observe after every
-// action.
+// fsmworld, in lockstep, and compares what each link, the store row of the
+// hash, the spontaneous AMP invoices under their row keys, the memory set and
+// the callers of cancels and timers observe after every action.
 
 var (
 	errDiffLookup = errors.New("injected lookup fault")
@@ -256,15 +256,50 @@ func (r *regSide) payload(key fsm.HtlcKey, l *regLink) *mockPayload {
 		require.NoError(r.t, err)
 
 		return &mockPayload{
-			mpp: record.NewMPP(
-				testInvoiceAmount, [32]byte{0xe0, byte(key)},
-			),
+			mpp: record.NewMPP(testInvoiceAmount, ampAddr(key)),
 			amp: record.NewAMP(
 				sharer.Child(0).Share,
 				[32]byte{0xf0, byte(key)}, 0,
 			),
 		}
 	}
+}
+
+// ampAddr is the payment address of the spontaneous AMP HTLC key.
+func ampAddr(key fsm.HtlcKey) [32]byte {
+	return [32]byte{0xe0, byte(key)}
+}
+
+// ampRows counts the spontaneous AMP invoices of the AMP HTLCs, each looked up
+// under AMPRowKey of its payment address.
+func (r *regSide) ampRows() int {
+	var n int
+	for _, key := range r.keys {
+		if r.links[key].kind != fsmworld.KindAMP {
+			continue
+		}
+
+		addr := ampAddr(key)
+		inv, err := r.db.InvoiceDB.LookupInvoice(
+			context.Background(),
+			invpkg.InvoiceRefByHash(invpkg.AMPRowKey(addr)),
+		)
+		switch {
+		case errors.Is(err, invpkg.ErrInvoiceNotFound),
+			errors.Is(err, invpkg.ErrNoInvoicesCreated):
+
+			continue
+
+		case err != nil:
+			r.t.Fatalf("AMP row lookup: %v", err)
+		}
+
+		require.True(r.t, inv.IsAMP())
+		require.Equal(r.t, addr, inv.Terms.PaymentAddr)
+		n++
+	}
+
+	return n
 }
 
 // send hands the HTLC to the registry, as an arrival or a replay.
@@ -492,6 +527,7 @@ func (r *regSide) observe() fsmworld.Observation {
 	obs := fsmworld.Observation{
 		Links:      make(map[fsm.HtlcKey]fsmworld.LinkObs),
 		SetHeld:    r.ctx.registry.HasBolt12Set(r.preimage.Hash()),
+		AMPRows:    r.ampRows(),
 		CancelErrs: r.cancelErrs,
 		TimerErrs:  r.timerErrs,
 	}
@@ -625,6 +661,10 @@ func diffObs(want, got fsmworld.Observation,
 	case want.SetHeld != got.SetHeld:
 		return "memory set: core " + strconv.FormatBool(want.SetHeld) +
 			", registry " + strconv.FormatBool(got.SetHeld)
+
+	case want.AMPRows != got.AMPRows:
+		return "AMP rows: core " + strconv.Itoa(want.AMPRows) +
+			", registry " + strconv.Itoa(got.AMPRows)
 
 	case want.CancelErrs != got.CancelErrs:
 		return "cancel errors: core " +

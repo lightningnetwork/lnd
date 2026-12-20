@@ -75,6 +75,18 @@ func newBolt12RegistryContext(t *testing.T,
 
 	t.Helper()
 
+	return newBolt12RegistryContextWrap(t, nil, opts...)
+}
+
+// newBolt12RegistryContextWrap is newBolt12RegistryContext with a store that
+// wrap returns for the SQLite store. A nil wrap keeps the SQLite store.
+func newBolt12RegistryContextWrap(t *testing.T,
+	wrap func(invpkg.InvoiceDB) invpkg.InvoiceDB,
+	opts ...func(*invpkg.RegistryConfig)) (*testContext, *fakeReconstructor,
+	lntypes.Preimage, chainhash.Hash) {
+
+	t.Helper()
+
 	db := sqldb.NewTestSqliteDB(t).BaseDB
 	testClock := clock.NewTestClock(testTime)
 
@@ -131,7 +143,12 @@ func newBolt12RegistryContext(t *testing.T,
 			},
 		)
 
-		store := invpkg.NewSQLStore(executor, testClock)
+		var store invpkg.InvoiceDB = invpkg.NewSQLStore(
+			executor, testClock,
+		)
+		if wrap != nil {
+			store = wrap(store)
+		}
 
 		return store, testClock
 	}

@@ -489,10 +489,6 @@ type swarmHtlc struct {
 	// timerFaulted is true when a store fault fired in a registry
 	// goroutine (HTLC timer, expiry watcher) while the HTLC was held.
 	timerFaulted bool
-
-	// cancelAckLost is true when the commit ack of a cancel of the
-	// invoice of the HTLC was lost while the HTLC was held.
-	cancelAckLost bool
 }
 
 // swarmLink is a link with its current hodl channel.
@@ -1206,39 +1202,8 @@ func (w *swarmWorld) actCancel() {
 		hash = w.hashes[idx]
 	}
 
-	// The state before the cancel, for excuse E2.
-	hadSet := w.registry.HasBolt12Set(hash)
-	row, rowErr := w.raw.LookupInvoice(
-		context.Background(), invpkg.InvoiceRefByHash(hash),
-	)
-	foreignRow := rowErr == nil && !row.IsBolt12
-
 	err := w.registry.CancelInvoice(context.Background(), hash)
 	w.logf("cancel %d err=%v", idx, err)
-
-	if err != nil && w.store.hasFired() &&
-		w.store.firedKind() == faultAddLostAck {
-
-		for _, key := range w.order {
-			htlc := w.htlcs[key]
-			if htlc.held && htlc.hash == hash {
-				htlc.cancelAckLost = true
-			}
-		}
-	}
-
-	// Excuse E2: a memory set and the row of another invoice
-	// share the hash, as when an operator adds a hold invoice with the
-	// hash of a BOLT 12 set. The cancel drops the set and refuses with
-	// ErrInvRefEquivocation.
-	if errors.Is(err, invpkg.ErrInvRefEquivocation) && hadSet &&
-		foreignRow && !w.store.hasFired() && !swarmNoExcuse {
-
-		countStat("excuse.E2")
-		w.logf("excuse E2 cancel %d", idx)
-
-		return
-	}
 
 	if err != nil {
 		w.checkError("CancelInvoice", err, []error{
@@ -1462,11 +1427,6 @@ func (w *swarmWorld) markTimerFaulted() {
 // write and do not retry, so such an HTLC waits for a link restart. This is
 // known behaviour of all MPP sets, not only of BOLT 12. Stage 2 still judges
 // it.
-//
-// Excuse E3 (stage 1 only): the HTLC was held when the commit ack of a cancel
-// of its invoice was lost. The canceled row exists, but the cancel returned
-// before it told the links, and a later cancel finds the row canceled and
-// tells no one. Stage 2 still judges it.
 func (w *swarmWorld) checkLiveness(name string) {
 	for _, key := range w.order {
 		htlc := w.htlcs[key]
@@ -1477,13 +1437,6 @@ func (w *swarmWorld) checkLiveness(name string) {
 		if name == "I2a" && htlc.timerFaulted && !swarmNoExcuse {
 			countStat("excuse.E1")
 			w.logf("excuse E1 %v (%s)", key, htlc.kind)
-
-			continue
-		}
-
-		if name == "I2a" && htlc.cancelAckLost && !swarmNoExcuse {
-			countStat("excuse.E3")
-			w.logf("excuse E3 %v (%s)", key, htlc.kind)
 
 			continue
 		}

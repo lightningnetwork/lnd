@@ -64,7 +64,6 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
-	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
@@ -489,6 +488,10 @@ type server struct {
 
 	// bolt12Replier sends invoice replies via onion messages.
 	bolt12Replier *bolt12handler.ServerOnionReplier
+
+	// bolt12ReceiveErr says why BOLT 12 receive is turned off. It is nil
+	// when the node runs BOLT 12 receive, or runs without BOLT 12 offers.
+	bolt12ReceiveErr error
 
 	// offerStore persists and queries BOLT 12 offers.
 	offerStore offers.Store
@@ -981,55 +984,23 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 	)
 
 	// BOLT 12 needs native SQL, so set it up only with the offer store.
+	// The current key comes from the receive key family, the legacy key
+	// from the node key. With a remote signer, the signer macaroon needs
+	// the signer:receivekey permission for the receive key family.
+	// Without it, BOLT 12 receive is turned off and the node runs on.
 	if s.offerStore != nil {
-		signer := bolt12handler.NewKeyRingSigner(
-			cc.KeyRing, nodeKeyDesc.KeyLocator,
-			nodeKeyECDH.PubKey(),
-		)
-		s.bolt12Replier = bolt12handler.NewServerOnionReplier(
-			s, s.findReplyRoute,
-		)
-
-		// The current key comes from the receive key family, the
-		// legacy key from the node key. With a remote signer, the
-		// signer macaroon needs the signer:receivekey permission for
-		// the receive key family.
-		s.bolt12PathIDKeys, err = bolt12handler.DerivePathIDKeyRing(
-			cc.KeyRing, nodeKeyECDH,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("unable to derive the BOLT 12 "+
-				"path id keys (with a remote signer, the "+
-				"signer macaroon needs the %s:%s "+
-				"permission): %w",
-				signrpc.ReceiveKeyPermission.Entity,
-				signrpc.ReceiveKeyPermission.Action, err)
-		}
-
-		// Use the final CLTV delta of BOLT 11 invoices.
-		s.bolt12Handler, err = bolt12handler.NewHandler(
-			s.offerStore, s.bolt12Replier, signer,
-			s.bolt12PathIDKeys,
-			s,
-			clock.NewDefaultClock(),
-			s.cc.BestBlockTracker.BestHeight,
-			*s.cfg.ActiveNetParams.GenesisHash,
-			uint16(cfg.Bitcoin.TimeLockDelta),
-		)
+		err := s.setupBolt12Receive(&bolt12ReceiveConfig{
+			keyRing:        cc.KeyRing,
+			nodeKeyLoc:     nodeKeyDesc.KeyLocator,
+			nodeKeyECDH:    nodeKeyECDH,
+			bestHeight:     s.cc.BestBlockTracker.BestHeight,
+			genesisHash:    *s.cfg.ActiveNetParams.GenesisHash,
+			finalCLTVDelta: uint16(cfg.Bitcoin.TimeLockDelta),
+			logger:         srvrLog,
+		}, &registryConfig)
 		if err != nil {
 			return nil, err
 		}
-
-		// The registry rebuilds a BOLT 12 invoice from the invoice
-		// envelope of each HTLC.
-		registryConfig.Bolt12Reconstructor =
-			bolt12handler.NewReconstructor(
-				s.bolt12PathIDKeys, s.offerStore,
-				*s.cfg.ActiveNetParams.GenesisHash,
-				uint16(cfg.Bitcoin.TimeLockDelta),
-				registryConfig.Clock,
-				s.cc.BestBlockTracker.BestHeight,
-			)
 	}
 
 	thresholdSats := btcutil.Amount(cfg.MaxFeeExposure)
@@ -4883,6 +4854,12 @@ func (s *server) CreateOffer(ctx context.Context,
 	absoluteExpiry uint64, quantityMax fn.Option[uint64],
 	publicNodeID bool,
 	pathCfg *lnrpc.BlindedPathConfig) (*offers.CreateOfferResult, error) {
+
+	// Without the receive keys, the node could neither make the offer
+	// paths nor answer a request for the offer.
+	if err := s.bolt12ReceiveStatus(); err != nil {
+		return nil, err
+	}
 
 	identity := fn.NewLeft[*btcec.PublicKey, offers.PathsBuilder](
 		s.identityECDH.PubKey(),

@@ -43,7 +43,7 @@ func (q *Queries) EnableOffer(ctx context.Context, hash []byte) (int64, error) {
 }
 
 const getOfferByHash = `-- name: GetOfferByHash :one
-SELECT id, hash, encoded, is_disabled, created_at
+SELECT id, hash, encoded, is_disabled, created_at, key_epoch
 FROM offers
 WHERE hash = $1
 `
@@ -57,15 +57,16 @@ func (q *Queries) GetOfferByHash(ctx context.Context, hash []byte) (Offer, error
 		&i.Encoded,
 		&i.IsDisabled,
 		&i.CreatedAt,
+		&i.KeyEpoch,
 	)
 	return i, err
 }
 
 const insertOffer = `-- name: InsertOffer :one
 INSERT INTO offers (
-    hash, encoded, created_at
+    hash, encoded, created_at, key_epoch
 ) VALUES (
-    $1, $2, $3
+    $1, $2, $3, $4
 ) RETURNING id
 `
 
@@ -73,17 +74,23 @@ type InsertOfferParams struct {
 	Hash      []byte
 	Encoded   string
 	CreatedAt time.Time
+	KeyEpoch  int64
 }
 
 func (q *Queries) InsertOffer(ctx context.Context, arg InsertOfferParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, insertOffer, arg.Hash, arg.Encoded, arg.CreatedAt)
+	row := q.db.QueryRowContext(ctx, insertOffer,
+		arg.Hash,
+		arg.Encoded,
+		arg.CreatedAt,
+		arg.KeyEpoch,
+	)
 	var id int64
 	err := row.Scan(&id)
 	return id, err
 }
 
 const listOffers = `-- name: ListOffers :many
-SELECT id, hash, encoded, is_disabled, created_at
+SELECT id, hash, encoded, is_disabled, created_at, key_epoch
 FROM offers
 WHERE id > $1
 ORDER BY id ASC
@@ -113,6 +120,7 @@ func (q *Queries) ListOffers(ctx context.Context, arg ListOffersParams) ([]Offer
 			&i.Encoded,
 			&i.IsDisabled,
 			&i.CreatedAt,
+			&i.KeyEpoch,
 		); err != nil {
 			return nil, err
 		}

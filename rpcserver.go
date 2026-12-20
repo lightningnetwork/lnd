@@ -63,6 +63,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnutils"
@@ -2016,6 +2017,13 @@ func newFundingShimAssembler(chanPointShim *lnrpc.ChanPointShim, initiator bool,
 
 	case chanPointShim.LocalKey.KeyLoc == nil:
 		return nil, fmt.Errorf("local key loc not set")
+
+	// The receive secret family never holds a channel key.
+	case keychain.IsReservedKeyFamily(keychain.KeyFamily(
+		chanPointShim.LocalKey.KeyLoc.KeyFamily,
+	)):
+		return nil, fmt.Errorf("local key family %d is reserved",
+			chanPointShim.LocalKey.KeyLoc.KeyFamily)
 
 	case chanPointShim.ChanPoint == nil:
 		return nil, fmt.Errorf("chan point not set")
@@ -8394,7 +8402,9 @@ func (r *rpcServer) BakeMacaroon(ctx context.Context,
 	}
 
 	helpMsg := fmt.Sprintf("supported actions are %v, supported entities "+
-		"are %v", validActions, validEntities)
+		"are %v, and the %s:%s permission", validActions,
+		validEntities, signrpc.ReceiveKeyPermission.Entity,
+		signrpc.ReceiveKeyPermission.Action)
 
 	// Don't allow empty permission list as it doesn't make sense to have
 	// a macaroon that is not allowed to access any RPC.
@@ -8413,6 +8423,16 @@ func (r *rpcServer) BakeMacaroon(ctx context.Context,
 				Entity: op.Entity,
 				Action: op.Action,
 			}
+			continue
+		}
+
+		// The receive key permission is only valid with its own
+		// entity, so it is not one of the general actions.
+		receiveKey := signrpc.ReceiveKeyPermission
+		if op.Entity == receiveKey.Entity &&
+			op.Action == receiveKey.Action {
+
+			requestedPermissions[idx] = receiveKey
 			continue
 		}
 

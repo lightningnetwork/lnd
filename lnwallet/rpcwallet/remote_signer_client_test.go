@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"path/filepath"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -14,11 +15,14 @@ import (
 
 	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/cert"
+	"github.com/lightningnetwork/lnd/keychain"
+	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
+	"github.com/lightningnetwork/lnd/macaroons"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -1849,4 +1853,72 @@ func TestRemoteSignerDispatchFIFO(t *testing.T) {
 		)
 	}
 	require.Equal(t, []string{"second", "third"}, order)
+}
+
+// TestOutboundClientReceiveKeyAccess verifies that the outbound remote signer
+// client lets the requests of its watch-only node use the receive secret key
+// family: the signer server sees the in-process grant, which a request that
+// arrives over gRPC cannot carry.
+func TestOutboundClientReceiveKeyAccess(t *testing.T) {
+	t.Parallel()
+
+	db, err := kvdb.Create(
+		kvdb.BoltBackendName, filepath.Join(t.TempDir(), "mac.db"),
+		true, kvdb.DefaultDBTimeout, false,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	rootKeyStore, err := macaroons.NewRootKeyStorage(db)
+	require.NoError(t, err)
+	svc, err := macaroons.NewService(rootKeyStore, "lnd", false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = svc.Close() })
+	pw := []byte("password")
+	require.NoError(t, svc.CreateUnlock(&pw))
+
+	// Without the grant, and without a macaroon, the family is refused.
+	err = signrpc.CheckKeyFamilyAccess(
+		t.Context(), svc, keychain.KeyFamilyReceiveSecret,
+	)
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	signer := &mockSignerServer{}
+	client := &OutboundClient{
+		log:          log,
+		signerServer: signer,
+	}
+
+	var backendCtx context.Context
+	req := &signrpc.SignMessageReq{
+		Msg: []byte("msg"),
+		KeyLoc: &signrpc.KeyLocator{
+			KeyFamily: int32(keychain.KeyFamilyReceiveSecret),
+			KeyIndex:  1,
+		},
+	}
+	signer.On("SignMessage", mock.Anything, req).Run(
+		func(args mock.Arguments) {
+			// Capture the context the client hands the signer.
+			//
+			//nolint:fatcontext
+			backendCtx, _ = args.Get(0).(context.Context)
+		},
+	).Return(&signrpc.SignMessageResp{}, nil).Once()
+
+	reqType := &watchonlyrpc.SignCoordinatorRequest_SignMessageReq{
+		SignMessageReq: req,
+	}
+	_, err = client.process(
+		t.Context(), &watchonlyrpc.SignCoordinatorRequest{
+			RequestId:       1,
+			SignRequestType: reqType,
+		},
+	)
+	require.NoError(t, err)
+	signer.AssertExpectations(t)
+
+	require.NotNil(t, backendCtx)
+	require.NoError(t, signrpc.CheckKeyFamilyAccess(
+		backendCtx, svc, keychain.KeyFamilyReceiveSecret,
+	))
 }

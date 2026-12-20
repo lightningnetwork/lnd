@@ -202,34 +202,45 @@ func (svc *Service) ValidateMacaroon(ctx context.Context,
 	)
 }
 
-// CheckMacAuth checks that the macaroon is not disobeying any caveats and is
-// authorized to perform the operation the user wants to perform.
-func (svc *Service) CheckMacAuth(ctx context.Context, macBytes []byte,
-	requiredPermissions []bakery.Op, fullMethod string) error {
-
+// parseMacaroon unmarshals a macaroon and checks its version and the version
+// of its ID.
+func parseMacaroon(macBytes []byte) (*macaroon.Macaroon, error) {
 	// With the macaroon obtained, we'll now unmarshal it from binary into
 	// its concrete struct representation.
 	mac := &macaroon.Macaroon{}
 	err := mac.UnmarshalBinary(macBytes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Ensure that the macaroon is using the exact same version as we
 	// expect. In the future, we can relax this check to phase in new
 	// versions.
 	if mac.Version() != macaroon.V2 {
-		return fmt.Errorf("%w: %v", ErrUnknownVersion,
+		return nil, fmt.Errorf("%w: %v", ErrUnknownVersion,
 			mac.Version())
 	}
 
 	// Run a similar version check on the ID used for the macaroon as well.
 	const minIDLength = 1
 	if len(mac.Id()) < minIDLength {
-		return ErrInvalidID
+		return nil, ErrInvalidID
 	}
 	if mac.Id()[0] != byte(bakery.Version3) {
-		return ErrInvalidID
+		return nil, ErrInvalidID
+	}
+
+	return mac, nil
+}
+
+// CheckMacAuth checks that the macaroon is not disobeying any caveats and is
+// authorized to perform the operation the user wants to perform.
+func (svc *Service) CheckMacAuth(ctx context.Context, macBytes []byte,
+	requiredPermissions []bakery.Op, fullMethod string) error {
+
+	mac, err := parseMacaroon(macBytes)
+	if err != nil {
+		return err
 	}
 
 	// Check the method being called against the permitted operation, the
@@ -250,6 +261,35 @@ func (svc *Service) CheckMacAuth(ctx context.Context, macBytes []byte,
 		Entity: PermissionEntityCustomURI,
 		Action: fullMethod,
 	})
+	return err
+}
+
+// CheckContextPermissions checks that the macaroon in the incoming gRPC
+// context carries every one of the given operations and that its caveats hold.
+// Unlike ValidateMacaroon, it does not accept a uri:<method> permission in
+// place of an operation, so a handler can use it to require an operation on
+// top of the permissions of its method.
+func (svc *Service) CheckContextPermissions(ctx context.Context,
+	ops ...bakery.Op) error {
+
+	macHex, err := RawMacaroonFromContext(ctx)
+	if err != nil {
+		return err
+	}
+
+	macBytes, err := hex.DecodeString(macHex)
+	if err != nil {
+		return err
+	}
+
+	mac, err := parseMacaroon(macBytes)
+	if err != nil {
+		return err
+	}
+
+	authChecker := svc.Checker.Auth(macaroon.Slice{mac})
+	_, err = authChecker.Allow(ctx, ops...)
+
 	return err
 }
 

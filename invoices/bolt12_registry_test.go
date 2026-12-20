@@ -1195,3 +1195,106 @@ func TestBolt12CancelUnknownHash(t *testing.T) {
 	err := ctx.registry.CancelInvoice(t.Context(), preimage.Hash())
 	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
 }
+
+// TestBolt12LostCancelAckFailsHeldParts verifies that a held part fails once
+// the registry finds the canceled row of its own set. Part 1 is held in a
+// memory set. The operator cancels the invoice, and i.idb.AddInvoice commits
+// the canceled row but returns an error, so the memory set stays next to the
+// row. A later update for the hash, here the MPP timer of part 1 or a second
+// cancel, finds the canceled row of the set and drops the set. The held part
+// must fail then: no later update notifies it, because the row is already
+// canceled.
+func TestBolt12LostCancelAckFailsHeldParts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		after func(t *testing.T, ctx *testContext, hash lntypes.Hash,
+			pathID chainhash.Hash)
+	}{
+		{
+			name: "mpp timer",
+			after: func(t *testing.T, ctx *testContext,
+				hash lntypes.Hash, pathID chainhash.Hash) {
+
+				ref := invpkg.InvoiceRefByHashAndAddr(
+					hash, pathID,
+				)
+				require.NoError(t, ctx.registry.CancelSingleHtlc(
+					ref, getCircuitKey(1),
+					invpkg.ResultMppTimeout,
+				))
+			},
+		},
+		{
+			name: "second cancel",
+			after: func(t *testing.T, ctx *testContext,
+				hash lntypes.Hash, _ chainhash.Hash) {
+
+				require.NoError(t, ctx.registry.CancelInvoice(
+					t.Context(), hash,
+				))
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// The registry under test uses the store of base
+			// through lostAckDB, so each write of a row commits
+			// and returns an error.
+			base, reconstructor, preimage, pathID :=
+				newBolt12RegistryContext(t)
+			cfg := defaultRegistryConfig()
+			cfg.Bolt12Reconstructor = reconstructor
+			ctx := newTestContext(
+				t, &cfg, func(*testing.T) (invpkg.InvoiceDB,
+					*clock.TestClock) {
+
+					return &lostAckDB{
+						InvoiceDB: base.idb,
+					}, base.clock
+				},
+			)
+			hash := preimage.Hash()
+
+			// The link gives part 1 to the registry, which holds
+			// it in a memory set.
+			resolution, hodlChan := notifyBolt12Shard(
+				t, ctx, preimage, pathID, 1,
+			)
+			require.Nil(t, resolution)
+
+			// The operator cancels the invoice. The canceled row
+			// commits, but the registry gets an error and keeps
+			// the memory set.
+			err := ctx.registry.CancelInvoice(t.Context(), hash)
+			require.ErrorIs(t, err, errAddInvoice)
+			requireHeld(t, hodlChan)
+
+			stored, err := base.idb.LookupInvoice(
+				t.Context(), invpkg.InvoiceRefByHash(hash),
+			)
+			require.NoError(t, err)
+			require.Equal(t, invpkg.ContractCanceled, stored.State)
+
+			// The next update for the hash finds the canceled row
+			// and fails the held part.
+			test.after(t, ctx, hash, pathID)
+			checkFailResolution(
+				t, receiveResolution(t, hodlChan),
+				invpkg.ResultCanceled,
+			)
+
+			// Part 2 finds the canceled row and fails.
+			resolution, _ = notifyBolt12Shard(
+				t, ctx, preimage, pathID, 2,
+			)
+			checkFailResolution(
+				t, resolution, invpkg.ResultInvoiceNotOpen,
+			)
+		})
+	}
+}

@@ -64,6 +64,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
@@ -392,9 +393,9 @@ type server struct {
 
 	controlTower routing.ControlTower
 
-	// bolt12PathIDKey computes the path ids of the blinded paths that this
-	// node makes to itself.
-	bolt12PathIDKey bolt12handler.PathIDKey
+	// bolt12PathIDKeys computes the path ids of the blinded paths that
+	// this node makes to itself.
+	bolt12PathIDKeys bolt12handler.PathIDKeyRing
 
 	authGossiper *discovery.AuthenticatedGossiper
 
@@ -989,17 +990,26 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			s, s.findReplyRoute,
 		)
 
-		s.bolt12PathIDKey, err = bolt12handler.DerivePathIDKey(
-			nodeKeyECDH,
+		// The current key comes from the receive key family, the
+		// legacy key from the node key. With a remote signer, the
+		// signer macaroon needs the signer:receivekey permission for
+		// the receive key family.
+		s.bolt12PathIDKeys, err = bolt12handler.DerivePathIDKeyRing(
+			cc.KeyRing, nodeKeyECDH,
 		)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("unable to derive the BOLT 12 "+
+				"path id keys (with a remote signer, the "+
+				"signer macaroon needs the %s:%s "+
+				"permission): %w",
+				signrpc.ReceiveKeyPermission.Entity,
+				signrpc.ReceiveKeyPermission.Action, err)
 		}
 
 		// Use the final CLTV delta of BOLT 11 invoices.
 		s.bolt12Handler, err = bolt12handler.NewHandler(
 			s.offerStore, s.bolt12Replier, signer,
-			s.bolt12PathIDKey,
+			s.bolt12PathIDKeys,
 			s,
 			clock.NewDefaultClock(),
 			*s.cfg.ActiveNetParams.GenesisHash,
@@ -1013,7 +1023,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		// envelope of each HTLC.
 		registryConfig.Bolt12Reconstructor =
 			bolt12handler.NewReconstructor(
-				s.bolt12PathIDKey, s.offerStore,
+				s.bolt12PathIDKeys, s.offerStore,
 				*s.cfg.ActiveNetParams.GenesisHash,
 				uint16(cfg.Bitcoin.TimeLockDelta),
 				registryConfig.Clock,
@@ -4906,7 +4916,7 @@ func (s *server) CreateOffer(ctx context.Context,
 		build := func(offerHash [32]byte) ([]lnwire.BlindedPath,
 			error) {
 
-			pathID := s.bolt12PathIDKey.New(
+			pathID := s.bolt12PathIDKeys.New(
 				bolt12handler.PathIDOffer, offerHash,
 			)
 

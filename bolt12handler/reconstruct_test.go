@@ -86,7 +86,7 @@ func buildTestEnvelope(t *testing.T, nodeKey *btcec.PrivateKey,
 	pathID, err := key.newPaymentPathID(binding)
 	require.NoError(t, err)
 
-	preimage, ok := key.checkPaymentPathID(pathID[:], binding)
+	preimage, _, ok := key.checkPaymentPathID(pathID[:], binding)
 	require.True(t, ok)
 
 	return &testEnvelope{

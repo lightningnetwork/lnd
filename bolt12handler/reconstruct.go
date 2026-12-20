@@ -39,8 +39,8 @@ var (
 // invoices.Invoice from an invoice envelope and the offer store. It refuses
 // an envelope that the payment path id does not authenticate.
 type Reconstructor struct {
-	// pathIDKey checks the payment path ids that this node made.
-	pathIDKey  PathIDKey
+	// pathIDKeys checks the payment path ids that this node made.
+	pathIDKeys PathIDKeyRing
 	offerStore offers.Store
 
 	// activeChain is the genesis hash of the chain of this node. The
@@ -57,13 +57,13 @@ type Reconstructor struct {
 }
 
 // NewReconstructor creates a Reconstructor that checks payment path ids with
-// pathIDKey and reads offers from the offer store.
-func NewReconstructor(pathIDKey PathIDKey, offerStore offers.Store,
+// the keys of pathIDKeys and reads offers from the offer store.
+func NewReconstructor(pathIDKeys PathIDKeyRing, offerStore offers.Store,
 	activeChain [32]byte, finalCLTVDelta uint16,
 	clk clock.Clock) *Reconstructor {
 
 	return &Reconstructor{
-		pathIDKey:      pathIDKey,
+		pathIDKeys:     pathIDKeys,
 		offerStore:     offerStore,
 		activeChain:    activeChain,
 		finalCLTVDelta: finalCLTVDelta,
@@ -81,8 +81,10 @@ func (r *Reconstructor) ReconstructInvoice(ctx context.Context,
 
 	// Only this node can make a path id that matches the envelope, and
 	// the same check gives the preimage. So a payer can neither build nor
-	// change an envelope.
-	preimage, ok := r.pathIDKey.checkPaymentPathID(
+	// change an envelope. The key that verifies the path id also gives
+	// the preimage, so an invoice made under the previous key still
+	// settles with its own preimage.
+	preimage, _, ok := r.pathIDKeys.checkPaymentPathID(
 		pathID[:], EnvelopeBinding(envelopeBytes),
 	)
 	if !ok {

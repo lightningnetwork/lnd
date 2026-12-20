@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/stretchr/testify/require"
 	"pgregory.net/rapid"
@@ -28,8 +27,7 @@ func TestPathIDVectors(t *testing.T) {
 			"81d97c76fd847b6eb0853fcb319dbab3"
 	)
 
-	key, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: testKey(t)})
-	require.NoError(t, err)
+	key := testLegacyPathIDKey(testKey(t))
 	binding := [32]byte{1}
 
 	gotOffer := key.New(PathIDOffer, binding)
@@ -50,8 +48,7 @@ func TestPathIDVectors(t *testing.T) {
 func TestPathIDContexts(t *testing.T) {
 	t.Parallel()
 
-	key, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: testKey(t)})
-	require.NoError(t, err)
+	key := testLegacyPathIDKey(testKey(t))
 	contexts := []PathIDContext{PathIDOffer, PathIDReply}
 
 	rapid.Check(t, func(t *rapid.T) {
@@ -102,17 +99,13 @@ func requireOtherContextsReject(t require.TestingT, key PathIDKey,
 func TestPathIDIsOurs(t *testing.T) {
 	t.Parallel()
 
-	key, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: testKey(t)})
-	require.NoError(t, err)
+	key := testLegacyPathIDKey(testKey(t))
 	id := key.New(PathIDOffer, [32]byte{1})
 	otherMessage := key.New(PathIDOffer, [32]byte{2})
 
 	otherNode, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
-	otherKey, err := DerivePathIDKey(
-		&keychain.PrivKeyECDH{PrivKey: otherNode},
-	)
-	require.NoError(t, err)
+	otherKey := testLegacyPathIDKey(otherNode)
 	foreign := otherKey.New(PathIDOffer, [32]byte{1})
 
 	changed := id
@@ -146,8 +139,7 @@ func TestPathIDIsOurs(t *testing.T) {
 func TestPathIDMatches(t *testing.T) {
 	t.Parallel()
 
-	key, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: testKey(t)})
-	require.NoError(t, err)
+	key := testLegacyPathIDKey(testKey(t))
 	id := key.New(PathIDOffer, [32]byte{1})
 
 	require.True(t, key.matches(PathIDOffer, id[:], [32]byte{1}))
@@ -159,8 +151,7 @@ func TestPathIDMatches(t *testing.T) {
 func TestPaymentPathID(t *testing.T) {
 	t.Parallel()
 
-	key, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: testKey(t)})
-	require.NoError(t, err)
+	key := testLegacyPathIDKey(testKey(t))
 	binding := [32]byte{1}
 
 	id, err := key.newPaymentPathID(binding)
@@ -180,8 +171,7 @@ func TestPaymentPathID(t *testing.T) {
 func TestCheckPaymentPathIDRejects(t *testing.T) {
 	t.Parallel()
 
-	key, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: testKey(t)})
-	require.NoError(t, err)
+	key := testLegacyPathIDKey(testKey(t))
 	binding := [32]byte{1}
 
 	id, err := key.newPaymentPathID(binding)
@@ -221,8 +211,7 @@ func TestCheckPaymentPathIDRejects(t *testing.T) {
 func TestPaymentPathIDUnique(t *testing.T) {
 	t.Parallel()
 
-	key, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: testKey(t)})
-	require.NoError(t, err)
+	key := testLegacyPathIDKey(testKey(t))
 	binding := [32]byte{1}
 
 	id, err := key.newPaymentPathID(binding)
@@ -270,8 +259,7 @@ func TestZeroPathIDKey(t *testing.T) {
 func TestPathIDContextLengthPrefix(t *testing.T) {
 	t.Parallel()
 
-	key, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: testKey(t)})
-	require.NoError(t, err)
+	key := testLegacyPathIDKey(testKey(t))
 
 	require.NotEqual(
 		t, key.sum('t', "ab", []byte("c")),

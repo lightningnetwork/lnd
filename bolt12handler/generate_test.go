@@ -635,10 +635,13 @@ func TestGenerateInvoicePathID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, result.PathID[:], builder.gotPathID)
 
-	preimage, ok := cfg.PathIDKey.checkPaymentPathID(
+	preimage, epoch, ok := cfg.PathIDKeys.checkPaymentPathID(
 		builder.gotPathID, EnvelopeBinding(builder.gotEnvelope),
 	)
 	require.True(t, ok)
+
+	// A new invoice uses the current key.
+	require.Equal(t, CurrentPathIDEpoch, epoch)
 	require.Equal(t, result.Preimage, preimage)
 	require.Equal(t, preimage.Hash(), result.PaymentHash)
 }
@@ -692,7 +695,7 @@ func TestGenerateInvoiceZeroPathIDKey(t *testing.T) {
 	ir := testInvoiceRequest(t, offer, payerKey, 10000)
 
 	cfg := testInvoiceConfig(nodeKey)
-	cfg.PathIDKey = PathIDKey{}
+	cfg.PathIDKeys = PathIDKeyRing{}
 
 	_, err := GenerateInvoice(
 		t.Context(), cfg, ir, [32]byte{}, fn.None[KeyRef](),

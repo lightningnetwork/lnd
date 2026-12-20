@@ -608,7 +608,7 @@ func TestHandleInvoiceRequestUnknownOfferSilent(t *testing.T) {
 	// An offer without offer_paths ignores a request that arrived on a
 	// path of this node.
 	r := newRequestSetup(t, false)
-	own := r.handler.pathIDKey.New(PathIDOffer, [32]byte{9})
+	own := r.handler.pathIDKeys.New(PathIDOffer, [32]byte{9})
 	require.ErrorIs(t, r.handle(t, own[:]), ErrArrivedOnBlindedPath)
 	require.Empty(t, r.replier.errorPayloads)
 }
@@ -620,7 +620,7 @@ func TestNewHandlerZeroPathIDKey(t *testing.T) {
 
 	_, err := NewHandler(
 		newMockOfferStore(), &mockReplier{},
-		newPrivKeySigner(testKey(t)), PathIDKey{}, nil,
+		newPrivKeySigner(testKey(t)), PathIDKeyRing{}, nil,
 		clock.NewDefaultClock(), testChainHash(), testFinalCLTVDelta,
 	)
 	require.ErrorContains(t, err, "no path id key")

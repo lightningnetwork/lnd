@@ -29,7 +29,7 @@ type Handler struct {
 	offerStore         offers.Store
 	replier            OnionReplier
 	signer             Signer
-	pathIDKey          PathIDKey
+	pathIDKeys         PathIDKeyRing
 	paymentPathBuilder PaymentPathBuilder
 	clock              clock.Clock
 
@@ -69,12 +69,12 @@ type Handler struct {
 
 // NewHandler creates a new BOLT 12 invoice request handler. It returns an error
 // when the offer store, the replier, the signer or the clock is nil. It also
-// returns an error when the path id key is the zero key. The path builder can
-// be nil. The handler then uses a single-hop blinded path. The final CLTV delta
-// must be at least routing.MinCLTVDelta. It must also leave room for
-// routing.BlockPadding in a uint16.
+// returns an error when the path id key ring is the zero ring. The path
+// builder can be nil. The handler then uses a single-hop blinded path. The
+// final CLTV delta must be at least routing.MinCLTVDelta. It must also leave
+// room for routing.BlockPadding in a uint16.
 func NewHandler(offerStore offers.Store, replier OnionReplier,
-	signer Signer, pathIDKey PathIDKey,
+	signer Signer, pathIDKeys PathIDKeyRing,
 	paymentPathBuilder PaymentPathBuilder, clk clock.Clock,
 	activeChain [32]byte, finalCLTVDelta uint16) (*Handler, error) {
 
@@ -88,7 +88,7 @@ func NewHandler(offerStore offers.Store, replier OnionReplier,
 	case signer == nil:
 		return nil, errors.New("handler has no signer")
 
-	case pathIDKey == PathIDKey{}:
+	case pathIDKeys.IsZero():
 		return nil, errors.New("handler has no path id key")
 
 	case clk == nil:
@@ -108,7 +108,7 @@ func NewHandler(offerStore offers.Store, replier OnionReplier,
 		offerStore:         offerStore,
 		replier:            replier,
 		signer:             signer,
-		pathIDKey:          pathIDKey,
+		pathIDKeys:         pathIDKeys,
 		paymentPathBuilder: paymentPathBuilder,
 		clock:              clk,
 		activeChain:        activeChain,
@@ -261,8 +261,8 @@ func (h *Handler) issueInvoice(ctx context.Context, ir *bolt12.InvoiceRequest,
 	// first, so a prober cannot use the store lookup or the state of a
 	// blinded offer to link the offer to this node. Like an unknown offer,
 	// a request on a wrong path gets no reply.
-	arrivalKey, err := CheckArrivalPath(
-		ir, h.signer, h.pathIDKey, pathKey, pathID,
+	arrivalKey, _, err := CheckArrivalPath(
+		ir, h.signer, h.pathIDKeys, pathKey, pathID,
 	)
 	if err != nil {
 		return nil, nil, nil, err
@@ -294,7 +294,7 @@ func (h *Handler) issueInvoice(ctx context.Context, ir *bolt12.InvoiceRequest,
 
 	result, err := GenerateInvoice(ctx, &InvoiceConfig{
 		Signer:         h.signer,
-		PathIDKey:      h.pathIDKey,
+		PathIDKeys:     h.pathIDKeys,
 		PathBuilder:    h.paymentPathBuilder,
 		Clock:          h.clock,
 		FinalCLTVDelta: h.finalCLTVDelta,

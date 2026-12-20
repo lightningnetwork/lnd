@@ -67,9 +67,9 @@ type InvoiceConfig struct {
 	// invoice uses a single-hop blinded path to this node.
 	PathBuilder PaymentPathBuilder
 
-	// PathIDKey computes the payment path id and the preimage of the
-	// invoice.
-	PathIDKey PathIDKey
+	// PathIDKeys computes the payment path id and the preimage of the
+	// invoice under its current key.
+	PathIDKeys PathIDKeyRing
 
 	// Clock provides the invoice creation time.
 	Clock clock.Clock
@@ -90,7 +90,7 @@ func (c *InvoiceConfig) Validate() error {
 	case c.Clock == nil:
 		return errors.New("invoice config has no clock")
 
-	case c.PathIDKey == PathIDKey{}:
+	case c.PathIDKeys.IsZero():
 		return errors.New("invoice config has no path id key")
 	}
 
@@ -206,11 +206,13 @@ func GenerateInvoice(ctx context.Context, cfg *InvoiceConfig,
 	// The path id authenticates the envelope and gives the preimage, so
 	// the node stores nothing until the payment arrives.
 	binding := EnvelopeBinding(invoiceEnvelope)
-	pathID, err := cfg.PathIDKey.newPaymentPathID(binding)
+	pathID, err := cfg.PathIDKeys.newPaymentPathID(binding)
 	if err != nil {
 		return nil, err
 	}
-	preimage, ok := cfg.PathIDKey.checkPaymentPathID(pathID[:], binding)
+	preimage, _, ok := cfg.PathIDKeys.checkPaymentPathID(
+		pathID[:], binding,
+	)
 	if !ok {
 		return nil, errors.New("new payment path id does not verify")
 	}

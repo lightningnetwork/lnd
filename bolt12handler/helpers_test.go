@@ -35,7 +35,7 @@ const testFinalCLTVDelta = 42
 func testInvoiceConfig(key *btcec.PrivateKey) *InvoiceConfig {
 	return &InvoiceConfig{
 		Signer:         newPrivKeySigner(key),
-		PathIDKey:      testPathIDKey(key),
+		PathIDKeys:     testPathIDKey(key),
 		Clock:          clock.NewTestClock(testNow),
 		FinalCLTVDelta: testFinalCLTVDelta,
 	}
@@ -134,15 +134,61 @@ func testInvoiceRequest(t *testing.T, offer *bolt12.Offer,
 	return ir
 }
 
-// testPathIDKey returns the path id key of the node with the given key. It
-// panics when the derivation fails.
-func testPathIDKey(key *btcec.PrivateKey) PathIDKey {
-	pathIDKey, err := DerivePathIDKey(&keychain.PrivKeyECDH{PrivKey: key})
+// testPathIDKey returns the path id key ring of the node with the given key:
+// the current key from the receive root of the key, and the legacy key from
+// the node key. Both use the same private key here, which the ring does not
+// care about. It panics when the derivation fails.
+func testPathIDKey(key *btcec.PrivateKey) PathIDKeyRing {
+	ring, err := DerivePathIDKeyRing(
+		&privKeyECDHRing{priv: key},
+		&keychain.PrivKeyECDH{PrivKey: key},
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	return ring
+}
+
+// testLegacyPathIDKey returns the legacy path id key of the node with the given
+// key. It panics when the derivation fails.
+func testLegacyPathIDKey(key *btcec.PrivateKey) PathIDKey {
+	pathIDKey, err := DeriveLegacyPathIDKey(
+		&keychain.PrivKeyECDH{PrivKey: key},
+	)
 	if err != nil {
 		panic(err)
 	}
 
 	return pathIDKey
+}
+
+// testCurrentPathIDKey returns the current path id key of the node with the
+// given key. It panics when the derivation fails.
+func testCurrentPathIDKey(key *btcec.PrivateKey) PathIDKey {
+	k, ok := testPathIDKey(key).keyForEpoch(CurrentPathIDEpoch)
+	if !ok {
+		panic("no current path id key")
+	}
+
+	return k
+}
+
+// privKeyECDHRing is an ECDH ring over one private key, whatever the locator.
+// It records the locators that it is asked for.
+type privKeyECDHRing struct {
+	priv *btcec.PrivateKey
+
+	locators []keychain.KeyLocator
+}
+
+// ECDH returns the ECDH of the private key with pub.
+func (r *privKeyECDHRing) ECDH(desc keychain.KeyDescriptor,
+	pub *btcec.PublicKey) ([32]byte, error) {
+
+	r.locators = append(r.locators, desc.KeyLocator)
+
+	return (&keychain.PrivKeyECDH{PrivKey: r.priv}).ECDH(pub)
 }
 
 // privKeySigner implements Signer with a raw private key for tests.

@@ -8,12 +8,14 @@ import (
 	"fmt"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lntypes"
 )
 
 const (
-	// pathIDKeyTag tags the hash of the node secret that path ids are
-	// computed with.
+	// pathIDKeyTag tags the hash of the node secret that the path id key
+	// of epoch 0 is, and names the purpose of the path id key that later
+	// epochs derive from the receive root.
 	pathIDKeyTag = "bolt12/path-id"
 
 	// pathIDHalfLen is the byte length of each half of a path id.
@@ -51,8 +53,8 @@ const (
 // newPaymentPathID.
 //
 // The zero key is public, so it is unusable. No check accepts a path id under
-// it, and newPaymentPathID returns an error for it. Only DerivePathIDKey gives
-// a real key.
+// it, and newPaymentPathID returns an error for it. Only DeriveLegacyPathIDKey
+// and PathIDKeyFromRoot give a real key.
 type PathIDKey struct {
 	key [32]byte
 }
@@ -63,12 +65,15 @@ func (k PathIDKey) isZero() bool {
 	return k.key == [32]byte{}
 }
 
-// DerivePathIDKey derives the path id key from the node key. The node key
-// stays behind ecdh, so this works with a remote signer.
-func DerivePathIDKey(ecdh ECDHer) (PathIDKey, error) {
-	// signrpc.DeriveSharedKey returns the same value for this point, so a
-	// caller with signer:generate can derive the key and with it every
-	// BOLT 12 preimage that this node issues.
+// DeriveLegacyPathIDKey derives the path id key of epoch 0 from the node key.
+// The node key stays behind ecdh, so this works with a remote signer.
+//
+// signrpc.DeriveSharedKey returns the same ECDH value for the node key, so a
+// caller with signer:generate can derive this key. The node therefore only
+// verifies path ids under it, for the offers and invoices that it made before
+// the receive key family existed, and makes new path ids under a key from the
+// receive root (PathIDKeyFromRoot).
+func DeriveLegacyPathIDKey(ecdh ECDHer) (PathIDKey, error) {
 	shared, err := ecdh.ECDH(nodeSecretPoint)
 	if err != nil {
 		return PathIDKey{}, fmt.Errorf("path id key ECDH: %w", err)
@@ -77,6 +82,18 @@ func DerivePathIDKey(ecdh ECDHer) (PathIDKey, error) {
 	return PathIDKey{
 		key: *chainhash.TaggedHash([]byte(pathIDKeyTag), shared[:]),
 	}, nil
+}
+
+// PathIDKeyFromRoot returns the path id key of the epoch of the receive root.
+// The root comes from the receive key family, which the RPC servers refuse to
+// apps (see keychain.DeriveReceiveRoot).
+func PathIDKeyFromRoot(root keychain.ReceiveRoot) (PathIDKey, error) {
+	key, err := root.Key(pathIDKeyTag)
+	if err != nil {
+		return PathIDKey{}, fmt.Errorf("path id key: %w", err)
+	}
+
+	return PathIDKey{key: key}, nil
 }
 
 // New returns the path id for a path of kind ctx that belongs to the message

@@ -38,8 +38,7 @@ func TestHandleInvoiceRequest_FullFlow(t *testing.T) {
 	handler, err := NewHandler(
 		store, replier, newPrivKeySigner(nodeKey),
 		testPathIDKey(nodeKey), builder, clock.NewDefaultClock(),
-		testChainHash(),
-		testFinalCLTVDelta,
+		testBestHeight, testChainHash(), testFinalCLTVDelta,
 	)
 	require.NoError(t, err)
 
@@ -414,7 +413,7 @@ func TestHandleInvoiceRequestErrors(t *testing.T) {
 			handler, err := NewHandler(
 				store, replier, newPrivKeySigner(nodeKey),
 				testPathIDKey(nodeKey), nil,
-				clock.NewTestClock(now), chain,
+				clock.NewTestClock(now), testBestHeight, chain,
 				testFinalCLTVDelta,
 			)
 			require.NoError(t, err)
@@ -623,7 +622,8 @@ func TestNewHandlerZeroPathIDKey(t *testing.T) {
 	_, err := NewHandler(
 		newMockOfferStore(), &mockReplier{},
 		newPrivKeySigner(testKey(t)), PathIDKeyRing{}, nil,
-		clock.NewDefaultClock(), testChainHash(), testFinalCLTVDelta,
+		clock.NewDefaultClock(), testBestHeight, testChainHash(),
+		testFinalCLTVDelta,
 	)
 	require.ErrorContains(t, err, "no path id key")
 }
@@ -727,7 +727,8 @@ func newRequestSetup(t *testing.T, withPaths bool) *requestSetup {
 	replier := &mockReplier{}
 	handler, err := NewHandler(
 		store, replier, signer, pathIDKey, builder,
-		clock.NewDefaultClock(), testChainHash(), testFinalCLTVDelta,
+		clock.NewDefaultClock(), testBestHeight, testChainHash(),
+		testFinalCLTVDelta,
 	)
 	require.NoError(t, err)
 

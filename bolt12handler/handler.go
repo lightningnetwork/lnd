@@ -23,6 +23,17 @@ import (
 	"golang.org/x/time/rate"
 )
 
+const (
+	// bestHeightWait is the longest time that an invoice request waits for
+	// the best block height. The height is unknown for a moment after
+	// startup, until the first block notification arrives.
+	bestHeightWait = 30 * time.Second
+
+	// bestHeightPoll is the interval at which a waiting invoice request
+	// asks for the best block height again.
+	bestHeightPoll = 100 * time.Millisecond
+)
+
 // Handler processes incoming BOLT 12 invoice requests and generates signed
 // invoices in response.
 type Handler struct {
@@ -32,6 +43,12 @@ type Handler struct {
 	pathIDKeys         PathIDKeyRing
 	paymentPathBuilder PaymentPathBuilder
 	clock              clock.Clock
+	bestHeight         BestHeightFunc
+
+	// heightWait and heightPoll are the longest wait for the best block
+	// height and the interval of its polls, see waitBestHeight.
+	heightWait time.Duration
+	heightPoll time.Duration
 
 	// activeChain is the genesis hash of the chain this handler serves.
 	// It gates the spec invreq_chain reader rule.
@@ -68,7 +85,8 @@ type Handler struct {
 }
 
 // NewHandler creates a new BOLT 12 invoice request handler. It returns an error
-// when the offer store, the replier, the signer or the clock is nil. It also
+// when the offer store, the replier, the signer, the clock or the best height
+// source is nil. It also
 // returns an error when the path id key ring is the zero ring. The path
 // builder can be nil. The handler then uses a single-hop blinded path. The
 // final CLTV delta must be at least routing.MinCLTVDelta. It must also leave
@@ -76,7 +94,8 @@ type Handler struct {
 func NewHandler(offerStore offers.Store, replier OnionReplier,
 	signer Signer, pathIDKeys PathIDKeyRing,
 	paymentPathBuilder PaymentPathBuilder, clk clock.Clock,
-	activeChain [32]byte, finalCLTVDelta uint16) (*Handler, error) {
+	bestHeight BestHeightFunc, activeChain [32]byte,
+	finalCLTVDelta uint16) (*Handler, error) {
 
 	switch {
 	case offerStore == nil:
@@ -93,6 +112,9 @@ func NewHandler(offerStore offers.Store, replier OnionReplier,
 
 	case clk == nil:
 		return nil, errors.New("handler has no clock")
+
+	case bestHeight == nil:
+		return nil, errors.New("handler has no best height source")
 	}
 
 	// The payment paths add routing.BlockPadding to the delta in a
@@ -111,6 +133,9 @@ func NewHandler(offerStore offers.Store, replier OnionReplier,
 		pathIDKeys:         pathIDKeys,
 		paymentPathBuilder: paymentPathBuilder,
 		clock:              clk,
+		bestHeight:         bestHeight,
+		heightWait:         bestHeightWait,
+		heightPoll:         bestHeightPoll,
 		activeChain:        activeChain,
 		finalCLTVDelta:     finalCLTVDelta,
 		maxInflight:        maxInflightRequests,
@@ -301,11 +326,21 @@ func (h *Handler) issueInvoice(ctx context.Context, ir *bolt12.InvoiceRequest,
 			err)
 	}
 
+	// A request that arrives before the best block height is known waits
+	// for it, instead of failing for a node that just started.
+	height, err := h.waitBestHeight(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
 	result, err := GenerateInvoice(ctx, &InvoiceConfig{
-		Signer:         h.signer,
-		PathIDKeys:     h.pathIDKeys,
-		PathBuilder:    h.paymentPathBuilder,
-		Clock:          h.clock,
+		Signer:      h.signer,
+		PathIDKeys:  h.pathIDKeys,
+		PathBuilder: h.paymentPathBuilder,
+		Clock:       h.clock,
+		BestHeight: func() (uint32, error) {
+			return height, nil
+		},
 		FinalCLTVDelta: h.finalCLTVDelta,
 	}, ir, offer.Hash, arrivalKey)
 	err = rejectSentinel(err, generateRejectErrors)
@@ -360,6 +395,42 @@ func (h *Handler) sendInvoiceError(ctx context.Context, err error,
 	err = h.replier.SendInvoiceError(ctx, errBytes, replyPath)
 	if err != nil {
 		log.Debugf("Failed to send invoice_error: %v", err)
+	}
+}
+
+// waitBestHeight returns the best block height. The height is unknown for a
+// moment after startup, so it asks again every heightPoll until the height is
+// known, ctx ends (Stop ends it) or heightWait passes. The request waits in its
+// own goroutine and holds its in-flight slot, so the dispatch of other
+// requests goes on.
+func (h *Handler) waitBestHeight(ctx context.Context) (uint32, error) {
+	height, err := h.bestHeight()
+	if err == nil {
+		return height, nil
+	}
+
+	timeout := time.NewTimer(h.heightWait)
+	defer timeout.Stop()
+
+	poll := time.NewTicker(h.heightPoll)
+	defer poll.Stop()
+
+	for {
+		select {
+		case <-poll.C:
+			height, err = h.bestHeight()
+			if err == nil {
+				return height, nil
+			}
+
+		case <-timeout.C:
+			return 0, fmt.Errorf("best block height still unknown "+
+				"after %v: %w", h.heightWait, err)
+
+		case <-ctx.Done():
+			return 0, fmt.Errorf("wait for the best block "+
+				"height: %w", ctx.Err())
+		}
 	}
 }
 

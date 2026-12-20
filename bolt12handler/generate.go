@@ -58,6 +58,9 @@ var (
 		"conversion to msat")
 )
 
+// BestHeightFunc returns the height of the best block that the node knows.
+type BestHeightFunc func() (uint32, error)
+
 // InvoiceConfig holds the dependencies and node settings of GenerateInvoice.
 type InvoiceConfig struct {
 	// Signer signs the invoice with the node identity key.
@@ -74,6 +77,10 @@ type InvoiceConfig struct {
 	// Clock provides the invoice creation time.
 	Clock clock.Clock
 
+	// BestHeight provides the block height that the invoice envelope
+	// records as its creation height.
+	BestHeight BestHeightFunc
+
 	// FinalCLTVDelta is the final CLTV delta that this node requires for
 	// a payment. The daemon passes the same value as for BOLT 11 invoices.
 	// The payment paths add routing.BlockPadding to it.
@@ -89,6 +96,9 @@ func (c *InvoiceConfig) Validate() error {
 
 	case c.Clock == nil:
 		return errors.New("invoice config has no clock")
+
+	case c.BestHeight == nil:
+		return errors.New("invoice config has no best height source")
 
 	case c.PathIDKeys.IsZero():
 		return errors.New("invoice config has no path id key")
@@ -191,13 +201,21 @@ func GenerateInvoice(ctx context.Context, cfg *InvoiceConfig,
 		return nil, err
 	}
 	now := cfg.Clock.Now()
+
+	// The creation height bounds the invoice life in blocks too, so a
+	// wrong wall clock at settlement cannot extend it without limit.
+	height, err := cfg.BestHeight()
+	if err != nil {
+		return nil, fmt.Errorf("best block height: %w", err)
+	}
 	invoiceEnvelope, err := envelope.Encode(&envelope.Data{
-		OfferHash: fn.Some(offerHash),
-		PayerID:   [33]byte(payerID.SerializeCompressed()),
-		CreatedAt: uint64(now.Unix()),
-		Amount:    invoiceAmount,
-		Quantity:  uint64(ir.InvreqQuantity.ValOpt().UnwrapOr(0)),
-		PayerNote: payerNote,
+		OfferHash:     fn.Some(offerHash),
+		PayerID:       [33]byte(payerID.SerializeCompressed()),
+		CreatedAt:     uint64(now.Unix()),
+		Amount:        invoiceAmount,
+		Quantity:      uint64(ir.InvreqQuantity.ValOpt().UnwrapOr(0)),
+		PayerNote:     payerNote,
+		CreatedHeight: height,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encode envelope: %w", err)

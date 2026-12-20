@@ -1012,6 +1012,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			s.bolt12PathIDKeys,
 			s,
 			clock.NewDefaultClock(),
+			s.cc.BestBlockTracker.BestHeight,
 			*s.cfg.ActiveNetParams.GenesisHash,
 			uint16(cfg.Bitcoin.TimeLockDelta),
 		)
@@ -1027,6 +1028,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 				*s.cfg.ActiveNetParams.GenesisHash,
 				uint16(cfg.Bitcoin.TimeLockDelta),
 				registryConfig.Clock,
+				s.cc.BestBlockTracker.BestHeight,
 			)
 	}
 

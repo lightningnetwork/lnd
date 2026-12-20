@@ -30,6 +30,21 @@ var testNow = time.Unix(time.Now().Unix(), 0)
 // from every default, so a test detects a hard-coded value.
 const testFinalCLTVDelta = 42
 
+// testHeight is the best block height of testBestHeight.
+const testHeight = 900_000
+
+// testBestHeight is the best height source of the tests. It gives testHeight.
+func testBestHeight() (uint32, error) {
+	return testHeight, nil
+}
+
+// fixedBestHeight returns a best height source that gives height.
+func fixedBestHeight(height uint32) BestHeightFunc {
+	return func() (uint32, error) {
+		return height, nil
+	}
+}
+
 // testInvoiceConfig returns an InvoiceConfig that signs with key and has no
 // PaymentPathBuilder.
 func testInvoiceConfig(key *btcec.PrivateKey) *InvoiceConfig {
@@ -37,6 +52,7 @@ func testInvoiceConfig(key *btcec.PrivateKey) *InvoiceConfig {
 		Signer:         newPrivKeySigner(key),
 		PathIDKeys:     testPathIDKey(key),
 		Clock:          clock.NewTestClock(testNow),
+		BestHeight:     testBestHeight,
 		FinalCLTVDelta: testFinalCLTVDelta,
 	}
 }

@@ -9,23 +9,40 @@ func (i *InvoiceRegistry) CancelSingleHtlc(ref InvoiceRef, key CircuitKey,
 	return i.cancelSingleHtlc(ref, key, result)
 }
 
-// Bolt12SetCount returns the number of BOLT 12 memory sets for the tests.
+// HasBolt12Set returns whether the registry holds a BOLT 12 memory set for
+// the hash, for the tests.
+func (i *InvoiceRegistry) HasBolt12Set(hash lntypes.Hash) bool {
+	snapshot, err := i.bolt12SetSnapshot(hash)
+
+	return err == nil && snapshot != nil
+}
+
+// Bolt12SetCount returns the number of BOLT 12 memory sets for the tests. An
+// actor that is retiring holds no set, so it is not counted.
 func (i *InvoiceRegistry) Bolt12SetCount() int {
+	i.bolt12SetsMtx.Lock()
+	hashes := make([]lntypes.Hash, 0, len(i.bolt12Sets))
+	for hash := range i.bolt12Sets {
+		hashes = append(hashes, hash)
+	}
+	i.bolt12SetsMtx.Unlock()
+
+	var count int
+	for _, hash := range hashes {
+		if i.HasBolt12Set(hash) {
+			count++
+		}
+	}
+
+	return count
+}
+
+// Bolt12SetActors returns the number of BOLT 12 set actors of the registry.
+func (i *InvoiceRegistry) Bolt12SetActors() int {
 	i.bolt12SetsMtx.Lock()
 	defer i.bolt12SetsMtx.Unlock()
 
 	return len(i.bolt12Sets)
-}
-
-// HasBolt12Set returns whether the registry holds a BOLT 12 memory set for
-// the hash, for the tests.
-func (i *InvoiceRegistry) HasBolt12Set(hash lntypes.Hash) bool {
-	i.bolt12SetsMtx.Lock()
-	defer i.bolt12SetsMtx.Unlock()
-
-	_, ok := i.bolt12Sets[hash]
-
-	return ok
 }
 
 // SetBeforeHodlSubscribe sets a hook that runs right before NotifyExitHopHtlc

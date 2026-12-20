@@ -1,6 +1,6 @@
 # Findings
 
-Divergences between the model and Go at 701fb05, all pinned with exact diffs
+Divergences between the model and Go at 7b72fe5, all pinned with exact diffs
 in `known_divergences.tsv`.
 
 ## D1: zero quantity under offer_quantity_max = 0 (51 vectors)

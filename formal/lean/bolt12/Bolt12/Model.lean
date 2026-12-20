@@ -3,7 +3,7 @@ BOLT 12 receive: amount, quantity and price guards.
 
 One `def` per Go function, one `Err` constructor per Go rejection site.
 Go `uint64` values are `Nat` below `W64`; every `bits.Mul64` overflow guard
-is an explicit branch on `a * b ≥ W64`. Line numbers are at anchor 701fb05.
+is an explicit branch on `a * b ≥ W64`. Line numbers are at anchor 7b72fe5.
 
 The model states the Go behaviour, except `checkInvreqQuantity`, which
 states the BOLT 12 reader rule that the Go code quotes at

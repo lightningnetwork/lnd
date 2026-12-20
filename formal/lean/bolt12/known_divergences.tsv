@@ -1,4 +1,4 @@
-# Pinned divergences between the Lean model and the Go code at 701fb05.
+# Pinned divergences between the Lean model and the Go code at 7b72fe5.
 # One "<vector id>\t<exact diff>" per line. The replay fails on any
 # divergence not listed here, on a listed one whose diff changed, and on a
 # listed one that no longer shows: a fix deletes its lines in the same commit.

@@ -1,5 +1,5 @@
 # Guard mutations of the Go functions that the replays cover. One mutant per
-# line: id, file:line (at 701fb05), exact text on that line, replacement,
+# line: id, file:line (at 7b72fe5), exact text on that line, replacement,
 # package, replay test, expectation. mutate.sh applies each mutant alone,
 # runs the replay, and restores the file.
 #

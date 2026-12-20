@@ -183,10 +183,12 @@ export_table() {
     echo "ok:   ${testcase} matches $(basename "$output")"
 }
 
-# The V2 table is replayed against the code by the Go test below. The V0
-# table is replayed by hand against the code with 701fb05 and 60292c4
-# reverted: PMODEL_BOLT12_TABLE=registry_table_v0.json.
+# The V3 table is replayed against the code by the Go test below. The V2
+# table is replayed by hand against the code with bf76a04 and 7b72fe5
+# reverted (PMODEL_BOLT12_TABLE=registry_table_v2.json), and the V0 table
+# against the code before 4385182 (registry_table_v0.json).
 export_table tcRegistryTableExport registry_table.json
+export_table tcRegistryTableExportV2 registry_table_v2.json
 export_table tcRegistryTableExportV0 registry_table_v0.json
 
 if [ "${SKIP_MATRIX:-0}" != "1" ]; then

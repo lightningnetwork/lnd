@@ -3,257 +3,412 @@ tcV0BaselinePreimage	green
 tcV0BaselineDouble	green	
 tcV0BaselineLiveness	green	
 tcV0BaselinePayable	green	
+tcV0BaselineSetKept	green	
 tcV0SameLinkLinkErr	green	
 tcV0SameLinkPreimage	green	
 tcV0SameLinkDouble	green	
 tcV0SameLinkLiveness	green	
 tcV0SameLinkPayable	green	
+tcV0SameLinkSetKept	green	
 tcV0SingleLinkErr	green	
 tcV0SinglePreimage	green	
 tcV0SingleDouble	green	
 tcV0SingleLiveness	green	
 tcV0SinglePayable	green	
+tcV0SingleSetKept	green	
 tcV0CrashLinkErr	green	
 tcV0CrashPreimage	green	
 tcV0CrashDouble	green	
 tcV0CrashLiveness	green	
 tcV0CrashPayable	green	
+tcV0CrashSetKept	green	
 tcV0FlapLinkErr	green	
 tcV0FlapPreimage	green	
 tcV0FlapDouble	green	
 tcV0FlapLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV0FlapPayable	green	
+tcV0FlapSetKept	green	
 tcV0WriteFailLinkErr	green	
 tcV0WriteFailPreimage	green	
 tcV0WriteFailDouble	green	
 tcV0WriteFailLiveness	green	
 tcV0WriteFailPayable	green	
+tcV0WriteFailSetKept	green	
 tcV0WriteLostAckLinkErr	green	
 tcV0WriteLostAckPreimage	green	
 tcV0WriteLostAckDouble	green	
 tcV0WriteLostAckLiveness	green	
 tcV0WriteLostAckPayable	green	
+tcV0WriteLostAckSetKept	green	
 tcV0WritePermanentLinkErr	green	
 tcV0WritePermanentPreimage	green	
 tcV0WritePermanentDouble	green	
 tcV0WritePermanentLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV0WritePermanentPayable	green	
+tcV0WritePermanentSetKept	green	
 tcV0RowLostAckLinkErr	green	
 tcV0RowLostAckPreimage	green	
 tcV0RowLostAckDouble	green	
 tcV0RowLostAckLiveness	green	
 tcV0RowLostAckPayable	green	
+tcV0RowLostAckSetKept	green	
 tcV0CancelLinkErr	green	
 tcV0CancelPreimage	green	
 tcV0CancelDouble	green	
 tcV0CancelLiveness	green	
 tcV0CancelPayable	green	
+tcV0CancelSetKept	green	
 tcV0CancelLostAckLinkErr	green	
 tcV0CancelLostAckPreimage	green	
 tcV0CancelLostAckDouble	green	
 tcV0CancelLostAckLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV0CancelLostAckPayable	green	
+tcV0CancelLostAckSetKept	green	
 tcV0ForeignAmpLinkErr	green	
 tcV0ForeignAmpPreimage	green	
 tcV0ForeignAmpDouble	green	
 tcV0ForeignAmpLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV0ForeignAmpPayable	bug	UNPAYABLE:
+tcV0ForeignAmpSetKept	bug	SETEND:
 tcV0ForeignAmpSingleLinkErr	bug	LINKERR:
 tcV0ForeignAmpSinglePreimage	green	
 tcV0ForeignAmpSingleDouble	green	
 tcV0ForeignAmpSingleLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV0ForeignAmpSinglePayable	green	
+tcV0ForeignAmpSingleSetKept	green	
 tcV0HoldAddLinkErr	green	
 tcV0HoldAddPreimage	green	
 tcV0HoldAddDouble	green	
 tcV0HoldAddLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV0HoldAddPayable	bug	UNPAYABLE:
+tcV0HoldAddSetKept	bug	SETEND:
 tcV0HoldAddSingleLinkErr	bug	LINKERR:
 tcV0HoldAddSinglePreimage	green	
 tcV0HoldAddSingleDouble	green	
 tcV0HoldAddSingleLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV0HoldAddSinglePayable	green	
+tcV0HoldAddSingleSetKept	green	
 tcV0HoldAddCancelLinkErr	green	
 tcV0HoldAddCancelPreimage	green	
 tcV0HoldAddCancelDouble	green	
 tcV0HoldAddCancelLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV0HoldAddCancelPayable	bug	UNPAYABLE:
+tcV0HoldAddCancelSetKept	bug	SETEND:
 tcV0CombinedLinkErr	green	
 tcV0CombinedPreimage	green	
 tcV0CombinedDouble	green	
 tcV0CombinedLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV0CombinedPayable	bug	UNPAYABLE:
+tcV0CombinedSetKept	bug	SETEND:
 tcV1BaselineLinkErr	green	
 tcV1BaselinePreimage	green	
 tcV1BaselineDouble	green	
 tcV1BaselineLiveness	green	
 tcV1BaselinePayable	green	
+tcV1BaselineSetKept	green	
 tcV1SameLinkLinkErr	green	
 tcV1SameLinkPreimage	green	
 tcV1SameLinkDouble	green	
 tcV1SameLinkLiveness	green	
 tcV1SameLinkPayable	green	
+tcV1SameLinkSetKept	green	
 tcV1SingleLinkErr	green	
 tcV1SinglePreimage	green	
 tcV1SingleDouble	green	
 tcV1SingleLiveness	green	
 tcV1SinglePayable	green	
+tcV1SingleSetKept	green	
 tcV1CrashLinkErr	green	
 tcV1CrashPreimage	green	
 tcV1CrashDouble	green	
 tcV1CrashLiveness	green	
 tcV1CrashPayable	green	
+tcV1CrashSetKept	green	
 tcV1FlapLinkErr	green	
 tcV1FlapPreimage	green	
 tcV1FlapDouble	green	
 tcV1FlapLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV1FlapPayable	green	
+tcV1FlapSetKept	green	
 tcV1WriteFailLinkErr	green	
 tcV1WriteFailPreimage	green	
 tcV1WriteFailDouble	green	
 tcV1WriteFailLiveness	green	
 tcV1WriteFailPayable	green	
+tcV1WriteFailSetKept	green	
 tcV1WriteLostAckLinkErr	green	
 tcV1WriteLostAckPreimage	green	
 tcV1WriteLostAckDouble	green	
 tcV1WriteLostAckLiveness	green	
 tcV1WriteLostAckPayable	green	
+tcV1WriteLostAckSetKept	green	
 tcV1WritePermanentLinkErr	green	
 tcV1WritePermanentPreimage	green	
 tcV1WritePermanentDouble	green	
 tcV1WritePermanentLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV1WritePermanentPayable	green	
+tcV1WritePermanentSetKept	green	
 tcV1RowLostAckLinkErr	green	
 tcV1RowLostAckPreimage	green	
 tcV1RowLostAckDouble	green	
 tcV1RowLostAckLiveness	green	
 tcV1RowLostAckPayable	green	
+tcV1RowLostAckSetKept	green	
 tcV1CancelLinkErr	green	
 tcV1CancelPreimage	green	
 tcV1CancelDouble	green	
 tcV1CancelLiveness	green	
 tcV1CancelPayable	green	
+tcV1CancelSetKept	green	
 tcV1CancelLostAckLinkErr	green	
 tcV1CancelLostAckPreimage	green	
 tcV1CancelLostAckDouble	green	
 tcV1CancelLostAckLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV1CancelLostAckPayable	green	
+tcV1CancelLostAckSetKept	green	
 tcV1ForeignAmpLinkErr	green	
 tcV1ForeignAmpPreimage	green	
 tcV1ForeignAmpDouble	green	
 tcV1ForeignAmpLiveness	green	
 tcV1ForeignAmpPayable	bug	UNPAYABLE:
+tcV1ForeignAmpSetKept	bug	SETEND:
 tcV1ForeignAmpSingleLinkErr	green	
 tcV1ForeignAmpSinglePreimage	green	
 tcV1ForeignAmpSingleDouble	green	
 tcV1ForeignAmpSingleLiveness	green	
 tcV1ForeignAmpSinglePayable	bug	UNPAYABLE:
+tcV1ForeignAmpSingleSetKept	green	
 tcV1HoldAddLinkErr	green	
 tcV1HoldAddPreimage	green	
 tcV1HoldAddDouble	green	
 tcV1HoldAddLiveness	green	
 tcV1HoldAddPayable	bug	UNPAYABLE:
+tcV1HoldAddSetKept	bug	SETEND:
 tcV1HoldAddSingleLinkErr	green	
 tcV1HoldAddSinglePreimage	green	
 tcV1HoldAddSingleDouble	green	
 tcV1HoldAddSingleLiveness	green	
 tcV1HoldAddSinglePayable	bug	UNPAYABLE:
+tcV1HoldAddSingleSetKept	green	
 tcV1HoldAddCancelLinkErr	green	
 tcV1HoldAddCancelPreimage	green	
 tcV1HoldAddCancelDouble	green	
 tcV1HoldAddCancelLiveness	green	
 tcV1HoldAddCancelPayable	bug	UNPAYABLE:
+tcV1HoldAddCancelSetKept	bug	SETEND:
 tcV1CombinedLinkErr	green	
 tcV1CombinedPreimage	green	
 tcV1CombinedDouble	green	
 tcV1CombinedLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV1CombinedPayable	bug	UNPAYABLE:
+tcV1CombinedSetKept	bug	SETEND:
 tcV2BaselineLinkErr	green	
 tcV2BaselinePreimage	green	
 tcV2BaselineDouble	green	
 tcV2BaselineLiveness	green	
 tcV2BaselinePayable	green	
+tcV2BaselineSetKept	green	
 tcV2SameLinkLinkErr	green	
 tcV2SameLinkPreimage	green	
 tcV2SameLinkDouble	green	
 tcV2SameLinkLiveness	green	
 tcV2SameLinkPayable	green	
+tcV2SameLinkSetKept	green	
 tcV2SingleLinkErr	green	
 tcV2SinglePreimage	green	
 tcV2SingleDouble	green	
 tcV2SingleLiveness	green	
 tcV2SinglePayable	green	
+tcV2SingleSetKept	green	
 tcV2CrashLinkErr	green	
 tcV2CrashPreimage	green	
 tcV2CrashDouble	green	
 tcV2CrashLiveness	green	
 tcV2CrashPayable	green	
+tcV2CrashSetKept	green	
 tcV2FlapLinkErr	green	
 tcV2FlapPreimage	green	
 tcV2FlapDouble	green	
 tcV2FlapLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV2FlapPayable	green	
+tcV2FlapSetKept	green	
 tcV2WriteFailLinkErr	green	
 tcV2WriteFailPreimage	green	
 tcV2WriteFailDouble	green	
 tcV2WriteFailLiveness	green	
 tcV2WriteFailPayable	green	
+tcV2WriteFailSetKept	green	
 tcV2WriteLostAckLinkErr	green	
 tcV2WriteLostAckPreimage	green	
 tcV2WriteLostAckDouble	green	
 tcV2WriteLostAckLiveness	green	
 tcV2WriteLostAckPayable	green	
+tcV2WriteLostAckSetKept	green	
 tcV2WritePermanentLinkErr	green	
 tcV2WritePermanentPreimage	green	
 tcV2WritePermanentDouble	green	
 tcV2WritePermanentLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV2WritePermanentPayable	green	
+tcV2WritePermanentSetKept	green	
 tcV2RowLostAckLinkErr	green	
 tcV2RowLostAckPreimage	green	
 tcV2RowLostAckDouble	green	
 tcV2RowLostAckLiveness	green	
 tcV2RowLostAckPayable	green	
+tcV2RowLostAckSetKept	green	
 tcV2CancelLinkErr	green	
 tcV2CancelPreimage	green	
 tcV2CancelDouble	green	
 tcV2CancelLiveness	green	
 tcV2CancelPayable	green	
+tcV2CancelSetKept	green	
 tcV2CancelLostAckLinkErr	green	
 tcV2CancelLostAckPreimage	green	
 tcV2CancelLostAckDouble	green	
 tcV2CancelLostAckLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV2CancelLostAckPayable	green	
+tcV2CancelLostAckSetKept	green	
 tcV2ForeignAmpLinkErr	green	
 tcV2ForeignAmpPreimage	green	
 tcV2ForeignAmpDouble	green	
 tcV2ForeignAmpLiveness	green	
 tcV2ForeignAmpPayable	bug	UNPAYABLE:
+tcV2ForeignAmpSetKept	green	
 tcV2ForeignAmpSingleLinkErr	green	
 tcV2ForeignAmpSinglePreimage	green	
 tcV2ForeignAmpSingleDouble	green	
 tcV2ForeignAmpSingleLiveness	green	
 tcV2ForeignAmpSinglePayable	bug	UNPAYABLE:
+tcV2ForeignAmpSingleSetKept	green	
 tcV2HoldAddLinkErr	green	
 tcV2HoldAddPreimage	green	
 tcV2HoldAddDouble	green	
 tcV2HoldAddLiveness	green	
 tcV2HoldAddPayable	bug	UNPAYABLE:
+tcV2HoldAddSetKept	bug	SETEND:
 tcV2HoldAddSingleLinkErr	green	
 tcV2HoldAddSinglePreimage	green	
 tcV2HoldAddSingleDouble	green	
 tcV2HoldAddSingleLiveness	green	
 tcV2HoldAddSinglePayable	bug	UNPAYABLE:
+tcV2HoldAddSingleSetKept	green	
 tcV2HoldAddCancelLinkErr	green	
 tcV2HoldAddCancelPreimage	green	
 tcV2HoldAddCancelDouble	green	
 tcV2HoldAddCancelLiveness	green	
 tcV2HoldAddCancelPayable	bug	UNPAYABLE:
+tcV2HoldAddCancelSetKept	bug	SETEND:
 tcV2CombinedLinkErr	green	
 tcV2CombinedPreimage	green	
 tcV2CombinedDouble	green	
 tcV2CombinedLiveness	bug	EveryHeldHtlcResolves detected liveness bug
 tcV2CombinedPayable	bug	UNPAYABLE:
+tcV2CombinedSetKept	green	
+tcV3BaselineLinkErr	green	
+tcV3BaselinePreimage	green	
+tcV3BaselineDouble	green	
+tcV3BaselineLiveness	green	
+tcV3BaselinePayable	green	
+tcV3BaselineSetKept	green	
+tcV3SameLinkLinkErr	green	
+tcV3SameLinkPreimage	green	
+tcV3SameLinkDouble	green	
+tcV3SameLinkLiveness	green	
+tcV3SameLinkPayable	green	
+tcV3SameLinkSetKept	green	
+tcV3SingleLinkErr	green	
+tcV3SinglePreimage	green	
+tcV3SingleDouble	green	
+tcV3SingleLiveness	green	
+tcV3SinglePayable	green	
+tcV3SingleSetKept	green	
+tcV3CrashLinkErr	green	
+tcV3CrashPreimage	green	
+tcV3CrashDouble	green	
+tcV3CrashLiveness	green	
+tcV3CrashPayable	green	
+tcV3CrashSetKept	green	
+tcV3FlapLinkErr	green	
+tcV3FlapPreimage	green	
+tcV3FlapDouble	green	
+tcV3FlapLiveness	bug	EveryHeldHtlcResolves detected liveness bug
+tcV3FlapPayable	green	
+tcV3FlapSetKept	green	
+tcV3WriteFailLinkErr	green	
+tcV3WriteFailPreimage	green	
+tcV3WriteFailDouble	green	
+tcV3WriteFailLiveness	green	
+tcV3WriteFailPayable	green	
+tcV3WriteFailSetKept	green	
+tcV3WriteLostAckLinkErr	green	
+tcV3WriteLostAckPreimage	green	
+tcV3WriteLostAckDouble	green	
+tcV3WriteLostAckLiveness	green	
+tcV3WriteLostAckPayable	green	
+tcV3WriteLostAckSetKept	green	
+tcV3WritePermanentLinkErr	green	
+tcV3WritePermanentPreimage	green	
+tcV3WritePermanentDouble	green	
+tcV3WritePermanentLiveness	bug	EveryHeldHtlcResolves detected liveness bug
+tcV3WritePermanentPayable	green	
+tcV3WritePermanentSetKept	green	
+tcV3RowLostAckLinkErr	green	
+tcV3RowLostAckPreimage	green	
+tcV3RowLostAckDouble	green	
+tcV3RowLostAckLiveness	green	
+tcV3RowLostAckPayable	green	
+tcV3RowLostAckSetKept	green	
+tcV3CancelLinkErr	green	
+tcV3CancelPreimage	green	
+tcV3CancelDouble	green	
+tcV3CancelLiveness	green	
+tcV3CancelPayable	green	
+tcV3CancelSetKept	green	
+tcV3CancelLostAckLinkErr	green	
+tcV3CancelLostAckPreimage	green	
+tcV3CancelLostAckDouble	green	
+tcV3CancelLostAckLiveness	green	
+tcV3CancelLostAckPayable	green	
+tcV3CancelLostAckSetKept	green	
+tcV3ForeignAmpLinkErr	green	
+tcV3ForeignAmpPreimage	green	
+tcV3ForeignAmpDouble	green	
+tcV3ForeignAmpLiveness	green	
+tcV3ForeignAmpPayable	bug	UNPAYABLE:
+tcV3ForeignAmpSetKept	green	
+tcV3ForeignAmpSingleLinkErr	green	
+tcV3ForeignAmpSinglePreimage	green	
+tcV3ForeignAmpSingleDouble	green	
+tcV3ForeignAmpSingleLiveness	green	
+tcV3ForeignAmpSinglePayable	bug	UNPAYABLE:
+tcV3ForeignAmpSingleSetKept	green	
+tcV3HoldAddLinkErr	green	
+tcV3HoldAddPreimage	green	
+tcV3HoldAddDouble	green	
+tcV3HoldAddLiveness	green	
+tcV3HoldAddPayable	bug	UNPAYABLE:
+tcV3HoldAddSetKept	green	
+tcV3HoldAddSingleLinkErr	green	
+tcV3HoldAddSinglePreimage	green	
+tcV3HoldAddSingleDouble	green	
+tcV3HoldAddSingleLiveness	green	
+tcV3HoldAddSinglePayable	bug	UNPAYABLE:
+tcV3HoldAddSingleSetKept	green	
+tcV3HoldAddCancelLinkErr	green	
+tcV3HoldAddCancelPreimage	green	
+tcV3HoldAddCancelDouble	green	
+tcV3HoldAddCancelLiveness	green	
+tcV3HoldAddCancelPayable	bug	UNPAYABLE:
+tcV3HoldAddCancelSetKept	green	
+tcV3CombinedLinkErr	green	
+tcV3CombinedPreimage	green	
+tcV3CombinedDouble	green	
+tcV3CombinedLiveness	green	
+tcV3CombinedPayable	bug	UNPAYABLE:
+tcV3CombinedSetKept	green	
 tcMutationLookupErrToLink	bug	LINKERR:
 tcMutationSettleOnWriteError	bug	PREIMAGE:
 tcMutationTimerFailsSettled	bug	DOUBLE:
 tcMutationTimerNoNotify	bug	EveryHeldHtlcResolves detected liveness bug
+tcMutationNoCancelNotify	bug	EveryHeldHtlcResolves detected liveness bug
+tcMutationAddIgnoresSet	bug	SETEND:

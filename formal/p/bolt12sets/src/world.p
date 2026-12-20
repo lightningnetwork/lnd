@@ -17,6 +17,7 @@ machine World {
     var subs: map[int, (link: machine, linkEpoch: int)];
     var writeFails: int;
     var lostAcks: int;
+    var forceLostAck: bool;
 
     start state Serve {
         entry (c: tCfg) {
@@ -44,6 +45,10 @@ machine World {
             foreach (k in drop) {
                 subs -= (k);
             }
+        }
+
+        on eForceLostAck do (b: bool) {
+            forceLostAck = b;
         }
 
         on eSnap do (from: machine) {
@@ -94,6 +99,7 @@ machine World {
 
         w.lk = L_None;
         w.err = E_None;
+        w.failReason = FR_Foreign;
         w.cbo = MkOut(FreshInv(K_Bolt12));
 
         return w;
@@ -124,6 +130,10 @@ machine World {
 
     // WriteFault draws the store fault of one write.
     fun WriteFault(): tFault {
+        if (forceLostAck) {
+            forceLostAck = false;
+            return F_LostAck;
+        }
         if (cfg.permanentWriteFail) {
             return F_Fail;
         }
@@ -144,7 +154,7 @@ machine World {
     // ErrInvRefEquivocation for a row with another payment address, or
     // ErrInvoiceNotFound; without a row the memory set answers. V0 also
     // falls back to the memory set on ErrInvRefEquivocation
-    // (isInvoiceNotFound before 60292c4).
+    // (isInvoiceNotFound before 4385182).
     fun Lookup(r: tWReq): tWResp {
         var w: tWResp;
         var noRow: bool;
@@ -188,14 +198,25 @@ machine World {
             ent = sets[r.hash];
             if (r.hash in rows) {
                 // V0: any row deletes the set and the update runs on
-                // the row. V1+: only the own BOLT 12 row does.
+                // the row. V1+: only the own BOLT 12 row does. V3: a
+                // canceled own row fails the held HTLCs.
                 if (cfg.version == V0 ||
                     rows[r.hash].kind == K_Bolt12) {
 
+                    if (rows[r.hash].kind != K_Bolt12) {
+                        announce mSetEnded, r.hash;
+                    }
                     sets -= (r.hash);
+                    if (FixCancelAckNotify(cfg) &&
+                        rows[r.hash].st == S_Canceled) {
+
+                        w.failed = HeldHtlcs(ent);
+                        w.failReason = FR_Canceled;
+                    }
                     return w;
                 }
 
+                announce mSetEnded, r.hash;
                 sets -= (r.hash);
                 w.found = true;
                 w.failed = HeldHtlcs(ent);
@@ -322,6 +343,7 @@ machine World {
 
         w = Resp();
         if (r.hash in sets) {
+            announce mSetEnded, r.hash;
             w.failed = HeldHtlcs(sets[r.hash]);
             sets -= (r.hash);
         }
@@ -371,8 +393,8 @@ machine World {
             return w;
         }
 
-        // hasSpontaneousAMPCollision: V2 checks the memory sets first.
-        if ((cfg.version == V2 && r.hash in sets) || r.hash in rows) {
+        // hasSpontaneousAMPCollision: V2+ checks the memory sets first.
+        if ((FixAmpSet(cfg) && r.hash in sets) || r.hash in rows) {
             w.cbo.res = R_Fail;
             w.cbo.reason = FR_Foreign;
             return w;
@@ -390,11 +412,15 @@ machine World {
     }
 
     // AddHold is InvoiceRegistry.AddInvoice of a hold invoice with an
-    // operator-chosen hash. It does not look at memory sets.
+    // operator-chosen hash. Before V3 it does not look at memory sets.
     fun AddHold(r: tWReq): tWResp {
         var w: tWResp;
 
         w = Resp();
+        if (FixAddRefusesSet(cfg) && r.hash in sets) {
+            w.err = E_Duplicate;
+            return w;
+        }
         if (r.hash in rows) {
             w.err = E_Duplicate;
             return w;

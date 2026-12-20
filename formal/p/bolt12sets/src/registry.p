@@ -75,11 +75,12 @@ machine Registry {
         Call(Req(W_Notify, H0(), REF_B12, false, NoCb(), h, res, reason));
     }
 
-    fun NotifyFailed(failed: seq[int]) {
+    // NotifyFailed notifies the HTLCs that an update of a memory set failed.
+    fun NotifyFailed(u: tWResp) {
         var k: int;
 
-        foreach (k in failed) {
-            Notify(k, R_Fail, FR_Foreign);
+        foreach (k in u.failed) {
+            Notify(k, R_Fail, u.failReason);
         }
     }
 
@@ -186,7 +187,7 @@ machine Registry {
             }
             w = Call(Req(W_DropForeign, H0(), REF_B12, false, NoCb(), r.h,
                 R_None, FR_None));
-            NotifyFailed(w.failed);
+            NotifyFailed(w);
             Reply(r, R_Fail, FR_Foreign);
             return;
         } else {
@@ -203,7 +204,7 @@ machine Registry {
         // updateInvoice -> updateBolt12Set.
         u = Call(Req(W_UpdateSet, H0(), REF_B12, rebuilt, cb, r.h, R_None,
             FR_None));
-        NotifyFailed(u.failed);
+        NotifyFailed(u);
         if (u.err != E_None) {
             Fail(r, u);
             return;
@@ -251,7 +252,7 @@ machine Registry {
         cb = (op = CB_CancelInvoice, h = 0, total = 0, isAmp = false);
         u = Call(Req(W_UpdateSet, r.hash, REF_Hash, false, cb, 0, R_None,
             FR_None));
-        NotifyFailed(u.failed);
+        NotifyFailed(u);
         if (u.err == E_None && !u.found) {
             u = Call(Req(W_UpdateRow, r.hash, REF_Hash, false, cb, 0, R_None,
                 FR_None));
@@ -299,6 +300,13 @@ machine EventLoop {
                 delays = choose(3));
         }
 
+        on eTimerNow do (t: (op: machine, h: int)) {
+            var isErr: bool;
+
+            isErr = CancelSingle(t.h, REF_B12, H0());
+            send t.op, eOpReply, (isErr = isErr, err = E_None);
+        }
+
         on eTimerFire do (t: (h: int, ref: tRef, hash: int, delays: int)) {
             if (t.delays > 0) {
                 send this, eTimerFire, (h = t.h, ref = t.ref,
@@ -337,7 +345,9 @@ machine EventLoop {
     }
 
     // CancelSingle is cancelSingleHtlc(ref, key, ResultMppTimeout).
-    fun CancelSingle(h: int, ref: tRef, hash: int) {
+    // It returns whether cancelSingleHtlc returns an error: one that
+    // isInvoiceNotFound does not swallow.
+    fun CancelSingle(h: int, ref: tRef, hash: int): bool {
         var u: tWResp;
         var cb: tCb;
         var k: int;
@@ -347,26 +357,32 @@ machine EventLoop {
         if (ref != REF_Amp) {
             u = Call(Req(W_UpdateSet, hash, ref, cb, h, R_None, FR_None));
             foreach (k in u.failed) {
-                Notify(k, R_Fail, FR_Foreign);
+                Notify(k, R_Fail, u.failReason);
             }
             if (u.err != E_None) {
-                return;
+                return CancelErr(u.err);
             }
         }
         if (!u.found) {
             u = Call(Req(W_UpdateRow, hash, ref, cb, h, R_None, FR_None));
             if (u.err != E_None) {
-                return;
+                return CancelErr(u.err);
             }
         }
         if (!u.cbo.updated) {
-            return;
+            return false;
         }
         if (cfg.mutation == M_TimerNoNotify) {
-            return;
+            return false;
         }
         if (h in u.cbo.inv.htlcs && u.cbo.inv.htlcs[h] == H_Canceled) {
             Notify(h, R_Fail, FR_Timeout);
         }
+
+        return false;
+    }
+
+    fun CancelErr(err: tErr): bool {
+        return err != E_NotFound && err != E_Equivocation;
     }
 }

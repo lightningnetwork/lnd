@@ -6,13 +6,16 @@
 // (invoices/sql_store.go). See ../README.md for the step-to-code table.
 
 // tVersion selects the registry code under test.
-//   V0: before 60292c4. A row of another invoice under the hash counts as "no
-//       row", so the HTLC rebuilds the invoice; a duplicate on the write of a
-//       complete set is an error to the link.
-//   V1: 60292c4. A row of another invoice fails the HTLC and drops the set.
-//   V2: 701fb05 (Current). V1 plus: a spontaneous AMP HTLC under the hash of
-//       an open memory set fails.
-enum tVersion { V0, V1, V2 }
+//   V0: before 4385182. A row of another invoice under the hash counts as
+//       "no row", so the HTLC rebuilds the invoice; a duplicate on the write
+//       of a complete set is an error to the link.
+//   V1: 4385182 without its hasSpontaneousAMPCollision change. A row of
+//       another invoice fails the HTLC and drops the set.
+//   V2: 4385182. V1 plus: a spontaneous AMP HTLC under the hash of an open
+//       memory set fails.
+//   V3: e3e9014 (Current). V2 plus the gates FixCancelAckNotify (bf76a04)
+//       and FixAddRefusesSet (7b72fe5) below.
+enum tVersion { V0, V1, V2, V3 }
 
 // tMutation breaks one rule each, so that each monitor has a cell that must
 // fire it.
@@ -25,12 +28,17 @@ enum tVersion { V0, V1, V2 }
 //       of the invoice and the HTLC (DOUBLE canary).
 //   M_TimerNoNotify: the MPP timer cancels its HTLC without telling the link
 //       (liveness canary).
+//   M_NoCancelNotify: FixCancelAckNotify off in V3 (liveness canary of the
+//       gate).
+//   M_AddIgnoresSet: FixAddRefusesSet off in V3 (SETEND canary of the gate).
 enum tMutation {
     M_None,
     M_LookupErrToLink,
     M_SettleOnWriteError,
     M_TimerFailsSettled,
-    M_TimerNoNotify
+    M_TimerNoNotify,
+    M_NoCancelNotify,
+    M_AddIgnoresSet
 }
 
 // tKind is the kind of an invoice row or memory set.
@@ -141,6 +149,7 @@ type tWResp = (
     err: tErr,
     fault: bool,
     failed: seq[int],
+    failReason: tReason,
     cbo: tCbOut
 );
 
@@ -169,6 +178,23 @@ fun H0(): int { return 1; }
 // HTLC ids: BOLT 12 parts are 1..parts; the spontaneous AMP HTLC is AmpId().
 fun AmpId(): int { return 100; }
 
+// FixCancelAckNotify (bf76a04): the own-row branch of updateBolt12Set fails
+// the held HTLCs of the set with ResultCanceled when the own row is canceled.
+fun FixCancelAckNotify(cfg: tCfg): bool {
+    return cfg.version == V3 && cfg.mutation != M_NoCancelNotify;
+}
+
+// FixAddRefusesSet (7b72fe5): registry AddInvoice refuses a hash that an
+// open memory set holds.
+fun FixAddRefusesSet(cfg: tCfg): bool {
+    return cfg.version == V3 && cfg.mutation != M_AddIgnoresSet;
+}
+
+// FixAmpSet (4385182): hasSpontaneousAMPCollision also sees memory sets.
+fun FixAmpSet(cfg: tCfg): bool {
+    return cfg.version == V2 || cfg.version == V3;
+}
+
 // ---------------------------------------------------------------------------
 // Machine messages.
 // ---------------------------------------------------------------------------
@@ -180,6 +206,14 @@ event eCrash;
 // eSnap asks the World for the row under a hash (table export only).
 event eSnap: machine;
 event eSnapResp: (has: bool, row: tInv);
+
+// eForceLostAck makes the next write of a memory set commit and fail, as
+// the Go replay's store does for one call (table export only).
+event eForceLostAck: bool;
+
+// eTimerNow runs the MPP timer of an HTLC at once and answers with
+// eOpReply (table export only).
+event eTimerNow: (op: machine, h: int);
 
 // eUnsubAll is HodlUnsubscribeAll of a link that stops.
 event eUnsubAll: machine;
@@ -224,6 +258,10 @@ event mLinkErr: (h: int, fault: bool, err: tErr);
 // mDurable: the BOLT 12 HTLC ids that a durable BOLT 12 row holds as
 // PendingSettle or Settled, after each row write.
 event mDurable: set[int];
+
+// mSetEnded: a memory set went because a row of another invoice holds its
+// hash.
+event mSetEnded: int;
 
 // ---------------------------------------------------------------------------
 // Pure functions: the update logic (invoices/update.go, update_invoice.go).

@@ -40,7 +40,7 @@ def p_tuple(fields):
 
 # The field order must match tCfg in src/types.p.
 BASE = {
-    "version": "V2",
+    "version": "V3",
     "mutation": "M_None",
     "parts": 2,
     "sameLink": False,
@@ -79,7 +79,7 @@ SCENARIOS = {
                  "cancels": 1},
 }
 
-VERSIONS = ["V0", "V1", "V2"]
+VERSIONS = ["V0", "V1", "V2", "V3"]
 
 HOT = "EveryHeldHtlcResolves detected liveness bug"
 
@@ -89,6 +89,7 @@ GROUPS = {
     "Double": (["NoDoubleOutcome"], "DOUBLE:"),
     "Liveness": (["EveryHeldHtlcResolves"], HOT),
     "Payable": (["PayableUnlessCanceled"], "UNPAYABLE:"),
+    "SetKept": (["SetEndsOnlyByOwnRow"], "SETEND:"),
 }
 
 # BUGS lists the (version, scenario, group) cells that must find a bug. Every
@@ -96,7 +97,6 @@ GROUPS = {
 BUGS = set()
 for _v in VERSIONS:
     BUGS |= {
-        (_v, "CancelLostAck", "Liveness"),
         (_v, "Flap", "Liveness"),
         (_v, "WritePermanent", "Liveness"),
         (_v, "ForeignAmp", "Payable"),
@@ -104,7 +104,12 @@ for _v in VERSIONS:
         (_v, "HoldAddCancel", "Payable"),
         (_v, "Combined", "Payable"),
     }
-for _v in ["V1", "V2"]:
+for _v in ["V0", "V1", "V2"]:
+    BUGS |= {
+        (_v, "CancelLostAck", "Liveness"),
+        (_v, "Combined", "Liveness"),
+    }
+for _v in ["V1", "V2", "V3"]:
     BUGS |= {
         (_v, "ForeignAmpSingle", "Payable"),
         (_v, "HoldAddSingle", "Payable"),
@@ -117,22 +122,33 @@ BUGS |= {
     ("V0", "HoldAdd", "Liveness"),
     ("V0", "HoldAddSingle", "Liveness"),
     ("V0", "HoldAddCancel", "Liveness"),
-    ("V0", "Combined", "Liveness"),
-    ("V1", "Combined", "Liveness"),
-    ("V2", "Combined", "Liveness"),
 }
+for _v in ["V0", "V1", "V2"]:
+    BUGS |= {
+        (_v, "HoldAdd", "SetKept"),
+        (_v, "HoldAddCancel", "SetKept"),
+    }
+for _v in ["V0", "V1"]:
+    BUGS |= {
+        (_v, "ForeignAmp", "SetKept"),
+        (_v, "Combined", "SetKept"),
+    }
 
 # MUTATIONS: (name, version, scenario, mutation, monitors, expected text).
 # Each makes one monitor fire: the P analog of a canary.
 MUTATIONS = [
-    ("LookupErrToLink", "V2", "ForeignAmp", "M_LookupErrToLink",
+    ("LookupErrToLink", "V3", "ForeignAmp", "M_LookupErrToLink",
      ["LinkErrOnlyOnFault"], "LINKERR:"),
-    ("SettleOnWriteError", "V2", "WriteFail", "M_SettleOnWriteError",
+    ("SettleOnWriteError", "V3", "WriteFail", "M_SettleOnWriteError",
      ["PreimageDurable"], "PREIMAGE:"),
-    ("TimerFailsSettled", "V2", "Baseline", "M_TimerFailsSettled",
+    ("TimerFailsSettled", "V3", "Baseline", "M_TimerFailsSettled",
      ["NoDoubleOutcome"], "DOUBLE:"),
-    ("TimerNoNotify", "V2", "Baseline", "M_TimerNoNotify",
+    ("TimerNoNotify", "V3", "Baseline", "M_TimerNoNotify",
      ["EveryHeldHtlcResolves"], HOT),
+    ("NoCancelNotify", "V3", "CancelLostAck", "M_NoCancelNotify",
+     ["EveryHeldHtlcResolves"], HOT),
+    ("AddIgnoresSet", "V3", "HoldAdd", "M_AddIgnoresSet",
+     ["SetEndsOnlyByOwnRow"], "SETEND:"),
 ]
 
 

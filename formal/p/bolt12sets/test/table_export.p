@@ -2,15 +2,25 @@
 //
 // For every script of one to three registry calls (two BOLT 12 shards of one
 // invoice, a spontaneous AMP HTLC under the same hash, AddInvoice of a hold
-// invoice under the hash, CancelInvoice of the hash), the driver runs the
-// calls one at a time on a fresh World and Registry of one version (V2 for
-// the checked-in replay; V0 for a replay against the code with both fixes
-// reverted), without faults and without timers, and announces one row per call:
+// invoice under the hash, CancelInvoice of the hash, CancelInvoice whose
+// write of a memory set commits and returns an error, and the MPP timer of
+// the first shard), the driver runs the calls one at a time on a fresh World
+// and Registry of one version (V3 for the checked-in replay; V2 and V0 for
+// replays against the code before the fixes they model), without other
+// faults and without timers of their own, and announces one row per call:
 // the result, the HTLCs that got a hodl resolution during the call, and the
 // row under the hash afterwards. invoices/pmodel_bolt12sets_test.go replays
 // each script against the real registry over the SQLite store.
 
-enum tTOp { T_B12a, T_B12b, T_Amp, T_Hold, T_Cancel }
+enum tTOp {
+    T_B12a,
+    T_B12b,
+    T_Amp,
+    T_Hold,
+    T_Cancel,
+    T_CancelLostAck,
+    T_Timer1
+}
 
 // eTableRow is one exported row. Bitmasks: HTLC 1 -> 1, HTLC 2 -> 2, the
 // AMP HTLC -> 4. HTLC states: -1 when the row lacks the HTLC, else the
@@ -51,6 +61,7 @@ machine TableExport {
     var cfg: tCfg;
     var world: machine;
     var reg: machine;
+    var loop: machine;
     var script: int;
 
     start state Run {
@@ -72,6 +83,8 @@ machine TableExport {
             all += (2, T_Amp);
             all += (3, T_Hold);
             all += (4, T_Cancel);
+            all += (5, T_CancelLostAck);
+            all += (6, T_Timer1);
 
             foreach (a in all) {
                 ops = default(seq[tTOp]);
@@ -103,7 +116,6 @@ machine TableExport {
     }
 
     fun RunScript(ops: seq[tTOp]) {
-        var loop: machine;
         var i: int;
 
         world = new World(cfg);
@@ -133,6 +145,13 @@ machine TableExport {
             send reg, eOpAddHold, (op = this, hash = H0());
         } else if (op == T_Cancel) {
             send reg, eOpCancel, (op = this, hash = H0());
+        } else if (op == T_CancelLostAck) {
+            // The World takes eForceLostAck before the registry's request,
+            // which this send causes.
+            send world, eForceLostAck, true;
+            send reg, eOpCancel, (op = this, hash = H0());
+        } else if (op == T_Timer1) {
+            send loop, eTimerNow, (op = this, h = 1);
         } else {
             h = AmpId();
             if (op == T_B12a) {
@@ -170,6 +189,10 @@ machine TableExport {
             }
         }
 
+        if (op == T_CancelLostAck) {
+            send world, eForceLostAck, false;
+        }
+
         send world, eSnap, this;
         receive {
             case eSnapResp: (s: (has: bool, row: tInv)) {
@@ -182,6 +205,14 @@ machine TableExport {
             failed = failed, hasRow = snap.has, kind = snap.row.kind,
             st = snap.row.st, h1 = HtlcCode(snap.row, 1),
             h2 = HtlcCode(snap.row, 2), hAmp = HtlcCode(snap.row, AmpId()));
+    }
+}
+
+machine TableExportV3 {
+    start state Init {
+        entry {
+            new TableExport(V3);
+        }
     }
 }
 
@@ -201,7 +232,10 @@ machine TableExportV0 {
     }
 }
 
-test tcRegistryTableExport [main=TableExportV2]:
+test tcRegistryTableExport [main=TableExportV3]:
+  union B12Module, { TableExport, TableExportV3 };
+
+test tcRegistryTableExportV2 [main=TableExportV2]:
   union B12Module, { TableExport, TableExportV2 };
 
 test tcRegistryTableExportV0 [main=TableExportV0]:

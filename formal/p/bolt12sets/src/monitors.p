@@ -97,3 +97,16 @@ spec EveryHeldHtlcResolves observes mHtlcSent, mHtlcFinal {
         }
     }
 }
+
+// SetEndsOnlyByOwnRow: an open memory set never goes because a row of
+// another invoice holds its hash. Such a row can exist before the first
+// HTLC of the set (a by-design refusal, see PayableUnlessCanceled), but no
+// writer may add one while the set is open.
+spec SetEndsOnlyByOwnRow observes mSetEnded {
+    start state Watch {
+        on mSetEnded do (hash: int) {
+            assert false, format(
+                "SETEND: the memory set of hash {0} went for a row of another invoice", hash);
+        }
+    }
+}

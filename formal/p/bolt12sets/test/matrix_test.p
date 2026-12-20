@@ -128,6 +128,31 @@ machine CellV0BaselinePayable {
 test tcV0BaselinePayable [main=CellV0BaselinePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0BaselinePayable });
 
+machine CellV0BaselineSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0BaselineSetKept [main=CellV0BaselineSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0BaselineSetKept });
+
 machine CellV0SameLinkLinkErr {
     start state Init {
         entry {
@@ -252,6 +277,31 @@ machine CellV0SameLinkPayable {
 
 test tcV0SameLinkPayable [main=CellV0SameLinkPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0SameLinkPayable });
+
+machine CellV0SameLinkSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = true,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0SameLinkSetKept [main=CellV0SameLinkSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0SameLinkSetKept });
 
 machine CellV0SingleLinkErr {
     start state Init {
@@ -378,6 +428,31 @@ machine CellV0SinglePayable {
 test tcV0SinglePayable [main=CellV0SinglePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0SinglePayable });
 
+machine CellV0SingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0SingleSetKept [main=CellV0SingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0SingleSetKept });
+
 machine CellV0CrashLinkErr {
     start state Init {
         entry {
@@ -502,6 +577,31 @@ machine CellV0CrashPayable {
 
 test tcV0CrashPayable [main=CellV0CrashPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0CrashPayable });
+
+machine CellV0CrashSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0CrashSetKept [main=CellV0CrashSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0CrashSetKept });
 
 machine CellV0FlapLinkErr {
     start state Init {
@@ -628,6 +728,31 @@ machine CellV0FlapPayable {
 test tcV0FlapPayable [main=CellV0FlapPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0FlapPayable });
 
+machine CellV0FlapSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 1,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0FlapSetKept [main=CellV0FlapSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0FlapSetKept });
+
 machine CellV0WriteFailLinkErr {
     start state Init {
         entry {
@@ -752,6 +877,31 @@ machine CellV0WriteFailPayable {
 
 test tcV0WriteFailPayable [main=CellV0WriteFailPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0WriteFailPayable });
+
+machine CellV0WriteFailSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 1,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0WriteFailSetKept [main=CellV0WriteFailSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0WriteFailSetKept });
 
 machine CellV0WriteLostAckLinkErr {
     start state Init {
@@ -878,6 +1028,31 @@ machine CellV0WriteLostAckPayable {
 test tcV0WriteLostAckPayable [main=CellV0WriteLostAckPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0WriteLostAckPayable });
 
+machine CellV0WriteLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0WriteLostAckSetKept [main=CellV0WriteLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0WriteLostAckSetKept });
+
 machine CellV0WritePermanentLinkErr {
     start state Init {
         entry {
@@ -1002,6 +1177,31 @@ machine CellV0WritePermanentPayable {
 
 test tcV0WritePermanentPayable [main=CellV0WritePermanentPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0WritePermanentPayable });
+
+machine CellV0WritePermanentSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = true,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0WritePermanentSetKept [main=CellV0WritePermanentSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0WritePermanentSetKept });
 
 machine CellV0RowLostAckLinkErr {
     start state Init {
@@ -1128,6 +1328,31 @@ machine CellV0RowLostAckPayable {
 test tcV0RowLostAckPayable [main=CellV0RowLostAckPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0RowLostAckPayable });
 
+machine CellV0RowLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = true,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0RowLostAckSetKept [main=CellV0RowLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0RowLostAckSetKept });
+
 machine CellV0CancelLinkErr {
     start state Init {
         entry {
@@ -1252,6 +1477,31 @@ machine CellV0CancelPayable {
 
 test tcV0CancelPayable [main=CellV0CancelPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0CancelPayable });
+
+machine CellV0CancelSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0CancelSetKept [main=CellV0CancelSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0CancelSetKept });
 
 machine CellV0CancelLostAckLinkErr {
     start state Init {
@@ -1378,6 +1628,31 @@ machine CellV0CancelLostAckPayable {
 test tcV0CancelLostAckPayable [main=CellV0CancelLostAckPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0CancelLostAckPayable });
 
+machine CellV0CancelLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0CancelLostAckSetKept [main=CellV0CancelLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0CancelLostAckSetKept });
+
 machine CellV0ForeignAmpLinkErr {
     start state Init {
         entry {
@@ -1502,6 +1777,31 @@ machine CellV0ForeignAmpPayable {
 
 test tcV0ForeignAmpPayable [main=CellV0ForeignAmpPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0ForeignAmpPayable });
+
+machine CellV0ForeignAmpSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0ForeignAmpSetKept [main=CellV0ForeignAmpSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0ForeignAmpSetKept });
 
 machine CellV0ForeignAmpSingleLinkErr {
     start state Init {
@@ -1628,6 +1928,31 @@ machine CellV0ForeignAmpSinglePayable {
 test tcV0ForeignAmpSinglePayable [main=CellV0ForeignAmpSinglePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0ForeignAmpSinglePayable });
 
+machine CellV0ForeignAmpSingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0ForeignAmpSingleSetKept [main=CellV0ForeignAmpSingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0ForeignAmpSingleSetKept });
+
 machine CellV0HoldAddLinkErr {
     start state Init {
         entry {
@@ -1752,6 +2077,31 @@ machine CellV0HoldAddPayable {
 
 test tcV0HoldAddPayable [main=CellV0HoldAddPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0HoldAddPayable });
+
+machine CellV0HoldAddSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0HoldAddSetKept [main=CellV0HoldAddSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0HoldAddSetKept });
 
 machine CellV0HoldAddSingleLinkErr {
     start state Init {
@@ -1878,6 +2228,31 @@ machine CellV0HoldAddSinglePayable {
 test tcV0HoldAddSinglePayable [main=CellV0HoldAddSinglePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0HoldAddSinglePayable });
 
+machine CellV0HoldAddSingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0HoldAddSingleSetKept [main=CellV0HoldAddSingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0HoldAddSingleSetKept });
+
 machine CellV0HoldAddCancelLinkErr {
     start state Init {
         entry {
@@ -2002,6 +2377,31 @@ machine CellV0HoldAddCancelPayable {
 
 test tcV0HoldAddCancelPayable [main=CellV0HoldAddCancelPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0HoldAddCancelPayable });
+
+machine CellV0HoldAddCancelSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0HoldAddCancelSetKept [main=CellV0HoldAddCancelSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0HoldAddCancelSetKept });
 
 machine CellV0CombinedLinkErr {
     start state Init {
@@ -2128,6 +2528,31 @@ machine CellV0CombinedPayable {
 test tcV0CombinedPayable [main=CellV0CombinedPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV0CombinedPayable });
 
+machine CellV0CombinedSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V0,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 1,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV0CombinedSetKept [main=CellV0CombinedSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV0CombinedSetKept });
+
 machine CellV1BaselineLinkErr {
     start state Init {
         entry {
@@ -2252,6 +2677,31 @@ machine CellV1BaselinePayable {
 
 test tcV1BaselinePayable [main=CellV1BaselinePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1BaselinePayable });
+
+machine CellV1BaselineSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1BaselineSetKept [main=CellV1BaselineSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1BaselineSetKept });
 
 machine CellV1SameLinkLinkErr {
     start state Init {
@@ -2378,6 +2828,31 @@ machine CellV1SameLinkPayable {
 test tcV1SameLinkPayable [main=CellV1SameLinkPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1SameLinkPayable });
 
+machine CellV1SameLinkSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = true,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1SameLinkSetKept [main=CellV1SameLinkSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1SameLinkSetKept });
+
 machine CellV1SingleLinkErr {
     start state Init {
         entry {
@@ -2502,6 +2977,31 @@ machine CellV1SinglePayable {
 
 test tcV1SinglePayable [main=CellV1SinglePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1SinglePayable });
+
+machine CellV1SingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1SingleSetKept [main=CellV1SingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1SingleSetKept });
 
 machine CellV1CrashLinkErr {
     start state Init {
@@ -2628,6 +3128,31 @@ machine CellV1CrashPayable {
 test tcV1CrashPayable [main=CellV1CrashPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1CrashPayable });
 
+machine CellV1CrashSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1CrashSetKept [main=CellV1CrashSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1CrashSetKept });
+
 machine CellV1FlapLinkErr {
     start state Init {
         entry {
@@ -2752,6 +3277,31 @@ machine CellV1FlapPayable {
 
 test tcV1FlapPayable [main=CellV1FlapPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1FlapPayable });
+
+machine CellV1FlapSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 1,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1FlapSetKept [main=CellV1FlapSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1FlapSetKept });
 
 machine CellV1WriteFailLinkErr {
     start state Init {
@@ -2878,6 +3428,31 @@ machine CellV1WriteFailPayable {
 test tcV1WriteFailPayable [main=CellV1WriteFailPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1WriteFailPayable });
 
+machine CellV1WriteFailSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 1,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1WriteFailSetKept [main=CellV1WriteFailSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1WriteFailSetKept });
+
 machine CellV1WriteLostAckLinkErr {
     start state Init {
         entry {
@@ -3002,6 +3577,31 @@ machine CellV1WriteLostAckPayable {
 
 test tcV1WriteLostAckPayable [main=CellV1WriteLostAckPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1WriteLostAckPayable });
+
+machine CellV1WriteLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1WriteLostAckSetKept [main=CellV1WriteLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1WriteLostAckSetKept });
 
 machine CellV1WritePermanentLinkErr {
     start state Init {
@@ -3128,6 +3728,31 @@ machine CellV1WritePermanentPayable {
 test tcV1WritePermanentPayable [main=CellV1WritePermanentPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1WritePermanentPayable });
 
+machine CellV1WritePermanentSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = true,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1WritePermanentSetKept [main=CellV1WritePermanentSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1WritePermanentSetKept });
+
 machine CellV1RowLostAckLinkErr {
     start state Init {
         entry {
@@ -3252,6 +3877,31 @@ machine CellV1RowLostAckPayable {
 
 test tcV1RowLostAckPayable [main=CellV1RowLostAckPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1RowLostAckPayable });
+
+machine CellV1RowLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = true,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1RowLostAckSetKept [main=CellV1RowLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1RowLostAckSetKept });
 
 machine CellV1CancelLinkErr {
     start state Init {
@@ -3378,6 +4028,31 @@ machine CellV1CancelPayable {
 test tcV1CancelPayable [main=CellV1CancelPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1CancelPayable });
 
+machine CellV1CancelSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1CancelSetKept [main=CellV1CancelSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1CancelSetKept });
+
 machine CellV1CancelLostAckLinkErr {
     start state Init {
         entry {
@@ -3502,6 +4177,31 @@ machine CellV1CancelLostAckPayable {
 
 test tcV1CancelLostAckPayable [main=CellV1CancelLostAckPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1CancelLostAckPayable });
+
+machine CellV1CancelLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1CancelLostAckSetKept [main=CellV1CancelLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1CancelLostAckSetKept });
 
 machine CellV1ForeignAmpLinkErr {
     start state Init {
@@ -3628,6 +4328,31 @@ machine CellV1ForeignAmpPayable {
 test tcV1ForeignAmpPayable [main=CellV1ForeignAmpPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1ForeignAmpPayable });
 
+machine CellV1ForeignAmpSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1ForeignAmpSetKept [main=CellV1ForeignAmpSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1ForeignAmpSetKept });
+
 machine CellV1ForeignAmpSingleLinkErr {
     start state Init {
         entry {
@@ -3752,6 +4477,31 @@ machine CellV1ForeignAmpSinglePayable {
 
 test tcV1ForeignAmpSinglePayable [main=CellV1ForeignAmpSinglePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1ForeignAmpSinglePayable });
+
+machine CellV1ForeignAmpSingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1ForeignAmpSingleSetKept [main=CellV1ForeignAmpSingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1ForeignAmpSingleSetKept });
 
 machine CellV1HoldAddLinkErr {
     start state Init {
@@ -3878,6 +4628,31 @@ machine CellV1HoldAddPayable {
 test tcV1HoldAddPayable [main=CellV1HoldAddPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1HoldAddPayable });
 
+machine CellV1HoldAddSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1HoldAddSetKept [main=CellV1HoldAddSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1HoldAddSetKept });
+
 machine CellV1HoldAddSingleLinkErr {
     start state Init {
         entry {
@@ -4002,6 +4777,31 @@ machine CellV1HoldAddSinglePayable {
 
 test tcV1HoldAddSinglePayable [main=CellV1HoldAddSinglePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1HoldAddSinglePayable });
+
+machine CellV1HoldAddSingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1HoldAddSingleSetKept [main=CellV1HoldAddSingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1HoldAddSingleSetKept });
 
 machine CellV1HoldAddCancelLinkErr {
     start state Init {
@@ -4128,6 +4928,31 @@ machine CellV1HoldAddCancelPayable {
 test tcV1HoldAddCancelPayable [main=CellV1HoldAddCancelPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1HoldAddCancelPayable });
 
+machine CellV1HoldAddCancelSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1HoldAddCancelSetKept [main=CellV1HoldAddCancelSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1HoldAddCancelSetKept });
+
 machine CellV1CombinedLinkErr {
     start state Init {
         entry {
@@ -4252,6 +5077,31 @@ machine CellV1CombinedPayable {
 
 test tcV1CombinedPayable [main=CellV1CombinedPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV1CombinedPayable });
+
+machine CellV1CombinedSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V1,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 1,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV1CombinedSetKept [main=CellV1CombinedSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV1CombinedSetKept });
 
 machine CellV2BaselineLinkErr {
     start state Init {
@@ -4378,6 +5228,31 @@ machine CellV2BaselinePayable {
 test tcV2BaselinePayable [main=CellV2BaselinePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2BaselinePayable });
 
+machine CellV2BaselineSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2BaselineSetKept [main=CellV2BaselineSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2BaselineSetKept });
+
 machine CellV2SameLinkLinkErr {
     start state Init {
         entry {
@@ -4502,6 +5377,31 @@ machine CellV2SameLinkPayable {
 
 test tcV2SameLinkPayable [main=CellV2SameLinkPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2SameLinkPayable });
+
+machine CellV2SameLinkSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = true,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2SameLinkSetKept [main=CellV2SameLinkSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2SameLinkSetKept });
 
 machine CellV2SingleLinkErr {
     start state Init {
@@ -4628,6 +5528,31 @@ machine CellV2SinglePayable {
 test tcV2SinglePayable [main=CellV2SinglePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2SinglePayable });
 
+machine CellV2SingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2SingleSetKept [main=CellV2SingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2SingleSetKept });
+
 machine CellV2CrashLinkErr {
     start state Init {
         entry {
@@ -4752,6 +5677,31 @@ machine CellV2CrashPayable {
 
 test tcV2CrashPayable [main=CellV2CrashPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2CrashPayable });
+
+machine CellV2CrashSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2CrashSetKept [main=CellV2CrashSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2CrashSetKept });
 
 machine CellV2FlapLinkErr {
     start state Init {
@@ -4878,6 +5828,31 @@ machine CellV2FlapPayable {
 test tcV2FlapPayable [main=CellV2FlapPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2FlapPayable });
 
+machine CellV2FlapSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 1,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2FlapSetKept [main=CellV2FlapSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2FlapSetKept });
+
 machine CellV2WriteFailLinkErr {
     start state Init {
         entry {
@@ -5002,6 +5977,31 @@ machine CellV2WriteFailPayable {
 
 test tcV2WriteFailPayable [main=CellV2WriteFailPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2WriteFailPayable });
+
+machine CellV2WriteFailSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 1,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2WriteFailSetKept [main=CellV2WriteFailSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2WriteFailSetKept });
 
 machine CellV2WriteLostAckLinkErr {
     start state Init {
@@ -5128,6 +6128,31 @@ machine CellV2WriteLostAckPayable {
 test tcV2WriteLostAckPayable [main=CellV2WriteLostAckPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2WriteLostAckPayable });
 
+machine CellV2WriteLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2WriteLostAckSetKept [main=CellV2WriteLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2WriteLostAckSetKept });
+
 machine CellV2WritePermanentLinkErr {
     start state Init {
         entry {
@@ -5252,6 +6277,31 @@ machine CellV2WritePermanentPayable {
 
 test tcV2WritePermanentPayable [main=CellV2WritePermanentPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2WritePermanentPayable });
+
+machine CellV2WritePermanentSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = true,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2WritePermanentSetKept [main=CellV2WritePermanentSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2WritePermanentSetKept });
 
 machine CellV2RowLostAckLinkErr {
     start state Init {
@@ -5378,6 +6428,31 @@ machine CellV2RowLostAckPayable {
 test tcV2RowLostAckPayable [main=CellV2RowLostAckPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2RowLostAckPayable });
 
+machine CellV2RowLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = true,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2RowLostAckSetKept [main=CellV2RowLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2RowLostAckSetKept });
+
 machine CellV2CancelLinkErr {
     start state Init {
         entry {
@@ -5502,6 +6577,31 @@ machine CellV2CancelPayable {
 
 test tcV2CancelPayable [main=CellV2CancelPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2CancelPayable });
+
+machine CellV2CancelSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2CancelSetKept [main=CellV2CancelSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2CancelSetKept });
 
 machine CellV2CancelLostAckLinkErr {
     start state Init {
@@ -5628,6 +6728,31 @@ machine CellV2CancelLostAckPayable {
 test tcV2CancelLostAckPayable [main=CellV2CancelLostAckPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2CancelLostAckPayable });
 
+machine CellV2CancelLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2CancelLostAckSetKept [main=CellV2CancelLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2CancelLostAckSetKept });
+
 machine CellV2ForeignAmpLinkErr {
     start state Init {
         entry {
@@ -5752,6 +6877,31 @@ machine CellV2ForeignAmpPayable {
 
 test tcV2ForeignAmpPayable [main=CellV2ForeignAmpPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2ForeignAmpPayable });
+
+machine CellV2ForeignAmpSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2ForeignAmpSetKept [main=CellV2ForeignAmpSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2ForeignAmpSetKept });
 
 machine CellV2ForeignAmpSingleLinkErr {
     start state Init {
@@ -5878,6 +7028,31 @@ machine CellV2ForeignAmpSinglePayable {
 test tcV2ForeignAmpSinglePayable [main=CellV2ForeignAmpSinglePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2ForeignAmpSinglePayable });
 
+machine CellV2ForeignAmpSingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2ForeignAmpSingleSetKept [main=CellV2ForeignAmpSingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2ForeignAmpSingleSetKept });
+
 machine CellV2HoldAddLinkErr {
     start state Init {
         entry {
@@ -6002,6 +7177,31 @@ machine CellV2HoldAddPayable {
 
 test tcV2HoldAddPayable [main=CellV2HoldAddPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2HoldAddPayable });
+
+machine CellV2HoldAddSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2HoldAddSetKept [main=CellV2HoldAddSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2HoldAddSetKept });
 
 machine CellV2HoldAddSingleLinkErr {
     start state Init {
@@ -6128,6 +7328,31 @@ machine CellV2HoldAddSinglePayable {
 test tcV2HoldAddSinglePayable [main=CellV2HoldAddSinglePayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2HoldAddSinglePayable });
 
+machine CellV2HoldAddSingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2HoldAddSingleSetKept [main=CellV2HoldAddSingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2HoldAddSingleSetKept });
+
 machine CellV2HoldAddCancelLinkErr {
     start state Init {
         entry {
@@ -6252,6 +7477,31 @@ machine CellV2HoldAddCancelPayable {
 
 test tcV2HoldAddCancelPayable [main=CellV2HoldAddCancelPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2HoldAddCancelPayable });
+
+machine CellV2HoldAddCancelSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2HoldAddCancelSetKept [main=CellV2HoldAddCancelSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2HoldAddCancelSetKept });
 
 machine CellV2CombinedLinkErr {
     start state Init {
@@ -6378,10 +7628,2585 @@ machine CellV2CombinedPayable {
 test tcV2CombinedPayable [main=CellV2CombinedPayable]:
   assert PayableUnlessCanceled in (union B12Module, { CellV2CombinedPayable });
 
-machine CellMutationLookupErrToLink {
+machine CellV2CombinedSetKept {
     start state Init {
         entry {
             new Harness((version = V2,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 1,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV2CombinedSetKept [main=CellV2CombinedSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV2CombinedSetKept });
+
+machine CellV3BaselineLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3BaselineLinkErr [main=CellV3BaselineLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3BaselineLinkErr });
+
+machine CellV3BaselinePreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3BaselinePreimage [main=CellV3BaselinePreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3BaselinePreimage });
+
+machine CellV3BaselineDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3BaselineDouble [main=CellV3BaselineDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3BaselineDouble });
+
+machine CellV3BaselineLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3BaselineLiveness [main=CellV3BaselineLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3BaselineLiveness });
+
+machine CellV3BaselinePayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3BaselinePayable [main=CellV3BaselinePayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3BaselinePayable });
+
+machine CellV3BaselineSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3BaselineSetKept [main=CellV3BaselineSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3BaselineSetKept });
+
+machine CellV3SameLinkLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = true,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SameLinkLinkErr [main=CellV3SameLinkLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3SameLinkLinkErr });
+
+machine CellV3SameLinkPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = true,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SameLinkPreimage [main=CellV3SameLinkPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3SameLinkPreimage });
+
+machine CellV3SameLinkDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = true,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SameLinkDouble [main=CellV3SameLinkDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3SameLinkDouble });
+
+machine CellV3SameLinkLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = true,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SameLinkLiveness [main=CellV3SameLinkLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3SameLinkLiveness });
+
+machine CellV3SameLinkPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = true,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SameLinkPayable [main=CellV3SameLinkPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3SameLinkPayable });
+
+machine CellV3SameLinkSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = true,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SameLinkSetKept [main=CellV3SameLinkSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3SameLinkSetKept });
+
+machine CellV3SingleLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SingleLinkErr [main=CellV3SingleLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3SingleLinkErr });
+
+machine CellV3SinglePreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SinglePreimage [main=CellV3SinglePreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3SinglePreimage });
+
+machine CellV3SingleDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SingleDouble [main=CellV3SingleDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3SingleDouble });
+
+machine CellV3SingleLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SingleLiveness [main=CellV3SingleLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3SingleLiveness });
+
+machine CellV3SinglePayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SinglePayable [main=CellV3SinglePayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3SinglePayable });
+
+machine CellV3SingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3SingleSetKept [main=CellV3SingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3SingleSetKept });
+
+machine CellV3CrashLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CrashLinkErr [main=CellV3CrashLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3CrashLinkErr });
+
+machine CellV3CrashPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CrashPreimage [main=CellV3CrashPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3CrashPreimage });
+
+machine CellV3CrashDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CrashDouble [main=CellV3CrashDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3CrashDouble });
+
+machine CellV3CrashLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CrashLiveness [main=CellV3CrashLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3CrashLiveness });
+
+machine CellV3CrashPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CrashPayable [main=CellV3CrashPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3CrashPayable });
+
+machine CellV3CrashSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CrashSetKept [main=CellV3CrashSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3CrashSetKept });
+
+machine CellV3FlapLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 1,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3FlapLinkErr [main=CellV3FlapLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3FlapLinkErr });
+
+machine CellV3FlapPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 1,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3FlapPreimage [main=CellV3FlapPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3FlapPreimage });
+
+machine CellV3FlapDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 1,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3FlapDouble [main=CellV3FlapDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3FlapDouble });
+
+machine CellV3FlapLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 1,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3FlapLiveness [main=CellV3FlapLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3FlapLiveness });
+
+machine CellV3FlapPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 1,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3FlapPayable [main=CellV3FlapPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3FlapPayable });
+
+machine CellV3FlapSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 1,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3FlapSetKept [main=CellV3FlapSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3FlapSetKept });
+
+machine CellV3WriteFailLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 1,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteFailLinkErr [main=CellV3WriteFailLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3WriteFailLinkErr });
+
+machine CellV3WriteFailPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 1,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteFailPreimage [main=CellV3WriteFailPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3WriteFailPreimage });
+
+machine CellV3WriteFailDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 1,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteFailDouble [main=CellV3WriteFailDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3WriteFailDouble });
+
+machine CellV3WriteFailLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 1,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteFailLiveness [main=CellV3WriteFailLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3WriteFailLiveness });
+
+machine CellV3WriteFailPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 1,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteFailPayable [main=CellV3WriteFailPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3WriteFailPayable });
+
+machine CellV3WriteFailSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 1,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteFailSetKept [main=CellV3WriteFailSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3WriteFailSetKept });
+
+machine CellV3WriteLostAckLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteLostAckLinkErr [main=CellV3WriteLostAckLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3WriteLostAckLinkErr });
+
+machine CellV3WriteLostAckPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteLostAckPreimage [main=CellV3WriteLostAckPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3WriteLostAckPreimage });
+
+machine CellV3WriteLostAckDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteLostAckDouble [main=CellV3WriteLostAckDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3WriteLostAckDouble });
+
+machine CellV3WriteLostAckLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteLostAckLiveness [main=CellV3WriteLostAckLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3WriteLostAckLiveness });
+
+machine CellV3WriteLostAckPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteLostAckPayable [main=CellV3WriteLostAckPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3WriteLostAckPayable });
+
+machine CellV3WriteLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WriteLostAckSetKept [main=CellV3WriteLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3WriteLostAckSetKept });
+
+machine CellV3WritePermanentLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = true,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WritePermanentLinkErr [main=CellV3WritePermanentLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3WritePermanentLinkErr });
+
+machine CellV3WritePermanentPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = true,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WritePermanentPreimage [main=CellV3WritePermanentPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3WritePermanentPreimage });
+
+machine CellV3WritePermanentDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = true,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WritePermanentDouble [main=CellV3WritePermanentDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3WritePermanentDouble });
+
+machine CellV3WritePermanentLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = true,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WritePermanentLiveness [main=CellV3WritePermanentLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3WritePermanentLiveness });
+
+machine CellV3WritePermanentPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = true,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WritePermanentPayable [main=CellV3WritePermanentPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3WritePermanentPayable });
+
+machine CellV3WritePermanentSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = true,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3WritePermanentSetKept [main=CellV3WritePermanentSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3WritePermanentSetKept });
+
+machine CellV3RowLostAckLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = true,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3RowLostAckLinkErr [main=CellV3RowLostAckLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3RowLostAckLinkErr });
+
+machine CellV3RowLostAckPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = true,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3RowLostAckPreimage [main=CellV3RowLostAckPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3RowLostAckPreimage });
+
+machine CellV3RowLostAckDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = true,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3RowLostAckDouble [main=CellV3RowLostAckDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3RowLostAckDouble });
+
+machine CellV3RowLostAckLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = true,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3RowLostAckLiveness [main=CellV3RowLostAckLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3RowLostAckLiveness });
+
+machine CellV3RowLostAckPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = true,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3RowLostAckPayable [main=CellV3RowLostAckPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3RowLostAckPayable });
+
+machine CellV3RowLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = true,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3RowLostAckSetKept [main=CellV3RowLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3RowLostAckSetKept });
+
+machine CellV3CancelLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelLinkErr [main=CellV3CancelLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3CancelLinkErr });
+
+machine CellV3CancelPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelPreimage [main=CellV3CancelPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3CancelPreimage });
+
+machine CellV3CancelDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelDouble [main=CellV3CancelDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3CancelDouble });
+
+machine CellV3CancelLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelLiveness [main=CellV3CancelLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3CancelLiveness });
+
+machine CellV3CancelPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelPayable [main=CellV3CancelPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3CancelPayable });
+
+machine CellV3CancelSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelSetKept [main=CellV3CancelSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3CancelSetKept });
+
+machine CellV3CancelLostAckLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelLostAckLinkErr [main=CellV3CancelLostAckLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3CancelLostAckLinkErr });
+
+machine CellV3CancelLostAckPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelLostAckPreimage [main=CellV3CancelLostAckPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3CancelLostAckPreimage });
+
+machine CellV3CancelLostAckDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelLostAckDouble [main=CellV3CancelLostAckDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3CancelLostAckDouble });
+
+machine CellV3CancelLostAckLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelLostAckLiveness [main=CellV3CancelLostAckLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3CancelLostAckLiveness });
+
+machine CellV3CancelLostAckPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelLostAckPayable [main=CellV3CancelLostAckPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3CancelLostAckPayable });
+
+machine CellV3CancelLostAckSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CancelLostAckSetKept [main=CellV3CancelLostAckSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3CancelLostAckSetKept });
+
+machine CellV3ForeignAmpLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpLinkErr [main=CellV3ForeignAmpLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3ForeignAmpLinkErr });
+
+machine CellV3ForeignAmpPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpPreimage [main=CellV3ForeignAmpPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3ForeignAmpPreimage });
+
+machine CellV3ForeignAmpDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpDouble [main=CellV3ForeignAmpDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3ForeignAmpDouble });
+
+machine CellV3ForeignAmpLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpLiveness [main=CellV3ForeignAmpLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3ForeignAmpLiveness });
+
+machine CellV3ForeignAmpPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpPayable [main=CellV3ForeignAmpPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3ForeignAmpPayable });
+
+machine CellV3ForeignAmpSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpSetKept [main=CellV3ForeignAmpSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3ForeignAmpSetKept });
+
+machine CellV3ForeignAmpSingleLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpSingleLinkErr [main=CellV3ForeignAmpSingleLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3ForeignAmpSingleLinkErr });
+
+machine CellV3ForeignAmpSinglePreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpSinglePreimage [main=CellV3ForeignAmpSinglePreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3ForeignAmpSinglePreimage });
+
+machine CellV3ForeignAmpSingleDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpSingleDouble [main=CellV3ForeignAmpSingleDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3ForeignAmpSingleDouble });
+
+machine CellV3ForeignAmpSingleLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpSingleLiveness [main=CellV3ForeignAmpSingleLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3ForeignAmpSingleLiveness });
+
+machine CellV3ForeignAmpSinglePayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpSinglePayable [main=CellV3ForeignAmpSinglePayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3ForeignAmpSinglePayable });
+
+machine CellV3ForeignAmpSingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3ForeignAmpSingleSetKept [main=CellV3ForeignAmpSingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3ForeignAmpSingleSetKept });
+
+machine CellV3HoldAddLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddLinkErr [main=CellV3HoldAddLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3HoldAddLinkErr });
+
+machine CellV3HoldAddPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddPreimage [main=CellV3HoldAddPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3HoldAddPreimage });
+
+machine CellV3HoldAddDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddDouble [main=CellV3HoldAddDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3HoldAddDouble });
+
+machine CellV3HoldAddLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddLiveness [main=CellV3HoldAddLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3HoldAddLiveness });
+
+machine CellV3HoldAddPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddPayable [main=CellV3HoldAddPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3HoldAddPayable });
+
+machine CellV3HoldAddSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddSetKept [main=CellV3HoldAddSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3HoldAddSetKept });
+
+machine CellV3HoldAddSingleLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddSingleLinkErr [main=CellV3HoldAddSingleLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3HoldAddSingleLinkErr });
+
+machine CellV3HoldAddSinglePreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddSinglePreimage [main=CellV3HoldAddSinglePreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3HoldAddSinglePreimage });
+
+machine CellV3HoldAddSingleDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddSingleDouble [main=CellV3HoldAddSingleDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3HoldAddSingleDouble });
+
+machine CellV3HoldAddSingleLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddSingleLiveness [main=CellV3HoldAddSingleLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3HoldAddSingleLiveness });
+
+machine CellV3HoldAddSinglePayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddSinglePayable [main=CellV3HoldAddSinglePayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3HoldAddSinglePayable });
+
+machine CellV3HoldAddSingleSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 1,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddSingleSetKept [main=CellV3HoldAddSingleSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3HoldAddSingleSetKept });
+
+machine CellV3HoldAddCancelLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddCancelLinkErr [main=CellV3HoldAddCancelLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3HoldAddCancelLinkErr });
+
+machine CellV3HoldAddCancelPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddCancelPreimage [main=CellV3HoldAddCancelPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3HoldAddCancelPreimage });
+
+machine CellV3HoldAddCancelDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddCancelDouble [main=CellV3HoldAddCancelDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3HoldAddCancelDouble });
+
+machine CellV3HoldAddCancelLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddCancelLiveness [main=CellV3HoldAddCancelLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3HoldAddCancelLiveness });
+
+machine CellV3HoldAddCancelPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddCancelPayable [main=CellV3HoldAddCancelPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3HoldAddCancelPayable });
+
+machine CellV3HoldAddCancelSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3HoldAddCancelSetKept [main=CellV3HoldAddCancelSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3HoldAddCancelSetKept });
+
+machine CellV3CombinedLinkErr {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 1,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CombinedLinkErr [main=CellV3CombinedLinkErr]:
+  assert LinkErrOnlyOnFault in (union B12Module, { CellV3CombinedLinkErr });
+
+machine CellV3CombinedPreimage {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 1,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CombinedPreimage [main=CellV3CombinedPreimage]:
+  assert PreimageDurable in (union B12Module, { CellV3CombinedPreimage });
+
+machine CellV3CombinedDouble {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 1,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CombinedDouble [main=CellV3CombinedDouble]:
+  assert NoDoubleOutcome in (union B12Module, { CellV3CombinedDouble });
+
+machine CellV3CombinedLiveness {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 1,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CombinedLiveness [main=CellV3CombinedLiveness]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellV3CombinedLiveness });
+
+machine CellV3CombinedPayable {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 1,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CombinedPayable [main=CellV3CombinedPayable]:
+  assert PayableUnlessCanceled in (union B12Module, { CellV3CombinedPayable });
+
+machine CellV3CombinedSetKept {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_None,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 1,
+                holdAdd = 0,
+                cancels = 1,
+                crashBudget = 1,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcV3CombinedSetKept [main=CellV3CombinedSetKept]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellV3CombinedSetKept });
+
+machine CellMutationLookupErrToLink {
+    start state Init {
+        entry {
+            new Harness((version = V3,
                 mutation = M_LookupErrToLink,
                 parts = 2,
                 sameLink = false,
@@ -6406,7 +10231,7 @@ test tcMutationLookupErrToLink [main=CellMutationLookupErrToLink]:
 machine CellMutationSettleOnWriteError {
     start state Init {
         entry {
-            new Harness((version = V2,
+            new Harness((version = V3,
                 mutation = M_SettleOnWriteError,
                 parts = 2,
                 sameLink = false,
@@ -6431,7 +10256,7 @@ test tcMutationSettleOnWriteError [main=CellMutationSettleOnWriteError]:
 machine CellMutationTimerFailsSettled {
     start state Init {
         entry {
-            new Harness((version = V2,
+            new Harness((version = V3,
                 mutation = M_TimerFailsSettled,
                 parts = 2,
                 sameLink = false,
@@ -6456,7 +10281,7 @@ test tcMutationTimerFailsSettled [main=CellMutationTimerFailsSettled]:
 machine CellMutationTimerNoNotify {
     start state Init {
         entry {
-            new Harness((version = V2,
+            new Harness((version = V3,
                 mutation = M_TimerNoNotify,
                 parts = 2,
                 sameLink = false,
@@ -6477,3 +10302,53 @@ machine CellMutationTimerNoNotify {
 
 test tcMutationTimerNoNotify [main=CellMutationTimerNoNotify]:
   assert EveryHeldHtlcResolves in (union B12Module, { CellMutationTimerNoNotify });
+
+machine CellMutationNoCancelNotify {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_NoCancelNotify,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 0,
+                cancels = 2,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 1,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcMutationNoCancelNotify [main=CellMutationNoCancelNotify]:
+  assert EveryHeldHtlcResolves in (union B12Module, { CellMutationNoCancelNotify });
+
+machine CellMutationAddIgnoresSet {
+    start state Init {
+        entry {
+            new Harness((version = V3,
+                mutation = M_AddIgnoresSet,
+                parts = 2,
+                sameLink = false,
+                foreignAmp = 0,
+                holdAdd = 1,
+                cancels = 0,
+                crashBudget = 0,
+                flapBudget = 0,
+                writeFailBudget = 0,
+                lostAckBudget = 0,
+                permanentWriteFail = false,
+                faultRowUpdate = false,
+                linkRetries = 3,
+                timers = true));
+        }
+    }
+}
+
+test tcMutationAddIgnoresSet [main=CellMutationAddIgnoresSet]:
+  assert SetEndsOnlyByOwnRow in (union B12Module, { CellMutationAddIgnoresSet });

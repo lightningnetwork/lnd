@@ -25,6 +25,9 @@ func TestRoundTrip(t *testing.T) {
 			Quantity: rapid.OneOf(
 				rapid.Just(uint64(0)), rapid.Uint64(),
 			).Draw(t, "quantity"),
+			CreatedHeight: rapid.OneOf(
+				rapid.Just(uint32(0)), rapid.Uint32(),
+			).Draw(t, "createdHeight"),
 		}
 		if rapid.Bool().Draw(t, "withOfferHash") {
 			data.OfferHash = fn.Some([32]byte(rapid.SliceOfN(
@@ -47,8 +50,8 @@ func TestRoundTrip(t *testing.T) {
 	})
 }
 
-// TestOptionalRecords verifies that a zero quantity, an empty payer note and a
-// missing offer hash are left out of the encoding.
+// TestOptionalRecords verifies that a zero quantity, an empty payer note, a
+// zero height and a missing offer hash are left out of the encoding.
 func TestOptionalRecords(t *testing.T) {
 	t.Parallel()
 
@@ -62,15 +65,76 @@ func TestOptionalRecords(t *testing.T) {
 	data.Quantity = 1
 	data.PayerNote = []byte("hi")
 	data.OfferHash = fn.Some([32]byte{1})
+	data.CreatedHeight = 900_000
 	full, err := Encode(data)
 	require.NoError(t, err)
-	require.Len(t, full, len(bare)+(2+32)+(2+1)+(2+2))
+	require.Len(t, full, len(bare)+(2+32)+(2+1)+(2+2)+(2+3))
 
 	decoded, err := Decode(bare)
 	require.NoError(t, err)
 	require.True(t, decoded.OfferHash.IsNone())
 	require.Nil(t, decoded.PayerNote)
 	require.Zero(t, decoded.Quantity)
+	require.Zero(t, decoded.CreatedHeight)
+}
+
+// TestCreatedHeightRecord pins the encoding of the created height: the record
+// follows the payer note, and an envelope differs from one without the height
+// only by that record.
+func TestCreatedHeightRecord(t *testing.T) {
+	t.Parallel()
+
+	data := &Data{CreatedAt: 1, Amount: 2, PayerNote: []byte("hi")}
+	without, err := Encode(data)
+	require.NoError(t, err)
+
+	data.CreatedHeight = 900_000
+	with, err := Encode(data)
+	require.NoError(t, err)
+
+	// Type 13, length 3, then 900000 in three bytes.
+	record := []byte{0x0d, 0x03, 0x0d, 0xbb, 0xa0}
+	require.Equal(t, append(without, record...), with)
+
+	decoded, err := Decode(with)
+	require.NoError(t, err)
+	require.Equal(t, data, decoded)
+}
+
+// TestDecodeLegacyEnvelope verifies that an envelope encoded before the created
+// height existed still decodes, with a zero height.
+func TestDecodeLegacyEnvelope(t *testing.T) {
+	t.Parallel()
+
+	// An envelope with an offer hash of 0x01 bytes, a payer id of 0x02
+	// bytes, created_at 1700000000, amount 1000, quantity 2 and the payer
+	// note "hi", as the encoder wrote it before the created height.
+	legacy := append([]byte{0x00, 0x20}, bytes.Repeat([]byte{1}, 32)...)
+	legacy = append(legacy, 0x02, 0x21)
+	legacy = append(legacy, bytes.Repeat([]byte{2}, 33)...)
+	legacy = append(legacy,
+		0x04, 0x04, 0x65, 0x53, 0xf1, 0x00,
+		0x06, 0x02, 0x03, 0xe8,
+		0x08, 0x01, 0x02,
+		0x0a, 0x02, 'h', 'i',
+	)
+
+	decoded, err := Decode(legacy)
+	require.NoError(t, err)
+	require.Equal(t, &Data{
+		OfferHash: fn.Some([32]byte(bytes.Repeat([]byte{1}, 32))),
+		PayerID:   [33]byte(bytes.Repeat([]byte{2}, 33)),
+		CreatedAt: 1_700_000_000,
+		Amount:    1000,
+		Quantity:  2,
+		PayerNote: []byte("hi"),
+	}, decoded)
+
+	// Encoding the decoded data gives the same bytes, so the encoder
+	// still writes the legacy form for an envelope without a height.
+	encoded, err := Encode(decoded)
+	require.NoError(t, err)
+	require.Equal(t, legacy, encoded)
 }
 
 // TestPayerNoteCap verifies that Encode refuses a payer note over the cap, so
@@ -103,9 +167,12 @@ func TestSize(t *testing.T) {
 		Amount:    1<<40 - 1,
 		Quantity:  100,
 		PayerNote: bytes.Repeat([]byte{'a'}, MaxPayerNoteLen),
+
+		// Heights below 2^24 take three bytes.
+		CreatedHeight: 1<<24 - 1,
 	})
 	require.NoError(t, err)
-	require.LessOrEqual(t, len(encoded), 151)
+	require.LessOrEqual(t, len(encoded), 156)
 }
 
 // encodeRecords builds raw envelope bytes from the given records. It can build
@@ -135,6 +202,9 @@ func TestDecodeErrors(t *testing.T) {
 		longNote  = make([]byte, MaxPayerNoteLen+1)
 		createdAt = uint64(1)
 		amount    = uint64(1)
+
+		// A height that needs more than four bytes.
+		longHeight = uint64(1) << 32
 	)
 	record := tlv.MakePrimitiveRecord
 	tu64 := func(typ tlv.Type, val *uint64) tlv.Record {
@@ -213,6 +283,17 @@ func TestDecodeErrors(t *testing.T) {
 				record(typePayerNote, &longNote),
 			),
 			wantErr: "payer note too long",
+		},
+		{
+			name: "long created height",
+			data: encodeRecords(
+				t,
+				record(typePayerID, &payerID),
+				tu64(typeCreatedAt, &createdAt),
+				tu64(typeAmount, &amount),
+				tu64(typeCreatedHeight, &longHeight),
+			),
+			wantErr: "decode tlv",
 		},
 		{
 			name:    "truncated stream",

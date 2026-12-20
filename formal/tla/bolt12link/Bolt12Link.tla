@@ -14,13 +14,13 @@
 (* MPP timer, and store faults (lost write ack, rejected write).           *)
 (*                                                                         *)
 (* Pure TLA+. Version selects the code: V0 is the parent of 4385182, V1 is *)
-(* 4385182 without FixAMPSet, V2 is 4385182 (Current, the anchor). See     *)
-(* README.md for the action to Go function table.                          *)
+(* 4385182 without FixAMPSet, V2 is 4385182, V3 is 7b72fe5 (Current, the   *)
+(* anchor). See README.md for the action to Go function table.            *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-    Version,     \* "V0", "V1", "V2" (V2 = Current = 4385182)
+    Version,     \* "V0", "V1", "V2", "V3" (V3 = Current = 7b72fe5)
     Policy,      \* the peer's reaction to lnwire.Error
     MinParts,    \* the payer splits the payment into MinParts..MaxParts
     MaxParts,    \* HTLCs
@@ -31,7 +31,7 @@ CONSTANTS
     MaxCrashes,
     Mutation     \* "None" or one canary mutation, see README.md
 
-ASSUME Version \in {"V0", "V1", "V2"}
+ASSUME Version \in {"V0", "V1", "V2", "V3"}
 ASSUME Policy \in {"ForceCloseOnError", "Reconnect"}
 ASSUME MaxParts \in {1, 2}
 ASSUME MinParts \in 1..MaxParts
@@ -39,7 +39,8 @@ ASSUME ForeignWriters \subseteq {"AMP", "App"}
 ASSUME Faults \subseteq {"LostAck", "Crash", "Flap", "WriteRejects"}
 ASSUME MaxCrashes \in Nat
 ASSUME Mutation \in {"None", "DBErrSendsError", "DropSetNoNotify",
-                     "SkipReleaseWrite", "SkipReplay"}
+                     "SkipReleaseWrite", "SkipReplay", "NoCancelNotify",
+                     "AddIgnoresSet"}
 
 Parts == 1..MaxParts
 
@@ -47,10 +48,17 @@ Parts == 1..MaxParts
 \* (isNoInvoiceRow), drops the memory set and fails its held HTLCs; a
 \* duplicate on the write of a complete set fails the HTLCs instead of
 \* returning an error to the link.
-FixRebuild == Version \in {"V1", "V2"}
+FixRebuild == Version \in {"V1", "V2", "V3"}
 
 \* 4385182: hasSpontaneousAMPCollision also refuses a hash with a memory set.
-FixAMPSet == Version = "V2"
+FixAMPSet == Version \in {"V2", "V3"}
+
+\* bf76a04: the own-row branch of updateBolt12Set fails the held HTLCs of
+\* the set when the own row is canceled.
+FixCancelAckNotify == Version = "V3" /\ Mutation # "NoCancelNotify"
+
+\* 7b72fe5: registry AddInvoice refuses a hash with an open memory set.
+FixAddRefusesSet == Version = "V3" /\ Mutation # "AddIgnoresSet"
 
 VARIABLES
     n,           \* number of HTLCs of the payment (chosen once)
@@ -207,7 +215,7 @@ Direct(p, dir) ==
     /\ KeepHist
 
 \* dropForeignBolt12Set (bolt12_sets.go:123-141) and the foreign branches
-\* of updateBolt12Set (:292-300, :332-346): the set goes, its held HTLCs
+\* of updateBolt12Set (:303-311, :343-357): the set goes, its held HTLCs
 \* fail at once, and the HTLC of the call fails.
 DropForeign(p) ==
     /\ msetOn' = FALSE
@@ -218,19 +226,24 @@ DropForeign(p) ==
     /\ UNCHANGED <<row, rowHtlc, linkUp, errSent, lostAcks, rejects,
                    mppCanceled>>
 
+\* Held HTLCs that the own-row branch of updateBolt12Set fails when it
+\* drops the set: those of a set whose own row is canceled, from V3 on.
+OwnRowFailed == IF FixCancelAckNotify /\ row = "canceled" THEN Acc ELSE {}
+
 \* updateBolt12Set with a set next to a row it does not fail on: V0 for any
-\* row, V1/V2 for our own row (:287-290). The set goes without a word to
-\* its held HTLCs; idb.UpdateInvoice then fails the HTLC of the call.
+\* row, V1 and later for our own row (bolt12_sets.go:287-301 at V3). The
+\* set goes; before V3 without a word to its held HTLCs. idb.UpdateInvoice
+\* then fails the HTLC of the call.
 SilentDrop(p) ==
     /\ msetOn' = FALSE
     /\ mset' = NoSet
     /\ dropped' = (dropped \/ (msetOn /\ row = "foreign"))
-    /\ LinkOut(p, "fail", {}, "none")
+    /\ LinkOut(p, "fail", OwnRowFailed, "fail")
     /\ UNCHANGED <<row, rowHtlc, linkUp, errSent, lostAcks, rejects,
                    mppCanceled>>
 
 \* The set is complete and releases the preimage: idb.AddInvoice
-\* (bolt12_sets.go:320-365).
+\* (bolt12_sets.go:331-376).
 WriteSettle(p, base, acc) ==
     LET newRow == [q \in Parts |->
                      IF q \in acc THEN "settled"
@@ -278,14 +291,14 @@ AddToSet(p) ==
          /\ UNCHANGED <<row, rowHtlc, linkUp, errSent>>
          /\ KeepHist
 
-\* updateInvoice -> updateBolt12Set with a rebuilt invoice (:259-376),
+\* updateInvoice -> updateBolt12Set with a rebuilt invoice (:259-386),
 \* on the current state: only the timer runs between lookup and update.
 Update(p) ==
     IF ~msetOn \/ row = "none" THEN AddToSet(p)
     ELSE IF row = "foreign" /\ FixRebuild THEN DropForeign(p)
     ELSE SilentDrop(p)
 
-\* notifyExitHopHtlcLocked (invoiceregistry.go:1371-1428) after the lookup.
+\* notifyExitHopHtlcLocked (invoiceregistry.go:1382-1439) after the lookup.
 Decide(p, s) ==
     CASE s.kind = "set" /\ s.hp = "acc" -> Direct(p, "accept")
       [] s.kind = "set" /\ s.hp = "can" -> Direct(p, "fail")
@@ -348,7 +361,7 @@ ApplyRes(p) ==
                    flaps, rejects, foreignWritten,
                    opCanceled, mppCanceled, dropped>>
 
-\* The MPP timer of p fires: cancelSingleHtlc (invoiceregistry.go:942).
+\* The MPP timer of p fires: cancelSingleHtlc (invoiceregistry.go:953).
 \* It does not take the registry lock.
 Timer(p) ==
     /\ timer[p] /\ lndUp
@@ -373,13 +386,14 @@ Timer(p) ==
        ELSE
           /\ msetOn' = FALSE /\ mset' = NoSet
           /\ dropped' = (dropped \/ row = "foreign")
-          /\ UNCHANGED <<mailbox, lnk, sub, mppCanceled>>
+          /\ NotifyOnly(OwnRowFailed, "fail")
+          /\ UNCHANGED mppCanceled
     /\ UNCHANGED <<n, htlc, call, snap, row, rowHtlc, chan, lndUp, linkUp,
                    errSent, crashes, lostAcks, flaps, rejects, foreignWritten,
                    opCanceled>>
 
 \* The operator cancels the invoice of the hash once: cancelInvoiceImpl
-\* (invoiceregistry.go:2083), under the registry lock.
+\* (invoiceregistry.go:2094), under the registry lock.
 OpCancel ==
     /\ ~opCanceled /\ call = 0 /\ lndUp
     /\ opCanceled' = TRUE
@@ -413,19 +427,21 @@ OpCancel ==
        ELSE
           /\ msetOn' = FALSE /\ mset' = NoSet
           /\ dropped' = (dropped \/ row = "foreign")
-          /\ UNCHANGED <<mailbox, lnk, sub, row, rowHtlc, lostAcks, rejects>>
+          /\ NotifyOnly(OwnRowFailed, "fail")
+          /\ UNCHANGED <<row, rowHtlc, lostAcks, rejects>>
     /\ UNCHANGED <<n, htlc, timer, call, snap, chan, lndUp, linkUp, errSent,
                    crashes, flaps, foreignWritten, mppCanceled>>
 
 \* A foreign writer adds a row of another invoice under the hash, once.
 \* AMP: a spontaneous AMP HTLC with child hash = our hash that stays
 \* accepted (processAMP, addAndUpdateSpontaneousInvoice); refused by
-\* hasSpontaneousAMPCollision when a row holds the hash, and in V2 also
+\* hasSpontaneousAMPCollision when a row holds the hash, and from V2 on also
 \* when a memory set does. App: registry AddInvoice (invoiceregistry.go:658),
-\* which checks no memory set.
+\* which refuses a hash with a memory set from V3 on. A direct store write
+\* that bypasses the registry is not modelled.
 ForeignRowWrite ==
     /\ ~foreignWritten /\ call = 0 /\ lndUp /\ row = "none"
-    /\ \/ "App" \in ForeignWriters
+    /\ \/ "App" \in ForeignWriters /\ ~(FixAddRefusesSet /\ msetOn)
        \/ "AMP" \in ForeignWriters /\ ~(FixAMPSet /\ msetOn)
     /\ row' = "foreign"
     /\ foreignWritten' = TRUE
@@ -446,7 +462,7 @@ PeerOnError ==
                    rejects, foreignWritten, opCanceled, mppCanceled, dropped>>
 
 \* The connection comes back and the link starts: resolveFwdPkgs replays
-\* every unacked add (link.go:1206-1237).
+\* every unacked add (link.go:1206-1246).
 Reconnect ==
     /\ lndUp /\ ~linkUp /\ ~errSent /\ chan = "open"
     /\ linkUp' = TRUE

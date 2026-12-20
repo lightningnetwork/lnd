@@ -22,8 +22,8 @@ Files:
 
 ```
 TLA2TOOLS_JAR=/path/to/tla2tools.jar formal/tla/bolt12link/check.sh
-TLA2TOOLS_JAR=... formal/tla/bolt12link/check.sh 'V2 Flap'     # a subset
-TLA2TOOLS_JAR=... formal/tla/bolt12link/check.sh --trace V2 FlapRC Spec PROPERTY EveryHtlcResolvesOffChain
+TLA2TOOLS_JAR=... formal/tla/bolt12link/check.sh 'V3 Flap'     # a subset
+TLA2TOOLS_JAR=... formal/tla/bolt12link/check.sh --trace V3 FlapRC Spec PROPERTY EveryHtlcResolvesOffChain
 formal/tla/bolt12link/check.sh --coverage                      # the table below
 ```
 
@@ -52,31 +52,32 @@ state; a wedge is caught by the liveness properties).
 |---|---|---|
 | `V0` | parent of 4385182 | none |
 | `V1` | 4385182 without its `hasSpontaneousAMPCollision` change | `FixRebuild`: no rebuild under `ErrInvRefEquivocation` (`isNoInvoiceRow`), foreign row drops the set and fails held HTLCs, duplicate on the set write fails HTLCs |
-| `V2` | 4385182 (Current, the anchor) | `FixRebuild`, `FixAMPSet`: `hasSpontaneousAMPCollision` also sees a memory set |
+| `V2` | 4385182 | `FixRebuild`, `FixAMPSet`: `hasSpontaneousAMPCollision` also sees a memory set |
+| `V3` | 7b72fe5 (Current, the anchor) | `FixRebuild`, `FixAMPSet`, `FixCancelAckNotify` (bf76a04): the own-row branch of `updateBolt12Set` fails the held HTLCs when the own row is canceled; `FixAddRefusesSet` (7b72fe5): registry `AddInvoice` refuses a hash with an open memory set |
 
 `check.sh` appends `CONSTANT Version = "Vn"`, so every version runs the
 same transition system with the same scenario.
 
-## Model step to Go code (anchor 4385182)
+## Model step to Go code (anchor 7b72fe5, V3)
 
 | Action / operator | Go |
 |---|---|
 | `Offer(p)` | peer `update_add_htlc` locked in; forwarding package persisted (`processRemoteAdds`, htlcswitch/link.go:3338; `SetFwdFilter` :3864) |
-| `CallLookup(p)` | `processExitHop` (link.go:3949) -> `NotifyExitHopHtlc` (invoices/invoiceregistry.go:1240) takes `i.Lock`, `lookupInvoice` (invoices/bolt12_sets.go:172-194) |
+| `CallLookup(p)` | `processExitHop` (link.go:3949) -> `NotifyExitHopHtlc` (invoices/invoiceregistry.go:1251) takes `i.Lock`, `lookupInvoice` (invoices/bolt12_sets.go:172-194) |
 | `Lookup(p)` | `lookupInvoice`; V0 used `isInvoiceNotFound` there (equivocation counted as not found) |
-| `CallDecide(p)` / `Decide` | `notifyExitHopHtlcLocked` (invoiceregistry.go:1371-1428): replay of a held HTLC, rebuild (`rebuildBolt12Invoice`, bolt12_sets.go:152), equivocation case (:1421-1430), `resolveReplayedHtlc` (invoices/update.go:115), then `updateInvoice` (bolt12_sets.go:200) |
-| `Update`, `AddToSet` | `updateBolt12Set` (bolt12_sets.go:259-376) on the current set |
-| `DropForeign` | `dropForeignBolt12Set` (bolt12_sets.go:123-141), foreign branches of `updateBolt12Set` (:292-300, :332-346) |
-| `SilentDrop` | `updateBolt12Set` own-row branch (:287-290); in V0 any row |
-| `WriteSettle` | `idb.AddInvoice` of a complete set (bolt12_sets.go:320-365) |
-| `LinkOut`, `NotifyOnly` | `notifyHodlSubscribers` / `hodlSubscribe` (invoiceregistry.go:2481, :2510); accept starts the MPP timer (`startHtlcTimer`, :920, called at :1345) |
+| `CallDecide(p)` / `Decide` | `notifyExitHopHtlcLocked` (invoiceregistry.go:1382-1439): replay of a held HTLC, rebuild (`rebuildBolt12Invoice`, bolt12_sets.go:152), equivocation case (:1432-1441), `resolveReplayedHtlc` (invoices/update.go:115), then `updateInvoice` (bolt12_sets.go:200) |
+| `Update`, `AddToSet` | `updateBolt12Set` (bolt12_sets.go:259-386) on the current set |
+| `DropForeign` | `dropForeignBolt12Set` (bolt12_sets.go:123-141), foreign branches of `updateBolt12Set` (:303-311, :343-357) |
+| `SilentDrop`, `OwnRowFailed` | `updateBolt12Set` own-row branch (bolt12_sets.go:287-301); in V0 any row; from V3 a canceled own row fails the held HTLCs (`FixCancelAckNotify`) |
+| `WriteSettle` | `idb.AddInvoice` of a complete set (bolt12_sets.go:331-376) |
+| `LinkOut`, `NotifyOnly` | `notifyHodlSubscribers` / `hodlSubscribe` (invoiceregistry.go:2492, :2521); accept starts the MPP timer (`startHtlcTimer`, :931, called at :1356) |
 | `ErrLogic` | registry error -> `failf` (link.go:3879-3891, :4261) with `ErrInternalError`; `ShouldSendToPeer` (htlcswitch/linkfailure.go:160); `handleLinkFailure` sends `lnwire.Error`, no force close (peer/brontide.go:5487-5564) |
 | `ErrDB` | `linkFailureForDBErr` (linkfailure.go:203) -> `dbErrLinkFailure` (:188): disconnect, nothing sent |
 | `LinkFail` | `WipeChannel`; link `Stop` -> `HodlUnsubscribeAll` (link.go:698) |
 | `ApplyRes(p)` | `processHtlcResolution` (link.go:1602) settles or fails with the peer |
-| `Timer(p)` | event loop auto-release (invoiceregistry.go:349-405) -> `cancelSingleHtlc` (:942), no `i.Lock` |
-| `OpCancel` | `CancelInvoice` -> `cancelInvoiceImpl` (invoiceregistry.go:2083), under `i.Lock` |
-| `ForeignRowWrite` | `AMP`: spontaneous AMP invoice (`processAMP` :1142, `hasSpontaneousAMPCollision` :1753, `addAndUpdateSpontaneousInvoice` :1888); `App`: registry `AddInvoice` (:658) |
+| `Timer(p)` | event loop auto-release (invoiceregistry.go:349-405) -> `cancelSingleHtlc` (:953), no `i.Lock` |
+| `OpCancel` | `CancelInvoice` -> `cancelInvoiceImpl` (invoiceregistry.go:2094), under `i.Lock` |
+| `ForeignRowWrite` | `AMP`: spontaneous AMP invoice (`processAMP` :1153, `hasSpontaneousAMPCollision` :1764, `addAndUpdateSpontaneousInvoice` :1899); `App`: registry `AddInvoice` (:658), which refuses a hash with an open memory set from V3 (`FixAddRefusesSet`, :666-675). A direct store write that bypasses the registry is not modelled. |
 | `PeerOnError` | the peer's reaction to `lnwire.Error` (`ForceCloseOnError`; lnd: `processRemoteError`, link.go:5211, no close) |
 | `Reconnect` | link restart: `resolveFwdPkgs` / `resolveFwdPkg` (link.go:1180, :1206-1246) replays unacked adds |
 | `Flap` | connection drop between registry calls |
@@ -131,13 +132,17 @@ without the mutation:
 | Scenario | Mutation (Go rule weakened) | Target | Holds without it in |
 |---|---|---|---|
 | `CanaryDBErrFC` | `DBErrSendsError` (linkfailure.go:206: DB errors sent to the peer) | `ChannelNotClosedByReceiverError` | `LostAckFC` |
-| `CanaryNoNotifyRC` | `DropSetNoNotify` (bolt12_sets.go:138, :296: held HTLCs of a dropped set not failed) | `EveryHtlcResolvesOffChain`; `EveryHtlcResolves` under `Spec` | `AppRC`; same scenario under `ExpirySpec` |
-| `CanarySkipWriteRC` | `SkipReleaseWrite` (bolt12_sets.go:323-326: settle without `AddInvoice`) | `NoPreimageWithoutRow` | every scenario |
+| `CanaryNoNotifyRC` | `DropSetNoNotify` (bolt12_sets.go:138, :307: held HTLCs of a dropped set not failed) | `EveryHtlcResolvesOffChain`; `EveryHtlcResolves` under `Spec` (V2) | `AppRC`; same scenario under `ExpirySpec` |
+| `CanarySkipWriteRC` | `SkipReleaseWrite` (bolt12_sets.go:334-337: settle without `AddInvoice`) | `NoPreimageWithoutRow` | every scenario |
 | `CanarySkipReplayRC` | `SkipReplay` (link.go:1236-1237: no replay of unacked adds) | `PaymentEventuallySettlesIfNoForeignRow` | `LostAckRC` |
+| `CanaryNoCancelNotifyRC` | `NoCancelNotify` (bolt12_sets.go:294-299: `FixCancelAckNotify` off) | `EveryHtlcResolvesOffChain` (V3) | `LostAckRC` |
+| `CanaryAddIgnoresSetRC` | `AddIgnoresSet` (invoiceregistry.go:666-675: `FixAddRefusesSet` off) | `OpenSetNeverDroppedByForeignRow` (V3) | `AppRC` |
 
-`OpenSetNeverDroppedByForeignRow` and `PaymentEventuallySettles` are
-violated by `V2` in unmutated scenarios (`AppRC`, `AMPRC`), which serves
-as their can-fail evidence.
+The canaries run at V3 unless noted. `DropSetNoNotify` runs at V2 only:
+at V3 no modelled writer can add a foreign row while a set is open, so the
+foreign drop paths are not reached and `CanaryNoNotifyRC` holds at V3 (an
+expected line records that). `PaymentEventuallySettles` is violated by V3
+in unmutated scenarios (`AMPRC`), which serves as its can-fail evidence.
 
 ## Coverage
 
@@ -154,7 +159,9 @@ this table is stale.
 | AppRC | Reconnect | 1..2 | App | - | None |
 | BaseFC | ForceCloseOnError | 1..2 | - | - | None |
 | BaseRC | Reconnect | 1..2 | - | - | None |
+| CanaryAddIgnoresSetRC | Reconnect | 1..2 | App | - | AddIgnoresSet |
 | CanaryDBErrFC | ForceCloseOnError | 1..2 | - | LostAck | DBErrSendsError |
+| CanaryNoCancelNotifyRC | Reconnect | 1..2 | - | LostAck | NoCancelNotify |
 | CanaryNoNotifyRC | Reconnect | 1..2 | App | - | DropSetNoNotify |
 | CanarySkipReplayRC | Reconnect | 1..2 | - | LostAck | SkipReplay |
 | CanarySkipWriteRC | Reconnect | 1..2 | - | - | SkipReleaseWrite |
@@ -170,17 +177,19 @@ this table is stale.
 | RejectRC | Reconnect | 1..2 | - | WriteRejects | None |
 <!-- coverage:end -->
 
-## V2 (Current) lines that are violated
+## V3 (Current) lines that are violated
 
-Each is reproduced with `check.sh --trace V2 <scenario> <spec> <kind>
+Each is reproduced with `check.sh --trace V3 <scenario> <spec> <kind>
 <property>`. Triage of each is kept with the campaign notes, not here.
 
 | Property | Scenarios | Code |
 |---|---|---|
-| `ChannelNotClosedByReceiverError` | `RejectFC`, `CombinedFC` | bolt12_sets.go:347-351, invoiceregistry.go:1556-1565, link.go:3879-3891 |
-| `EveryHtlcResolvesOffChain` | `FlapFC/RC`, `RejectRC`, `CombinedFC/RC` | invoiceregistry.go:1389-1393, :942, :1345 |
-| `EveryHtlcResolvesOffChain` | `LostAckFC/RC` | bolt12_sets.go:287-290, :347-351; invoiceregistry.go:2083 |
+| `ChannelNotClosedByReceiverError` | `RejectFC`, `CombinedFC` | bolt12_sets.go:358-362, invoiceregistry.go:1567-1576, link.go:3879-3891 |
+| `EveryHtlcResolvesOffChain` | `FlapFC/RC`, `RejectRC`, `CombinedFC/RC` | invoiceregistry.go:1400-1405, :953, :1356 |
 | `EveryHtlcResolvesOffChain` | `RejectFC`, `CanaryDBErrFC` | follows from the force close |
-| `OpenSetNeverDroppedByForeignRow` | `AppFC/RC`, `CombinedFC/RC` | invoiceregistry.go:658 |
-| `PaymentEventuallySettles` | `AMP*`, `App*`, `Combined*` | invoiceregistry.go:1142-1195, :658 |
+| `PaymentEventuallySettles` | `AMP*`, `App*`, `Combined*` | invoiceregistry.go:1153-1206, :658 |
 | `PaymentEventuallySettlesIfNoForeignRow`, `PaymentEventuallySettles` | `RejectFC`, `CombinedFC` | follows from the force close |
+
+Lines that flip from V2 to V3: `EveryHtlcResolvesOffChain` in `LostAckFC/RC`
+(`FixCancelAckNotify`) and `OpenSetNeverDroppedByForeignRow` in
+`AppFC/RC` and `CombinedFC/RC` (`FixAddRefusesSet`).

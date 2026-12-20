@@ -244,7 +244,7 @@ fi
 
 # Reject a malformed line instead of silently skipping it.
 if ! echo "$lines" | awk '
-	NF != 6 || ($1 != "V0" && $1 != "V1" && $1 != "V2") ||
+	NF != 6 || ($1 != "V0" && $1 != "V1" && $1 != "V2" && $1 != "V3") ||
 	($3 != "Spec" && $3 != "ExpirySpec") ||
 	($4 != "INVARIANT" && $4 != "PROPERTY") ||
 	($6 != "holds" && $6 != "violated") {bad = 1; print "bad: " $0}

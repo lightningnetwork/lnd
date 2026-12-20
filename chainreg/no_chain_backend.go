@@ -183,6 +183,22 @@ func (n *NoChainSource) GetBestBlock() (*chainhash.Hash, int32, error) {
 	return noChainBackendBestHash, noChainBackendBestHeight, nil
 }
 
+// GetBestBlockStamp returns the static best block with the configured best
+// block time.
+func (n *NoChainSource) GetBestBlockStamp(
+	ctx context.Context) (*waddrmgr.BlockStamp, error) {
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return &waddrmgr.BlockStamp{
+		Hash:      *noChainBackendBestHash,
+		Height:    noChainBackendBestHeight,
+		Timestamp: n.BestBlockTime,
+	}, nil
+}
+
 // GetBlock returns an empty synthetic block for hash.
 func (n *NoChainSource) GetBlock(hash *chainhash.Hash) (*wire.MsgBlock, error) {
 	return &wire.MsgBlock{

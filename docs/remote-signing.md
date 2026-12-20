@@ -230,8 +230,31 @@ minimum required permissions on the signer instance:
 
 ```shell
 signer>  $ lncli bakemacaroon --save_to signer.custom.macaroon \
-                message:write signer:generate address:read onchain:write
+                message:write signer:generate address:read onchain:write \
+                signer:receivekey
 ```
+
+The `signer:receivekey` permission gives access to the receive secret key
+family (family 10). A node derives the keys behind its BOLT 12 offer and
+payment secrets from it. The signer refuses that family to any macaroon that
+does not carry the permission, and the admin macaroon of the signer does not
+carry it. Without it, a watch-only node that has BOLT 12 offers turned on
+(`--protocol.bolt12-offers`) still starts, but with BOLT 12 receive turned
+off: it logs a warning that names the permission, answers no invoice request,
+settles no BOLT 12 payment, and `CreateOffer` fails with the same reason. Its
+stored offers can still be listed, disabled and enabled, and paying offers is
+not affected. To turn BOLT 12 receive on, bake the signer macaroon with
+`signer:receivekey` and restart the watch-only node. A watch-only node without
+BOLT 12 offers does not use the family, so the permission can be left out of
+its macaroon.
+
+The watch-only node applies the same rule to its own `signrpc` and `walletrpc`
+clients: an app on the watch-only node needs a macaroon with
+`signer:receivekey` to reach the family, even though the watch-only node
+forwards the request to the signer.
+
+With an outbound remote signer (see below), the signer serves the family to
+the watch-only node it connects to, and no macaroon change is needed.
 
 Copy this file (`signer.custom.macaroon`) along with the `tls.cert` of the
 signer node to the machine where the watch-only node will be running.

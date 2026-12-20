@@ -37,69 +37,77 @@ func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
 	return w.wallet.DerivePrivKey(context.Background(), walletPath)
 }
 
+// syncInfoWallet mocks ManagedWallet.SyncInfo for testing IsSynced.
+type syncInfoWallet struct {
+	*wallet.Wallet
+
+	info *wallet.SyncInfo
+}
+
+// SyncInfo returns the scripted live sync snapshot.
+func (w *syncInfoWallet) SyncInfo(context.Context) (*wallet.SyncInfo,
+	error) {
+
+	return w.info, nil
+}
+
 // TestIsSyncedWalletNotSyncedSuccess verifies that checkWalletSynced reports
-// unsynced wallets as false and returns the chain tip header timestamp for
-// catch-up progress reporting.
+// unsynced wallets as false and returns the chain tip timestamp for catch-up
+// progress reporting.
 func TestIsSyncedWalletNotSyncedSuccess(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Configure a lagging wallet snapshot and mock the chain tip
-	// lookup needed during catch-up.
-	bestHash := chainhash.Hash{1}
-	otherHash := chainhash.Hash{2}
+	// Arrange: a lagging wallet snapshot whose chain tip carries its time.
 	now := time.Unix(1_700_000_000, 0)
-	tipTime := now.Add(time.Hour)
-
-	chainBackend := &lnmock.MockChain{}
-	chainBackend.On("GetBestBlock").Return(
-		&bestHash, int32(10), nil,
-	).Once()
-	chainBackend.On("GetBlockHeader", &bestHash).Return(
-		&wire.BlockHeader{Timestamp: tipTime}, nil,
-	).Once()
+	tipTime := now.Add(-time.Minute)
 
 	info := &wallet.SyncInfo{
 		Synced: false,
 		SyncedTo: waddrmgr.BlockStamp{
-			Hash:      otherHash,
+			Hash:      chainhash.Hash{2},
 			Height:    9,
-			Timestamp: now,
+			Timestamp: now.Add(-time.Hour),
+		},
+		ChainTip: waddrmgr.BlockStamp{
+			Hash:      chainhash.Hash{1},
+			Height:    10,
+			Timestamp: tipTime,
 		},
 	}
 
-	// Act: Evaluate sync status from the controller's live snapshot
-	// while the wallet lags behind the chain tip.
-	synced, bestTs, err := checkWalletSynced(info, chainBackend)
+	// Act: evaluate sync status while the wallet lags the chain tip.
+	synced, bestTs := checkWalletSynced(info, now)
 
-	// Assert: Verify false is returned with the chain tip timestamp.
-	require.NoError(t, err)
+	// Assert: false is returned with the chain tip's timestamp.
 	require.False(t, synced)
 	require.Equal(t, tipTime.Unix(), bestTs)
-	chainBackend.AssertExpectations(t)
 }
 
-// TestIsSyncedHeaderFreshnessSuccess ensures that checkWalletSynced checks the
-// 2-hour freshness window directly against SyncedTo.Hash without issuing a
-// duplicate GetBestBlock call when the controller already reports synced.
+// TestIsSyncedHeaderFreshnessSuccess ensures that checkWalletSynced applies
+// the 2-hour freshness window to the synced tip's timestamp.
 func TestIsSyncedHeaderFreshnessSuccess(t *testing.T) {
 	t.Parallel()
 
-	bestHash := chainhash.Hash{1}
-	now := time.Now()
+	now := time.Unix(1_700_000_000, 0)
 
 	testCases := []struct {
 		name      string
-		hdrTime   time.Time
+		tipTime   time.Time
 		expSynced bool
 	}{
 		{
-			name:      "fresh header reports synced",
-			hdrTime:   now,
+			name:      "fresh tip reports synced",
+			tipTime:   now,
 			expSynced: true,
 		},
 		{
-			name:      "stale header reports unsynced",
-			hdrTime:   now.Add(-3 * time.Hour),
+			name:      "tip at the limit reports synced",
+			tipTime:   now.Add(-walletSyncTipMaxAge),
+			expSynced: true,
+		},
+		{
+			name:      "stale tip reports unsynced",
+			tipTime:   now.Add(-3 * time.Hour),
 			expSynced: false,
 		},
 	}
@@ -108,32 +116,92 @@ func TestIsSyncedHeaderFreshnessSuccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			// Arrange: Mock only GetBlockHeader on the synced tip
-			// hash to assert no duplicate GetBestBlock is called.
-			chainBackend := &lnmock.MockChain{}
-			chainBackend.On("GetBlockHeader", &bestHash).Return(
-				&wire.BlockHeader{Timestamp: tc.hdrTime}, nil,
-			).Once()
-
+			// Arrange: a synced snapshot, so the wallet's tip is
+			// the chain tip.
+			tip := waddrmgr.BlockStamp{
+				Hash:      chainhash.Hash{1},
+				Height:    10,
+				Timestamp: tc.tipTime,
+			}
 			info := &wallet.SyncInfo{
-				Synced: true,
-				SyncedTo: waddrmgr.BlockStamp{
-					Hash:      bestHash,
-					Height:    10,
-					Timestamp: tc.hdrTime,
-				},
+				Synced:   true,
+				SyncedTo: tip,
+				ChainTip: tip,
 			}
 
-			// Act: Evaluate sync status for the synced snapshot.
-			synced, bestTs, err := checkWalletSynced(
-				info, chainBackend,
-			)
+			// Act: evaluate sync status for the synced snapshot.
+			synced, bestTs := checkWalletSynced(info, now)
 
-			// Assert: Verify freshness verdict and timestamp match
-			// expectations.
+			// Assert: the freshness verdict and the timestamp.
+			require.Equal(t, tc.expSynced, synced)
+			require.Equal(t, tc.tipTime.Unix(), bestTs)
+		})
+	}
+}
+
+// TestIsSyncedNoChainReads is a regression test for lnd#11851. GetInfo failed
+// with "-5: Block not found" for about a second after each block when lnd ran
+// against bitcoind replicas behind a load balancer: IsSynced asked the chain
+// source for the tip's header after SyncInfo had read the tip, and that
+// second call could reach a replica without the block. The chain mock here
+// has no expectations, so any chain call fails the test.
+func TestIsSyncedNoChainReads(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	walletTip := waddrmgr.BlockStamp{
+		Hash:      chainhash.Hash{9},
+		Height:    9,
+		Timestamp: now.Add(-10 * time.Minute),
+	}
+	chainTip := waddrmgr.BlockStamp{
+		Hash:      chainhash.Hash{10},
+		Height:    10,
+		Timestamp: now,
+	}
+
+	testCases := []struct {
+		name      string
+		info      wallet.SyncInfo
+		expSynced bool
+	}{
+		{
+			name: "wallet one block behind",
+			info: wallet.SyncInfo{
+				SyncedTo: walletTip, ChainTip: chainTip,
+			},
+			expSynced: false,
+		},
+		{
+			name: "wallet at the tip",
+			info: wallet.SyncInfo{
+				Synced:   true,
+				SyncedTo: chainTip,
+				ChainTip: chainTip,
+			},
+			expSynced: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: a wallet snapshot and a chain source that
+			// must not be asked anything.
+			chainBackend := &lnmock.MockChain{}
+			w := &BtcWallet{
+				wallet: &syncInfoWallet{info: &tc.info},
+				chain:  chainBackend,
+			}
+
+			// Act: ask whether the wallet is synced.
+			synced, bestTs, err := w.IsSynced()
+
+			// Assert: the answer comes from the snapshot alone.
 			require.NoError(t, err)
 			require.Equal(t, tc.expSynced, synced)
-			require.Equal(t, tc.hdrTime.Unix(), bestTs)
+			require.Equal(t, chainTip.Timestamp.Unix(), bestTs)
 			chainBackend.AssertExpectations(t)
 		})
 	}

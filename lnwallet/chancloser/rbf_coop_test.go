@@ -114,9 +114,10 @@ func randPubKey(t *testing.T) *btcec.PublicKey {
 	return priv.PubKey()
 }
 
-func assertStateTransitions[Event any, Env protofsm.Environment](
-	t *testing.T, stateSub protofsm.StateSubscriber[Event, Env],
-	expectedStates []protofsm.State[Event, Env]) {
+func assertStateTransitions[Event any, Outbox any,
+	Env protofsm.Environment](t *testing.T,
+	stateSub protofsm.StateSubscriber[Event, Outbox, Env],
+	expectedStates []protofsm.State[Event, Outbox, Env]) {
 
 	t.Helper()
 
@@ -220,7 +221,7 @@ type rbfCloserTestHarness struct {
 	daemonAdapters *dummyAdapters
 	errReporter    *mockErrorReporter
 
-	stateSub protofsm.StateSubscriber[ProtocolEvent, *Environment]
+	stateSub RbfStateSub
 }
 
 var errfailAddr = fmt.Errorf("fail")

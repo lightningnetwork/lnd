@@ -32,8 +32,9 @@ var (
 
 // EmittedEvent is a special type that can be emitted by a state transition.
 // This can container internal events which are to be routed back to the state,
-// or external events which are to be sent to the daemon.
-type EmittedEvent[Event any] struct {
+// external events which are to be sent to the daemon, or outbox events which
+// are returned to the caller that applied the event.
+type EmittedEvent[Event any, OutboxEvent any] struct {
 	// InternalEvent is an optional internal event that is to be routed
 	// back to the target state. This enables state to trigger one or many
 	// state transitions without a new external event.
@@ -42,16 +43,26 @@ type EmittedEvent[Event any] struct {
 	// ExternalEvent is an optional external event that is to be sent to
 	// the daemon for dispatch. Usually, this is some form of I/O.
 	ExternalEvents DaemonEventSet
+
+	// Outbox is an optional set of events for the caller that applied
+	// the event, such as an actor that owns the state machine. They are
+	// accumulated over the event and its internal events and returned by
+	// ApplyEvents, in order, without being executed: the caller executes
+	// them, and feeds any answer back as a new event. This lets the
+	// states describe effects that the daemon events do not cover, as
+	// data. The event loop of StateMachine has no caller to return them
+	// to, so a state machine that emits them is driven with ApplyEvents.
+	Outbox []OutboxEvent
 }
 
 // StateTransition is a state transition type. It denotes the next state to go
 // to, and also the set of events to emit.
-type StateTransition[Event any, Env Environment] struct {
+type StateTransition[Event any, OutboxEvent any, Env Environment] struct {
 	// NextState is the next state to transition to.
-	NextState State[Event, Env]
+	NextState State[Event, OutboxEvent, Env]
 
 	// NewEvents is the set of events to emit.
-	NewEvents fn.Option[EmittedEvent[Event]]
+	NewEvents fn.Option[EmittedEvent[Event, OutboxEvent]]
 }
 
 // Environment is an abstract interface that represents the environment that
@@ -68,12 +79,13 @@ type Environment interface {
 // that takes as input an event and an environment, and returns a state
 // transition (next state, and set of events to emit). As state can also either
 // be terminal, or not, a terminal event causes state execution to halt.
-type State[Event any, Env Environment] interface {
+type State[Event any, OutboxEvent any, Env Environment] interface {
 	// ProcessEvent takes an event and an environment, and returns a new
 	// state transition. This will be iteratively called until either a
 	// terminal state is reached, or no further internal events are
 	// emitted.
-	ProcessEvent(event Event, env Env) (*StateTransition[Event, Env], error)
+	ProcessEvent(event Event, env Env) (
+		*StateTransition[Event, OutboxEvent, Env], error)
 
 	// IsTerminal returns true if this state is terminal, and false
 	// otherwise.
@@ -118,10 +130,10 @@ type DaemonAdapters interface {
 
 // stateQuery is used by outside callers to query the internal state of the
 // state machine.
-type stateQuery[Event any, Env Environment] struct {
+type stateQuery[Event any, OutboxEvent any, Env Environment] struct {
 	// CurrentState is a channel that will be sent the current state of the
 	// state machine.
-	CurrentState chan State[Event, Env]
+	CurrentState chan State[Event, OutboxEvent, Env]
 }
 
 // StateMachine represents an abstract FSM that is able to process new incoming
@@ -131,8 +143,8 @@ type stateQuery[Event any, Env Environment] struct {
 // action.
 //
 // TODO(roasbeef): terminal check, daemon event execution, init?
-type StateMachine[Event any, Env Environment] struct {
-	cfg StateMachineCfg[Event, Env]
+type StateMachine[Event any, OutboxEvent any, Env Environment] struct {
+	cfg StateMachineCfg[Event, OutboxEvent, Env]
 
 	log btclog.Logger
 
@@ -142,11 +154,11 @@ type StateMachine[Event any, Env Environment] struct {
 
 	// newStateEvents is an EventDistributor that will be used to notify
 	// any relevant callers of new state transitions that occur.
-	newStateEvents *fn.EventDistributor[State[Event, Env]]
+	newStateEvents *fn.EventDistributor[State[Event, OutboxEvent, Env]]
 
 	// stateQuery is a channel that will be used by outside callers to
 	// query the internal state machine state.
-	stateQuery chan stateQuery[Event, Env]
+	stateQuery chan stateQuery[Event, OutboxEvent, Env]
 
 	gm   fn.GoroutineManager
 	quit chan struct{}
@@ -171,7 +183,7 @@ type ErrorReporter interface {
 
 // StateMachineCfg is a configuration struct that's used to create a new state
 // machine.
-type StateMachineCfg[Event any, Env Environment] struct {
+type StateMachineCfg[Event any, OutboxEvent any, Env Environment] struct {
 	// ErrorReporter is used to report errors that occur during state
 	// transitions.
 	ErrorReporter ErrorReporter
@@ -181,7 +193,7 @@ type StateMachineCfg[Event any, Env Environment] struct {
 	Daemon DaemonAdapters
 
 	// InitialState is the initial state of the state machine.
-	InitialState State[Event, Env]
+	InitialState State[Event, OutboxEvent, Env]
 
 	// Env is the environment that the state machine will use to execute.
 	Env Env
@@ -205,25 +217,29 @@ type StateMachineCfg[Event any, Env Environment] struct {
 // an initial state, an environment, and an event to process as if emitted at
 // the onset of the state machine. Such an event can be used to set up tracking
 // state such as a txid confirmation event.
-func NewStateMachine[Event any, Env Environment](
-	cfg StateMachineCfg[Event, Env]) StateMachine[Event, Env] {
+func NewStateMachine[Event any, OutboxEvent any, Env Environment](
+	cfg StateMachineCfg[Event, OutboxEvent, Env],
+) StateMachine[Event, OutboxEvent, Env] {
 
-	return StateMachine[Event, Env]{
+	return StateMachine[Event, OutboxEvent, Env]{
 		cfg: cfg,
 		log: log.WithPrefix(
 			fmt.Sprintf("FSM(%v):", cfg.Env.Name()),
 		),
-		events:         make(chan Event, 1),
-		stateQuery:     make(chan stateQuery[Event, Env]),
-		gm:             *fn.NewGoroutineManager(),
-		newStateEvents: fn.NewEventDistributor[State[Event, Env]](),
-		quit:           make(chan struct{}),
+		events: make(chan Event, 1),
+		stateQuery: make(
+			chan stateQuery[Event, OutboxEvent, Env],
+		),
+		gm: *fn.NewGoroutineManager(),
+		newStateEvents: fn.NewEventDistributor[State[
+			Event, OutboxEvent, Env]](),
+		quit: make(chan struct{}),
 	}
 }
 
 // Start starts the state machine. This will spawn a goroutine that will drive
 // the state machine to completion.
-func (s *StateMachine[Event, Env]) Start(ctx context.Context) {
+func (s *StateMachine[Event, OutboxEvent, Env]) Start(ctx context.Context) {
 	s.startOnce.Do(func() {
 		_ = s.gm.Go(ctx, func(ctx context.Context) {
 			s.driveMachine(ctx)
@@ -235,7 +251,7 @@ func (s *StateMachine[Event, Env]) Start(ctx context.Context) {
 
 // Stop stops the state machine. This will block until the state machine has
 // reached a stopping point.
-func (s *StateMachine[Event, Env]) Stop() {
+func (s *StateMachine[Event, OutboxEvent, Env]) Stop() {
 	s.stopOnce.Do(func() {
 		close(s.quit)
 		s.gm.Stop()
@@ -246,14 +262,16 @@ func (s *StateMachine[Event, Env]) Stop() {
 
 // Done returns a channel that is closed once the state machine has been asked
 // to stop.
-func (s *StateMachine[Event, Env]) Done() <-chan struct{} {
+func (s *StateMachine[Event, OutboxEvent, Env]) Done() <-chan struct{} {
 	return s.quit
 }
 
 // SendEvent sends a new event to the state machine.
 //
 // TODO(roasbeef): bool if processed?
-func (s *StateMachine[Event, Env]) SendEvent(ctx context.Context, event Event) {
+func (s *StateMachine[Event, OutboxEvent, Env]) SendEvent(ctx context.Context,
+	event Event) {
+
 	s.log.Debugf("Sending event %T", event)
 
 	select {
@@ -270,7 +288,7 @@ func (s *StateMachine[Event, Env]) SendEvent(ctx context.Context, event Event) {
 // requests.
 //
 // NOTE: This implements the actor.ActorBehavior interface.
-func (s *StateMachine[Event, Env]) Receive(ctx context.Context,
+func (s *StateMachine[Event, OutboxEvent, Env]) Receive(ctx context.Context,
 	e ActorMessage[Event]) fn.Result[bool] {
 
 	select {
@@ -287,7 +305,9 @@ func (s *StateMachine[Event, Env]) Receive(ctx context.Context,
 
 // CanHandle returns true if the target message can be routed to the state
 // machine.
-func (s *StateMachine[Event, Env]) CanHandle(msg msgmux.PeerMsg) bool {
+func (s *StateMachine[Event, OutboxEvent, Env]) CanHandle(
+	msg msgmux.PeerMsg) bool {
+
 	cfgMapper := s.cfg.MsgMapper
 	return fn.MapOptionZ(cfgMapper, func(mapper MsgMapper[Event]) bool {
 		return mapper.MapMsg(msg).IsSome()
@@ -295,7 +315,7 @@ func (s *StateMachine[Event, Env]) CanHandle(msg msgmux.PeerMsg) bool {
 }
 
 // Name returns the name of the state machine's environment.
-func (s *StateMachine[Event, Env]) Name() string {
+func (s *StateMachine[Event, OutboxEvent, Env]) Name() string {
 	return s.cfg.Env.Name()
 }
 
@@ -303,7 +323,7 @@ func (s *StateMachine[Event, Env]) Name() string {
 // message can be mapped using the default message mapper, then true is
 // returned indicating that the message was processed. Otherwise, false is
 // returned.
-func (s *StateMachine[Event, Env]) SendMessage(ctx context.Context,
+func (s *StateMachine[Event, OutboxEvent, Env]) SendMessage(ctx context.Context,
 	msg msgmux.PeerMsg) bool {
 
 	// If we have no message mapper, then return false as we can't process
@@ -332,9 +352,11 @@ func (s *StateMachine[Event, Env]) SendMessage(ctx context.Context,
 }
 
 // CurrentState returns the current state of the state machine.
-func (s *StateMachine[Event, Env]) CurrentState() (State[Event, Env], error) {
-	query := stateQuery[Event, Env]{
-		CurrentState: make(chan State[Event, Env], 1),
+func (s *StateMachine[Event, OutboxEvent, Env]) CurrentState() (
+	State[Event, OutboxEvent, Env], error) {
+
+	query := stateQuery[Event, OutboxEvent, Env]{
+		CurrentState: make(chan State[Event, OutboxEvent, Env], 1),
 	}
 
 	if !fn.SendOrQuit(s.stateQuery, query, s.quit) {
@@ -346,14 +368,15 @@ func (s *StateMachine[Event, Env]) CurrentState() (State[Event, Env], error) {
 
 // StateSubscriber represents an active subscription to be notified of new
 // state transitions.
-type StateSubscriber[E any, F Environment] *fn.EventReceiver[State[E, F]]
+type StateSubscriber[E, O any, F Environment] *fn.EventReceiver[State[E, O, F]]
 
 // RegisterStateEvents registers a new event listener that will be notified of
 // new state transitions.
-func (s *StateMachine[Event, Env]) RegisterStateEvents() StateSubscriber[
-	Event, Env] {
+func (s *StateMachine[
+	Event, OutboxEvent, Env,
+]) RegisterStateEvents() StateSubscriber[Event, OutboxEvent, Env] {
 
-	subscriber := fn.NewEventReceiver[State[Event, Env]](10)
+	subscriber := fn.NewEventReceiver[State[Event, OutboxEvent, Env]](10)
 
 	// TODO(roasbeef): instead give the state and the input event?
 
@@ -364,22 +387,22 @@ func (s *StateMachine[Event, Env]) RegisterStateEvents() StateSubscriber[
 
 // RemoveStateSub removes the target state subscriber from the set of active
 // subscribers.
-func (s *StateMachine[Event, Env]) RemoveStateSub(sub StateSubscriber[
-	Event, Env]) {
+func (s *StateMachine[Event, OutboxEvent, Env]) RemoveStateSub(
+	sub StateSubscriber[Event, OutboxEvent, Env]) {
 
 	_ = s.newStateEvents.RemoveSubscriber(sub)
 }
 
 // IsRunning returns true if the state machine is currently running.
-func (s *StateMachine[Event, Env]) IsRunning() bool {
+func (s *StateMachine[Event, OutboxEvent, Env]) IsRunning() bool {
 	return s.running.Load()
 }
 
 // executeDaemonEvent executes a daemon event, which is a special type of event
 // that can be emitted as part of the state transition function of the state
 // machine. An error is returned if the type of event is unknown.
-func (s *StateMachine[Event, Env]) executeDaemonEvent(ctx context.Context,
-	event DaemonEvent) error {
+func (s *StateMachine[Event, OutboxEvent, Env]) executeDaemonEvent(
+	ctx context.Context, event DaemonEvent) error {
 
 	switch daemonEvent := event.(type) {
 	// This is a send message event, so we'll send the event, and also mind
@@ -590,9 +613,9 @@ func (s *StateMachine[Event, Env]) executeDaemonEvent(ctx context.Context,
 // applyEvents applies a new event to the state machine. This will continue
 // until no further events are emitted by the state machine. Along the way,
 // we'll also ensure to execute any daemon events that are emitted.
-func (s *StateMachine[Event, Env]) applyEvents(ctx context.Context,
-	currentState State[Event, Env], newEvent Event) (State[Event, Env],
-	error) {
+func (s *StateMachine[Event, OutboxEvent, Env]) applyEvents(
+	ctx context.Context, currentState State[Event, OutboxEvent, Env],
+	newEvent Event) (State[Event, OutboxEvent, Env], error) {
 
 	eventQueue := fn.NewQueue(newEvent)
 
@@ -617,7 +640,9 @@ func (s *StateMachine[Event, Env]) applyEvents(ctx context.Context,
 			}
 
 			newEvents := transition.NewEvents
-			err = fn.MapOptionZ(newEvents, func(events EmittedEvent[Event]) error {
+			err = fn.MapOptionZ(newEvents, func(
+				events EmittedEvent[Event, OutboxEvent]) error {
+
 				// With the event processed, we'll process any
 				// new daemon events that were emitted as part
 				// of this new state transition.
@@ -672,7 +697,9 @@ func (s *StateMachine[Event, Env]) applyEvents(ctx context.Context,
 // driveMachine is the main event loop of the state machine. It accepts any new
 // incoming events, and then drives the state machine forward until it reaches
 // a terminal state.
-func (s *StateMachine[Event, Env]) driveMachine(ctx context.Context) {
+func (s *StateMachine[Event, OutboxEvent, Env]) driveMachine(
+	ctx context.Context) {
+
 	s.log.DebugS(ctx, "Starting state machine")
 
 	currentState := s.cfg.InitialState

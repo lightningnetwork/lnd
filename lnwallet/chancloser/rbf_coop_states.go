@@ -835,11 +835,15 @@ func auxCloseOpts(outputs fn.Option[AuxCloseOutputs]) []lnwallet.ChanCloseOpt {
 	return opts
 }
 
+// ProtocolOutbox is the outbox event type of the coop close state machine.
+// Its effects go out as daemon events, so it emits no outbox events.
+type ProtocolOutbox struct{}
+
 // CloseStateTransition is the StateTransition type specific to the coop close
 // state machine.
-//
-//nolint:ll
-type CloseStateTransition = protofsm.StateTransition[ProtocolEvent, *Environment]
+type CloseStateTransition = protofsm.StateTransition[
+	ProtocolEvent, ProtocolOutbox, *Environment,
+]
 
 // ProtocolState is our sum-type ish interface that represents the current
 // protocol state.
@@ -1578,11 +1582,15 @@ func (c *CloseErr) IsTerminal() bool {
 
 // RbfChanCloser is a state machine that handles the RBF-enabled cooperative
 // channel close protocol.
-type RbfChanCloser = protofsm.StateMachine[ProtocolEvent, *Environment]
+type RbfChanCloser = protofsm.StateMachine[
+	ProtocolEvent, ProtocolOutbox, *Environment,
+]
 
 // RbfChanCloserCfg is a configuration struct that is used to initialize a new
 // RBF chan closer state machine.
-type RbfChanCloserCfg = protofsm.StateMachineCfg[ProtocolEvent, *Environment]
+type RbfChanCloserCfg = protofsm.StateMachineCfg[
+	ProtocolEvent, ProtocolOutbox, *Environment,
+]
 
 // RbfSpendMapper is a type used to map the generic spend event to one specific
 // to this package.
@@ -1600,14 +1608,16 @@ func SpendMapper(spendEvent *chainntnfs.SpendDetail) ProtocolEvent {
 type RbfMsgMapperT = protofsm.MsgMapper[ProtocolEvent]
 
 // RbfState is a type alias for the state of the RBF channel closer.
-type RbfState = protofsm.State[ProtocolEvent, *Environment]
+type RbfState = protofsm.State[ProtocolEvent, ProtocolOutbox, *Environment]
 
 // RbfEvent is a type alias for the event type of the RBF channel closer.
-type RbfEvent = protofsm.EmittedEvent[ProtocolEvent]
+type RbfEvent = protofsm.EmittedEvent[ProtocolEvent, ProtocolOutbox]
 
 // RbfStateSub is a type alias for the state subscription type of the RBF chan
 // closer.
-type RbfStateSub = protofsm.StateSubscriber[ProtocolEvent, *Environment]
+type RbfStateSub = protofsm.StateSubscriber[
+	ProtocolEvent, ProtocolOutbox, *Environment,
+]
 
 // ChanCloserActorMsg is an adapter to enable the state machine executor that
 // runs this state machine to be passed around as an actor.

@@ -1,0 +1,12 @@
+name = "bolt12"
+defaultTargets = ["Bolt12", "bolt12Vectors"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Bolt12"
+
+[[lean_exe]]
+name = "bolt12Vectors"
+root = "Main"

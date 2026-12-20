@@ -76,6 +76,11 @@ var (
 	// moves past the MPP timeout. The interleaving is then up to the Go
 	// scheduler, so runs in this mode are not deterministic.
 	swarmRace = os.Getenv("BOLT12_SWARM_RACE") != ""
+
+	// swarmRecordAll makes TestBolt12RegistrySwarm record violations in
+	// the transcripts instead of failing, so that a campaign can count
+	// the runs to the first violation of each kind.
+	swarmRecordAll = os.Getenv("BOLT12_SWARM_RECORD") != ""
 )
 
 // swarmStats counts, across the runs of a process, where faults landed and
@@ -1318,6 +1323,12 @@ func (w *swarmWorld) linkRestart() {
 		return
 	}
 
+	// A store fault in this step could hit a timer as well as a replay,
+	// and the two cannot be told apart, so the race step has none.
+	if w.store.disarm() {
+		w.logf("fault fired")
+	}
+
 	// The notify results are read after the clock moved, in order.
 	type result struct {
 		res invpkg.HtlcResolution
@@ -1516,7 +1527,16 @@ func swarmCheck(t *testing.T, mode swarmMode,
 func TestBolt12RegistrySwarm(t *testing.T) {
 	t.Cleanup(func() { logStats(t) })
 
-	swarmCheck(t, swarmFail, nil)
+	mode := swarmFail
+	if swarmRecordAll {
+		mode = swarmRecord
+	}
+
+	swarmCheck(t, mode, func(w *swarmWorld) {
+		if len(w.violations) > 0 {
+			countStat("runs.violating")
+		}
+	})
 }
 
 // TestBolt12RegistrySwarmDeterminism runs the same seeds twice and compares

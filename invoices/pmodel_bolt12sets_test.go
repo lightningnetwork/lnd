@@ -1,6 +1,7 @@
 package invoices_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,10 +11,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/lightningnetwork/lnd/amp"
+	"github.com/lightningnetwork/lnd/clock"
 	invpkg "github.com/lightningnetwork/lnd/invoices"
+	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/record"
 	"github.com/stretchr/testify/require"
 )
@@ -62,8 +66,8 @@ func loadPModelTable(t *testing.T) pmodelTable {
 	t.Helper()
 
 	// PMODEL_BOLT12_TABLE selects another exported table, such as
-	// registry_table_v0.json for a replay against the code before the
-	// fixes it models.
+	// registry_table_v2.json or registry_table_v0.json for a replay
+	// against the code before the fixes they model.
 	name := os.Getenv("PMODEL_BOLT12_TABLE")
 	if name == "" {
 		name = "registry_table.json"
@@ -199,13 +203,34 @@ func pmodelState(state invpkg.ContractState) string {
 	return "unmapped: " + state.String()
 }
 
+// pmodelFaultDB is an invoice store whose AddInvoice, while lostAck is set,
+// writes the row and then returns an error, as when the commit ack is lost.
+type pmodelFaultDB struct {
+	invpkg.InvoiceDB
+
+	lostAck atomic.Bool
+}
+
+// AddInvoice writes the row and returns errAddInvoice while lostAck is set.
+func (f *pmodelFaultDB) AddInvoice(ctx context.Context,
+	invoice *invpkg.Invoice, hash lntypes.Hash) (uint64, error) {
+
+	addIndex, err := f.InvoiceDB.AddInvoice(ctx, invoice, hash)
+	if err != nil || !f.lostAck.Load() {
+		return addIndex, err
+	}
+
+	return 0, errAddInvoice
+}
+
 // TestPModelBolt12SetsRegistryTable replays every script of the exported
 // registry table of the P model against the real registry over the SQLite
 // store: two BOLT 12 shards of one invoice, a spontaneous AMP HTLC under the
-// same payment hash, AddInvoice of a hold invoice under the hash, and
-// CancelInvoice of the hash, in every order up to three calls. Each call must
-// give the model's result, the model's hodl resolutions, and leave the
-// model's row under the hash.
+// same payment hash, AddInvoice of a hold invoice under the hash,
+// CancelInvoice of the hash, CancelInvoice whose write of a memory set
+// commits and returns an error, and the MPP timer of the first shard, in
+// every order up to three calls. Each call must give the model's result, the
+// model's hodl resolutions, and leave the model's row under the hash.
 func TestPModelBolt12SetsRegistryTable(t *testing.T) {
 	t.Parallel()
 
@@ -246,9 +271,18 @@ func TestPModelBolt12SetsRegistryTable(t *testing.T) {
 // replayPModelScript runs one script on a fresh registry and compares each
 // call with its row.
 func replayPModelScript(t *testing.T, rows []pmodelRow) {
-	ctx, _, preimage, pathID := newBolt12RegistryContext(
-		t, func(cfg *invpkg.RegistryConfig) {
-			cfg.AcceptAMP = true
+	// The registry under test uses the store of base through
+	// pmodelFaultDB, so that one call can lose the ack of its write.
+	base, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
+	faultDB := &pmodelFaultDB{InvoiceDB: base.idb}
+	cfg := defaultRegistryConfig()
+	cfg.Bolt12Reconstructor = reconstructor
+	cfg.AcceptAMP = true
+	ctx := newTestContext(
+		t, &cfg, func(*testing.T) (invpkg.InvoiceDB,
+			*clock.TestClock) {
+
+			return faultDB, base.clock
 		},
 	)
 	hash := preimage.Hash()
@@ -306,6 +340,19 @@ func replayPModelScript(t *testing.T, rows []pmodelRow) {
 
 		case "T_Cancel":
 			err := ctx.registry.CancelInvoice(t.Context(), hash)
+			isErr = err != nil
+
+		case "T_CancelLostAck":
+			faultDB.lostAck.Store(true)
+			err := ctx.registry.CancelInvoice(t.Context(), hash)
+			faultDB.lostAck.Store(false)
+			isErr = err != nil
+
+		case "T_Timer1":
+			err := ctx.registry.CancelSingleHtlc(
+				invpkg.InvoiceRefByHashAndAddr(hash, pathID),
+				getCircuitKey(1), invpkg.ResultMppTimeout,
+			)
 			isErr = err != nil
 
 		default:

@@ -1,16 +1,20 @@
 package invoices_test
 
 import (
+	"database/sql"
 	"encoding/hex"
 	"testing"
 	"time"
 
 	"github.com/lightningnetwork/lnd/amp"
+	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/clock"
 	invpkg "github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
+	"github.com/lightningnetwork/lnd/sqldb"
+	"github.com/lightningnetwork/lnd/sqldb/sqlc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -344,4 +348,151 @@ func testAMPRowKeyExpiry(t *testing.T,
 	require.NoError(t, err)
 	require.False(t, got.IsAMP())
 	require.Equal(t, invpkg.ContractOpen, got.State)
+}
+
+// spontaneousAMPInvoice returns an invoice like the one that the registry adds
+// for the first HTLC of a spontaneous AMP payment to payAddr.
+func spontaneousAMPInvoice(payAddr [32]byte) *invpkg.Invoice {
+	return &invpkg.Invoice{
+		CreationDate: testTime,
+		Terms: invpkg.ContractTerm{
+			FinalCltvDelta: 18,
+			Value:          testInvoiceAmount,
+			PaymentAddr:    payAddr,
+			Features: lnwire.NewFeatureVector(
+				lnwire.NewRawFeatureVector(
+					lnwire.TLVOnionPayloadRequired,
+					lnwire.PaymentAddrOptional,
+					lnwire.AMPRequired,
+				),
+				lnwire.Features,
+			),
+		},
+	}
+}
+
+// TestMigrateKVSpontaneousAMPToSQL checks that the KV to SQL invoice migration
+// stores a spontaneous AMP invoice, which the KV store keeps under the payment
+// hash of its first HTLC, under the AMP row key of its payment address, with
+// its HTLC, and that it copies an AMP invoice added over RPC and an ordinary
+// invoice under their own hashes.
+func TestMigrateKVSpontaneousAMPToSQL(t *testing.T) {
+	t.Parallel()
+
+	ctxb := t.Context()
+
+	kvDB, err := channeldb.MakeTestDB(t)
+	require.NoError(t, err)
+
+	// A spontaneous AMP invoice under the hash of its first HTLC, as the
+	// registry stored it before, with that HTLC held.
+	spontAddr := [32]byte{0xa1}
+	htlcHash := lntypes.Hash{0xa2}
+	setID := [32]byte{0xa3}
+	_, err = kvDB.AddInvoice(
+		ctxb, spontaneousAMPInvoice(spontAddr), htlcHash,
+	)
+	require.NoError(t, err)
+
+	heldHtlc := &invpkg.HtlcAcceptDesc{
+		AcceptHeight:  100,
+		Amt:           testInvoiceAmount / 2,
+		MppTotalAmt:   testInvoiceAmount,
+		Expiry:        200,
+		CustomRecords: record.CustomSet{},
+		AMP: &invpkg.InvoiceHtlcAMPData{
+			Record: *record.NewAMP([32]byte{0xa4}, setID, 0),
+			Hash:   htlcHash,
+		},
+	}
+	addHeldHtlc := func(*invpkg.Invoice) (*invpkg.InvoiceUpdateDesc,
+		error) {
+
+		return &invpkg.InvoiceUpdateDesc{
+			UpdateType: invpkg.AddHTLCsUpdate,
+			AddHtlcs: map[invpkg.CircuitKey]*invpkg.HtlcAcceptDesc{
+				getCircuitKey(1): heldHtlc,
+			},
+		}, nil
+	}
+	_, err = kvDB.UpdateInvoice(
+		ctxb, invpkg.InvoiceRefByAddr(spontAddr),
+		(*invpkg.SetID)(&setID), addHeldHtlc,
+	)
+	require.NoError(t, err)
+
+	// An AMP invoice added over RPC, with a payment request.
+	rpcAddr := [32]byte{0xb1}
+	rpcHash := lntypes.Hash{0xb2}
+	rpcAMP := spontaneousAMPInvoice(rpcAddr)
+	rpcAMP.PaymentRequest = []byte("lnbcrt1rpcamp")
+	_, err = kvDB.AddInvoice(ctxb, rpcAMP, rpcHash)
+	require.NoError(t, err)
+
+	// An ordinary invoice.
+	plain := newInvoice(t, false, false)
+	plain.Terms.PaymentAddr = [32]byte{0xc1}
+	plainHash := plain.Terms.PaymentPreimage.Hash()
+	_, err = kvDB.AddInvoice(ctxb, plain, plainHash)
+	require.NoError(t, err)
+
+	db := sqldb.NewTestSqliteDB(t).BaseDB
+	genericExecutor := sqldb.NewTransactionExecutor(
+		db, func(tx *sql.Tx) *sqlc.Queries {
+			return db.WithTx(tx)
+		},
+	)
+	err = genericExecutor.ExecTx(
+		ctxb, sqldb.WriteTxOpt(), func(tx *sqlc.Queries) error {
+			return invpkg.MigrateInvoicesToSQL(
+				ctxb, kvDB.Backend, kvDB, tx, 2,
+			)
+		}, sqldb.NoOpReset,
+	)
+	require.NoError(t, err)
+
+	store := invpkg.NewSQLStore(
+		sqldb.NewTransactionExecutor(
+			db, func(tx *sql.Tx) invpkg.SQLInvoiceQueries {
+				return db.WithTx(tx)
+			},
+		), clock.NewTestClock(testTime),
+	)
+
+	// The spontaneous AMP invoice is under its row key, with its HTLC,
+	// and the HTLC hash is free.
+	spont, err := store.LookupInvoice(
+		ctxb, invpkg.InvoiceRefByHash(invpkg.AMPRowKey(spontAddr)),
+	)
+	require.NoError(t, err)
+	require.True(t, spont.IsAMP())
+	require.Equal(t, spontAddr, spont.Terms.PaymentAddr)
+	require.Len(t, spont.Htlcs, 1)
+	require.Equal(t, htlcHash, spont.Htlcs[getCircuitKey(1)].AMP.Hash)
+
+	_, err = store.LookupInvoice(ctxb, invpkg.InvoiceRefByHash(htlcHash))
+	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
+
+	byAddr, err := store.LookupInvoice(
+		ctxb, invpkg.InvoiceRefByAddr(spontAddr),
+	)
+	require.NoError(t, err)
+	require.Equal(t, spont.AddIndex, byAddr.AddIndex)
+
+	// The RPC AMP invoice and the ordinary invoice keep their hashes.
+	rpcInv, err := store.LookupInvoice(
+		ctxb, invpkg.InvoiceRefByHash(rpcHash),
+	)
+	require.NoError(t, err)
+	require.Equal(t, rpcAddr, rpcInv.Terms.PaymentAddr)
+	_, err = store.LookupInvoice(
+		ctxb, invpkg.InvoiceRefByHash(invpkg.AMPRowKey(rpcAddr)),
+	)
+	require.ErrorIs(t, err, invpkg.ErrInvoiceNotFound)
+
+	plainInv, err := store.LookupInvoice(
+		ctxb, invpkg.InvoiceRefByHash(plainHash),
+	)
+	require.NoError(t, err)
+	require.Equal(t, plain.Terms.PaymentAddr, plainInv.Terms.PaymentAddr)
 }

@@ -595,9 +595,19 @@ func migrateInvoices(ctx context.Context, tx *sqlc.Queries,
 		invoice := &invoices[i]
 
 		var paymentHash lntypes.Hash
-		if invoice.Terms.PaymentPreimage != nil {
+		switch {
+		// A spontaneous AMP invoice is stored under the AMP row key of
+		// its payment address, as the registry stores new ones. The
+		// KV store keeps such an invoice under the payment hash of the
+		// first HTLC of its payment, which is not verified, so the
+		// copy leaves that hash free.
+		case isSpontaneousAMP(invoice):
+			paymentHash = AMPRowKey(invoice.Terms.PaymentAddr)
+
+		case invoice.Terms.PaymentPreimage != nil:
 			paymentHash = invoice.Terms.PaymentPreimage.Hash()
-		} else {
+
+		default:
 			paymentHashBytes, err :=
 				tx.GetKVInvoicePaymentHashByAddIndex(
 					ctx, int64(invoice.AddIndex),

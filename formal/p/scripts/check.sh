@@ -20,11 +20,13 @@
 #   UPDATE_TABLES=1  rewrite the checked-in exported table
 #   OLD_TABLES=1     also write the V3, V2 and V0 tables (not checked in)
 #   SKIP_MATRIX=1    run only the table export
+#   SKIP_GO=1        skip the Go replay of the table
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 P_ROOT="$(dirname "$SCRIPT_DIR")"
+REPO_ROOT="$(cd "$P_ROOT/../.." && pwd)"
 MODEL="bolt12sets"
 
 SCHEDULES="${SCHEDULES:-200}"
@@ -233,6 +235,13 @@ echo "cells: ${got}/${want}, failed: ${bad}, elapsed: $((end - start)) s"
 if [ "$got" -ne "$want" ] || [ "$bad" -ne 0 ]; then
     FAILED=1
 fi
+fi
+
+if [ "${SKIP_GO:-0}" != "1" ]; then
+    echo ""
+    echo "=== Go replay of the registry table ==="
+    (cd "$REPO_ROOT" && nice go test ./invoices \
+        -run 'TestPModelBolt12SetsRegistryTable' -count=1) || FAILED=1
 fi
 
 if [ "$FAILED" -ne 0 ]; then

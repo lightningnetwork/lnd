@@ -89,6 +89,7 @@ func (s *SQLStore) InsertOffer(ctx context.Context, offer *Offer) (int64,
 				Hash:      offer.Hash[:],
 				Encoded:   offer.Encoded,
 				CreatedAt: createdAt,
+				KeyEpoch:  int64(offer.KeyEpoch),
 			})
 
 			return err
@@ -249,11 +250,17 @@ func marshalOffer(row sqlc.Offer) (*Offer, error) {
 		return nil, fmt.Errorf("offer %d: %w", row.ID, err)
 	}
 
+	if row.KeyEpoch < 0 || row.KeyEpoch > math.MaxUint32 {
+		return nil, fmt.Errorf("offer %d: key epoch %d out of range",
+			row.ID, row.KeyEpoch)
+	}
+
 	return &Offer{
 		ID:         row.ID,
 		Hash:       hash,
 		Encoded:    row.Encoded,
 		IsDisabled: row.IsDisabled,
 		CreatedAt:  row.CreatedAt,
+		KeyEpoch:   uint32(row.KeyEpoch),
 	}, nil
 }

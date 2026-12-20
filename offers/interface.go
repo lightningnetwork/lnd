@@ -35,12 +35,19 @@ type Offer struct {
 
 	// CreatedAt is the time the store persisted the offer.
 	CreatedAt time.Time
+
+	// KeyEpoch is the epoch of the path id key that made the path ids of
+	// the offer_paths of the offer. A request on an offer path is checked
+	// under the key of this epoch only. Offers stored before the column
+	// existed have epoch 0, the key derived from the node key.
+	KeyEpoch uint32
 }
 
 // Store defines the interface for persisting and querying BOLT 12 offers.
 type Store interface {
-	// InsertOffer persists a new offer and returns its database ID. The
-	// store sets the creation time, and a new offer is always enabled. On
+	// InsertOffer persists a new offer with its key epoch and returns its
+	// database ID. The store sets the creation time, and a new offer is
+	// always enabled. On
 	// success it also sets ID and CreatedAt on offer to the stored values.
 	// It returns ErrOfferExists if an offer with the same offer hash is
 	// already stored.

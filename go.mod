@@ -216,3 +216,7 @@ retract v0.0.2
 // which adds support for programmatic migrations. Replace directives only apply
 // in the main module, so we need to mirror neutrino's replace here.
 replace github.com/golang-migrate/migrate/v4 => github.com/lightninglabs/migrate/v4 v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789
+
+// TODO: Remove this replace and require the sqldb tag that carries the
+// offer key_epoch migration (000019) once it is published.
+replace github.com/lightningnetwork/lnd/sqldb => ./sqldb

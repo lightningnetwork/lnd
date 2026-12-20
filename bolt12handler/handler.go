@@ -261,7 +261,7 @@ func (h *Handler) issueInvoice(ctx context.Context, ir *bolt12.InvoiceRequest,
 	// first, so a prober cannot use the store lookup or the state of a
 	// blinded offer to link the offer to this node. Like an unknown offer,
 	// a request on a wrong path gets no reply.
-	arrivalKey, _, err := CheckArrivalPath(
+	arrivalKey, pathEpoch, err := CheckArrivalPath(
 		ir, h.signer, h.pathIDKeys, pathKey, pathID,
 	)
 	if err != nil {
@@ -271,6 +271,15 @@ func (h *Handler) issueInvoice(ctx context.Context, ir *bolt12.InvoiceRequest,
 	offer, err := h.lookupOffer(ctx, ir)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("lookup offer: %w", err)
+	}
+
+	// The offer path id must be the one that the key of the offer's
+	// stored epoch made. A path id under another key of the ring is a
+	// wrong path, and gets no reply either.
+	if arrivalKey.IsSome() && pathEpoch != offer.KeyEpoch {
+		return nil, nil, nil, fmt.Errorf("offer path id of key epoch "+
+			"%d, offer has key epoch %d: %w", pathEpoch,
+			offer.KeyEpoch, ErrWrongArrivalPath)
 	}
 
 	// The reader rules run after the checks that drop a request silently,

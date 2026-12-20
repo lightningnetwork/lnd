@@ -4941,6 +4941,7 @@ func (s *server) CreateOffer(ctx context.Context,
 			AbsoluteExpiry: absoluteExpiry,
 			QuantityMax:    quantityMax,
 			Chains:         chains,
+			KeyEpoch:       s.bolt12PathIDKeys.CurrentEpoch(),
 		},
 	)
 }

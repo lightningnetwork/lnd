@@ -226,9 +226,11 @@ func storeOffer(t *testing.T, store *mockOfferStore,
 	offerHash, err := bolt12.OfferHash(b12Offer)
 	require.NoError(t, err)
 
+	// The offer paths of a new offer are made under the current key.
 	offer := &offers.Offer{
-		Hash:    offerHash,
-		Encoded: encoded,
+		Hash:     offerHash,
+		Encoded:  encoded,
+		KeyEpoch: CurrentPathIDEpoch,
 	}
 
 	_, err = store.InsertOffer(t.Context(), offer)
@@ -658,6 +660,11 @@ type requestSetup struct {
 	arrivalID *btcec.PublicKey
 	pathID    []byte
 
+	// nodeKey is the node key, and offerHash the offer hash without
+	// offer_paths that the offer path ids bind to.
+	nodeKey   *btcec.PrivateKey
+	offerHash [32]byte
+
 	// store holds the offer, and stored is its store record.
 	store  *mockOfferStore
 	stored *offers.Offer
@@ -744,6 +751,8 @@ func newRequestSetup(t *testing.T, withPaths bool) *requestSetup {
 		pathKey:   pathKey,
 		arrivalID: arrivalID,
 		pathID:    arrivalPathID,
+		nodeKey:   nodeKey,
+		offerHash: offerHash,
 		store:     store,
 		stored:    stored,
 	}
@@ -857,4 +866,93 @@ func TestHandleInvoiceRequestErrorTextOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ie.ErroneousField.IsNone())
 	require.True(t, ie.SuggestedValue.IsNone())
+}
+
+// TestHandleInvoiceRequestLegacyOffer verifies that an offer made before the
+// receive key family existed, whose offer path ids came from the legacy key
+// and which the migration gave key epoch 0, is still answered, and that its
+// invoice uses the current key.
+func TestHandleInvoiceRequestLegacyOffer(t *testing.T) {
+	t.Parallel()
+
+	r := newRequestSetup(t, true)
+	r.stored.KeyEpoch = LegacyPathIDEpoch
+	legacyID := testLegacyPathIDKey(r.nodeKey).New(PathIDOffer, r.offerHash)
+
+	require.NoError(t, r.handle(t, legacyID[:]))
+	require.Len(t, r.replier.replies, 1)
+
+	// The new invoice of the legacy offer is made under the current key.
+	builder, ok := r.handler.paymentPathBuilder.(*fakePathBuilder)
+	require.True(t, ok)
+	_, epoch, ok := r.handler.pathIDKeys.checkPaymentPathID(
+		builder.gotPathID, EnvelopeBinding(builder.gotEnvelope),
+	)
+	require.True(t, ok)
+	require.Equal(t, CurrentPathIDEpoch, epoch)
+}
+
+// TestHandleInvoiceRequestNewOfferEpoch verifies that a new offer, stored with
+// the current key epoch, is answered on a path id of the current key.
+func TestHandleInvoiceRequestNewOfferEpoch(t *testing.T) {
+	t.Parallel()
+
+	r := newRequestSetup(t, true)
+	require.Equal(t, CurrentPathIDEpoch, r.stored.KeyEpoch)
+
+	currentID := testCurrentPathIDKey(r.nodeKey).New(
+		PathIDOffer, r.offerHash,
+	)
+	require.Equal(t, currentID[:], r.pathID)
+
+	require.NoError(t, r.handle(t, r.pathID))
+	require.Len(t, r.replier.replies, 1)
+}
+
+// TestHandleInvoiceRequestWrongKeyEpoch verifies that an offer path id is
+// checked under the key of the epoch stored with the offer only: a path id
+// that another key of the ring made for the same offer is a wrong path and
+// gets no reply.
+func TestHandleInvoiceRequestWrongKeyEpoch(t *testing.T) {
+	t.Parallel()
+
+	legacyID := func(r *requestSetup) []byte {
+		id := testLegacyPathIDKey(r.nodeKey).New(
+			PathIDOffer, r.offerHash,
+		)
+
+		return id[:]
+	}
+
+	tests := []struct {
+		name   string
+		stored uint32
+		pathID func(r *requestSetup) []byte
+	}{{
+		name:   "legacy path id, current offer",
+		stored: CurrentPathIDEpoch,
+		pathID: legacyID,
+	}, {
+		name:   "current path id, legacy offer",
+		stored: LegacyPathIDEpoch,
+		pathID: func(r *requestSetup) []byte { return r.pathID },
+	}, {
+		name:   "epoch the ring does not hold",
+		stored: 7,
+		pathID: func(r *requestSetup) []byte { return r.pathID },
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newRequestSetup(t, true)
+			r.stored.KeyEpoch = tc.stored
+
+			err := r.handle(t, tc.pathID(r))
+			require.ErrorIs(t, err, ErrWrongArrivalPath)
+			require.Empty(t, r.replier.replies)
+			require.Empty(t, r.replier.errorPayloads)
+		})
+	}
 }

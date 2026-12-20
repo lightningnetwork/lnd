@@ -363,6 +363,7 @@ func TestCreateOfferBindsPaths(t *testing.T) {
 		t.Context(), store, testClock, CreateOfferParams{
 			Identity:    fn.NewRight[*btcec.PublicKey](build),
 			Description: "private",
+			KeyEpoch:    1,
 		},
 	)
 	require.NoError(t, err)
@@ -371,6 +372,11 @@ func TestCreateOfferBindsPaths(t *testing.T) {
 	wantHash, err := bolt12.OfferHashWithoutPaths(offer)
 	require.NoError(t, err)
 	require.Equal(t, wantHash, gotHash)
+
+	// The store keeps the key epoch of the offer path ids.
+	stored, err := store.GetOfferByHash(t.Context(), result.Hash)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), stored.KeyEpoch)
 }
 
 // TestCreateOfferPathsBuilderError verifies that CreateOffer fails with the

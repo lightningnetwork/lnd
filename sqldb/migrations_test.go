@@ -826,6 +826,26 @@ func TestReleaseMigrationsHaveBolt12Tables(t *testing.T) {
 	}
 }
 
+// TestAMPRowKeyMigrationVersion verifies that the AMP row key code migration
+// keeps its version, which lnd uses to attach its migration function, and that
+// it does not change the schema.
+func TestAMPRowKeyMigrationVersion(t *testing.T) {
+	t.Parallel()
+
+	var found bool
+	for _, m := range GetMigrations() {
+		if m.Name != "amp_invoice_row_key" {
+			continue
+		}
+
+		found = true
+		require.Equal(t, 23, m.Version)
+		require.Equal(t, 19, m.SchemaVersion)
+		require.Nil(t, m.MigrationFn)
+	}
+	require.True(t, found)
+}
+
 // TestApplyMigrationsDowngradeTrackerVersionError verifies that
 // ApplyAllMigrations fails fast with ErrMigrationDowngrade when the
 // migration_tracker version exceeds the latest known migration version.

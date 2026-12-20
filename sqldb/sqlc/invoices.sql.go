@@ -205,6 +205,56 @@ func (q *Queries) FetchPendingSettleInvoices(ctx context.Context, arg FetchPendi
 	return items, nil
 }
 
+const fetchSpontaneousAMPInvoiceKeys = `-- name: FetchSpontaneousAMPInvoiceKeys :many
+SELECT id, hash, payment_addr
+FROM invoices
+WHERE is_amp = TRUE
+  AND (payment_request IS NULL OR payment_request = '')
+  AND payment_addr IS NOT NULL
+  AND id > $1
+ORDER BY id ASC
+LIMIT $2
+`
+
+type FetchSpontaneousAMPInvoiceKeysParams struct {
+	IDCursor int64
+	NumLimit int32
+}
+
+type FetchSpontaneousAMPInvoiceKeysRow struct {
+	ID          int64
+	Hash        []byte
+	PaymentAddr []byte
+}
+
+// FetchSpontaneousAMPInvoiceKeys returns the id, hash and payment address of
+// the invoices that the invoice registry created for spontaneous AMP payments:
+// AMP invoices with a payment address and no payment request. An AMP invoice
+// added over RPC always has a payment request. id_cursor is an exclusive lower
+// bound on the primary key for cursor-based pagination.
+func (q *Queries) FetchSpontaneousAMPInvoiceKeys(ctx context.Context, arg FetchSpontaneousAMPInvoiceKeysParams) ([]FetchSpontaneousAMPInvoiceKeysRow, error) {
+	rows, err := q.db.QueryContext(ctx, fetchSpontaneousAMPInvoiceKeys, arg.IDCursor, arg.NumLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FetchSpontaneousAMPInvoiceKeysRow
+	for rows.Next() {
+		var i FetchSpontaneousAMPInvoiceKeysRow
+		if err := rows.Scan(&i.ID, &i.Hash, &i.PaymentAddr); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const filterInvoicesByAddIndex = `-- name: FilterInvoicesByAddIndex :many
 SELECT
     invoices.id, invoices.hash, invoices.preimage, invoices.settle_index, invoices.settled_at, invoices.memo, invoices.amount_msat, invoices.cltv_delta, invoices.expiry, invoices.payment_addr, invoices.payment_request, invoices.payment_request_hash, invoices.state, invoices.amount_paid_msat, invoices.is_amp, invoices.is_hodl, invoices.is_keysend, invoices.created_at
@@ -999,6 +1049,25 @@ type UpdateInvoiceHTLCsParams struct {
 func (q *Queries) UpdateInvoiceHTLCs(ctx context.Context, arg UpdateInvoiceHTLCsParams) error {
 	_, err := q.db.ExecContext(ctx, updateInvoiceHTLCs, arg.InvoiceID, arg.State, arg.ResolveTime)
 	return err
+}
+
+const updateInvoiceHash = `-- name: UpdateInvoiceHash :execrows
+UPDATE invoices
+SET hash = $2
+WHERE id = $1
+`
+
+type UpdateInvoiceHashParams struct {
+	ID   int64
+	Hash []byte
+}
+
+func (q *Queries) UpdateInvoiceHash(ctx context.Context, arg UpdateInvoiceHashParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateInvoiceHash, arg.ID, arg.Hash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const updateInvoiceState = `-- name: UpdateInvoiceState :execresult

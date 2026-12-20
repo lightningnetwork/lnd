@@ -1336,6 +1336,10 @@ message HTLC {
     HTLC.
     */
     bool locked_in = 8;
+
+    // The amount of the HTLC in millisatoshis. Unlike `amount`, this field
+    // is not truncated to satoshis and reflects the exact HTLC value.
+    uint64 amount_msat = 9;
 }
 
 enum CommitmentType {

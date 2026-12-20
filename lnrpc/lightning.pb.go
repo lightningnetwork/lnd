@@ -4516,7 +4516,10 @@ type HTLC struct {
 	//Whether the HTLC is locked in. An HTLC is considered locked in when the
 	//remote party has sent us the `revoke_and_ack` to irrevocably commit this
 	//HTLC.
-	LockedIn      bool `protobuf:"varint,8,opt,name=locked_in,json=lockedIn,proto3" json:"locked_in,omitempty"`
+	LockedIn bool `protobuf:"varint,8,opt,name=locked_in,json=lockedIn,proto3" json:"locked_in,omitempty"`
+	// The amount of the HTLC in millisatoshis. Unlike `amount`, this field
+	// is not truncated to satoshis and reflects the exact HTLC value.
+	AmountMsat    uint64 `protobuf:"varint,9,opt,name=amount_msat,json=amountMsat,proto3" json:"amount_msat,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4605,6 +4608,13 @@ func (x *HTLC) GetLockedIn() bool {
 		return x.LockedIn
 	}
 	return false
+}
+
+func (x *HTLC) GetAmountMsat() uint64 {
+	if x != nil {
+		return x.AmountMsat
+	}
+	return 0
 }
 
 type ChannelConstraints struct {
@@ -19494,7 +19504,7 @@ const file_lightning_proto_rawDesc = "" +
 	"\x15DisconnectPeerRequest\x12\x17\n" +
 	"\apub_key\x18\x01 \x01(\tR\x06pubKey\"0\n" +
 	"\x16DisconnectPeerResponse\x12\x16\n" +
-	"\x06status\x18\x01 \x01(\tR\x06status\"\xa3\x02\n" +
+	"\x06status\x18\x01 \x01(\tR\x06status\"\xc4\x02\n" +
 	"\x04HTLC\x12\x1a\n" +
 	"\bincoming\x18\x01 \x01(\bR\bincoming\x12\x16\n" +
 	"\x06amount\x18\x02 \x01(\x03R\x06amount\x12\x1b\n" +
@@ -19504,7 +19514,9 @@ const file_lightning_proto_rawDesc = "" +
 	"htlc_index\x18\x05 \x01(\x04R\thtlcIndex\x12-\n" +
 	"\x12forwarding_channel\x18\x06 \x01(\x04R\x11forwardingChannel\x122\n" +
 	"\x15forwarding_htlc_index\x18\a \x01(\x04R\x13forwardingHtlcIndex\x12\x1b\n" +
-	"\tlocked_in\x18\b \x01(\bR\blockedIn\"\x84\x02\n" +
+	"\tlocked_in\x18\b \x01(\bR\blockedIn\x12\x1f\n" +
+	"\vamount_msat\x18\t \x01(\x04R\n" +
+	"amountMsat\"\x84\x02\n" +
 	"\x12ChannelConstraints\x12\x1b\n" +
 	"\tcsv_delay\x18\x01 \x01(\rR\bcsvDelay\x12(\n" +
 	"\x10chan_reserve_sat\x18\x02 \x01(\x04R\x0echanReserveSat\x12$\n" +

@@ -51,8 +51,8 @@ github.com/btcsuite/btclog v1.0.0 h1:sEkpKJMmfGiyZjADwEIgB1NSwMyfdD1FB8v6+w1T0Ns
 github.com/btcsuite/btclog v1.0.0/go.mod h1:w7xnGOhwT3lmrS4H3b/D1XAXxvh+tbhUm8xeHN2y3TQ=
 github.com/btcsuite/btclog/v2 v2.0.1-0.20250728225537-6090e87c6c5b h1:MQ+Q6sDy37V1wP1Yu79A5KqJutolqUGwA99UZWQDWZM=
 github.com/btcsuite/btclog/v2 v2.0.1-0.20250728225537-6090e87c6c5b/go.mod h1:XItGUfVOxotJL8kkuk2Hj3EVow5KCugXl3wWfQ6K0AE=
-github.com/btcsuite/btcwallet v0.19.1 h1:vLlnDD2VmPI/KrvM5kdDuLSHlaj5wHhCjAdzi0DcjoY=
-github.com/btcsuite/btcwallet v0.19.1/go.mod h1:9hfh3xmuF0eDnGhQFFWrZ+k4uRhGjDpkBz7l9oPmtpY=
+github.com/btcsuite/btcwallet v0.19.2-0.20261221124314-934764c93bf6 h1:cg/Iu8gQDvGeoB6fm3cqH5qM5UVhf5rZw67hMrLZP14=
+github.com/btcsuite/btcwallet v0.19.2-0.20261221124314-934764c93bf6/go.mod h1:9hfh3xmuF0eDnGhQFFWrZ+k4uRhGjDpkBz7l9oPmtpY=
 github.com/btcsuite/btcwallet/wallet/txauthor v1.5.0 h1:vAKS4ihfY45msSUkqBx/9pMDvbLz5R0peJvekKt8xyw=
 github.com/btcsuite/btcwallet/wallet/txauthor v1.5.0/go.mod h1:uQ6DTzEsVHpqxh+07QyWvtIOxKoaSR3rVO1wZOjUv20=
 github.com/btcsuite/btcwallet/wallet/txrules v1.3.0 h1:D5aGMwWIxdqek3xEJs4eOdMoh6iga2EI2xSlaXCdnNo=

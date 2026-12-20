@@ -195,3 +195,62 @@ func TestBolt12SharedHashSingleHtlc(t *testing.T) {
 		)
 	}
 }
+
+// TestBolt12AddInvoiceRefusesHashOfSet verifies that the registry refuses to
+// add an invoice under the payment hash of an open memory set, so the set
+// keeps its parts and completes. A cancel by that hash then still reaches the
+// set.
+func TestBolt12AddInvoiceRefusesHashOfSet(t *testing.T) {
+	t.Parallel()
+
+	ctx, _, preimage, pathID := newBolt12RegistryContext(t)
+	hash := preimage.Hash()
+
+	resolution, hodlChan, err := notifyBolt12ShardErr(
+		t, ctx, preimage, pathID, 1,
+	)
+	require.NoError(t, err)
+	require.Nil(t, resolution)
+
+	// A hold invoice under the hash of the set is refused.
+	hold := newInvoice(t, true, false)
+	hold.Terms.PaymentPreimage = nil
+	hold.Terms.PaymentAddr = [32]byte{0xdd}
+	_, err = ctx.registry.AddInvoice(t.Context(), hold, hash)
+	require.ErrorIs(t, err, invpkg.ErrDuplicateInvoice)
+	requireHeld(t, hodlChan)
+
+	// Part 2 completes the set, and both parts settle.
+	resolution, _, err = notifyBolt12ShardErr(t, ctx, preimage, pathID, 2)
+	require.NoError(t, err)
+	checkSettleResolution(t, resolution, preimage)
+	checkSettleResolution(t, receiveResolution(t, hodlChan), preimage)
+	requirePendingSettleRow(t, ctx, hash, 1, 2)
+}
+
+// TestBolt12CancelOfSetWithRefusedAdd verifies that after the registry
+// refused an invoice under the hash of an open memory set, a cancel by that
+// hash cancels the set and fails its held part.
+func TestBolt12CancelOfSetWithRefusedAdd(t *testing.T) {
+	t.Parallel()
+
+	ctx, _, preimage, pathID := newBolt12RegistryContext(t)
+	hash := preimage.Hash()
+
+	resolution, hodlChan, err := notifyBolt12ShardErr(
+		t, ctx, preimage, pathID, 1,
+	)
+	require.NoError(t, err)
+	require.Nil(t, resolution)
+
+	hold := newInvoice(t, true, false)
+	hold.Terms.PaymentPreimage = nil
+	hold.Terms.PaymentAddr = [32]byte{0xdd}
+	_, err = ctx.registry.AddInvoice(t.Context(), hold, hash)
+	require.ErrorIs(t, err, invpkg.ErrDuplicateInvoice)
+
+	require.NoError(t, ctx.registry.CancelInvoice(t.Context(), hash))
+	checkFailResolution(
+		t, receiveResolution(t, hodlChan), invpkg.ResultCanceled,
+	)
+}

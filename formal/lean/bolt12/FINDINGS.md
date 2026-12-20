@@ -1,6 +1,6 @@
 # Findings
 
-Divergences between the model and Go at 7b72fe5, all pinned with exact diffs
+Divergences between the model and Go at e3e9014, all pinned with exact diffs
 in `known_divergences.tsv`.
 
 ## D1: zero quantity under offer_quantity_max = 0 (51 vectors)
@@ -13,21 +13,21 @@ maximum. `computeInvoiceAmount` also rejects an explicit zero, on purpose
 Classification: policy choice in the codec reader. Theorem
 `checkInvreqQuantity_divergence` shows this is the only difference.
 
-## D2: CLTV aggregation in calcBlindedPathPolicies (181 vectors)
+## D2, D3: CLTV aggregation in calcBlindedPathPolicies (removed)
 
-The aggregate `cltv_expiry_delta` is summed in a `uint16`, so a sum of at
-least 2^16 is advertised modulo 2^16. The model states the BOLT 4 rule that
-the aggregate must not overflow and rejects the path. Example:
-`cltv_wrap_example` (one relay with delta 65535 and a final delta of 1).
+At 701fb05 the aggregate `cltv_expiry_delta` was summed in a `uint16` from
+a final delta cast down from `uint32`, so a total of at least 2^16 was
+advertised modulo 2^16 (D2, 181 vectors; D3, 36 vectors). The model states
+the BOLT 4 rule that the aggregate must not overflow. e3e9014 checks the
+final delta and each running total against the uint16 field, in the order
+the model now transcribes (per hop: base fee, fee rate, CLTV total). All
+217 pins were removed with it; the blinded path replay shows no divergence.
 
-## D3: MinFinalCLTVExpiryDelta cast (36 vectors)
-
-`buildBlindedPaymentPath` casts the `uint32` final delta to `uint16`. The
-model rejects a value of at least 2^16. Example: `minFinal_cast_example`.
-The value is local configuration.
-
-`buildPathPolicies_go_wraps` proves that, once the fees are accepted, D2
-and D3 are the only differences, and gives the Go value exactly.
+`wrapPathPolicies` keeps the earlier modulo-2^16 semantics as a model-only
+def: `pathPolicies_wrap_diff` proves it differs from the checked rule
+exactly where a value does not fit a uint16 (with the fees accepted), and
+`pathPolicies_wrap_agrees` that it agrees elsewhere. Mutants M31 and M32
+disable the two checks and are killed by the replay.
 
 ## Other results
 

@@ -14,8 +14,8 @@ functions.
 | `checkInvoiceAmountMeetsOffer` | `bolt12/validate.go` checkInvoiceAmountMeetsOffer |
 | `readerPrice` | the price guards of `bolt12.ValidateInvoiceRequestRead` (response branch) |
 | `baseFeeStep`, `feeRateStep` | `routing/blindedpath` calcNextTotalBaseFee, calcNextTotalFeeRate |
-| `pathPolicies` | calcBlindedPathPolicies (intended CLTV rule, see D2) |
-| `buildPathPolicies` | the payinfo of BuildBlindedPaymentPaths (intended cast rule, see D3) |
+| `pathPolicies` | calcBlindedPathPolicies (per-hop fee and CLTV checks) |
+| `buildPathPolicies` | the payinfo of BuildBlindedPaymentPaths |
 
 Each Go rejection site has its own `Err` constructor; the replays map each
 constructor to an `errors.Is` sentinel plus a message regexp, so a guard that
@@ -63,9 +63,9 @@ three replays by exact name, failing on "no tests to run".
   routes of 0 to 2 relays with wire-width policies. Go drops a route for any
   reason with one error, so at that level every model rejection matches the
   Go rejection; the `path_policies` replay checks the exact class.
-- `checkInvreqQuantityGo` and `buildPathPoliciesGo` are model-only mirrors of
-  the Go behaviour, used only to prove that the pinned divergences are the
-  whole difference.
+- `checkInvreqQuantityGo` (the Go quantity rule) and `wrapPathPolicies`
+  (the CLTV semantics before e3e9014) are model-only, used only to
+  characterise D1 and the removed D2/D3 exactly.
 
 ## Theorems (see axioms.txt for the full list)
 
@@ -81,9 +81,12 @@ three replays by exact name, failing on "no tests to run".
 - `feeRateStep_terms_fit`: two overflow flags of calcNextTotalFeeRate cannot
   fire for uint32 inputs (equivalent mutants M27, M28).
 - `pathPolicies_cltv`: an accepted path advertises exactly min_final + sum.
-- `checkInvreqQuantity_divergence`, `buildPathPolicies_go_agrees`,
-  `buildPathPolicies_go_wraps`: the divergence classes D1, D2, D3 exactly.
-- `cltv_wrap_example`, `minFinal_cast_example`, `quantity_zero_example`,
+- `foldChecked_ok`, `foldChecked_of_fold`, `foldChecked_overflow`: the
+  per-hop CLTV check accepts exactly the folds whose total fits.
+- `checkInvreqQuantity_divergence`, `pathPolicies_wrap_agrees`,
+  `pathPolicies_wrap_diff`: D1 and the removed D2/D3 classes exactly.
+- `cltv_wrap_example`, `minFinal_wrap_example`,
+  `cltv_before_later_fee_example`, `quantity_zero_example`,
   `quantity_unbounded_example`: concrete terms by `decide`.
 
 What the theorems do not cover: that the Go bodies equal the Lean defs

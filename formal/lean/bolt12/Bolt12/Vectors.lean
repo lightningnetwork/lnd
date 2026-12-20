@@ -110,7 +110,7 @@ def vFeeRate : List String :=
       (jOut jNat (feeRateStep c f))
 
 def vPolicies : List String :=
-  (prod dom16 (paths relayAtoms)).map fun (m, rs) =>
+  (prod domFinal (paths relayAtoms)).map fun (m, rs) =>
     line "path_policies" ("m=" ++ jNat m ++ ",r=" ++ idRelays rs)
       (jObj [("min_final", jNat m),
              ("relays", "[" ++ ",".intercalate (rs.map jRelay) ++ "]")])

@@ -25,13 +25,18 @@
 'Bolt12.foldRelays_ok' depends on axioms: [propext, Classical.choice, Quot.sound]
 'Bolt12.cltvSum_append' depends on axioms: [propext, Quot.sound]
 'Bolt12.cltvSum_reverse' depends on axioms: [propext, Quot.sound]
+'Bolt12.foldChecked_cons' does not depend on any axioms
+'Bolt12.foldChecked_ok' depends on axioms: [propext, Quot.sound]
+'Bolt12.foldChecked_of_fold' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Bolt12.foldChecked_overflow' depends on axioms: [propext, Quot.sound]
 'Bolt12.pathPolicies_ok' depends on axioms: [propext, Quot.sound]
 'Bolt12.pathPolicies_cltv' depends on axioms: [propext, Classical.choice, Quot.sound]
 'Bolt12.foldRelays_mono' depends on axioms: [propext, Quot.sound]
 'Bolt12.foldRelays_cons_mono' depends on axioms: [propext, Quot.sound]
-'Bolt12.buildPathPolicies_go_agrees' depends on axioms: [propext, Quot.sound]
-'Bolt12.buildPathPolicies_go_wraps' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Bolt12.pathPolicies_wrap_agrees' depends on axioms: [propext, Quot.sound]
+'Bolt12.pathPolicies_wrap_diff' depends on axioms: [propext, Classical.choice, Quot.sound]
 'Bolt12.cltv_wrap_example' does not depend on any axioms
-'Bolt12.minFinal_cast_example' does not depend on any axioms
+'Bolt12.minFinal_wrap_example' does not depend on any axioms
+'Bolt12.cltv_before_later_fee_example' does not depend on any axioms
 'Bolt12.quantity_zero_example' does not depend on any axioms
 'Bolt12.quantity_unbounded_example' does not depend on any axioms

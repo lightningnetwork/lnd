@@ -60,16 +60,30 @@ var (
 	noPathPattern = regexp.MustCompile(
 		`^could not build any blinded paths$`,
 	)
+
+	matchCltv = []leanvec.Matcher{
+		{
+			Ctor:     "finalCltvOverflow",
+			Sentinel: errInvalidBlindedPath,
+			Pattern: regexp.MustCompile(`: final CLTV delta \d+ ` +
+				`exceeds the maximum of 65535$`),
+		},
+		{
+			Ctor:     "cltvOverflow",
+			Sentinel: errInvalidBlindedPath,
+			Pattern: regexp.MustCompile(`: total CLTV delta \d+ ` +
+				`exceeds the maximum of 65535$`),
+		},
+	}
 )
 
 // leanErrMatchers maps each Err constructor that a kind can return to its
-// Go error. The intended constructors cltvOverflow and minFinalTruncated
-// have no Go site.
+// Go error.
 var leanErrMatchers = map[string][]leanvec.Matcher{
 	"base_fee_step": matchBaseFee,
 	"fee_rate_step": matchFeeRate,
-	"path_policies": append(append([]leanvec.Matcher{}, matchBaseFee...),
-		matchFeeRate...),
+	"path_policies": append(append(append([]leanvec.Matcher{},
+		matchBaseFee...), matchFeeRate...), matchCltv...),
 }
 
 // leanPayInfo is the aggregate payinfo, in the layout of the model.
@@ -179,9 +193,7 @@ func leanBuildPath(t *testing.T, in *leanPathIn) (*leanPayInfo, error) {
 
 // TestBlindedPathLeanVectors replays the vectors of the Lean BOLT 12 model
 // (formal/lean/bolt12) against calcNextTotalBaseFee, calcNextTotalFeeRate,
-// calcBlindedPathPolicies and BuildBlindedPaymentPaths. The model states
-// the intended CLTV rule (no silent uint16 wrap), so the wrap shows as the
-// pinned divergences D2 and D3.
+// calcBlindedPathPolicies and BuildBlindedPaymentPaths.
 func TestBlindedPathLeanVectors(t *testing.T) {
 	t.Parallel()
 
@@ -218,7 +230,7 @@ func TestBlindedPathLeanVectors(t *testing.T) {
 				}
 			}
 			base, rate, cltv, err := calcBlindedPathPolicies(
-				relays, uint16(in.MinFinal),
+				relays, in.MinFinal,
 			)
 			goOutcome = leanResult(
 				t, v.Kind, &leanPayInfo{base, rate, cltv}, err,

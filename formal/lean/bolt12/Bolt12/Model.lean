@@ -3,7 +3,7 @@ BOLT 12 receive: amount, quantity and price guards.
 
 One `def` per Go function, one `Err` constructor per Go rejection site.
 Go `uint64` values are `Nat` below `W64`; every `bits.Mul64` overflow guard
-is an explicit branch on `a * b ≥ W64`. Line numbers are at anchor 7b72fe5.
+is an explicit branch on `a * b ≥ W64`. Line numbers are at anchor e3e9014.
 
 The model states the Go behaviour, except `checkInvreqQuantity`, which
 states the BOLT 12 reader rule that the Go code quotes at
@@ -54,20 +54,20 @@ inductive Err where
   | invoiceAmountOverflow
   /-- bolt12/validate.go:1839 `ErrAmountBelowExpected` "below expected". -/
   | invoiceAmountBelow
-  /-- routing/blindedpath/blinded_path.go:949 aggregate base fee overflows uint64. -/
+  /-- routing/blindedpath/blinded_path.go:965 aggregate base fee overflows uint64. -/
   | baseFeeOverflow
-  /-- routing/blindedpath/blinded_path.go:955 aggregate base fee exceeds uint32. -/
+  /-- routing/blindedpath/blinded_path.go:971 aggregate base fee exceeds uint32. -/
   | baseFeeExceeds
-  /-- routing/blindedpath/blinded_path.go:986 aggregate fee rate overflows uint64. -/
+  /-- routing/blindedpath/blinded_path.go:1002 aggregate fee rate overflows uint64. -/
   | feeRateOverflow
-  /-- routing/blindedpath/blinded_path.go:992 aggregate fee rate exceeds uint32. -/
+  /-- routing/blindedpath/blinded_path.go:1008 aggregate fee rate exceeds uint32. -/
   | feeRateExceeds
-  /-- INTENDED, no Go site: aggregate CLTV delta does not fit the uint16
-  payinfo field (BOLT 4: the sums MUST not overflow). -/
+  /-- routing/blindedpath/blinded_path.go:933 total CLTV delta exceeds the
+  uint16 payinfo field (BOLT 4: the sums MUST not overflow). -/
   | cltvOverflow
-  /-- INTENDED, no Go site: MinFinalCLTVExpiryDelta does not fit the uint16
-  that blinded_path.go:199 casts it to. -/
-  | minFinalTruncated
+  /-- routing/blindedpath/blinded_path.go:902 final CLTV delta exceeds the
+  uint16 payinfo field. -/
+  | finalCltvOverflow
   deriving DecidableEq, Repr
 
 /-- The wire name of each constructor, used in vectors.jsonl. -/
@@ -93,7 +93,7 @@ def Err.name : Err → String
   | .feeRateOverflow => "feeRateOverflow"
   | .feeRateExceeds => "feeRateExceeds"
   | .cltvOverflow => "cltvOverflow"
-  | .minFinalTruncated => "minFinalTruncated"
+  | .finalCltvOverflow => "finalCltvOverflow"
 
 /-- The first failing guard of an ordered list, as Go returns it. -/
 def firstFailure : List (Bool × Err) → Except Err Unit

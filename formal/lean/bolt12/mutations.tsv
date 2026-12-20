@@ -1,5 +1,5 @@
 # Guard mutations of the Go functions that the replays cover. One mutant per
-# line: id, file:line (at 7b72fe5), exact text on that line, replacement,
+# line: id, file:line (at e3e9014), exact text on that line, replacement,
 # package, replay test, expectation. mutate.sh applies each mutant alone,
 # runs the replay, and restores the file.
 #
@@ -32,14 +32,15 @@ M18	bolt12/validate.go:1817	!inv.OfferAmount.IsSome()	inv.OfferAmount.IsSome()	.
 M19	bolt12/validate.go:1823	inv.OfferCurrency.IsSome()	inv.OfferCurrency.IsSome() && false	./bolt12	TestBolt12LeanVectors	killed
 M20	bolt12/validate.go:1833	hi != 0	hi > 1	./bolt12	TestBolt12LeanVectors	killed
 M21	bolt12/validate.go:1838	invAmt < expectedAmt	invAmt <= expectedAmt	./bolt12	TestBolt12LeanVectors	killed
-M22	routing/blindedpath/blinded_path.go:904	i >= 0	i > 0	./routing/blindedpath	TestBlindedPathLeanVectors	killed
-M23	routing/blindedpath/blinded_path.go:948	!baseTermOK	!(baseTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
-M24	routing/blindedpath/blinded_path.go:948	!totalTermOK	!(totalTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
-M25	routing/blindedpath/blinded_path.go:948	!roundingOK	!(roundingOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
-M26	routing/blindedpath/blinded_path.go:954	total > math.MaxUint32	total >= math.MaxUint32	./routing/blindedpath	TestBlindedPathLeanVectors	killed
-M27	routing/blindedpath/blinded_path.go:985	!sumTermOK	!(sumTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	equivalent
-M28	routing/blindedpath/blinded_path.go:985	!productTermOK	!(productTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	equivalent
-M29	routing/blindedpath/blinded_path.go:985	!termsSumOK	!(termsSumOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
-M30	routing/blindedpath/blinded_path.go:991	total > math.MaxUint32	total >= math.MaxUint32	./routing/blindedpath	TestBlindedPathLeanVectors	killed
-M31	routing/blindedpath/blinded_path.go:921	totalCLTV += info.CltvExpiryDelta	if uint32(totalCLTV)+uint32(info.CltvExpiryDelta) > math.MaxUint16 { return 0, 0, 0, errInvalidBlindedPath }; totalCLTV += info.CltvExpiryDelta	./routing/blindedpath	TestBlindedPathLeanVectors	killed
-M32	routing/blindedpath/blinded_path.go:199	uint16(cfg.MinFinalCLTVExpiryDelta)	uint16(min(cfg.MinFinalCLTVExpiryDelta, math.MaxUint16))	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M22	routing/blindedpath/blinded_path.go:911	i >= 0	i > 0	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M23	routing/blindedpath/blinded_path.go:964	!baseTermOK	!(baseTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M24	routing/blindedpath/blinded_path.go:964	!totalTermOK	!(totalTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M25	routing/blindedpath/blinded_path.go:964	!roundingOK	!(roundingOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M26	routing/blindedpath/blinded_path.go:970	total > math.MaxUint32	total >= math.MaxUint32	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M27	routing/blindedpath/blinded_path.go:1001	!sumTermOK	!(sumTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	equivalent
+M28	routing/blindedpath/blinded_path.go:1001	!productTermOK	!(productTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	equivalent
+M29	routing/blindedpath/blinded_path.go:1001	!termsSumOK	!(termsSumOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M30	routing/blindedpath/blinded_path.go:1007	total > math.MaxUint32	total >= math.MaxUint32	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M31	routing/blindedpath/blinded_path.go:932	totalCLTV > math.MaxUint16	totalCLTV > math.MaxUint16 && false	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M32	routing/blindedpath/blinded_path.go:901	totalCLTV > math.MaxUint16	totalCLTV > math.MaxUint16 && false	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M33	routing/blindedpath/blinded_path.go:932	totalCLTV > math.MaxUint16	totalCLTV >= math.MaxUint16	./routing/blindedpath	TestBlindedPathLeanVectors	killed

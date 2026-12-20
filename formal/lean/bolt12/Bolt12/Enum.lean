@@ -24,7 +24,12 @@ point where base * 10^6 crosses 2^64. -/
 def domBase : List Nat :=
   dom64 ++ [(W64 - 1) / 1000000, (W64 - 1) / 1000000 + 1]
 
-/-- MinFinalCLTVExpiryDelta is a uint32 that Go casts to uint16. -/
+/-- MinFinalCLTVExpiryDelta for calcBlindedPathPolicies: a uint32 checked
+against the uint16 payinfo field, so both widths' boundaries. -/
+def domFinal : List Nat :=
+  dom16 ++ [W16, W32 - 2, W32 - 1]
+
+/-- MinFinalCLTVExpiryDelta for the whole-path replay. -/
 def domMinFinal : List Nat :=
   [0, 1, 144, W16 - 1, W16, W32 - 1]
 

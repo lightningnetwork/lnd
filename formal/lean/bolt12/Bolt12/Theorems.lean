@@ -366,24 +366,100 @@ theorem cltvSum_reverse (rs : List Relay) : cltvSum rs.reverse = cltvSum rs := b
   | nil => rfl
   | cons r rs ih => simp [List.reverse_cons, cltvSum_append, ih, cltvSum]; omega
 
+theorem foldChecked_cons (r : Relay) (rs : List Relay) (b f c : Nat) :
+    foldChecked (r :: rs) b f c =
+      (baseFeeStep b r.base r.rate).bind fun b' =>
+        (feeRateStep f r.rate).bind fun f' =>
+          if c + r.cltv ≥ W16 then .error .cltvOverflow
+          else foldChecked rs b' f' (c + r.cltv) := by
+  rw [foldChecked.eq_2]; rfl
+
+/-- An accepted checked fold is the plain fold, and its total fits. -/
+theorem foldChecked_ok {rs : List Relay} {b f c : Nat} {p : PayInfo}
+    (hc : c < W16) (h : foldChecked rs b f c = .ok p) :
+    foldRelays rs b f c = .ok p ∧ p.cltv < W16 := by
+  induction rs generalizing b f c with
+  | nil =>
+    rw [foldChecked.eq_1] at h
+    cases h
+    exact ⟨foldRelays.eq_1 _ _ _, hc⟩
+  | cons r rs ih =>
+    rw [foldChecked_cons] at h
+    rw [foldRelays_cons]
+    cases hb : baseFeeStep b r.base r.rate with
+    | error e => rw [hb] at h; cases h
+    | ok b' =>
+      rw [hb] at h
+      cases hf : feeRateStep f r.rate with
+      | error e => rw [hf] at h; cases h
+      | ok f' =>
+        rw [hf] at h
+        simp only [Except.bind] at h ⊢
+        by_cases ho : c + r.cltv ≥ W16
+        · rw [if_pos ho] at h; cases h
+        · rw [if_neg ho] at h
+          exact ih (by omega) h
+
+/-- A plain fold whose total fits is accepted by the checked fold. -/
+theorem foldChecked_of_fold {rs : List Relay} {b f c : Nat} {p : PayInfo}
+    (h : foldRelays rs b f c = .ok p) (hp : p.cltv < W16) :
+    foldChecked rs b f c = .ok p := by
+  induction rs generalizing b f c with
+  | nil => rw [foldRelays.eq_1] at h; rw [foldChecked.eq_1]; exact h
+  | cons r rs ih =>
+    rw [foldRelays_cons] at h
+    rw [foldChecked_cons]
+    cases hb : baseFeeStep b r.base r.rate with
+    | error e => rw [hb] at h; cases h
+    | ok b' =>
+      rw [hb] at h
+      cases hf : feeRateStep f r.rate with
+      | error e => rw [hf] at h; cases h
+      | ok f' =>
+        rw [hf] at h
+        simp only [Except.bind] at h ⊢
+        have := (foldRelays_ok h).1
+        rw [if_neg (by omega)]
+        exact ih h
+
+/-- A plain fold whose total does not fit is rejected by the checked fold
+with cltvOverflow, when the start fits. -/
+theorem foldChecked_overflow {rs : List Relay} {b f c : Nat} {p : PayInfo}
+    (hc : c < W16) (h : foldRelays rs b f c = .ok p) (hp : W16 ≤ p.cltv) :
+    foldChecked rs b f c = .error .cltvOverflow := by
+  induction rs generalizing b f c with
+  | nil => rw [foldRelays.eq_1] at h; cases h; simp at hp; omega
+  | cons r rs ih =>
+    rw [foldRelays_cons] at h
+    rw [foldChecked_cons]
+    cases hb : baseFeeStep b r.base r.rate with
+    | error e => rw [hb] at h; cases h
+    | ok b' =>
+      rw [hb] at h
+      cases hf : feeRateStep f r.rate with
+      | error e => rw [hf] at h; cases h
+      | ok f' =>
+        rw [hf] at h
+        simp only [Except.bind] at h ⊢
+        by_cases ho : c + r.cltv ≥ W16
+        · rw [if_pos ho]
+        · rw [if_neg ho]
+          exact ih (by omega) h
+
 theorem pathPolicies_ok {rs : List Relay} {m : Nat} {p : PayInfo}
     (h : pathPolicies rs m = .ok p) :
-    foldRelays rs.reverse 0 0 m = .ok p ∧ p.cltv < W16 := by
+    m < W16 ∧ foldRelays rs.reverse 0 0 m = .ok p ∧ p.cltv < W16 := by
   unfold pathPolicies at h
-  cases hq : foldRelays rs.reverse 0 0 m with
-  | error e => rw [hq] at h; cases h
-  | ok q =>
-    rw [hq] at h
-    simp only [bind, Except.bind] at h
-    by_cases hc : q.cltv ≥ W16
-    · rw [if_pos hc] at h; cases h
-    · rw [if_neg hc] at h; cases h; exact ⟨rfl, by omega⟩
+  by_cases hm : m ≥ W16
+  · rw [if_pos hm] at h; cases h
+  · rw [if_neg hm] at h
+    exact ⟨by omega, foldChecked_ok (by omega) h⟩
 
 /-- An accepted path advertises the exact CLTV sum, and it fits the uint16
 payinfo field. -/
 theorem pathPolicies_cltv {rs : List Relay} {m : Nat} {p : PayInfo}
     (h : pathPolicies rs m = .ok p) : p.cltv = m + cltvSum rs ∧ p.cltv < W16 := by
-  obtain ⟨hq, hlt⟩ := pathPolicies_ok h
+  obtain ⟨_, hq, hlt⟩ := pathPolicies_ok h
   have := (foldRelays_ok hq).1
   rw [cltvSum_reverse] at this
   exact ⟨this, hlt⟩
@@ -433,30 +509,27 @@ theorem foldRelays_cons_mono {r : Relay} {rs : List Relay} {b f c : Nat}
       have := (baseFeeStep_ok e).2.2
       have := (feeRateStep_ok g).2.2
       exact foldRelays_mono (by omega) (by omega) h h'
-/-- When the intended rule accepts, Go computes the same payinfo. -/
-theorem buildPathPolicies_go_agrees {rs : List Relay} {m : Nat} {p : PayInfo}
-    (h : buildPathPolicies rs m = .ok p) : buildPathPoliciesGo rs m = .ok p := by
-  unfold buildPathPolicies at h
-  by_cases hm : m ≥ W16
-  · rw [if_pos hm] at h; cases h
-  · rw [if_neg hm] at h
-    obtain ⟨hq, hlt⟩ := pathPolicies_ok h
-    unfold buildPathPoliciesGo
-    rw [Nat.mod_eq_of_lt (by omega), hq]
-    simp only [bind, Except.bind]
-    rw [Nat.mod_eq_of_lt hlt]
+/-- Where the checked rule accepts, the modulo-2^16 semantics computes the
+same payinfo. -/
+theorem pathPolicies_wrap_agrees {rs : List Relay} {m : Nat} {p : PayInfo}
+    (h : pathPolicies rs m = .ok p) : wrapPathPolicies rs m = .ok p := by
+  obtain ⟨hm, hq, hlt⟩ := pathPolicies_ok h
+  unfold wrapPathPolicies
+  rw [Nat.mod_eq_of_lt hm, hq]
+  simp only [bind, Except.bind]
+  rw [Nat.mod_eq_of_lt hlt]
 
-/-- Go wraps the CLTV sum modulo 2^16, and the intended rule rejects it,
-exactly when the final delta or the sum does not fit a uint16. With the
-fees accepted, these are the only divergences (D2, D3). -/
-theorem buildPathPolicies_go_wraps {rs : List Relay} {m : Nat} {p : PayInfo}
-    (h : buildPathPoliciesGo rs m = .ok p) :
+/-- The modulo-2^16 semantics and the checked rule differ exactly when the
+final delta or the total does not fit a uint16, with the fees accepted:
+the checked rule then rejects with finalCltvOverflow or cltvOverflow. -/
+theorem pathPolicies_wrap_diff {rs : List Relay} {m : Nat} {p : PayInfo}
+    (h : wrapPathPolicies rs m = .ok p) :
     p.cltv = (m % W16 + cltvSum rs) % W16 ∧
-      (m < W16 ∧ m + cltvSum rs < W16 → buildPathPolicies rs m = .ok p) ∧
-      (W16 ≤ m → buildPathPolicies rs m = .error .minFinalTruncated) ∧
+      (m < W16 ∧ m + cltvSum rs < W16 → pathPolicies rs m = .ok p) ∧
+      (W16 ≤ m → pathPolicies rs m = .error .finalCltvOverflow) ∧
       (m < W16 → W16 ≤ m + cltvSum rs →
-        buildPathPolicies rs m = .error .cltvOverflow) := by
-  unfold buildPathPoliciesGo at h
+        pathPolicies rs m = .error .cltvOverflow) := by
+  unfold wrapPathPolicies at h
   cases hq : foldRelays rs.reverse 0 0 (m % W16) with
   | error e => rw [hq] at h; cases h
   | ok q =>
@@ -478,35 +551,40 @@ theorem buildPathPolicies_go_wraps {rs : List Relay} {m : Nat} {p : PayInfo}
         omega
     refine ⟨by dsimp only; rw [hf], ?_, ?_, ?_⟩
     · intro ⟨hm, hs⟩
-      unfold buildPathPolicies pathPolicies
-      rw [if_neg (by omega), hq']
-      simp only [bind, Except.bind]
-      rw [if_neg (by omega)]
+      unfold pathPolicies
+      rw [if_neg (by omega), foldChecked_of_fold hq' (by dsimp only; omega)]
       congr 1
       rw [hf, Nat.mod_eq_of_lt hm, Nat.mod_eq_of_lt hs]
     · intro hm
-      unfold buildPathPolicies
+      unfold pathPolicies
       rw [if_pos hm]
     · intro hm hs
-      unfold buildPathPolicies pathPolicies
-      rw [if_neg (by omega), hq']
-      simp only [bind, Except.bind]
-      rw [if_pos (by omega)]
+      unfold pathPolicies
+      rw [if_neg (by omega)]
+      exact foldChecked_overflow hm hq' (by dsimp only; omega)
 
 /-! ## Negative results on concrete terms -/
 
-/-- One hop with the uint16 maximum delta and a final delta of 1: Go
-advertises a total delta of 0, the intended rule rejects the path. -/
+/-- One hop with the uint16 maximum delta and a final delta of 1: the
+modulo-2^16 semantics gives a total of 0, the checked rule rejects. -/
 theorem cltv_wrap_example :
-    buildPathPoliciesGo [⟨0, 0, 65535⟩] 1 = .ok ⟨0, 0, 0⟩ ∧
-      buildPathPolicies [⟨0, 0, 65535⟩] 1 = .error .cltvOverflow := by
+    wrapPathPolicies [⟨0, 0, 65535⟩] 1 = .ok ⟨0, 0, 0⟩ ∧
+      pathPolicies [⟨0, 0, 65535⟩] 1 = .error .cltvOverflow := by
   decide
 
-/-- A typical hop (delta 144) behind a final delta of 65536: the cast
-truncates it to 0, so Go advertises 144. -/
-theorem minFinal_cast_example :
-    buildPathPoliciesGo [⟨1000, 100, 144⟩] 65536 = .ok ⟨1000, 100, 144⟩ ∧
-      buildPathPolicies [⟨1000, 100, 144⟩] 65536 = .error .minFinalTruncated := by
+/-- A typical hop (delta 144) behind a final delta of 65536: the
+modulo-2^16 semantics gives 144, the checked rule rejects. -/
+theorem minFinal_wrap_example :
+    wrapPathPolicies [⟨1000, 100, 144⟩] 65536 = .ok ⟨1000, 100, 144⟩ ∧
+      pathPolicies [⟨1000, 100, 144⟩] 65536 = .error .finalCltvOverflow := by
+  decide
+
+/-- The CLTV check runs per hop, after that hop's fees: a total that
+overflows at the first hop Go visits is reported before a fee error of a
+later hop. -/
+theorem cltv_before_later_fee_example :
+    pathPolicies [⟨18446744073709551615, 0, 0⟩, ⟨0, 0, 65535⟩] 1 =
+      .error .cltvOverflow := by
   decide
 
 /-- BOLT 12 lets `offer_quantity_max = 0` take `invreq_quantity = 0`; Go

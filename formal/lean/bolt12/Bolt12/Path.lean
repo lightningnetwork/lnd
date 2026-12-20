@@ -2,12 +2,11 @@
 Blinded payment path policy aggregation (routing/blindedpath/blinded_path.go).
 
 The fee steps mirror Go, with each `mulUint64`/`addUint64` overflow flag as
-an explicit branch on the wrapped value that Go computes. The CLTV sum states
-the INTENDED rule: BOLT 4 says the aggregate sums MUST not overflow, and the
-payinfo field is a uint16, so an aggregate that does not fit is an error
-(`cltvOverflow`), as is a final delta that does not fit the uint16 it is cast
-to (`minFinalTruncated`). Go computes both modulo 2^16; the replay pins
-every vector where the two differ (FINDINGS.md, D2 and D3).
+an explicit branch on the wrapped value that Go computes. The CLTV sum
+follows BOLT 4 (the aggregate sums MUST not overflow): the payinfo field is
+a uint16, so a final delta or a running total that does not fit is an
+error. Go has these checks since e3e9014; `wrapPathPolicies` keeps the
+earlier modulo-2^16 semantics for the theorems that characterise it.
 -/
 import Bolt12.Model
 
@@ -16,13 +15,13 @@ namespace Bolt12
 /-- 10^6, `oneMillion` (blinded_path.go:25). -/
 def million : Nat := 1000000
 
-/-- `mulUint64` (blinded_path.go:1001): the wrapped product and its ok flag. -/
+/-- `mulUint64` (blinded_path.go:1017): the wrapped product and its ok flag. -/
 def mul64 (a b : Nat) : Nat × Bool := ((a * b) % W64, decide (a * b < W64))
 
-/-- `addUint64` (blinded_path.go:1008): the wrapped sum and its ok flag. -/
+/-- `addUint64` (blinded_path.go:1024): the wrapped sum and its ok flag. -/
 def add64 (a b : Nat) : Nat × Bool := ((a + b) % W64, decide (a + b < W64))
 
-/-- blinded_path.go:932 calcNextTotalBaseFee. `base` is a uint64
+/-- blinded_path.go:948 calcNextTotalBaseFee. `base` is a uint64
 (MilliSatoshi); `cur` and `rate` are uint32. -/
 def baseFeeStep (cur base rate : Nat) : Except Err Nat :=
   let baseTerm := mul64 base million
@@ -35,7 +34,7 @@ def baseFeeStep (cur base rate : Nat) : Except Err Nat :=
     let total := rounded.1 / million
     if total > W32 - 1 then .error .baseFeeExceeds else .ok total
 
-/-- blinded_path.go:968 calcNextTotalFeeRate. `cur` and `rate` are uint32. -/
+/-- blinded_path.go:984 calcNextTotalFeeRate. `cur` and `rate` are uint32. -/
 def feeRateStep (cur rate : Nat) : Except Err Nat :=
   let sumTerm := mul64 (cur + rate) million
   let prodTerm := mul64 cur rate
@@ -62,9 +61,9 @@ structure PayInfo where
   cltv : Nat
   deriving DecidableEq, Repr
 
-/-- The loop of calcBlindedPathPolicies (blinded_path.go:904-922) over the
-relays in the order Go visits them (last hop first). The CLTV sum is kept in
-`Nat`; the intended overflow check is in `pathPolicies`. -/
+/-- The fee loop of calcBlindedPathPolicies (blinded_path.go:911-939) over
+the relays in the order Go visits them (last hop first), without the CLTV
+check. The CLTV sum is kept in `Nat`. -/
 def foldRelays : List Relay → Nat → Nat → Nat → Except Err PayInfo
   | [], b, f, c => .ok ⟨b, f, c⟩
   | r :: rs, b, f, c => do
@@ -72,24 +71,31 @@ def foldRelays : List Relay → Nat → Nat → Nat → Except Err PayInfo
     let f' ← feeRateStep f r.rate
     foldRelays rs b' f' (c + r.cltv)
 
-/-- blinded_path.go:891 calcBlindedPathPolicies with the INTENDED CLTV rule:
-an aggregate CLTV delta that does not fit the uint16 payinfo field is an
-error, checked after the fee loop. `relays` is in path order. -/
-def pathPolicies (relays : List Relay) (minFinal : Nat) : Except Err PayInfo := do
-  let p ← foldRelays relays.reverse 0 0 minFinal
-  if p.cltv ≥ W16 then .error .cltvOverflow else .ok p
+/-- The loop of calcBlindedPathPolicies (blinded_path.go:911-939): per hop,
+the base fee step, the fee rate step, then the CLTV total check. -/
+def foldChecked : List Relay → Nat → Nat → Nat → Except Err PayInfo
+  | [], b, f, c => .ok ⟨b, f, c⟩
+  | r :: rs, b, f, c => do
+    let b' ← baseFeeStep b r.base r.rate
+    let f' ← feeRateStep f r.rate
+    if c + r.cltv ≥ W16 then .error .cltvOverflow
+    else foldChecked rs b' f' (c + r.cltv)
 
-/-- The payinfo part of buildBlindedPaymentPath (blinded_path.go:198-200)
-with the INTENDED rule for the uint16 cast of MinFinalCLTVExpiryDelta (a
-uint32): a value that does not fit is an error, not truncated. -/
+/-- blinded_path.go:892 calcBlindedPathPolicies. `relays` is in path order;
+`minFinal` is the uint32 MinFinalCLTVExpiryDelta. -/
+def pathPolicies (relays : List Relay) (minFinal : Nat) : Except Err PayInfo :=
+  if minFinal ≥ W16 then .error .finalCltvOverflow
+  else foldChecked relays.reverse 0 0 minFinal
+
+/-- The payinfo of BuildBlindedPaymentPaths (blinded_path.go:198-200), which
+passes MinFinalCLTVExpiryDelta to calcBlindedPathPolicies unchanged. -/
 def buildPathPolicies (relays : List Relay) (minFinal : Nat) : Except Err PayInfo :=
-  if minFinal ≥ W16 then .error .minFinalTruncated
-  else pathPolicies relays minFinal
+  pathPolicies relays minFinal
 
-/-- MODEL-ONLY: the Go semantics of the CLTV sum, which wraps the cast and
-every addition modulo 2^16. Used only to prove that D2 and D3 are the whole
-difference from the intended rule. -/
-def buildPathPoliciesGo (relays : List Relay) (minFinal : Nat) : Except Err PayInfo := do
+/-- MODEL-ONLY: the CLTV semantics before e3e9014, which reduced the final
+delta and every addition modulo 2^16. The theorems show it differs from
+`pathPolicies` exactly where a value does not fit a uint16. -/
+def wrapPathPolicies (relays : List Relay) (minFinal : Nat) : Except Err PayInfo := do
   let p ← foldRelays relays.reverse 0 0 (minFinal % W16)
   .ok { p with cltv := p.cltv % W16 }
 

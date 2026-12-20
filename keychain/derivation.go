@@ -120,6 +120,15 @@ const (
 	// preventing others from having full access to the tower just as a
 	// result of knowing the node key.
 	KeyFamilyTowerID KeyFamily = 9
+
+	// KeyFamilyReceiveSecret is the family of keys that the receive
+	// secrets of this node are derived from: the ECDH of the key at index
+	// i with ReceiveSecretPoint gives the receive root of epoch i, see
+	// DeriveReceiveRoot. The RPC servers refuse to operate on this family
+	// unless the caller's macaroon carries the dedicated receive key
+	// permission, which only the macaroon a watch-only node uses to reach
+	// its remote signer is baked with. Index 0 is not used.
+	KeyFamilyReceiveSecret KeyFamily = 10
 )
 
 // VersionZeroKeyFamilies is a slice of all the known key families for first
@@ -135,6 +144,7 @@ var VersionZeroKeyFamilies = []KeyFamily{
 	KeyFamilyBaseEncryption,
 	KeyFamilyTowerSession,
 	KeyFamilyTowerID,
+	KeyFamilyReceiveSecret,
 }
 
 // KeyLocator is a two-tuple that can be used to derive *any* key that has ever

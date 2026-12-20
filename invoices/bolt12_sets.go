@@ -284,10 +284,21 @@ func (i *InvoiceRegistry) updateBolt12Set(ctx context.Context,
 	default:
 		row, err := i.idb.LookupInvoice(ctx, InvoiceRefByHash(hash))
 		switch {
+		// A canceled row of the set's own invoice gets no later update
+		// that notifies the held HTLCs, so they fail here. A settled
+		// row settles them when the link replays the HTLC whose write
+		// lost its ack.
 		case err == nil && isOwnBolt12Row(&row, entry):
 			delete(i.bolt12Sets, hash)
 
-			return bolt12SetUpdate{}, nil
+			var update bolt12SetUpdate
+			if row.State == ContractCanceled {
+				update.failed = heldBolt12Htlcs(
+					entry, ResultCanceled,
+				)
+			}
+
+			return update, nil
 
 		case err == nil:
 			delete(i.bolt12Sets, hash)

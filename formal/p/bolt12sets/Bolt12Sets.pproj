@@ -1,0 +1,13 @@
+<Project>
+<ProjectName>Bolt12SetsModels</ProjectName>
+<InputFiles>
+<PFile>src/types.p</PFile>
+<PFile>src/world.p</PFile>
+<PFile>src/registry.p</PFile>
+<PFile>src/actors.p</PFile>
+<PFile>src/monitors.p</PFile>
+<PFile>test/matrix_test.p</PFile>
+<PFile>test/table_export.p</PFile>
+</InputFiles>
+<OutputDir>PGenerated</OutputDir>
+</Project>

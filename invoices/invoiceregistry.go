@@ -663,6 +663,17 @@ func (i *InvoiceRegistry) AddInvoice(ctx context.Context, invoice *Invoice,
 	ref := InvoiceRefByHash(paymentHash)
 	log.Debugf("Invoice%v: added with terms %v", ref, invoice.Terms)
 
+	// An open BOLT 12 memory set has no row yet, but it holds the hash. A
+	// row of another invoice would end the set, so the newcomer fails, as
+	// it does against a row.
+	i.bolt12SetsMtx.Lock()
+	_, inSet := i.bolt12Sets[paymentHash]
+	i.bolt12SetsMtx.Unlock()
+	if inSet {
+		i.Unlock()
+		return 0, ErrDuplicateInvoice
+	}
+
 	addIndex, err := i.idb.AddInvoice(ctx, invoice, paymentHash)
 	if err != nil {
 		i.Unlock()

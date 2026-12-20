@@ -1,0 +1,45 @@
+# Guard mutations of the Go functions that the replays cover. One mutant per
+# line: id, file:line (at 701fb05), exact text on that line, replacement,
+# package, replay test, expectation. mutate.sh applies each mutant alone,
+# runs the replay, and restores the file.
+#
+# Expectation "killed": the replay must fail. "equivalent": the guard can
+# never fire for the input widths (proved in Lean, Theorems.lean
+# feeRateStep_terms_fit), so the replay must pass; it fails the script if
+# the mutant is killed, because then the proof or the widths changed.
+#
+# A flag is disabled as !(flag || true), since Go refuses an unused variable.
+#
+# id	file:line	old	new	package	test	expect
+M01	bolt12handler/generate.go:422	quantity == 0	quantity == 0 && false	./bolt12handler	TestBolt12HandlerLeanVectors	killed
+M02	bolt12handler/generate.go:435	ir.OfferCurrency.IsSome()	ir.OfferCurrency.IsSome() && false	./bolt12handler	TestBolt12HandlerLeanVectors	killed
+M03	bolt12handler/generate.go:440	!ir.OfferAmount.IsSome()	!ir.OfferAmount.IsSome() && false	./bolt12handler	TestBolt12HandlerLeanVectors	killed
+M04	bolt12handler/generate.go:455	hi != 0	hi > 1	./bolt12handler	TestBolt12HandlerLeanVectors	killed
+M05	bolt12handler/reconstruct.go:190	offer.OfferCurrency.IsSome()	offer.OfferCurrency.IsSome() && false	./bolt12handler	TestBolt12HandlerLeanVectors	killed
+M06	bolt12handler/reconstruct.go:196	offer.OfferAmount.IsNone()	offer.OfferAmount.IsSome()	./bolt12handler	TestBolt12HandlerLeanVectors	killed
+M07	bolt12handler/reconstruct.go:204	quantity = 1	quantity = 0	./bolt12handler	TestBolt12HandlerLeanVectors	killed
+M08	bolt12handler/reconstruct.go:214	data.Amount < price	data.Amount <= price	./bolt12handler	TestBolt12HandlerLeanVectors	killed
+M09	bolt12/validate.go:833	!ir.OfferQuantityMax.IsSome()	ir.OfferQuantityMax.IsSome()	./bolt12	TestBolt12LeanVectors	killed
+M10	bolt12/validate.go:845	!ir.InvreqQuantity.IsSome()	!ir.InvreqQuantity.IsSome() && false	./bolt12	TestBolt12LeanVectors	killed
+M11	bolt12/validate.go:855	qty == 0	qty == 0 && ir.OfferQuantityMax.ValOpt().UnwrapOr(0) > 0	./bolt12	TestBolt12LeanVectors	killed
+M12	bolt12/validate.go:868	qty > maxQty	qty >= maxQty	./bolt12	TestBolt12LeanVectors	killed
+M13	bolt12/validate.go:580	!ir.OfferAmount.IsSome() || !ir.InvreqAmount.IsSome()	!ir.OfferAmount.IsSome() && !ir.InvreqAmount.IsSome()	./bolt12	TestBolt12LeanVectors	killed
+M14	bolt12/validate.go:586	ir.OfferCurrency.IsSome()	ir.OfferCurrency.IsSome() && false	./bolt12	TestBolt12LeanVectors	killed
+M15	bolt12/validate.go:607	hi != 0	hi > 1	./bolt12	TestBolt12LeanVectors	killed
+M16	bolt12/validate.go:612	invreqAmt < expectedAmt	invreqAmt <= expectedAmt	./bolt12	TestBolt12LeanVectors	killed
+M17	bolt12/validate.go:738	!ir.InvreqAmount.IsSome()	!ir.InvreqAmount.IsSome() && false	./bolt12	TestBolt12LeanVectors	killed
+M18	bolt12/validate.go:1817	!inv.OfferAmount.IsSome()	inv.OfferAmount.IsSome()	./bolt12	TestBolt12LeanVectors	killed
+M19	bolt12/validate.go:1823	inv.OfferCurrency.IsSome()	inv.OfferCurrency.IsSome() && false	./bolt12	TestBolt12LeanVectors	killed
+M20	bolt12/validate.go:1833	hi != 0	hi > 1	./bolt12	TestBolt12LeanVectors	killed
+M21	bolt12/validate.go:1838	invAmt < expectedAmt	invAmt <= expectedAmt	./bolt12	TestBolt12LeanVectors	killed
+M22	routing/blindedpath/blinded_path.go:904	i >= 0	i > 0	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M23	routing/blindedpath/blinded_path.go:948	!baseTermOK	!(baseTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M24	routing/blindedpath/blinded_path.go:948	!totalTermOK	!(totalTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M25	routing/blindedpath/blinded_path.go:948	!roundingOK	!(roundingOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M26	routing/blindedpath/blinded_path.go:954	total > math.MaxUint32	total >= math.MaxUint32	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M27	routing/blindedpath/blinded_path.go:985	!sumTermOK	!(sumTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	equivalent
+M28	routing/blindedpath/blinded_path.go:985	!productTermOK	!(productTermOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	equivalent
+M29	routing/blindedpath/blinded_path.go:985	!termsSumOK	!(termsSumOK || true)	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M30	routing/blindedpath/blinded_path.go:991	total > math.MaxUint32	total >= math.MaxUint32	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M31	routing/blindedpath/blinded_path.go:921	totalCLTV += info.CltvExpiryDelta	if uint32(totalCLTV)+uint32(info.CltvExpiryDelta) > math.MaxUint16 { return 0, 0, 0, errInvalidBlindedPath }; totalCLTV += info.CltvExpiryDelta	./routing/blindedpath	TestBlindedPathLeanVectors	killed
+M32	routing/blindedpath/blinded_path.go:199	uint16(cfg.MinFinalCLTVExpiryDelta)	uint16(min(cfg.MinFinalCLTVExpiryDelta, math.MaxUint16))	./routing/blindedpath	TestBlindedPathLeanVectors	killed

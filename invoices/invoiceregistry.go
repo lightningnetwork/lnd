@@ -201,6 +201,16 @@ type InvoiceRegistry struct {
 	// subscriber. This is used to unsubscribe from all hashes efficiently.
 	hodlReverseSubscriptions map[chan<- interface{}]map[CircuitKey]struct{}
 
+	// hodlWatches holds the htlcs that NotifyExitHopHtlc is processing for
+	// a caller with a notification channel. The value is the first
+	// resolution that came for the htlc while it had no subscriber, or nil.
+	// The MPP timer cancels htlcs without the registry lock, so it can
+	// resolve an htlc after NotifyExitHopHtlc read it as accepted and
+	// before it subscribed the caller. The subscription then hands that
+	// resolution to the caller instead of losing it. It is protected by
+	// hodlSubscriptionsMux.
+	hodlWatches map[CircuitKey]HtlcResolution
+
 	// htlcAutoReleaseChan contains the new htlcs that need to be
 	// auto-released.
 	htlcAutoReleaseChan chan *htlcReleaseEvent
@@ -224,6 +234,11 @@ type InvoiceRegistry struct {
 	// row and a memory set, because the entry is deleted in the same step
 	// that writes the row.
 	bolt12Sets map[lntypes.Hash]*Invoice
+
+	// beforeHodlSubscribe, when set, runs right before NotifyExitHopHtlc
+	// subscribes the caller to the resolution of a held htlc. Only the
+	// tests set it.
+	beforeHodlSubscribe func(CircuitKey)
 
 	wg   sync.WaitGroup
 	quit chan struct{}
@@ -249,6 +264,7 @@ func NewRegistry(idb InvoiceDB, expiryWatcher *InvoiceExpiryWatcher,
 		hodlReverseSubscriptions: make(
 			map[chan<- interface{}]map[CircuitKey]struct{},
 		),
+		hodlWatches:         make(map[CircuitKey]HtlcResolution),
 		cfg:                 cfg,
 		htlcAutoReleaseChan: make(chan *htlcReleaseEvent),
 		bolt12Sets:          make(map[lntypes.Hash]*Invoice),
@@ -1076,15 +1092,40 @@ func (i *InvoiceRegistry) cancelSingleHtlc(invoiceRef InvoiceRef,
 		}, nil
 	}
 
+	// Notify subscribers of the htlc resolution. This looks at the state of
+	// the htlc and not at whether this call changed it: an earlier call can
+	// have written the cancel and still got an error, for example when the
+	// commit ack was lost, and then the link was not told. A resolution of
+	// an htlc without a subscriber is dropped.
+	//
+	// This call does not hold the registry lock, so the fail has to go out
+	// as part of the update. When a memory set loses its last htlc, a
+	// replay of that htlc adds it to a new set. A fail that came after the
+	// replay subscribed would fail back an htlc that the new set counts.
+	notify := func(invoice *Invoice) {
+		htlc, ok := invoice.Htlcs[key]
+		if !ok || htlc.State != HtlcStateCanceled {
+			return
+		}
+
+		log.Debugf("Signaling htlc(%v) cancellation of invoice(%v) "+
+			"with resolution(%v) to the link subsystem", key,
+			invoiceRef, result)
+
+		i.notifyHodlSubscribers(NewFailResolution(
+			key, int32(htlc.AcceptHeight), result,
+		))
+	}
+
 	// Try to mark the specified htlc as canceled in the invoice database.
 	// setID is only set for AMP HTLCs, so it can be nil and it is expected
 	// to be nil for non-AMP HTLCs.
 	setID := (*SetID)(invoiceRef.SetID())
-	invoice, err := i.updateInvoice(
+	_, err := i.updateInvoice(
 		context.Background(), invoiceRef, setID, nil,
 		func(invoice *Invoice) (*InvoiceUpdateDesc, error) {
 			return updateInvoice(invoice, setID)
-		},
+		}, notify,
 	)
 
 	// The timer of a memory set can fire after the set is gone.
@@ -1094,28 +1135,8 @@ func (i *InvoiceRegistry) cancelSingleHtlc(invoiceRef InvoiceRef,
 
 		return nil
 	}
-	if err != nil {
-		return err
-	}
 
-	// Notify subscribers of the htlc resolution. This looks at the state of
-	// the htlc and not at whether this call changed it: an earlier call can
-	// have written the cancel and still got an error, for example when the
-	// commit ack was lost, and then the link was not told. A resolution of
-	// an htlc without a subscriber is dropped.
-	htlc, ok := invoice.Htlcs[key]
-	if !ok || htlc.State != HtlcStateCanceled {
-		return nil
-	}
-
-	resolution := NewFailResolution(key, int32(htlc.AcceptHeight), result)
-
-	log.Debugf("Signaling htlc(%v) cancellation of invoice(%v) with "+
-		"resolution(%v) to the link subsystem", key, invoiceRef, result)
-
-	i.notifyHodlSubscribers(resolution)
-
-	return nil
+	return err
 }
 
 // processKeySend creates a just-in-time invoice candidate if this HTLC is a
@@ -1434,6 +1455,16 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 	invoiceRef := ctx.invoiceRef()
 
+	// A replay of a held htlc reads it as accepted below and subscribes
+	// the caller at the end. The MPP timer of the earlier call can cancel
+	// the htlc in between, because it does not take the registry lock.
+	// Its resolution then finds no subscriber, so it is kept for the
+	// subscription.
+	if hodlChan != nil {
+		i.watchHodl(ctx.circuitKey)
+		defer i.unwatchHodl(ctx.circuitKey)
+	}
+
 	// Look up the current invoice state to detect replays and provide
 	// existing HTLCs to the interceptor.
 	// inMemory is true when the invoice has no row and comes from the
@@ -1448,6 +1479,15 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	var rebuilt *Invoice
 	isNewInvoice := false
 	_, held := existingInvoice.Htlcs[ctx.circuitKey]
+
+	// No invoice held the htlc when it was read, so a resolution kept by
+	// now is for an earlier acceptance of the htlc, in a memory set that is
+	// gone. This call can add the htlc to a new set, and the link must not
+	// fail an htlc that the new set counts, so the watch starts over.
+	if hodlChan != nil && !held {
+		i.watchHodl(ctx.circuitKey)
+	}
+
 	switch {
 	// A replay of an HTLC that the memory set holds takes the replay path.
 	// Its rebuild could refuse an HTLC that the set already counts.
@@ -1611,7 +1651,7 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 			invoice, err = i.updateInvoice(
 				context.Background(), invoiceRef, setID,
-				rebuilt, callback,
+				rebuilt, callback, nil,
 			)
 			if err != nil {
 				if isInvoiceUpdateNotFoundErr(err) {
@@ -1772,8 +1812,22 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 		// Subscribe to the resolution if the caller specified a
 		// notification channel.
-		if hodlChan != nil {
-			i.hodlSubscribe(hodlChan, ctx.circuitKey)
+		if hodlChan == nil {
+			break
+		}
+
+		if i.beforeHodlSubscribe != nil {
+			i.beforeHodlSubscribe(ctx.circuitKey)
+		}
+
+		// If the htlc was resolved since it was read or added, the
+		// caller gets that resolution now.
+		missed := i.hodlSubscribe(hodlChan, ctx.circuitKey)
+		if missed != nil {
+			ctx.log(fmt.Sprintf("htlc resolved before the "+
+				"subscription: %T", missed))
+
+			resolution = missed
 		}
 
 	default:
@@ -2171,7 +2225,7 @@ func (i *InvoiceRegistry) cancelInvoiceImpl(ctx context.Context,
 	setID := (*SetID)(nil)
 	invoiceRef := InvoiceRefByHash(payHash)
 	invoice, err := i.updateInvoice(
-		ctx, invoiceRef, setID, nil, updateInvoice,
+		ctx, invoiceRef, setID, nil, updateInvoice, nil,
 	)
 
 	// Implement idempotency by returning success if the invoice was already
@@ -2542,8 +2596,17 @@ func (i *InvoiceRegistry) notifyHodlSubscribers(htlcResolution HtlcResolution) {
 	i.hodlSubscriptionsMux.Lock()
 	defer i.hodlSubscriptionsMux.Unlock()
 
-	subscribers, ok := i.hodlSubscriptions[htlcResolution.CircuitKey()]
-	if !ok {
+	key := htlcResolution.CircuitKey()
+	subscribers := i.hodlSubscriptions[key]
+
+	// An htlc that NotifyExitHopHtlc is processing keeps the resolution
+	// for the subscription of its caller.
+	if len(subscribers) == 0 {
+		if res, ok := i.hodlWatches[key]; ok && res == nil {
+			i.hodlWatches[key] = htlcResolution
+		}
+		delete(i.hodlSubscriptions, key)
+
 		return
 	}
 
@@ -2566,12 +2629,38 @@ func (i *InvoiceRegistry) notifyHodlSubscribers(htlcResolution HtlcResolution) {
 	delete(i.hodlSubscriptions, htlcResolution.CircuitKey())
 }
 
-// hodlSubscribe adds a new invoice subscription.
+// watchHodl starts to keep the first resolution of the htlc that finds no
+// subscriber, until unwatchHodl.
+func (i *InvoiceRegistry) watchHodl(circuitKey CircuitKey) {
+	i.hodlSubscriptionsMux.Lock()
+	defer i.hodlSubscriptionsMux.Unlock()
+
+	i.hodlWatches[circuitKey] = nil
+}
+
+// unwatchHodl stops to keep the resolution of the htlc.
+func (i *InvoiceRegistry) unwatchHodl(circuitKey CircuitKey) {
+	i.hodlSubscriptionsMux.Lock()
+	defer i.hodlSubscriptionsMux.Unlock()
+
+	delete(i.hodlWatches, circuitKey)
+}
+
+// hodlSubscribe adds a new invoice subscription. If the htlc is watched and got
+// a resolution since watchHodl, it returns that resolution and adds no
+// subscription.
 func (i *InvoiceRegistry) hodlSubscribe(subscriber chan<- interface{},
-	circuitKey CircuitKey) {
+	circuitKey CircuitKey) HtlcResolution {
 
 	i.hodlSubscriptionsMux.Lock()
 	defer i.hodlSubscriptionsMux.Unlock()
+
+	if missed := i.hodlWatches[circuitKey]; missed != nil {
+		log.Debugf("Hodl subscribe for %v: already resolved",
+			circuitKey)
+
+		return missed
+	}
 
 	log.Debugf("Hodl subscribe for %v", circuitKey)
 
@@ -2588,6 +2677,8 @@ func (i *InvoiceRegistry) hodlSubscribe(subscriber chan<- interface{},
 		i.hodlReverseSubscriptions[subscriber] = reverseSubscriptions
 	}
 	reverseSubscriptions[circuitKey] = struct{}{}
+
+	return nil
 }
 
 // HodlUnsubscribeAll cancels the subscription.

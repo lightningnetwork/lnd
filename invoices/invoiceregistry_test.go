@@ -1221,6 +1221,10 @@ func TestInvoiceRegistry(t *testing.T) {
 			test: testMppTimerRetriesLostAck,
 		},
 		{
+			name: "ReplayCanceledBeforeSubscribe",
+			test: testReplayCanceledBeforeSubscribe,
+		},
+		{
 			name: "MppPaymentWithOverpayment",
 			test: testMppPaymentWithOverpayment,
 		},

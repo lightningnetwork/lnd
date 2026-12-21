@@ -1025,6 +1025,16 @@ func (c *OpenChannel) CountFwdPkgs() (int, error) {
 	return c.Db.CountFwdPkgs(c)
 }
 
+// LoadCompletedFwdPkgHeights returns the remote commitment heights of all
+// completed forwarding packages without loading or deserializing their HTLC
+// payloads.
+func (c *OpenChannel) LoadCompletedFwdPkgHeights() ([]uint64, error) {
+	c.RLock()
+	defer c.RUnlock()
+
+	return c.Db.LoadCompletedFwdPkgHeights(c)
+}
+
 // AckAddHtlcs updates the AckAddFilter containing any of the provided AddRefs
 // indicating that a response to this Add has been committed to the remote
 // party. Doing so will prevent these Add HTLCs from being reforwarded

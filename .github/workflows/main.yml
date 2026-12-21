@@ -628,19 +628,24 @@ jobs:
       # a miss it is downloaded here with retries, so a download failure is
       # one legible failing step. Only these legs start embedded-postgres,
       # since its fixture builds with the kvdb_postgres tag alone.
+      #
+      # The fetch script only verifies an archive when it downloads one, so
+      # the cache key includes the hash of the script. A change to the
+      # script, such as to the hashes it pins, then starts from an empty
+      # cache instead of trusting an archive stored by an earlier version.
       - name: Embedded Postgres cache (save)
         if: ${{ needs.ci-gate.outputs.write-caches == 'true' && matrix.unit_type == 'unit-module' }}
         uses: actions/cache@v4
         with:
           path: ~/.embedded-postgres-go/*.txz
-          key: ${{ runner.os }}-${{ runner.arch }}-embedded-postgres-${{ env.EMBEDDED_POSTGRES_VERSION }}
+          key: ${{ runner.os }}-${{ runner.arch }}-embedded-postgres-${{ env.EMBEDDED_POSTGRES_VERSION }}-${{ hashFiles('scripts/fetch-embedded-postgres.sh') }}
 
       - name: Embedded Postgres cache (restore)
         if: ${{ (matrix.unit_type == 'unit-module' || contains(matrix.unit_type, 'kvdb_postgres')) && !(needs.ci-gate.outputs.write-caches == 'true' && matrix.unit_type == 'unit-module') }}
         uses: actions/cache/restore@v4
         with:
           path: ~/.embedded-postgres-go/*.txz
-          key: ${{ runner.os }}-${{ runner.arch }}-embedded-postgres-${{ env.EMBEDDED_POSTGRES_VERSION }}
+          key: ${{ runner.os }}-${{ runner.arch }}-embedded-postgres-${{ env.EMBEDDED_POSTGRES_VERSION }}-${{ hashFiles('scripts/fetch-embedded-postgres.sh') }}
 
       - name: Fetch embedded Postgres
         if: matrix.unit_type == 'unit-module' || contains(matrix.unit_type, 'kvdb_postgres')

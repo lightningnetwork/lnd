@@ -24,6 +24,7 @@ on it.
 | `tla/bolt12link` | TLA+ (TLC) | link, peer and invoice registry for one BOLT 12 payment | step-to-code table only |
 | `p/bolt12sets` | P | invoice registry: memory sets, rows, timers, restarts | Go replay of an exported table |
 | `lean/bolt12` | Lean 4 | amount, price and quantity guards, blinded path aggregation | Go replay of generated vectors |
+| `goose` | Goose, Lean 4 | one transition of `invoices/bolt12fsm`, a spike | translation of the Go code itself |
 | `mutation` | Go tests | registry, handler and blinded path guards | mutants of the production code |
 
 The Go replay tests read only checked-in files (`traces/registry_table.json`,
@@ -113,6 +114,17 @@ replay them against the production functions with the loader in `leanvec`:
 A vector where Go and the model differ must be pinned with its exact diff in
 `known_divergences.tsv`; an unpinned, changed or vanished divergence fails
 the replay. `FINDINGS.md` explains each pinned divergence.
+
+## Goose: `goose`
+
+A spike that translates `invoices/bolt12fsm` to Lean with Goose and proves
+that `(*AwaitingWrite).ProcessEvent` returns what a pure Lean `step` returns.
+The proof assumes the specifications of the functions it calls. Its README
+lists what is proved, what is assumed and what is open.
+
+```
+formal/goose/check.sh     # translation is current, proofs, axioms
+```
 
 ## Mutation run: `mutation`
 

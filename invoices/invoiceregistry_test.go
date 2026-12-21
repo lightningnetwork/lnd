@@ -1213,6 +1213,14 @@ func TestInvoiceRegistry(t *testing.T) {
 			test: testMppPayment,
 		},
 		{
+			name: "MppTimerRetriesStoreError",
+			test: testMppTimerRetriesStoreError,
+		},
+		{
+			name: "MppTimerRetriesLostAck",
+			test: testMppTimerRetriesLostAck,
+		},
+		{
 			name: "MppPaymentWithOverpayment",
 			test: testMppPaymentWithOverpayment,
 		},

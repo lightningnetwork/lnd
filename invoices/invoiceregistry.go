@@ -106,6 +106,45 @@ type htlcReleaseEvent struct {
 
 	// releaseTime is the time at which to release the htlc.
 	releaseTime time.Time
+
+	// attempts is the number of times that the release failed.
+	attempts int
+}
+
+const (
+	// htlcReleaseRetryMin is the delay before the first retry of an htlc
+	// release that failed.
+	htlcReleaseRetryMin = time.Second
+
+	// htlcReleaseRetryMax bounds the delay between two retries of an htlc
+	// release.
+	htlcReleaseRetryMax = time.Minute
+)
+
+// errHtlcNotOnInvoice is returned when the invoice that an htlc release
+// refers to does not hold the htlc. A retry cannot change that.
+var errHtlcNotOnInvoice = errors.New("htlc not found on invoice")
+
+// retryRelease tells whether a release that failed with err can succeed
+// when it is tried again. Only store errors can: an invoice that does not
+// hold the htlc will not hold it later either.
+func retryRelease(err error) bool {
+	return !errors.Is(err, errHtlcNotOnInvoice)
+}
+
+// retryDelay returns the delay before the next try of a release that failed
+// the given number of times. It doubles with each failure, up to
+// htlcReleaseRetryMax.
+func retryDelay(attempts int) time.Duration {
+	delay := htlcReleaseRetryMin
+	for range attempts - 1 {
+		if delay >= htlcReleaseRetryMax/2 {
+			return htlcReleaseRetryMax
+		}
+		delay *= 2
+	}
+
+	return delay
 }
 
 // Less is used to order PriorityQueueItem's by their release time such that
@@ -395,9 +434,35 @@ func (i *InvoiceRegistry) invoiceEventLoop() {
 			err := i.cancelSingleHtlc(
 				event.invoiceRef, event.key, ResultMppTimeout,
 			)
-			if err != nil {
-				log.Errorf("HTLC timer: %v", err)
+			if err == nil {
+				continue
 			}
+
+			if !retryRelease(err) {
+				log.Errorf("HTLC timer of %v on invoice %v: %v",
+					event.key, event.invoiceRef, err)
+
+				continue
+			}
+
+			// The htlc stays accepted in the invoice until the
+			// cancel is written, and its link learns nothing
+			// until then. Without a retry it would be held until
+			// its expiry. Failing it back without the write is not
+			// an option either: a later htlc could complete the
+			// set and settle the invoice with it. So the release
+			// is tried again after a bounded backoff. A retry
+			// after the htlc was resolved in another way does
+			// nothing.
+			event.attempts++
+			event.releaseTime = i.cfg.Clock.Now().Add(
+				retryDelay(event.attempts),
+			)
+			log.Errorf("HTLC timer of %v on invoice %v: %v, "+
+				"retrying at %v", event.key, event.invoiceRef,
+				err, event.releaseTime)
+
+			autoReleaseHeap.Push(event)
 
 		case <-i.quit:
 			return
@@ -980,8 +1045,8 @@ func (i *InvoiceRegistry) cancelSingleHtlc(invoiceRef InvoiceRef,
 		// Also for AMP invoices we fetch the relevant HTLCs, so
 		// the HTLC should be found, otherwise we return an error.
 		if !ok {
-			return nil, fmt.Errorf("htlc %v not found on "+
-				"invoice %v", key, invoiceRef)
+			return nil, fmt.Errorf("%w: htlc %v on invoice %v",
+				errHtlcNotOnInvoice, key, invoiceRef)
 		}
 
 		htlcState := htlc.State
@@ -1052,7 +1117,7 @@ func (i *InvoiceRegistry) cancelSingleHtlc(invoiceRef InvoiceRef,
 	// resolution.
 	htlc, ok := invoice.Htlcs[key]
 	if !ok {
-		return fmt.Errorf("htlc %v not found", key)
+		return fmt.Errorf("%w: htlc %v", errHtlcNotOnInvoice, key)
 	}
 	if htlc.State == HtlcStateCanceled {
 		resolution := NewFailResolution(

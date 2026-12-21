@@ -2265,14 +2265,6 @@ func (l *channelLink) UpdateShortChanID(
 		return hop.Source, err
 	}
 
-	// Refresh the rest of the channel state from disk as well.
-	err = l.channel.State().Refresh()
-	if err != nil {
-		l.log.Errorf("unable to refresh short_chan_id for chan_id=%v: "+
-			"%v", chanID, err)
-		return hop.Source, err
-	}
-
 	return hop.Source, nil
 }
 

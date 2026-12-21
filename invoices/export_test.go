@@ -27,3 +27,16 @@ func (i *InvoiceRegistry) HasBolt12Set(hash lntypes.Hash) bool {
 
 	return ok
 }
+
+// SetBeforeHodlSubscribe sets a hook that runs right before NotifyExitHopHtlc
+// subscribes the caller to the resolution of a held HTLC. It must be set
+// before the HTLC is sent to the registry.
+func (i *InvoiceRegistry) SetBeforeHodlSubscribe(hook func(CircuitKey)) {
+	i.beforeHodlSubscribe = hook
+}
+
+// NotifyHodlSubscribers sends a resolution to the subscribers of its HTLC, as
+// the registry does after an update.
+func (i *InvoiceRegistry) NotifyHodlSubscribers(res HtlcResolution) {
+	i.notifyHodlSubscribers(res)
+}

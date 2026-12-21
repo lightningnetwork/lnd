@@ -258,12 +258,35 @@ func deriveBlindedRouteFinalHopForwardingInfo(
 	routeData *record.BlindedRouteData, payload *Payload,
 	routeRole RouteRole) (*Payload, RouteRole, error) {
 
-	var pathID *chainhash.Hash
+	var (
+		pathID     *chainhash.Hash
+		pathIDSize int
+	)
 	routeData.PathID.WhenSome(func(r tlv.RecordT[tlv.TlvType6, []byte]) {
+		pathIDSize = len(r.Val)
+		if pathIDSize != chainhash.HashSize {
+			return
+		}
+
 		var id chainhash.Hash
 		copy(id[:], r.Val)
 		pathID = &id
 	})
+
+	// The path_id is a variable length field, but this node only creates
+	// blinded routes with a path_id of chainhash.HashSize bytes. A path_id
+	// of any other length cannot match one of them, so it is rejected
+	// here rather than padded or cut to that size.
+	if routeData.PathID.IsSome() && pathID == nil {
+		log.Debugf("Blinded final hop path_id of %d bytes, want %d",
+			pathIDSize, chainhash.HashSize)
+
+		return nil, routeRole, ErrInvalidPayload{
+			Type:      tlv.Type(6),
+			Violation: InsufficientViolation,
+			FinalHop:  true,
+		}
+	}
 	if pathID == nil {
 		return nil, routeRole, ErrInvalidPayload{
 			Type:      tlv.Type(6),

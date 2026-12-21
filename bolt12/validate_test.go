@@ -3754,3 +3754,32 @@ func TestBoltTextUnassigned(t *testing.T) {
 		o, time.Unix(1_700_000_000, 0), bitcoinMainnetGenesisHash, nil,
 	))
 }
+
+// TestCheckInvreqQuantityZero pins the handling of a zero invreq_quantity. A
+// zero quantity is rejected whatever offer_quantity_max is, also when it is
+// zero (unlimited), because the writer rule forbids it for any
+// offer_quantity_max. A quantity of one passes for both.
+func TestCheckInvreqQuantityZero(t *testing.T) {
+	t.Parallel()
+
+	for _, maxQty := range []uint64{0, 1, 10} {
+		for _, qty := range []uint64{0, 1} {
+			ir := &InvoiceRequest{}
+			ir.OfferQuantityMax = tlv.SomeRecordT(
+				tlv.NewRecordT[tlv.TlvType20](TUint64(maxQty)),
+			)
+			ir.InvreqQuantity = tlv.SomeRecordT(
+				tlv.NewRecordT[tlv.TlvType86](TUint64(qty)),
+			)
+
+			err := checkInvreqQuantity(ir)
+			if qty == 0 {
+				require.ErrorIs(t, err, ErrQuantityZero,
+					"max %d", maxQty)
+
+				continue
+			}
+			require.NoError(t, err, "max %d", maxQty)
+		}
+	}
+}

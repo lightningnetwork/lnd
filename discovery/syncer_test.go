@@ -4332,6 +4332,223 @@ func testQueryStall(t *testing.T, batchSize int32,
 	}
 }
 
+// TestGossipSyncerSupersededSync ensures that a syncer whose sync another peer
+// was asked to take over waits for the reply to its pending query, but only
+// sends the remaining queries of that sync if it is told to continue. If it
+// isn't, the sync ends without the graph being marked as synced.
+func TestGossipSyncerSupersededSync(t *testing.T) {
+	t.Parallel()
+
+	const batchSize = 2
+
+	newChans := []lnwire.ShortChannelID{
+		{BlockHeight: 1}, {BlockHeight: 2}, {BlockHeight: 3},
+	}
+
+	tests := []struct {
+		name string
+
+		// bestHeight determines how many channel range queries the
+		// historical sync takes.
+		bestHeight uint32
+
+		// newChans are the channels which the peer announces in its
+		// reply to the first channel range query.
+		newChans []lnwire.ShortChannelID
+
+		// action is what the syncer is told to do with its sync.
+		action supersededSyncAction
+
+		// asked is whether the syncer is expected to ask.
+		asked bool
+	}{
+		{
+			name:       "channels left to request",
+			bestHeight: latestKnownHeight,
+			newChans:   newChans,
+			action:     abandonSync,
+			asked:      true,
+		},
+		{
+			name:       "channels left to request, resumed",
+			bestHeight: latestKnownHeight,
+			newChans:   newChans,
+			action:     continueSync,
+			asked:      true,
+		},
+		{
+			name:       "channels left to request, restarted",
+			bestHeight: latestKnownHeight,
+			newChans:   newChans,
+			action:     restartSync,
+			asked:      true,
+		},
+		{
+			name:       "blocks left to request",
+			bestHeight: historicalChanRangeQueryBlocks + 1,
+			action:     abandonSync,
+			asked:      true,
+		},
+		{
+			name:       "blocks left to request, resumed",
+			bestHeight: historicalChanRangeQueryBlocks + 1,
+			action:     continueSync,
+			asked:      true,
+		},
+		{
+			name:       "blocks left to request, restarted",
+			bestHeight: historicalChanRangeQueryBlocks + 1,
+			action:     restartSync,
+			asked:      true,
+		},
+		{
+			// The reply the syncer was waiting for completes the
+			// sync, so there is nothing to decide.
+			name:       "nothing left to request",
+			bestHeight: latestKnownHeight,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				msgChan, syncer, chanSeries := newTestSyncer(
+					lnwire.ShortChannelID{},
+					defaultEncoding, batchSize,
+				)
+				syncer.genHistoricalChanRangeQuery = true
+				syncer.cfg.bestHeight = func() uint32 {
+					return test.bestHeight
+				}
+
+				// A passive syncer sends nothing to its peer
+				// once its sync has ended.
+				syncer.setSyncType(PassiveSync)
+
+				var numSynced, numAsked atomic.Int32
+				syncer.cfg.markGraphSynced = func() {
+					numSynced.Add(1)
+				}
+				syncer.cfg.resumeSupersededSync = func(
+					*GossipSyncer) supersededSyncAction {
+
+					numAsked.Add(1)
+
+					return test.action
+				}
+
+				syncer.Start()
+				defer syncer.Stop()
+
+				// assertRangeQuery asserts that the peer was
+				// sent a channel range query.
+				type rangeQuery = lnwire.QueryChannelRange
+				assertRangeQuery := func() *rangeQuery {
+					synctest.Wait()
+
+					var msgs []lnwire.Message
+					select {
+					case msgs = <-msgChan:
+					default:
+					}
+					require.Len(t, msgs, 1)
+
+					query, ok := msgs[0].(*rangeQuery)
+					require.True(t, ok)
+
+					return query
+				}
+
+				h := &queryStallHarness{
+					t:          t,
+					syncer:     syncer,
+					msgChan:    msgChan,
+					chanSeries: chanSeries,
+					query:      assertRangeQuery(),
+				}
+				require.Zero(t, h.query.FirstBlockHeight)
+
+				// Another peer is asked to take over while we
+				// wait for the reply, which then arrives.
+				syncer.supersede()
+				h.replyChannelRange(test.newChans)
+				synctest.Wait()
+
+				wantAsked := int32(0)
+				if test.asked {
+					wantAsked = 1
+				}
+				require.Equal(t, wantAsked, numAsked.Load())
+
+				switch {
+				// The sync is complete.
+				case !test.asked:
+					h.assertNoQuery()
+					require.Equal(
+						t, chansSynced,
+						syncer.syncState(),
+					)
+					require.EqualValues(
+						t, 1, numSynced.Load(),
+					)
+
+				// The sync has ended without completing.
+				case test.action == abandonSync:
+					h.assertNoQuery()
+					require.Equal(
+						t, chansSynced,
+						syncer.syncState(),
+					)
+					require.Zero(t, numSynced.Load())
+
+				// The sync starts over. The channels which the
+				// peer announced before aren't requested, only
+				// those that it announces now. The syncer
+				// doesn't ask again.
+				case test.action == restartSync:
+					h.query = assertRangeQuery()
+					require.Zero(
+						t, h.query.FirstBlockHeight,
+					)
+					require.Zero(t, numSynced.Load())
+
+					h.replyChannelRange(newChans[2:])
+					h.assertQueryChunk(newChans[2:])
+					require.EqualValues(
+						t, 1, numAsked.Load(),
+					)
+
+				// The sync goes on with the channels the peer
+				// announced. The syncer doesn't ask again.
+				case len(test.newChans) > 0:
+					h.assertQueryChunk(newChans[:batchSize])
+					h.replyEnd()
+					h.assertQueryChunk(newChans[batchSize:])
+					h.replyEnd()
+					require.EqualValues(
+						t, 1, numSynced.Load(),
+					)
+					require.EqualValues(
+						t, 1, numAsked.Load(),
+					)
+
+				// The sync goes on with the next blocks.
+				default:
+					query := assertRangeQuery()
+					require.EqualValues(
+						t,
+						historicalChanRangeQueryBlocks,
+						query.FirstBlockHeight,
+					)
+					require.Zero(t, numSynced.Load())
+				}
+			})
+		})
+	}
+}
+
 // TestGossipSyncerExpectsChannelsBeforeQuery ensures that a syncer expects the
 // channels it requests from its peer by the time the query is handed to the
 // peer, so that even the first channel of a reply is recognized as requested.

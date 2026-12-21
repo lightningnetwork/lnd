@@ -334,6 +334,12 @@ type gossipSyncerCfg struct {
 	// held up by such a stall has ended after all. It must not block.
 	queryStallChanged func()
 
+	// resumeSupersededSync is called when this peer has answered the query
+	// which it had stalled on, after another peer was asked to take over
+	// the sync because of that. It returns what is to become of the sync
+	// with this peer. If nil, the sync is abandoned.
+	resumeSupersededSync func(*GossipSyncer) supersededSyncAction
+
 	// noSyncChannels will prevent the GossipSyncer from spawning a
 	// channelGraphSyncer, meaning we will not try to reconcile unknown
 	// channels with the remote peer.
@@ -497,6 +503,10 @@ type GossipSyncer struct {
 	//
 	// NOTE: This field is only accessed by the channelGraphSyncer.
 	reportSyncEnd bool
+
+	// superseded is true if the SyncManager asked another peer to take
+	// over the sync that is in progress, as the remote peer stalled.
+	superseded atomic.Bool
 
 	cfg gossipSyncerCfg
 
@@ -689,6 +699,102 @@ func (g *GossipSyncer) queryStalledFor() (time.Duration, bool) {
 	return g.queryWatchdog.stalledFor()
 }
 
+// hasDelivered returns true if the remote peer has given us one of the
+// channels we requested as part of the sync in progress, or signalled that it
+// completed its reply to one of our QueryShortChanIDs.
+func (g *GossipSyncer) hasDelivered() bool {
+	return g.queryWatchdog.hasDelivered()
+}
+
+// supersede lets the syncer know that another peer was asked to take over the
+// sync it is performing, as the remote peer stalled.
+//
+// The syncer keeps waiting for the reply to its pending query, since we can't
+// take a query back. Once the reply arrives, the syncer only sends the
+// remaining queries of its sync if the SyncManager agrees. Otherwise, each
+// peer that stalled would resume its own sync once it answers, and we would
+// download the same channels from all of them at once.
+func (g *GossipSyncer) supersede() {
+	g.superseded.Store(true)
+}
+
+// supersededSyncAction is what a syncer does with its sync, which another peer
+// was asked to take over, once its own peer has answered the pending query.
+type supersededSyncAction uint8
+
+const (
+	// abandonSync ends the sync without it having completed.
+	abandonSync supersededSyncAction = iota
+
+	// continueSync continues the sync from where it is.
+	continueSync
+
+	// restartSync starts the sync over with a new QueryChannelRange, as
+	// other peers may have given us channels since.
+	restartSync
+)
+
+// isSuperseded returns true if another peer was asked to take over the sync
+// which the syncer is performing, and the syncer has neither sent a query nor
+// ended that sync since.
+func (g *GossipSyncer) isSuperseded() bool {
+	return g.superseded.Load()
+}
+
+// abandonSupersededSync asks the SyncManager what is to become of the sync in
+// progress if another peer was asked to take it over, and returns true unless
+// the sync is to be continued from where it is. It must only be called when no
+// query is pending with the remote peer, so that no reply to this sync can
+// arrive later on.
+//
+// Unless the sync is continued, the channels we've yet to request are dropped.
+// Whichever peer performs the sync from here on, this one included, starts
+// with a QueryChannelRange of its own, and only requests the channels which we
+// still don't know by then. If the sync ends with this peer, the graph isn't
+// marked as synced, as the sync didn't complete.
+func (g *GossipSyncer) abandonSupersededSync() bool {
+	if !g.superseded.CompareAndSwap(true, false) {
+		return false
+	}
+
+	action := abandonSync
+	if g.cfg.resumeSupersededSync != nil {
+		action = g.cfg.resumeSupersededSync(g)
+	}
+
+	if action == continueSync {
+		log.Infof("GossipSyncer(%x): continuing sync",
+			g.cfg.peerPub[:])
+
+		return false
+	}
+
+	// The channels we've yet to request are replaced with those we don't
+	// know once the peer has answered the new query. It is still the same
+	// sync as far as the progress of the peer is concerned, so the
+	// watchdog is left as it is.
+	if action == restartSync {
+		log.Infof("GossipSyncer(%x): starting sync over",
+			g.cfg.peerPub[:])
+
+		g.resetHistoricalSyncState()
+		g.genHistoricalChanRangeQuery = true
+		g.setSyncState(syncingChans)
+
+		return true
+	}
+
+	log.Infof("GossipSyncer(%x): not continuing sync which another peer "+
+		"took over", g.cfg.peerPub[:])
+
+	g.reportSyncEnd = true
+	g.newChansToQuery = nil
+	g.resetHistoricalSyncState()
+	g.setSyncState(chansSynced)
+
+	return true
+}
+
 // noteChannelReceived is called when the remote peer gave us a channel which
 // we are about to process. If we requested that channel from the peer as part
 // of the sync in progress, a function is returned which the caller must call
@@ -747,6 +853,10 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 		// understand, as we'll as responding to any other queries by
 		// them.
 		case syncingChans:
+			if g.abandonSupersededSync() {
+				continue
+			}
+
 			err := g.handleSyncingChans(ctx)
 			if err != nil {
 				log.Debugf("GossipSyncer(%x): exiting due to "+
@@ -822,6 +932,14 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 		// the remote party knows of that we don't yet know of
 		// ourselves.
 		case queryNewChannels:
+			// If there is more to request, we only do so if no
+			// other peer took over the sync in the meantime.
+			if len(g.newChansToQuery) > 0 &&
+				g.abandonSupersededSync() {
+
+				continue
+			}
+
 			// First, we'll attempt to continue our channel
 			// synchronization by continuing to send off another
 			// query chunk.
@@ -909,10 +1027,11 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 			g.Unlock()
 
 			// If the peer stalled during the sync that just
-			// ended, another peer may have been asked to take
-			// over, in which case nobody waits for the signal
-			// above any longer.
-			if g.reportSyncEnd {
+			// ended, or another peer was asked to take that sync
+			// over, the SyncManager may not be waiting for the
+			// signal above.
+			superseded := g.superseded.Swap(false)
+			if g.reportSyncEnd || superseded {
 				g.reportSyncEnd = false
 
 				if g.cfg.queryStallChanged != nil {

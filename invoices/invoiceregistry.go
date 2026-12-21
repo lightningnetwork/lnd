@@ -663,6 +663,17 @@ func (i *InvoiceRegistry) AddInvoice(ctx context.Context, invoice *Invoice,
 	ref := InvoiceRefByHash(paymentHash)
 	log.Debugf("Invoice%v: added with terms %v", ref, invoice.Terms)
 
+	// An open BOLT 12 memory set has no row yet, but it holds the hash. A
+	// row of another invoice would end the set, so the newcomer fails, as
+	// it does against a row.
+	i.bolt12SetsMtx.Lock()
+	_, inSet := i.bolt12Sets[paymentHash]
+	i.bolt12SetsMtx.Unlock()
+	if inSet {
+		i.Unlock()
+		return 0, ErrDuplicateInvoice
+	}
+
 	addIndex, err := i.idb.AddInvoice(ctx, invoice, paymentHash)
 	if err != nil {
 		i.Unlock()
@@ -1393,7 +1404,9 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	// Its rebuild could refuse an HTLC that the set already counts.
 	case inMemory && held:
 
-	case (inMemory || isInvoiceNotFound(err)) && i.rebuildsBolt12(ctx):
+	// A row of another invoice under the hash (ErrInvRefEquivocation) is
+	// not rebuilt: the write of the complete set would fail on the hash.
+	case (inMemory || isNoInvoiceRow(err)) && i.rebuildsBolt12(ctx):
 		// Each HTLC of a set runs the rebuild, so each HTLC passes
 		// the checks of the envelope, the expiry and the offer.
 		var rErr error
@@ -1416,6 +1429,17 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 		return ctx.failRes(ResultInvoiceNotFound), nil, nil
 
+	// A row of another invoice holds the hash. A memory set of the hash
+	// can then never be written, so it goes and its held HTLCs fail. A
+	// spontaneous HTLC fails here too: its write would fail on the hash.
+	case errors.Is(err, ErrInvRefEquivocation):
+		i.dropForeignBolt12Set(ctx.hash)
+
+		return NewFailResolution(
+			ctx.circuitKey, ctx.currentHeight,
+			ResultInvoiceNotFound,
+		), nil, nil
+
 	case isInvoiceNotFound(err) && newInvoice != nil:
 		existingInvoice = *newInvoice
 		isNewInvoice = true
@@ -1427,12 +1451,6 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 		// If the invoice was not found, return a failure resolution
 		// with an invoice not found result.
-		return NewFailResolution(
-			ctx.circuitKey, ctx.currentHeight,
-			ResultInvoiceNotFound,
-		), nil, nil
-
-	case errors.Is(err, ErrInvRefEquivocation):
 		return NewFailResolution(
 			ctx.circuitKey, ctx.currentHeight,
 			ResultInvoiceNotFound,
@@ -1745,6 +1763,17 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 // hash or set ID is already owned by an existing invoice.
 func (i *InvoiceRegistry) hasSpontaneousAMPCollision(ctx *invoiceUpdateCtx,
 	setID *SetID) (bool, error) {
+
+	// A BOLT 12 memory set has no row yet, so the lookups below do not
+	// see it. A spontaneous invoice under its hash would take the hash
+	// that the set needs for its row, so the newcomer fails and the set
+	// stays.
+	i.bolt12SetsMtx.Lock()
+	_, inMemory := i.bolt12Sets[ctx.hash]
+	i.bolt12SetsMtx.Unlock()
+	if inMemory {
+		return true, nil
+	}
 
 	refs := []InvoiceRef{InvoiceRefByHash(ctx.hash)}
 	if setID != nil {

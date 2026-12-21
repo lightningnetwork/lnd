@@ -196,7 +196,7 @@ func buildBlindedPaymentPath(cfg *BuildBlindedPathCfg, path *candidatePath) (
 	// Using the collected relay info, we can calculate the aggregated
 	// policy values for the route.
 	baseFee, feeRate, cltvDelta, err := calcBlindedPathPolicies(
-		relayInfo, uint16(cfg.MinFinalCLTVExpiryDelta),
+		relayInfo, cfg.MinFinalCLTVExpiryDelta,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("could not calculate blinded path "+
@@ -884,19 +884,26 @@ func AddPolicyBuffer(policy *BlindedHopPolicy, incMultiplier,
 // total CLTV delta. This function assumes that all the passed relay infos have
 // already been adjusted with a buffer to account for easy probing attacks.
 //
-// The aggregate fees are advertised in the invoice's uint32 payinfo fields, so
-// they must represent the fees enforced inside the blinded path exactly. If
-// either aggregate does not fit, an error wrapping errInvalidBlindedPath is
-// returned so that the path is not advertised.
+// The aggregate fees are advertised in the invoice's uint32 payinfo fields, and
+// the total CLTV delta in its uint16 field, so they must represent the values
+// enforced inside the blinded path exactly. If any aggregate does not fit, an
+// error wrapping errInvalidBlindedPath is returned so that the path is not
+// advertised.
 func calcBlindedPathPolicies(relayInfo []*record.PaymentRelayInfo,
-	ourMinFinalCLTVDelta uint16) (uint32, uint32, uint16, error) {
+	ourMinFinalCLTVDelta uint32) (uint32, uint32, uint16, error) {
 
 	var (
 		totalFeeBase uint32
 		totalFeeProp uint32
-		totalCLTV    = ourMinFinalCLTVDelta
+		totalCLTV    = uint64(ourMinFinalCLTVDelta)
 		err          error
 	)
+	if totalCLTV > math.MaxUint16 {
+		return 0, 0, 0, fmt.Errorf("%w: final CLTV delta %d exceeds "+
+			"the maximum of %d", errInvalidBlindedPath, totalCLTV,
+			math.MaxUint16)
+	}
+
 	// Use the algorithms defined in BOLT 4 to calculate the accumulated
 	// relay fees for the route:
 	//nolint:ll
@@ -918,10 +925,19 @@ func calcBlindedPathPolicies(relayInfo []*record.PaymentRelayInfo,
 			return 0, 0, 0, err
 		}
 
-		totalCLTV += info.CltvExpiryDelta
+		// BOLT 4 requires that the total CLTV delta does not
+		// overflow. A wrapped total would ask the payer for less than
+		// the path enforces.
+		totalCLTV += uint64(info.CltvExpiryDelta)
+		if totalCLTV > math.MaxUint16 {
+			return 0, 0, 0, fmt.Errorf("%w: total CLTV delta %d "+
+				"exceeds the maximum of %d",
+				errInvalidBlindedPath, totalCLTV,
+				math.MaxUint16)
+		}
 	}
 
-	return totalFeeBase, totalFeeProp, totalCLTV, nil
+	return totalFeeBase, totalFeeProp, uint16(totalCLTV), nil
 }
 
 // calcNextTotalBaseFee takes the current total accumulated base fee of a

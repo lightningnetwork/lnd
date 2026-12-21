@@ -1,0 +1,3 @@
+translate_types = false
+translate = ["!*", "Option", "Option.*", "Some", "None", "!Option.UnwrapOrFail", "!Option.SomeToLeft", "!Option.SomeToRight", "!Option.SomeToOk", "!Option.SomeToOkf", "Queue", "Queue.*", "NewQueue", "List", "List.*", "Element", "Element.*", "NewList"]
+imports = ["!*"]

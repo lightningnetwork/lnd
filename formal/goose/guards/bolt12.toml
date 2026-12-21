@@ -1,0 +1,2 @@
+translate_types = true
+translate = ["!*", "checkInvreqQuantity", "checkInvreqAmountMeetsOffer", "checkInvoiceAmountMeetsOffer", "ErrQuantityZero", "ErrQuantityMissing", "ErrQuantityWithoutMax", "ErrQuantityExceedsMax", "ErrAmountBelowExpected", "ErrMissingAmount"]

@@ -1,0 +1,14 @@
+name = "lnd"
+defaultTargets = ["Lnd"]
+
+[[require]]
+name = "perennial"
+git = "https://github.com/mit-pdos/perennial.git"
+rev = "4b18a8f4bb14e57a2eec31007f881afa45711f2e"
+
+[leanOptions]
+linter.unusedSectionVars = false
+
+[[lean_lib]]
+name = "Lnd"
+globs = ["Lnd.+"]

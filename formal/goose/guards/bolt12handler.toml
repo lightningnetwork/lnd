@@ -1,0 +1,2 @@
+translate_types = false
+translate = ["!*", "computeInvoiceAmount", "expectedOfferAmount", "checkOfferPrice", "errCurrencyConversion", "errAmountOverflow"]

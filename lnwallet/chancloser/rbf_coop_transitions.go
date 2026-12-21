@@ -373,7 +373,7 @@ func (c *ChannelActive) ProcessEvent(event ProtocolEvent, env *Environment,
 					LocalCloseeNonce:  closeeNonce,
 				},
 			},
-			NewEvents: fn.Some(protofsm.EmittedEvent[ProtocolEvent]{
+			NewEvents: fn.Some(RbfEvent{
 				ExternalEvents: daemonEvents,
 			}),
 		}, nil
@@ -1909,7 +1909,7 @@ func (l *LocalOfferSent) ProcessEvent(event ProtocolEvent, env *Environment,
 			)
 		})
 
-		newEvents := protofsm.EmittedEvent[ProtocolEvent]{
+		newEvents := RbfEvent{
 			ExternalEvents: broadcastEvent,
 		}
 		if len(internalEvents) > 0 {
@@ -2505,7 +2505,7 @@ func (l *RemoteCloseStart) ProcessEvent(event ProtocolEvent, env *Environment,
 				CloseChannelTerms: l.CloseChannelTerms,
 				Party:             lntypes.Remote,
 			},
-			NewEvents: fn.Some(protofsm.EmittedEvent[ProtocolEvent]{
+			NewEvents: fn.Some(RbfEvent{
 				ExternalEvents: daemonEvents,
 			}),
 		}, nil
@@ -2550,7 +2550,7 @@ func (c *ClosePending) ProcessEvent(event ProtocolEvent, env *Environment,
 			NextState: &RemoteCloseStart{
 				CloseChannelTerms: c.CloseChannelTerms,
 			},
-			NewEvents: fn.Some(protofsm.EmittedEvent[ProtocolEvent]{
+			NewEvents: fn.Some(RbfEvent{
 				InternalEvent: []ProtocolEvent{msg},
 			}),
 		}, nil
@@ -2600,7 +2600,7 @@ func (c *CloseErr) ProcessEvent(event ProtocolEvent, env *Environment,
 			NextState: &RemoteCloseStart{
 				CloseChannelTerms: c.CloseChannelTerms,
 			},
-			NewEvents: fn.Some(protofsm.EmittedEvent[ProtocolEvent]{
+			NewEvents: fn.Some(RbfEvent{
 				InternalEvent: []ProtocolEvent{msg},
 			}),
 		}, nil
@@ -2620,7 +2620,7 @@ func transitionToLocalOffer(terms *CloseChannelTerms,
 		NextState: &LocalCloseStart{
 			CloseChannelTerms: terms,
 		},
-		NewEvents: fn.Some(protofsm.EmittedEvent[ProtocolEvent]{
+		NewEvents: fn.Some(RbfEvent{
 			InternalEvent: []ProtocolEvent{offer},
 		}),
 	}, nil

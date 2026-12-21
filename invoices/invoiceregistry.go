@@ -11,6 +11,7 @@ import (
 
 	"github.com/lightningnetwork/lnd/clock"
 	"github.com/lightningnetwork/lnd/fn/v2"
+	fsm "github.com/lightningnetwork/lnd/invoices/bolt12fsm"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/queue"
@@ -221,19 +222,24 @@ type InvoiceRegistry struct {
 	// The registry lock protects it through preimage release/finalization.
 	pendingSettles map[CircuitKey]lntypes.Hash
 
-	// bolt12SetsMtx protects bolt12Sets. The registry lock does not
-	// protect the map, because the HTLC timer of the event loop cancels
-	// HTLCs of a memory set without that lock. A caller that takes both
-	// takes the registry lock first. Nothing sends an invoice event while
-	// it holds this mutex, because the event loop can wait for it.
+	// bolt12SetsMtx protects bolt12Sets, bolt12SetsStopped and
+	// bolt12SetSeq. It is held only to find, add or remove a set actor,
+	// never across a message to one. A caller that takes both takes the
+	// registry lock first. See bolt12_set_actor.go.
 	bolt12SetsMtx sync.Mutex
 
 	// bolt12Sets maps the payment hash of a rebuilt BOLT 12 invoice
-	// without a row to that invoice and its HTLC set. An entry is never
-	// changed, only replaced. A payment hash never has both an invoice
-	// row and a memory set, because the entry is deleted in the same step
+	// without a row to the actor that owns its memory set: the invoice
+	// and its HTLC set. A payment hash never has both an invoice row and
+	// a memory set, because the actor deletes the set in the same step
 	// that writes the row.
-	bolt12Sets map[lntypes.Hash]*Invoice
+	bolt12Sets map[lntypes.Hash]*bolt12SetActor
+
+	// bolt12SetsStopped is set by Stop. No set actor starts after it.
+	bolt12SetsStopped bool
+
+	// bolt12SetSeq numbers the set actors, so that each has its own id.
+	bolt12SetSeq uint64
 
 	// beforeHodlSubscribe, when set, runs right before NotifyExitHopHtlc
 	// subscribes the caller to the resolution of a held htlc. Only the
@@ -267,7 +273,7 @@ func NewRegistry(idb InvoiceDB, expiryWatcher *InvoiceExpiryWatcher,
 		hodlWatches:         make(map[CircuitKey]HtlcResolution),
 		cfg:                 cfg,
 		htlcAutoReleaseChan: make(chan *htlcReleaseEvent),
-		bolt12Sets:          make(map[lntypes.Hash]*Invoice),
+		bolt12Sets:          make(map[lntypes.Hash]*bolt12SetActor),
 		expiryWatcher:       expiryWatcher,
 		pendingSettles:      make(map[CircuitKey]lntypes.Hash),
 		quit:                make(chan struct{}),
@@ -375,6 +381,8 @@ func (i *InvoiceRegistry) Stop() error {
 	close(i.quit)
 
 	i.wg.Wait()
+
+	i.stopBolt12Sets()
 
 	log.Debug("InvoiceRegistry shutdown complete")
 
@@ -747,10 +755,7 @@ func (i *InvoiceRegistry) AddInvoice(ctx context.Context, invoice *Invoice,
 	// An open BOLT 12 memory set has no row yet, but it holds the hash. A
 	// row of another invoice would end the set, so the newcomer fails, as
 	// it does against a row.
-	i.bolt12SetsMtx.Lock()
-	_, inSet := i.bolt12Sets[paymentHash]
-	i.bolt12SetsMtx.Unlock()
-	if inSet {
+	if i.bolt12SetRefusesAdd(paymentHash) {
 		i.Unlock()
 		return 0, ErrDuplicateInvoice
 	}
@@ -1100,9 +1105,9 @@ func (i *InvoiceRegistry) cancelSingleHtlc(invoiceRef InvoiceRef,
 	setID := (*SetID)(invoiceRef.SetID())
 
 	var updated bool
-	invoice, err := i.updateInvoice(
-		context.Background(), invoiceRef, setID, nil,
-		func(invoice *Invoice) (
+	invoice, outcomes, err := i.updateInvoice(
+		context.Background(), invoiceRef, setID,
+		bolt12TimerRequest(key), nil, func(invoice *Invoice) (
 			*InvoiceUpdateDesc, error) {
 
 			updateDesc, err := updateInvoice(invoice, setID)
@@ -1125,6 +1130,23 @@ func (i *InvoiceRegistry) cancelSingleHtlc(invoiceRef InvoiceRef,
 	if err != nil {
 		return err
 	}
+
+	// On a memory set, the states decided whether the timer fails its
+	// HTLC.
+	if outcomes != nil {
+		for _, o := range outcomes.list {
+			if _, ok := o.effect.(fsm.FailHtlc); !ok {
+				continue
+			}
+
+			i.notifyHodlSubscribers(NewFailResolution(
+				o.circuit, o.acceptHeight, result,
+			))
+		}
+
+		return nil
+	}
+
 	if !updated {
 		return nil
 	}
@@ -1524,7 +1546,7 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	// can then never be written, so it goes and its held HTLCs fail. A
 	// spontaneous HTLC fails here too: its write would fail on the hash.
 	case errors.Is(err, ErrInvRefEquivocation):
-		i.dropForeignBolt12Set(ctx.hash)
+		i.dropForeignBolt12Set(ctx.hash, ctx.circuitKey)
 
 		return NewFailResolution(
 			ctx.circuitKey, ctx.currentHeight,
@@ -1635,6 +1657,7 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 				return nil, nil, err
 			}
 		} else {
+			var verdict bolt12Verdict
 			callback := func(inv *Invoice) (*InvoiceUpdateDesc,
 				error) {
 
@@ -1647,12 +1670,17 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 				resolution = res
 				updateSubscribers = notify
+				verdict = bolt12Verdict{
+					res: res, notify: notify,
+				}
 
 				return desc, nil
 			}
 
-			invoice, err = i.updateInvoice(
+			var outcomes *bolt12Outcomes
+			invoice, outcomes, err = i.updateInvoice(
 				context.Background(), invoiceRef, setID,
+				bolt12HtlcRequest(ctx.circuitKey, &verdict),
 				rebuilt, callback,
 			)
 			if err != nil {
@@ -1665,6 +1693,15 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 				ctx.log(err.Error())
 
 				return nil, nil, err
+			}
+
+			// An update of a memory set resolves the HTLCs as the
+			// states of the set decided.
+			if outcomes != nil {
+				return i.resolveBolt12Htlc(
+					ctx, hodlChan, resolution, invoice,
+					outcomes,
+				)
 			}
 		}
 	}
@@ -1879,10 +1916,7 @@ func (i *InvoiceRegistry) hasSpontaneousAMPCollision(ctx *invoiceUpdateCtx,
 	// see it. A spontaneous invoice under its hash would take the hash
 	// that the set needs for its row, so the newcomer fails and the set
 	// stays.
-	i.bolt12SetsMtx.Lock()
-	_, inMemory := i.bolt12Sets[ctx.hash]
-	i.bolt12SetsMtx.Unlock()
-	if inMemory {
+	if i.bolt12SetHoldsHash(ctx.hash, ctx.circuitKey) {
 		return true, nil
 	}
 
@@ -2232,8 +2266,9 @@ func (i *InvoiceRegistry) cancelInvoiceImpl(ctx context.Context,
 	// different setIDs.
 	setID := (*SetID)(nil)
 	invoiceRef := InvoiceRefByHash(payHash)
-	invoice, err := i.updateInvoice(
-		ctx, invoiceRef, setID, nil, updateInvoice,
+	invoice, outcomes, err := i.updateInvoice(
+		ctx, invoiceRef, setID, bolt12CancelRequest(), nil,
+		updateInvoice,
 	)
 
 	// Implement idempotency by returning success if the invoice was already
@@ -2254,6 +2289,19 @@ func (i *InvoiceRegistry) cancelInvoiceImpl(ctx context.Context,
 	}
 
 	log.Debugf("Invoice%v: canceled", ref)
+
+	// On a memory set, the update already failed the HTLCs of the
+	// canceled set, and the states decided whether the clients learn of
+	// the cancel.
+	if outcomes != nil {
+		for _, o := range outcomes.list {
+			if _, ok := o.effect.(fsm.NotifyClients); ok {
+				i.notifyClients(payHash, invoice, nil)
+			}
+		}
+
+		return nil
+	}
 
 	// In the callback, some htlcs may have been moved to the canceled
 	// state. We now go through all of these and notify links and resolvers

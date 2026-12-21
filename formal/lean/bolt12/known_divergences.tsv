@@ -1,0 +1,65 @@
+# Pinned divergences between the Lean model and the Go code at #11857.
+# One "<vector id>\t<exact diff>" per line. The replay fails on any
+# divergence not listed here, on a listed one whose diff changed, and on a
+# listed one that no longer shows: a fix deletes its lines in the same commit.
+#
+# D1 (invreq_quantity, reader_price; 51 lines): bolt12/validate.go:855
+#   rejects invreq_quantity = 0 also when offer_quantity_max = 0. The BOLT 12
+#   reader rule quoted at validate.go:723-731 rejects a zero quantity only for
+#   a non-zero maximum. Policy choice (matches CLN). Lean:
+#   checkInvreqQuantity_divergence proves this is the only difference.
+#
+# D2 and D3 (CLTV aggregation in calcBlindedPathPolicies, 217 lines) were
+# removed with 2fe5dbe (#11848), which checks the final delta and the running total
+# against the uint16 payinfo field.
+invreq_quantity/m=0,q=0	go=err:quantityZero model=ok:true
+reader_price/o=-,c=false,m=0,q=0,a=-	go=err:quantityZero model=err:readerMissingAmount
+reader_price/o=-,c=false,m=0,q=0,a=0	go=err:quantityZero model=ok:true
+reader_price/o=-,c=false,m=0,q=0,a=1000	go=err:quantityZero model=ok:true
+reader_price/o=-,c=false,m=0,q=0,a=18446744073709551615	go=err:quantityZero model=ok:true
+reader_price/o=-,c=false,m=0,q=0,a=999	go=err:quantityZero model=ok:true
+reader_price/o=-,c=true,m=0,q=0,a=-	go=err:quantityZero model=err:readerMissingAmount
+reader_price/o=-,c=true,m=0,q=0,a=0	go=err:quantityZero model=ok:true
+reader_price/o=-,c=true,m=0,q=0,a=1000	go=err:quantityZero model=ok:true
+reader_price/o=-,c=true,m=0,q=0,a=18446744073709551615	go=err:quantityZero model=ok:true
+reader_price/o=-,c=true,m=0,q=0,a=999	go=err:quantityZero model=ok:true
+reader_price/o=0,c=false,m=0,q=0,a=-	go=err:quantityZero model=ok:true
+reader_price/o=0,c=false,m=0,q=0,a=0	go=err:quantityZero model=ok:true
+reader_price/o=0,c=false,m=0,q=0,a=1000	go=err:quantityZero model=ok:true
+reader_price/o=0,c=false,m=0,q=0,a=18446744073709551615	go=err:quantityZero model=ok:true
+reader_price/o=0,c=false,m=0,q=0,a=999	go=err:quantityZero model=ok:true
+reader_price/o=0,c=true,m=0,q=0,a=-	go=err:quantityZero model=ok:true
+reader_price/o=0,c=true,m=0,q=0,a=0	go=err:quantityZero model=ok:true
+reader_price/o=0,c=true,m=0,q=0,a=1000	go=err:quantityZero model=ok:true
+reader_price/o=0,c=true,m=0,q=0,a=18446744073709551615	go=err:quantityZero model=ok:true
+reader_price/o=0,c=true,m=0,q=0,a=999	go=err:quantityZero model=ok:true
+reader_price/o=1,c=false,m=0,q=0,a=-	go=err:quantityZero model=ok:true
+reader_price/o=1,c=false,m=0,q=0,a=0	go=err:quantityZero model=ok:true
+reader_price/o=1,c=false,m=0,q=0,a=1000	go=err:quantityZero model=ok:true
+reader_price/o=1,c=false,m=0,q=0,a=18446744073709551615	go=err:quantityZero model=ok:true
+reader_price/o=1,c=false,m=0,q=0,a=999	go=err:quantityZero model=ok:true
+reader_price/o=1,c=true,m=0,q=0,a=-	go=err:quantityZero model=ok:true
+reader_price/o=1,c=true,m=0,q=0,a=0	go=err:quantityZero model=ok:true
+reader_price/o=1,c=true,m=0,q=0,a=1000	go=err:quantityZero model=ok:true
+reader_price/o=1,c=true,m=0,q=0,a=18446744073709551615	go=err:quantityZero model=ok:true
+reader_price/o=1,c=true,m=0,q=0,a=999	go=err:quantityZero model=ok:true
+reader_price/o=1000,c=false,m=0,q=0,a=-	go=err:quantityZero model=ok:true
+reader_price/o=1000,c=false,m=0,q=0,a=0	go=err:quantityZero model=ok:true
+reader_price/o=1000,c=false,m=0,q=0,a=1000	go=err:quantityZero model=ok:true
+reader_price/o=1000,c=false,m=0,q=0,a=18446744073709551615	go=err:quantityZero model=ok:true
+reader_price/o=1000,c=false,m=0,q=0,a=999	go=err:quantityZero model=ok:true
+reader_price/o=1000,c=true,m=0,q=0,a=-	go=err:quantityZero model=ok:true
+reader_price/o=1000,c=true,m=0,q=0,a=0	go=err:quantityZero model=ok:true
+reader_price/o=1000,c=true,m=0,q=0,a=1000	go=err:quantityZero model=ok:true
+reader_price/o=1000,c=true,m=0,q=0,a=18446744073709551615	go=err:quantityZero model=ok:true
+reader_price/o=1000,c=true,m=0,q=0,a=999	go=err:quantityZero model=ok:true
+reader_price/o=18446744073709551615,c=false,m=0,q=0,a=-	go=err:quantityZero model=ok:true
+reader_price/o=18446744073709551615,c=false,m=0,q=0,a=0	go=err:quantityZero model=ok:true
+reader_price/o=18446744073709551615,c=false,m=0,q=0,a=1000	go=err:quantityZero model=ok:true
+reader_price/o=18446744073709551615,c=false,m=0,q=0,a=18446744073709551615	go=err:quantityZero model=ok:true
+reader_price/o=18446744073709551615,c=false,m=0,q=0,a=999	go=err:quantityZero model=ok:true
+reader_price/o=18446744073709551615,c=true,m=0,q=0,a=-	go=err:quantityZero model=ok:true
+reader_price/o=18446744073709551615,c=true,m=0,q=0,a=0	go=err:quantityZero model=ok:true
+reader_price/o=18446744073709551615,c=true,m=0,q=0,a=1000	go=err:quantityZero model=ok:true
+reader_price/o=18446744073709551615,c=true,m=0,q=0,a=18446744073709551615	go=err:quantityZero model=ok:true
+reader_price/o=18446744073709551615,c=true,m=0,q=0,a=999	go=err:quantityZero model=ok:true

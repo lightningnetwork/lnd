@@ -1,0 +1,42 @@
+'Bolt12.expectedOfferAmount_ok' depends on axioms: [propext]
+'Bolt12.expectedOfferAmount_overflow' depends on axioms: [propext]
+'Bolt12.computeInvoiceAmount_offer' depends on axioms: [propext]
+'Bolt12.checkOfferPrice_sound' depends on axioms: [propext, Quot.sound]
+'Bolt12.checkInvreqAmountMeetsOffer_sound' depends on axioms: [propext]
+'Bolt12.checkInvoiceAmountMeetsOffer_sound' depends on axioms: [propext]
+'Bolt12.checkInvreqQuantity_divergence' depends on axioms: [propext, Quot.sound]
+'Bolt12.issuePrice_parts' depends on axioms: [propext]
+'Bolt12.readerPrice_parts' depends on axioms: [propext]
+'Bolt12.offerSide_ok' depends on axioms: [propext]
+'Bolt12.issuePrice_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Bolt12.issuePrice_qty' depends on axioms: [propext]
+'Bolt12.issuePrice_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Bolt12.flags_overflow' depends on axioms: [propext, Quot.sound]
+'Bolt12.baseFeeStep_eq' depends on axioms: [propext, Quot.sound]
+'Bolt12.feeRateStep_eq' depends on axioms: [propext, Quot.sound]
+'Bolt12.baseFeeStep_ok' depends on axioms: [propext, Quot.sound]
+'Bolt12.feeRateStep_ok' depends on axioms: [propext, Quot.sound]
+'Bolt12.feeRateStep_terms_fit' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Bolt12.baseFeeStep_total_term_live' does not depend on any axioms
+'Bolt12.baseFeeStep_mono' depends on axioms: [propext, Quot.sound]
+'Bolt12.feeRateStep_mono' depends on axioms: [propext, Quot.sound]
+'Bolt12.foldRelays_cons' does not depend on any axioms
+'Bolt12.foldRelays_cltv' depends on axioms: [propext, Quot.sound]
+'Bolt12.foldRelays_ok' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Bolt12.cltvSum_append' depends on axioms: [propext, Quot.sound]
+'Bolt12.cltvSum_reverse' depends on axioms: [propext, Quot.sound]
+'Bolt12.foldChecked_cons' does not depend on any axioms
+'Bolt12.foldChecked_ok' depends on axioms: [propext, Quot.sound]
+'Bolt12.foldChecked_of_fold' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Bolt12.foldChecked_overflow' depends on axioms: [propext, Quot.sound]
+'Bolt12.pathPolicies_ok' depends on axioms: [propext, Quot.sound]
+'Bolt12.pathPolicies_cltv' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Bolt12.foldRelays_mono' depends on axioms: [propext, Quot.sound]
+'Bolt12.foldRelays_cons_mono' depends on axioms: [propext, Quot.sound]
+'Bolt12.pathPolicies_wrap_agrees' depends on axioms: [propext, Quot.sound]
+'Bolt12.pathPolicies_wrap_diff' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Bolt12.cltv_wrap_example' does not depend on any axioms
+'Bolt12.minFinal_wrap_example' does not depend on any axioms
+'Bolt12.cltv_before_later_fee_example' does not depend on any axioms
+'Bolt12.quantity_zero_example' does not depend on any axioms
+'Bolt12.quantity_unbounded_example' does not depend on any axioms

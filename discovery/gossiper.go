@@ -1015,7 +1015,7 @@ func (d *AuthenticatedGossiper) ProcessRemoteAnnouncement(ctx context.Context,
 		isRemote:   true,
 		peer:       peer,
 		source:     peer.IdentityKey(),
-		errPromise: promise,
+		errPromise: d.trackRequestedChan(peer, msg, promise),
 	}
 
 	select {
@@ -1024,11 +1024,11 @@ func (d *AuthenticatedGossiper) ProcessRemoteAnnouncement(ctx context.Context,
 	// If the peer that sent us this message is quitting, complete the
 	// promise so any awaiter does not block indefinitely.
 	case <-peer.QuitSignal():
-		completeGossipResult(promise, ErrPeerQuitting)
+		completeGossipResult(nMsg.errPromise, ErrPeerQuitting)
 	case <-ctx.Done():
-		completeGossipResult(promise, ctx.Err())
+		completeGossipResult(nMsg.errPromise, ctx.Err())
 	case <-d.quit:
-		completeGossipResult(promise, ErrGossiperShuttingDown)
+		completeGossipResult(nMsg.errPromise, ErrGossiperShuttingDown)
 	}
 
 	return promise.Future()
@@ -1062,6 +1062,41 @@ func (d *AuthenticatedGossiper) ProcessLocalAnnouncement(msg lnwire.Message,
 	}
 
 	return nMsg.errPromise.Future()
+}
+
+// trackRequestedChan lets the syncer of the peer know if the given message is
+// a channel that we requested from that peer, and returns the promise to
+// complete with the result of processing the message. For a requested channel,
+// completing that promise tells the syncer what became of the channel.
+//
+// The syncer uses this to tell whether its peer is making progress on our
+// query. While we hold a requested channel that we have yet to accept or
+// reject, the syncer doesn't consider the peer as stalled, as it is us who
+// takes the time.
+func (d *AuthenticatedGossiper) trackRequestedChan(peer lnpeer.Peer,
+	msg lnwire.Message, promise actor.Promise[error]) actor.Promise[error] {
+
+	ann, ok := msg.(*lnwire.ChannelAnnouncement1)
+	if !ok {
+		return promise
+	}
+
+	syncer, ok := d.syncMgr.GossipSyncer(peer.PubKey())
+	if !ok {
+		return promise
+	}
+
+	processed := syncer.noteChannelReceived(ann.ShortChannelID)
+	if processed == nil {
+		return promise
+	}
+
+	return &trackedPromise{
+		Promise: promise,
+		onResult: func(err error) {
+			processed(err == nil)
+		},
+	}
 }
 
 // channelUpdateID is a unique identifier for ChannelUpdate messages, as

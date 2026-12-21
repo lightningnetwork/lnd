@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -3871,4 +3872,524 @@ func TestGossipSyncerStateHandlerErrors(t *testing.T) {
 			assertSyncerExitsCleanly(t, syncer, 2*time.Second)
 		})
 	}
+}
+
+// queryStallHarness bundles what a TestGossipSyncerQueryStall case needs to
+// drive a syncer to the point at which its peer stops making progress.
+type queryStallHarness struct {
+	t          *testing.T
+	syncer     *GossipSyncer
+	msgChan    chan []lnwire.Message
+	chanSeries *mockChannelGraphTimeSeries
+
+	// query is the QueryChannelRange the syncer sent to the peer.
+	query *lnwire.QueryChannelRange
+}
+
+// reply delivers a reply of the peer to the syncer and waits for the syncer to
+// process it.
+func (h *queryStallHarness) reply(msg lnwire.Message) {
+	h.t.Helper()
+
+	require.NoError(h.t, h.syncer.ProcessQueryMsg(msg, nil))
+	synctest.Wait()
+}
+
+// replyChannelRange delivers the peer's complete reply to our channel range
+// query, announcing the given channels, all of which are new to us.
+func (h *queryStallHarness) replyChannelRange(
+	newChans []lnwire.ShortChannelID) {
+
+	h.t.Helper()
+
+	h.reply(&lnwire.ReplyChannelRange{
+		ChainHash:        h.query.ChainHash,
+		FirstBlockHeight: h.query.FirstBlockHeight,
+		NumBlocks:        h.query.NumBlocks,
+		Complete:         1,
+		EncodingType:     defaultEncoding,
+		ShortChanIDs:     newChans,
+	})
+
+	select {
+	case <-h.chanSeries.filterReq:
+		h.chanSeries.filterResp <- newChans
+
+	default:
+		require.FailNow(h.t, "expected filter request")
+	}
+}
+
+// replyEnd delivers the peer's signal that it completed its reply to our
+// QueryShortChanIDs.
+func (h *queryStallHarness) replyEnd() {
+	h.t.Helper()
+
+	h.reply(&lnwire.ReplyShortChanIDsEnd{
+		ChainHash: h.query.ChainHash,
+		Complete:  1,
+	})
+}
+
+// assertQueryChunk asserts that the syncer queried the peer for the given
+// chunk of channels and now awaits the reply.
+func (h *queryStallHarness) assertQueryChunk(chunk []lnwire.ShortChannelID) {
+	h.t.Helper()
+
+	synctest.Wait()
+	select {
+	case msgs := <-h.msgChan:
+		require.Len(h.t, msgs, 1)
+		query, ok := msgs[0].(*lnwire.QueryShortChanIDs)
+		require.True(h.t, ok)
+		require.Equal(h.t, chunk, query.ShortChanIDs)
+
+	default:
+		require.FailNow(h.t, "expected short chan IDs query")
+	}
+	require.Equal(h.t, waitingQueryChanReply, h.syncer.syncState())
+}
+
+// chanAccepted has the remote peer give us the given channel, which we accept
+// right away.
+func (h *queryStallHarness) chanAccepted(scid lnwire.ShortChannelID) {
+	h.t.Helper()
+
+	if processed := h.syncer.noteChannelReceived(scid); processed != nil {
+		processed(true)
+	}
+}
+
+// assertNoQuery asserts that the syncer didn't send anything to the peer.
+func (h *queryStallHarness) assertNoQuery() {
+	h.t.Helper()
+
+	synctest.Wait()
+	require.Empty(h.t, h.msgChan)
+}
+
+// TestGossipSyncerQueryStall ensures that a syncer notices when its peer stops
+// making progress on one of our queries, rather than silently waiting for a
+// reply until the peer disconnects. The stall must be reported once the peer
+// made no progress for the query reply timeout, where only what advances the
+// pending query counts as progress. The syncer must keep waiting for the peer,
+// and carry on with the sync where it left off if the peer answers after all.
+func TestGossipSyncerQueryStall(t *testing.T) {
+	t.Parallel()
+
+	const (
+		// batchSize is the number of channels queried per chunk.
+		batchSize = 2
+
+		// halfTimeout is how long the peer takes for what it does
+		// send.
+		halfTimeout = queryReplyTimeout / 2
+	)
+
+	// newChans is the set of channels the peer knows of that we don't. It
+	// spans three query chunks.
+	newChans := []lnwire.ShortChannelID{
+		{BlockHeight: latestKnownHeight, TxIndex: 1},
+		{BlockHeight: latestKnownHeight, TxIndex: 2},
+		{BlockHeight: latestKnownHeight, TxIndex: 3},
+		{BlockHeight: latestKnownHeight, TxIndex: 4},
+		{BlockHeight: latestKnownHeight, TxIndex: 5},
+	}
+
+	tests := []struct {
+		name string
+
+		// stall drives the syncer to the point at which the peer stops
+		// making progress on our query. It returns the state the
+		// syncer is left waiting in, and how long it takes from that
+		// point on until the stall is reported.
+		stall func(h *queryStallHarness) (syncerState, time.Duration)
+
+		// resume lets the peer answer after the stall was reported,
+		// and asserts that the syncer carries on with the sync.
+		resume func(h *queryStallHarness)
+	}{
+		{
+			// The peer never answers our QueryChannelRange.
+			name: "no channel range reply",
+			stall: func(*queryStallHarness) (syncerState,
+				time.Duration) {
+
+				return waitingQueryRangeReply, queryReplyTimeout
+			},
+			resume: func(h *queryStallHarness) {
+				h.replyChannelRange(newChans)
+				h.assertQueryChunk(newChans[:batchSize])
+			},
+		},
+		{
+			// The peer answers our QueryChannelRange with a reply
+			// that isn't one to that query. As it doesn't advance
+			// the query, it isn't progress.
+			name: "unexpected reply to channel range query",
+			stall: func(h *queryStallHarness) (syncerState,
+				time.Duration) {
+
+				time.Sleep(halfTimeout)
+				h.replyEnd()
+
+				return waitingQueryRangeReply,
+					queryReplyTimeout - halfTimeout
+			},
+		},
+		{
+			// The peer starts streaming its channel range reply,
+			// but never completes it. The reply it did send is
+			// progress, so the timeout starts over with it.
+			name: "incomplete channel range reply",
+			stall: func(h *queryStallHarness) (syncerState,
+				time.Duration) {
+
+				query := h.query
+				firstHeight := query.FirstBlockHeight
+
+				time.Sleep(halfTimeout)
+				h.reply(&lnwire.ReplyChannelRange{
+					ChainHash:        query.ChainHash,
+					FirstBlockHeight: firstHeight,
+					NumBlocks:        1,
+					EncodingType:     defaultEncoding,
+					ShortChanIDs: []lnwire.ShortChannelID{{
+						BlockHeight: firstHeight,
+					}},
+				})
+
+				return waitingQueryRangeReply, queryReplyTimeout
+			},
+		},
+		{
+			// The peer completes its channel range reply and
+			// answers our first QueryShortChanIDs, but not our
+			// second. This is the scenario of issue 11084.
+			name: "no short chan IDs reply",
+			stall: func(h *queryStallHarness) (syncerState,
+				time.Duration) {
+
+				h.replyChannelRange(newChans)
+				h.assertQueryChunk(newChans[:batchSize])
+
+				time.Sleep(halfTimeout)
+				h.replyEnd()
+				h.assertQueryChunk(
+					newChans[batchSize : 2*batchSize],
+				)
+
+				// A reply which isn't one to our pending query
+				// doesn't advance it, so it isn't progress.
+				query := h.query
+				firstHeight := query.FirstBlockHeight
+
+				time.Sleep(halfTimeout)
+				h.reply(&lnwire.ReplyChannelRange{
+					ChainHash:        query.ChainHash,
+					FirstBlockHeight: firstHeight,
+					NumBlocks:        query.NumBlocks,
+					Complete:         1,
+					EncodingType:     defaultEncoding,
+				})
+
+				return waitingQueryChanReply,
+					queryReplyTimeout - halfTimeout
+			},
+
+			// The peer signals the end of its reply to our second
+			// query right after the stall was reported. As we kept
+			// waiting for it and didn't send another query in the
+			// meantime, it can only be the end of that reply, so
+			// the syncer moves on to the third query.
+			resume: func(h *queryStallHarness) {
+				h.replyEnd()
+				h.assertQueryChunk(newChans[2*batchSize:])
+
+				h.replyEnd()
+				require.Equal(
+					h.t, chansSynced, h.syncer.syncState(),
+				)
+			},
+		},
+		{
+			// The peer gives us the channels we requested, but so
+			// slowly that the full reply takes longer than the
+			// timeout. Each requested channel that we add to our
+			// graph is progress.
+			name: "requested channels are progress",
+			stall: func(h *queryStallHarness) (syncerState,
+				time.Duration) {
+
+				h.replyChannelRange(newChans)
+				h.assertQueryChunk(newChans[:batchSize])
+
+				time.Sleep(halfTimeout)
+				h.chanAccepted(newChans[0])
+
+				time.Sleep(halfTimeout)
+				h.chanAccepted(newChans[1])
+
+				// A channel only counts once, and a channel
+				// that we didn't request doesn't count at all.
+				time.Sleep(halfTimeout)
+				h.chanAccepted(newChans[0])
+				h.chanAccepted(newChans[1])
+				h.chanAccepted(newChans[4])
+				h.chanAccepted(
+					lnwire.ShortChannelID{BlockHeight: 1},
+				)
+
+				return waitingQueryChanReply,
+					queryReplyTimeout - halfTimeout
+			},
+			resume: func(h *queryStallHarness) {
+				h.replyEnd()
+				h.assertQueryChunk(
+					newChans[batchSize : 2*batchSize],
+				)
+			},
+		},
+		{
+			// The peer signals the end of its reply to our first
+			// QueryShortChanIDs while we are still validating the
+			// channels of that reply, so we send the second query
+			// before we have added them. Those channels keep
+			// counting as progress, or the peer would appear to
+			// have stalled on the second query while we are busy
+			// with its reply to the first.
+			name: "channels of earlier query still being added",
+			stall: func(h *queryStallHarness) (syncerState,
+				time.Duration) {
+
+				h.replyChannelRange(newChans)
+				h.assertQueryChunk(newChans[:batchSize])
+
+				h.replyEnd()
+				h.assertQueryChunk(
+					newChans[batchSize : 2*batchSize],
+				)
+
+				time.Sleep(halfTimeout)
+				h.chanAccepted(newChans[0])
+
+				time.Sleep(halfTimeout)
+				h.chanAccepted(newChans[1])
+
+				// Each of them still only counts once, so the
+				// stall is reported once progress stops.
+				time.Sleep(halfTimeout)
+				h.chanAccepted(newChans[0])
+				h.chanAccepted(newChans[1])
+
+				return waitingQueryChanReply,
+					queryReplyTimeout - halfTimeout
+			},
+			resume: func(h *queryStallHarness) {
+				h.replyEnd()
+				h.assertQueryChunk(newChans[2*batchSize:])
+			},
+		},
+		{
+			// The peer gives us a requested channel which we take
+			// longer than the timeout to validate. That time isn't
+			// held against the peer, whether or not we end up
+			// accepting the channel.
+			name: "requested channels being validated",
+			stall: func(h *queryStallHarness) (syncerState,
+				time.Duration) {
+
+				h.replyChannelRange(newChans)
+				h.assertQueryChunk(newChans[:batchSize])
+
+				// We reject the first channel, so the peer has
+				// what remained of the timeout when it gave us
+				// that channel.
+				time.Sleep(halfTimeout)
+				processed := h.syncer.noteChannelReceived(
+					newChans[0],
+				)
+				require.NotNil(h.t, processed)
+				time.Sleep(10 * queryReplyTimeout)
+				processed(false)
+
+				// We accept the second one, so the peer has
+				// the full timeout again.
+				time.Sleep(halfTimeout - time.Nanosecond)
+				processed = h.syncer.noteChannelReceived(
+					newChans[1],
+				)
+				require.NotNil(h.t, processed)
+				time.Sleep(10 * queryReplyTimeout)
+				processed(true)
+
+				return waitingQueryChanReply, queryReplyTimeout
+			},
+			resume: func(h *queryStallHarness) {
+				h.replyEnd()
+				h.assertQueryChunk(
+					newChans[batchSize : 2*batchSize],
+				)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				testQueryStall(
+					t, batchSize, test.stall, test.resume,
+				)
+			})
+		})
+	}
+}
+
+// testQueryStall starts a syncer, uses the stall closure to bring it to the
+// point at which its peer stops making progress on our query, and asserts that
+// the syncer reports the stall once the time returned by the closure has
+// elapsed, and not before. It then asserts that the syncer still waits for the
+// peer, and uses the resume closure, if any, to let the peer answer.
+//
+// NOTE: This must be run within a synctest bubble.
+func testQueryStall(t *testing.T, batchSize int32,
+	stall func(*queryStallHarness) (syncerState, time.Duration),
+	resume func(*queryStallHarness)) {
+
+	msgChan, syncer, chanSeries := newTestSyncer(
+		lnwire.ShortChannelID{
+			BlockHeight: latestKnownHeight,
+		}, defaultEncoding, batchSize,
+	)
+
+	var numStalls atomic.Int32
+	syncer.cfg.queryStallChanged = func() {
+		if syncer.queryStalled() {
+			numStalls.Add(1)
+		}
+	}
+
+	syncer.Start()
+	defer syncer.Stop()
+
+	synctest.Wait()
+	var query *lnwire.QueryChannelRange
+	select {
+	case msgs := <-msgChan:
+		require.Len(t, msgs, 1)
+		var ok bool
+		query, ok = msgs[0].(*lnwire.QueryChannelRange)
+		require.True(t, ok)
+
+	default:
+		require.FailNow(t, "expected channel range query")
+	}
+	require.Equal(t, waitingQueryRangeReply, syncer.syncState())
+
+	h := &queryStallHarness{
+		t:          t,
+		syncer:     syncer,
+		msgChan:    msgChan,
+		chanSeries: chanSeries,
+		query:      query,
+	}
+	stallState, remaining := stall(h)
+	synctest.Wait()
+	require.Equal(t, stallState, syncer.syncState())
+
+	// The timeout runs from the last time the peer made progress, so no
+	// stall may be reported just before it has elapsed.
+	time.Sleep(remaining - time.Nanosecond)
+	synctest.Wait()
+	require.Zero(t, numStalls.Load())
+
+	// Once it has, the stall is reported. The syncer doesn't give up on
+	// the peer: it remains in the state it was waiting in, and sends
+	// nothing to the peer.
+	time.Sleep(time.Nanosecond)
+	synctest.Wait()
+	require.EqualValues(t, 1, numStalls.Load())
+	require.True(t, syncer.queryStalled())
+	require.Equal(t, stallState, syncer.syncState())
+	h.assertNoQuery()
+
+	// As long as the peer makes no progress, the stall isn't reported
+	// again.
+	time.Sleep(10 * queryReplyTimeout)
+	synctest.Wait()
+	require.EqualValues(t, 1, numStalls.Load())
+	require.True(t, syncer.queryStalled())
+	require.Equal(t, stallState, syncer.syncState())
+	h.assertNoQuery()
+
+	// If the peer answers after all, the sync goes on where it left off,
+	// and the peer no longer counts as stalled.
+	if resume != nil {
+		resume(h)
+		require.False(t, syncer.queryStalled())
+	}
+}
+
+// TestGossipSyncerExpectsChannelsBeforeQuery ensures that a syncer expects the
+// channels it requests from its peer by the time the query is handed to the
+// peer, so that even the first channel of a reply is recognized as requested.
+func TestGossipSyncerExpectsChannelsBeforeQuery(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		msgChan, syncer, chanSeries := newTestSyncer(
+			lnwire.ShortChannelID{BlockHeight: latestKnownHeight},
+			defaultEncoding, defaultChunkSize,
+		)
+
+		// The peer gives us the first requested channel the moment it
+		// is handed our query.
+		var expected atomic.Bool
+		sendMsg := syncer.cfg.sendMsg
+		syncer.cfg.sendMsg = func(ctx context.Context, sync bool,
+			msgs ...lnwire.Message) error {
+
+			for _, msg := range msgs {
+				query, ok := msg.(*lnwire.QueryShortChanIDs)
+				if !ok {
+					continue
+				}
+
+				processed := syncer.noteChannelReceived(
+					query.ShortChanIDs[0],
+				)
+				expected.Store(processed != nil)
+			}
+
+			return sendMsg(ctx, sync, msgs...)
+		}
+
+		syncer.Start()
+		defer syncer.Stop()
+
+		synctest.Wait()
+		var msgs []lnwire.Message
+		select {
+		case msgs = <-msgChan:
+		default:
+		}
+		require.Len(t, msgs, 1)
+		query, ok := msgs[0].(*lnwire.QueryChannelRange)
+		require.True(t, ok)
+
+		h := &queryStallHarness{
+			t:          t,
+			syncer:     syncer,
+			msgChan:    msgChan,
+			chanSeries: chanSeries,
+			query:      query,
+		}
+		newChans := []lnwire.ShortChannelID{{BlockHeight: 1}}
+		h.replyChannelRange(newChans)
+		h.assertQueryChunk(newChans)
+
+		require.True(t, expected.Load())
+	})
 }

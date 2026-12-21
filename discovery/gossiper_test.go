@@ -5679,3 +5679,124 @@ func TestLocalChanUpdateWithoutEdge(t *testing.T) {
 	case <-time.After(2 * trickleDelay):
 	}
 }
+
+// TestRequestedChannelIsQueryProgress asserts that the gossiper tells the
+// syncer of a peer what became of each channel which we requested from that
+// peer. This is what tells the syncer whether the peer is making progress on
+// our query. A requested channel that we reject isn't progress, and neither is
+// a channel which another peer gave us.
+func TestRequestedChannelIsQueryProgress(t *testing.T) {
+	t.Parallel()
+
+	tCtx, err := createTestCtx(t, 10, false)
+	require.NoError(t, err)
+
+	newPeer := func() *mockPeer {
+		priv, err := btcec.NewPrivateKey()
+		require.NoError(t, err)
+
+		return &mockPeer{priv.PubKey(), nil, nil, atomic.Bool{}}
+	}
+
+	// The first peer to connect is chosen for the initial historical
+	// sync. We want to start the syncs of the peers we look at ourselves,
+	// so that we know when their syncers wait for a reply.
+	tCtx.gossiper.InitSyncState(newPeer())
+
+	// newWaitingSyncer connects a peer and starts a historical sync with
+	// it. It returns once the syncer of that peer waits for the reply to
+	// the first query of the sync.
+	newWaitingSyncer := func() (*mockPeer, *GossipSyncer) {
+		peer := newPeer()
+		tCtx.gossiper.InitSyncState(peer)
+
+		s, ok := tCtx.gossiper.syncMgr.GossipSyncer(peer.PubKey())
+		require.True(t, ok)
+		require.NoError(t, s.historicalSync())
+
+		// The syncer holds its lock from before it sends the query
+		// until it has started to wait for the reply.
+		require.Eventually(t, func() bool {
+			s.Lock()
+			defer s.Unlock()
+
+			return s.syncState() == waitingQueryRangeReply
+		}, 5*time.Second, 10*time.Millisecond)
+
+		return peer, s
+	}
+
+	peer, syncer := newWaitingSyncer()
+	otherPeer, otherSyncer := newWaitingSyncer()
+
+	// pendingChans returns the requested channels which the peer of the
+	// syncer has yet to be credited for. It also asserts that we aren't
+	// processing any of them at the moment.
+	pendingChans := func(s *GossipSyncer) []lnwire.ShortChannelID {
+		s.queryWatchdog.mu.Lock()
+		defer s.queryWatchdog.mu.Unlock()
+
+		require.Empty(t, s.queryWatchdog.processing)
+
+		chans := make([]lnwire.ShortChannelID, 0)
+		for scid := range s.queryWatchdog.requested {
+			chans = append(chans, scid)
+		}
+
+		return chans
+	}
+
+	// Both syncers then request the same two channels from their peers.
+	chanAnn, err := tCtx.createRemoteChannelAnnouncement(0)
+	require.NoError(t, err)
+	badChanAnn, err := tCtx.createRemoteChannelAnnouncement(
+		1, withFundingTxPrep(fundingTxPrepTypeInvalidOutput),
+	)
+	require.NoError(t, err)
+
+	scid, badSCID := chanAnn.ShortChannelID, badChanAnn.ShortChannelID
+	requested := []lnwire.ShortChannelID{scid, badSCID}
+
+	syncer.queryWatchdog.arm(time.Hour, requested)
+	otherSyncer.queryWatchdog.arm(time.Hour, requested)
+
+	// The first peer gives us one of them, which we add to our graph. Its
+	// syncer no longer waits for that channel, while the syncer of the
+	// other peer still does.
+	err = mustProcess(t, tCtx.gossiper.ProcessRemoteAnnouncement(
+		t.Context(), chanAnn, peer,
+	))
+	require.NoError(t, err)
+
+	require.Equal(
+		t, []lnwire.ShortChannelID{badSCID}, pendingChans(syncer),
+	)
+	require.ElementsMatch(t, requested, pendingChans(otherSyncer))
+
+	// The first peer now gives us the other channel, which we reject. Its
+	// syncer keeps waiting for that channel.
+	err = mustProcess(t, tCtx.gossiper.ProcessRemoteAnnouncement(
+		t.Context(), badChanAnn, peer,
+	))
+	require.ErrorIs(t, err, ErrInvalidFundingOutput)
+
+	require.Equal(
+		t, []lnwire.ShortChannelID{badSCID}, pendingChans(syncer),
+	)
+	require.ElementsMatch(t, requested, pendingChans(otherSyncer))
+
+	// The other peer gives us the first channel as well. We know it by
+	// now, which isn't held against that peer: it gave us what we asked
+	// for.
+	err = mustProcess(t, tCtx.gossiper.ProcessRemoteAnnouncement(
+		t.Context(), chanAnn, otherPeer,
+	))
+	require.NoError(t, err)
+
+	require.Equal(
+		t, []lnwire.ShortChannelID{badSCID}, pendingChans(syncer),
+	)
+	require.Equal(
+		t, []lnwire.ShortChannelID{badSCID}, pendingChans(otherSyncer),
+	)
+}

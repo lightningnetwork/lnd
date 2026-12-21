@@ -189,6 +189,17 @@ const (
 	// to when attempting to perform a sync transition.
 	syncTransitionTimeout = 5 * time.Second
 
+	// queryReplyTimeout is how long the remote peer may go without making
+	// progress on one of our QueryChannelRange or QueryShortChanIDs
+	// queries before we consider the sync with it as stalled.
+	//
+	// Progress is a reply to our QueryChannelRange, or one of the channels
+	// requested by our QueryShortChanIDs, so the timeout doesn't have to
+	// cover a full reply. The time we take to process the requested
+	// channels doesn't count towards it either. It only has to tell a slow
+	// peer from one which has stopped answering.
+	queryReplyTimeout = 2 * time.Minute
+
 	// requestBatchSize is the maximum number of channels we will query the
 	// remote peer for in a QueryShortChanIDs message.
 	requestBatchSize = 500
@@ -317,6 +328,11 @@ type gossipSyncerCfg struct {
 	// historicalSyncFailed requests another peer for the initial historical
 	// sync when this peer's response cannot be used.
 	historicalSyncFailed func(*GossipSyncer, error)
+
+	// queryStallChanged is called when this peer has stopped making
+	// progress on our query, see queryStalled, and when a sync which was
+	// held up by such a stall has ended after all. It must not block.
+	queryStallChanged func()
 
 	// noSyncChannels will prevent the GossipSyncer from spawning a
 	// channelGraphSyncer, meaning we will not try to reconcile unknown
@@ -472,6 +488,16 @@ type GossipSyncer struct {
 	// state.
 	newChansToQuery []lnwire.ShortChannelID
 
+	// queryWatchdog expires when the remote peer stops making progress on
+	// the query we are waiting on a reply to.
+	queryWatchdog queryWatchdog
+
+	// reportSyncEnd is true if the SyncManager is to be told when the sync
+	// in progress ends, as the remote peer stalled on one of its queries.
+	//
+	// NOTE: This field is only accessed by the channelGraphSyncer.
+	reportSyncEnd bool
+
 	cfg gossipSyncerCfg
 
 	// syncedSignal is a channel that, if set, will be closed when the
@@ -624,8 +650,56 @@ func (g *GossipSyncer) handleSyncingChans(ctx context.Context) error {
 	// With the message sent successfully, we'll transition into the next
 	// state where we wait for their reply.
 	g.setSyncState(waitingQueryRangeReply)
+	g.queryWatchdog.arm(queryReplyTimeout, nil)
 
 	return nil
+}
+
+// handleQueryStall is called when the remote peer has made no progress on our
+// pending query for the query reply timeout.
+//
+// We don't give up on the peer: the syncer stays in its current state, and
+// carries on with the sync if the peer answers after all. We do report the
+// stall, as nothing else may be requesting graph updates while this sync is
+// pending, in which case another peer should take over.
+func (g *GossipSyncer) handleQueryStall(state syncerState) {
+	if !g.queryWatchdog.markStalled() {
+		return
+	}
+
+	log.Warnf("GossipSyncer(%x): peer made no progress on our query for "+
+		"%v in state=%v", g.cfg.peerPub[:], queryReplyTimeout, state)
+
+	g.reportSyncEnd = true
+
+	if g.cfg.queryStallChanged != nil {
+		g.cfg.queryStallChanged()
+	}
+}
+
+// queryStalled returns true if the remote peer has made no progress on our
+// pending query for the query reply timeout, and none since.
+func (g *GossipSyncer) queryStalled() bool {
+	return g.queryWatchdog.isStalled()
+}
+
+// queryStalledFor returns for how long the remote peer has been stalled, in
+// addition to the query reply timeout, if it is.
+func (g *GossipSyncer) queryStalledFor() (time.Duration, bool) {
+	return g.queryWatchdog.stalledFor()
+}
+
+// noteChannelReceived is called when the remote peer gave us a channel which
+// we are about to process. If we requested that channel from the peer as part
+// of the sync in progress, a function is returned which the caller must call
+// once the channel was processed, with whether we accepted it. The peer isn't
+// considered as stalled while we hold a requested channel that we have yet to
+// accept or reject, and it made progress on our query if we accept it.
+// Otherwise, nil is returned.
+func (g *GossipSyncer) noteChannelReceived(
+	scid lnwire.ShortChannelID) func(accepted bool) {
+
+	return g.queryWatchdog.channelReceived(scid)
 }
 
 // handleChanRangeError recovers from a peer response which cannot be used and
@@ -657,6 +731,7 @@ func (g *GossipSyncer) handleChanRangeError(err error) bool {
 // send them messages which actually pass their defined update horizon.
 func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 	defer g.cg.WgDone()
+	defer g.queryWatchdog.disarm()
 
 	for {
 		state := g.syncState()
@@ -720,11 +795,21 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 						return
 					}
 
+					// The peer made progress on our query.
+					if err == nil {
+						g.queryWatchdog.progress()
+					}
+
 					continue
 				}
 
 				log.Warnf("Unexpected message: %T in state=%v",
 					envelope.msg, state)
+
+			// The peer stopped answering our query. We'll keep
+			// waiting for it, but let the SyncManager know.
+			case <-g.queryWatchdog.expired():
+				g.handleQueryStall(state)
 
 			case <-g.cg.Done():
 				return
@@ -786,6 +871,7 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 				env := envelope.msg
 				_, isEnd := env.(*lnwire.ReplyShortChanIDsEnd)
 				if isEnd {
+					g.queryWatchdog.chanQueryAnswered()
 					g.setSyncState(queryNewChannels)
 
 					continue
@@ -793,6 +879,13 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 
 				log.Warnf("Unexpected message: %T in state=%v",
 					envelope.msg, state)
+
+			// The peer stopped giving us the channels we asked
+			// for, and hasn't signalled the end of its reply
+			// either. We'll keep waiting for it, but let the
+			// SyncManager know.
+			case <-g.queryWatchdog.expired():
+				g.handleQueryStall(state)
 
 			case <-g.cg.Done():
 				return
@@ -804,12 +897,28 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 		// This is our final terminal state where we'll only reply to
 		// any further queries by the remote peer.
 		case chansSynced:
+			// Whether the sync completed or failed, we no longer
+			// wait on the peer.
+			g.queryWatchdog.disarm()
+
 			g.Lock()
 			if g.syncedSignal != nil {
 				close(g.syncedSignal)
 				g.syncedSignal = nil
 			}
 			g.Unlock()
+
+			// If the peer stalled during the sync that just
+			// ended, another peer may have been asked to take
+			// over, in which case nobody waits for the signal
+			// above any longer.
+			if g.reportSyncEnd {
+				g.reportSyncEnd = false
+
+				if g.cfg.queryStallChanged != nil {
+					g.cfg.queryStallChanged()
+				}
+			}
 
 			// If we haven't yet sent out our update horizon, and
 			// we want to receive real-time channel updates, we'll
@@ -1020,8 +1129,10 @@ func (g *GossipSyncer) synchronizeChanIDs(ctx context.Context) (bool, error) {
 	log.Infof("GossipSyncer(%x): querying for %v new channels",
 		g.cfg.peerPub[:], len(queryChunk))
 
-	// Change the state before sending the query msg.
+	// Change the state before sending the query msg. We also start to
+	// expect the channels before the peer can give us any of them.
 	g.setSyncState(waitingQueryChanReply)
+	g.queryWatchdog.arm(queryReplyTimeout, queryChunk)
 
 	// With our chunk obtained, we'll send over our next query, then return
 	// false indicating that we're net yet fully synced.

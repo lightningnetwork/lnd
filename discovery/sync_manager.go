@@ -51,6 +51,16 @@ const (
 	// assumedMsgSize is the assumed size of a message if we can't compute
 	// its serialized size. This comes out to 1 KB.
 	assumedMsgSize = 1_024
+
+	// promptStallHandoffs is the number of times another peer takes over
+	// the initial historical sync as soon as the peer performing it has
+	// stalled. It gets us past two unresponsive peers without delay.
+	promptStallHandoffs = 2
+
+	// maxStallHandoffDelay is the longest a stalled peer is given, in
+	// addition to the query reply timeout, before another peer takes over
+	// the initial historical sync.
+	maxStallHandoffDelay = 4 * queryReplyTimeout
 )
 
 var (
@@ -59,6 +69,33 @@ var (
 	// SyncManager has already been stopped.
 	ErrSyncManagerExiting = errors.New("sync manager exiting")
 )
+
+// stallHandoffDelay returns how long the peer performing the initial
+// historical sync must have been stalled for, in addition to the query reply
+// timeout, before another peer takes over, given the number of times a peer
+// has taken over from a stalled one so far.
+//
+// A peer which takes over starts with a channel range query of its own, and
+// may be asked for channels which the stalled peer gives us after all. When
+// our own connection is what holds up the peers, replacing them doesn't help,
+// and what it costs slows down the sync further. Peers stalling one after the
+// other suggests as much, so beyond the first few times, the delay doubles
+// with each one until it reaches maxStallHandoffDelay.
+func stallHandoffDelay(handoffs int) time.Duration {
+	if handoffs < promptStallHandoffs {
+		return 0
+	}
+
+	delay := queryReplyTimeout
+	for i := promptStallHandoffs; i < handoffs; i++ {
+		if delay >= maxStallHandoffDelay {
+			break
+		}
+		delay *= 2
+	}
+
+	return min(delay, maxStallHandoffDelay)
+}
 
 // newSyncer in an internal message we'll use within the SyncManager to signal
 // that we should create a GossipSyncer for a newly connected peer.
@@ -82,6 +119,17 @@ type staleSyncer struct {
 	// needed to ensure we always create a new syncer for a flappy peer
 	// after they disconnect if they happened to be an active syncer.
 	doneChan chan struct{}
+}
+
+// resumeSyncReq is an internal message a GossipSyncer uses to ask whether it
+// should continue a sync which another peer was asked to take over.
+type resumeSyncReq struct {
+	// syncer is the syncer whose peer has answered after all.
+	syncer *GossipSyncer
+
+	// resp receives what the syncer is to do with its sync. It is
+	// buffered, so that the SyncManager doesn't block on it.
+	resp chan supersededSyncAction
 }
 
 // failedHistoricalSync is an internal message used to replace a peer that
@@ -206,6 +254,18 @@ type SyncManager struct {
 	// historical sync using the response they received.
 	failedHistoricalSyncs chan *failedHistoricalSync
 
+	// stallChanges signals that the peer of a syncer has stopped making
+	// progress on one of our queries, or that a sync which was held up
+	// that way has completed after all. It is buffered, so that syncers
+	// never block on it. As it doesn't say what changed, its receiver has
+	// to look at the state of the syncers.
+	stallChanges chan struct{}
+
+	// resumeSyncReqs receives the requests of syncers which were waiting
+	// for a stalled peer when another peer was asked to take over their
+	// sync, and whose peer has answered since.
+	resumeSyncReqs chan *resumeSyncReq
+
 	// syncersMu guards the read and write access to the activeSyncers and
 	// inactiveSyncers maps below.
 	syncersMu sync.Mutex
@@ -273,6 +333,8 @@ func newSyncManager(cfg *SyncManagerCfg) *SyncManager {
 		newSyncers:            make(chan *newSyncer),
 		staleSyncers:          make(chan *staleSyncer),
 		failedHistoricalSyncs: make(chan *failedHistoricalSync),
+		stallChanges:          make(chan struct{}, 1),
+		resumeSyncReqs:        make(chan *resumeSyncReq),
 		activeSyncers: make(
 			map[route.Vertex]*GossipSyncer, cfg.NumActiveSyncers,
 		),
@@ -348,11 +410,34 @@ func (m *SyncManager) syncerHandler() {
 		// scheduled pick prevents a small set of bad peers from cycling
 		// indefinitely.
 		failedHistoricalSyncers = make(map[route.Vertex]struct{})
+
+		// stalledHistoricalSyncer is the syncer from which the
+		// initialHistoricalSyncer took over because its peer had
+		// stalled, if any.
+		stalledHistoricalSyncer *GossipSyncer
+
+		// triedHistoricalSyncers contains the peers which we have
+		// started the initial historical sync with. A peer which is
+		// to take over from a stalled one is chosen among the others
+		// if possible.
+		triedHistoricalSyncers = make(map[route.Vertex]struct{})
+
+		// stallHandoffs is the number of times a peer has taken over
+		// the initial historical sync from one which had stalled.
+		// Nothing resets it: that a peer answers after all tells us
+		// that it is alive, not that replacing peers has helped.
+		stallHandoffs int
+
+		// stallHandoffTimer fires once the initialHistoricalSyncer,
+		// which has stalled, may be replaced, unless its peer has
+		// made progress by then.
+		stallHandoffTimer <-chan time.Time
 	)
 
 	setInitialHistoricalSyncer := func(s *GossipSyncer) {
 		initialHistoricalSyncer = s
 		initialHistoricalSyncSignal = s.ResetSyncedSignal()
+		triedHistoricalSyncers[s.cfg.peerPub] = struct{}{}
 
 		// Restart the timer for our new historical sync peer. This will
 		// ensure that all initial syncers receive an equivalent
@@ -361,6 +446,52 @@ func (m *SyncManager) syncerHandler() {
 		// disconnects just before the ticker fires.
 		m.cfg.HistoricalSyncTicker.Pause()
 		m.cfg.HistoricalSyncTicker.Resume()
+	}
+
+	// supersedeInitialHistoricalSyncer tells the initialHistoricalSyncer,
+	// if any, that another peer is about to be asked to take over its
+	// sync. It is called before the other peer is asked, so that the two
+	// can't both send a query at that point.
+	//
+	// The syncer keeps waiting for its peer, since we can't take a query
+	// back. Once the peer answers, the syncer asks whether to continue,
+	// and we decide which of the two does, so that we don't download the
+	// graph from both.
+	supersedeInitialHistoricalSyncer := func() {
+		if initialHistoricalSyncer != nil {
+			initialHistoricalSyncer.supersede()
+		}
+	}
+
+	// replaceStalledHistoricalSyncer makes the given syncer, which has
+	// started or resumed a historical sync, the initialHistoricalSyncer
+	// in place of one which was superseded. The caller tells whether it
+	// took over because the peer of that one had stalled.
+	replaceStalledHistoricalSyncer := func(s *GossipSyncer, stalled bool) {
+		if stalled {
+			stallHandoffs++
+		}
+
+		stalledHistoricalSyncer = initialHistoricalSyncer
+		setInitialHistoricalSyncer(s)
+	}
+
+	// stallHandoffWait returns how long we have yet to wait before another
+	// peer may take over from the initialHistoricalSyncer, and false if
+	// its peer hasn't stalled.
+	stallHandoffWait := func() (time.Duration, bool) {
+		if initialHistoricalSyncer == nil {
+			return 0, false
+		}
+
+		stalledFor, ok := initialHistoricalSyncer.queryStalledFor()
+		if !ok {
+			return 0, false
+		}
+
+		delay := stallHandoffDelay(stallHandoffs)
+
+		return max(delay-stalledFor, 0), true
 	}
 
 	for {
@@ -378,6 +509,12 @@ func (m *SyncManager) syncerHandler() {
 			s := m.createGossipSyncer(newSyncer.peer)
 
 			isPinnedSyncer := m.isPinnedSyncer(s)
+
+			// stallHandoff is whether the peer of the
+			// initialHistoricalSyncer has stalled for long enough
+			// for this peer to take over.
+			wait, stalled := stallHandoffWait()
+			stallHandoff := stalled && wait == 0
 
 			// attemptHistoricalSync determines whether we should
 			// attempt an initial historical sync when a new peer
@@ -409,11 +546,15 @@ func (m *SyncManager) syncerHandler() {
 			// The graph isn't synced and no initial historical
 			// sync is in flight, e.g. the prior attempt failed
 			// and no eligible replacement was found at the
-			// time. This new peer is a healthy candidate, so
-			// attempt a historical sync with it rather than
-			// waiting for the next hourly ticker to pick one.
+			// time. Or one is in flight, but its peer stopped
+			// answering and no other peer could take over. This
+			// new peer is a healthy candidate, so attempt a
+			// historical sync with it rather than waiting for
+			// the next hourly ticker to pick one.
 			case !m.IsGraphSynced() &&
-				initialHistoricalSyncer == nil:
+				(initialHistoricalSyncer == nil ||
+					stallHandoff):
+
 				attemptHistoricalSync =
 					m.cfg.NumActiveSyncers > 0
 				fallthrough
@@ -460,6 +601,10 @@ func (m *SyncManager) syncerHandler() {
 			log.Debugf("Attempting initial historical sync with "+
 				"GossipSyncer(%x)", s.cfg.peerPub)
 
+			if !isPinnedSyncer {
+				supersedeInitialHistoricalSyncer()
+			}
+
 			if err := s.historicalSync(); err != nil {
 				log.Errorf("Unable to attempt initial "+
 					"historical sync with "+
@@ -473,7 +618,7 @@ func (m *SyncManager) syncerHandler() {
 			// handle disconnects. We'll also use a signal to know
 			// when the historical sync completed.
 			if !isPinnedSyncer {
-				setInitialHistoricalSyncer(s)
+				replaceStalledHistoricalSyncer(s, stallHandoff)
 			}
 
 		// An existing peer has disconnected, so we'll tear down its
@@ -508,6 +653,23 @@ func (m *SyncManager) syncerHandler() {
 			if s == nil {
 				log.Debug("No eligible replacement found " +
 					"for initial historical sync")
+
+				// If the disconnected peer had taken over from
+				// a peer which stalled, and which we still
+				// wait for, we depend on that peer again.
+				p := stalledHistoricalSyncer
+				if p != nil && m.isCurrentSyncer(p) &&
+					p.isSuperseded() {
+
+					stalledHistoricalSyncer = nil
+					setInitialHistoricalSyncer(p)
+
+					// The peer has stalled already, so we
+					// won't be told. We look at it now for
+					// another peer to take over in time.
+					m.notifyStallChange()
+				}
+
 				continue
 			}
 
@@ -557,6 +719,144 @@ func (m *SyncManager) syncerHandler() {
 					setInitialHistoricalSyncer(s)
 				}
 			}
+
+		// The peer of a syncer stopped making progress on our query,
+		// or a sync which was held up that way ended after all.
+		case <-m.stallChanges:
+			if m.cfg.NumActiveSyncers == 0 {
+				continue
+			}
+
+			// A syncer whose peer stalled keeps waiting for it, so
+			// it may complete the historical sync after we asked
+			// another peer to take over, when we no longer wait
+			// for its signal. It also wasn't eligible while it was
+			// waiting, so we make sure that we request graph
+			// updates from as many peers as we're configured to.
+			if m.IsGraphSynced() {
+				m.promoteSyncers()
+
+				continue
+			}
+
+			// Until the initial historical sync completes, we
+			// don't request graph updates from any peer. If the
+			// peer we depend on for it has stalled, we let another
+			// peer take over.
+			wait, stalled := stallHandoffWait()
+			if !stalled {
+				continue
+			}
+
+			// If peers keep stalling, we give this one more time,
+			// and look again once it is up.
+			s := initialHistoricalSyncer
+			if wait > 0 {
+				log.Debugf("Waiting %v before replacing "+
+					"stalled historical GossipSyncer(%x)",
+					wait, s.cfg.peerPub)
+
+				stallHandoffTimer = time.After(wait)
+
+				continue
+			}
+
+			log.Debugf("Finding replacement for stalled "+
+				"historical GossipSyncer(%x)", s.cfg.peerPub)
+
+			supersedeInitialHistoricalSyncer()
+
+			// We prefer a peer which we have yet to try. The
+			// peers whose sync failed aren't among those.
+			r := m.forceHistoricalSync(triedHistoricalSyncers)
+			if r == nil {
+				r = m.forceHistoricalSync(
+					failedHistoricalSyncers,
+				)
+			}
+			if r == nil {
+				log.Debug("No eligible replacement found " +
+					"for stalled historical sync")
+
+				continue
+			}
+
+			log.Infof("Replaced stalled historical "+
+				"GossipSyncer(%x) with GossipSyncer(%x)",
+				s.cfg.peerPub, r.cfg.peerPub)
+
+			replaceStalledHistoricalSyncer(r, true)
+
+		// The stalled initialHistoricalSyncer was given more time. We
+		// look at it again the same way as when it stalled.
+		case <-stallHandoffTimer:
+			stallHandoffTimer = nil
+			m.notifyStallChange()
+
+		// A peer has answered the query it had stalled on, after we
+		// asked another peer to take over the initial historical sync.
+		// Only one of them is to continue.
+		case req := <-m.resumeSyncReqs:
+			s, cur := req.syncer, initialHistoricalSyncer
+
+			var (
+				action     = abandonSync
+				curStalled bool
+			)
+			switch {
+			// Another peer has completed the sync by now.
+			case m.IsGraphSynced():
+
+			// No other peer could take over in the end.
+			case cur == s:
+				req.resp <- continueSync
+
+				continue
+
+			// No other peer is performing the sync any longer.
+			case cur == nil || !m.isCurrentSyncer(cur):
+				action = continueSync
+
+			// The peer in charge has given us channels, so it
+			// stays in charge. Should it have stalled, we start
+			// over with another peer rather than with this one,
+			// which would request those channels again.
+			case cur.hasDelivered():
+
+			// The peer in charge has yet to give us anything. If
+			// the sync has been handed on since this peer
+			// stalled, the channels this peer has yet to be asked
+			// for may have been given to us by others, so it
+			// doesn't continue with those. It starts over if the
+			// peer in charge has stalled as well: we prefer a
+			// peer which just answered, however long that one
+			// would be given otherwise.
+			case s != stalledHistoricalSyncer:
+				curStalled = cur.queryStalled()
+				if curStalled {
+					action = restartSync
+				}
+
+			// This is the peer the one in charge took over from.
+			// We prefer it if it has given us channels, or if the
+			// other one has stalled as well.
+			default:
+				curStalled = cur.queryStalled()
+				if s.hasDelivered() || curStalled {
+					action = continueSync
+				}
+			}
+
+			if action != abandonSync {
+				log.Infof("Continuing initial historical sync "+
+					"with GossipSyncer(%x)", s.cfg.peerPub)
+
+				supersedeInitialHistoricalSyncer()
+				replaceStalledHistoricalSyncer(s, curStalled)
+			}
+
+			req.resp <- action
+
 		// Our initial historical sync signal has completed, so we'll
 		// nil all of the relevant fields as they're no longer needed.
 		case <-initialHistoricalSyncSignal:
@@ -812,6 +1112,8 @@ func (m *SyncManager) createGossipSyncer(peer lnpeer.Peer) *GossipSyncer {
 		historicalSyncFailed: func(s *GossipSyncer, err error) {
 			m.reportHistoricalSyncFailure(s, err)
 		},
+		queryStallChanged:        m.notifyStallChange,
+		resumeSupersededSync:     m.resumeSupersededSync,
 		ignoreHistoricalFilters:  m.cfg.IgnoreHistoricalFilters,
 		bestHeight:               m.cfg.BestHeight,
 		markGraphSynced:          m.markGraphSynced,
@@ -855,6 +1157,17 @@ func (m *SyncManager) reportHistoricalSyncFailure(syncer *GossipSyncer,
 	defer cancel()
 
 	_ = AwaitGossipResult(ctx, accepted.Future())
+}
+
+// notifyStallChange tells the SyncManager that the peer of a syncer has stopped
+// making progress on one of our queries, or that a sync which was held up that
+// way has completed after all. It doesn't block: if a notification is pending
+// already, the SyncManager is yet to look at the state of its syncers.
+func (m *SyncManager) notifyStallChange() {
+	select {
+	case m.stallChanges <- struct{}{}:
+	default:
+	}
 }
 
 // removeGossipSyncer removes all internal references to the disconnected peer's
@@ -1075,6 +1388,44 @@ func (m *SyncManager) PruneSyncState(peer route.Vertex) {
 	select {
 	case <-done:
 	case <-m.quit:
+	}
+}
+
+// isCurrentSyncer returns true if the given syncer is the one we currently
+// have for its peer, as opposed to the syncer of a connection that is gone.
+func (m *SyncManager) isCurrentSyncer(s *GossipSyncer) bool {
+	current, ok := m.GossipSyncer(s.cfg.peerPub)
+
+	return ok && current == s
+}
+
+// resumeSupersededSync asks the syncerHandler what the given syncer is to do
+// with its sync, which another peer was asked to take over while the peer of
+// the syncer had stalled. The sync is abandoned if the SyncManager or the
+// syncer is stopped before the request has been answered.
+func (m *SyncManager) resumeSupersededSync(
+	s *GossipSyncer) supersededSyncAction {
+
+	req := &resumeSyncReq{
+		syncer: s,
+		resp:   make(chan supersededSyncAction, 1),
+	}
+
+	select {
+	case m.resumeSyncReqs <- req:
+	case <-s.cg.Done():
+		return abandonSync
+	case <-m.quit:
+		return abandonSync
+	}
+
+	select {
+	case action := <-req.resp:
+		return action
+	case <-s.cg.Done():
+		return abandonSync
+	case <-m.quit:
+		return abandonSync
 	}
 }
 

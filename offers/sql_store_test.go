@@ -80,6 +80,35 @@ func TestInsertAndGetOffer(t *testing.T) {
 	require.Equal(t, offer, got)
 }
 
+// TestInsertOfferKeyEpoch verifies that the store keeps the key epoch of each
+// offer, so the epoch of an offer path id can be looked up with the offer.
+func TestInsertOfferKeyEpoch(t *testing.T) {
+	t.Parallel()
+
+	store := newTestSQLStore(t, newTestFixture(t))
+	ctx := t.Context()
+
+	for _, epoch := range []uint32{0, 1, 7} {
+		offer := testOffer()
+		offer.Encoded = fmt.Sprintf("%s%d", offer.Encoded, epoch)
+		offer.Hash = sha256.Sum256([]byte(offer.Encoded))
+		offer.KeyEpoch = epoch
+
+		_, err := store.InsertOffer(ctx, offer)
+		require.NoError(t, err)
+
+		got, err := store.GetOfferByHash(ctx, offer.Hash)
+		require.NoError(t, err)
+		require.Equal(t, epoch, got.KeyEpoch)
+		require.Equal(t, offer, got)
+	}
+
+	all, err := store.ListOffers(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, all, 3)
+	require.Equal(t, uint32(7), all[2].KeyEpoch)
+}
+
 // TestInsertOfferSubMicrosecond verifies that a clock with nanoseconds still
 // gives an inserted offer that equals the stored row, because the store drops
 // everything below one microsecond.

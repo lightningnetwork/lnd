@@ -929,6 +929,13 @@ func (r *OutboundClient) process(ctx context.Context,
 		}
 	)
 
+	// The operator configured this signer to serve this watch-only node,
+	// and the stream carries no macaroon of the signer. So the requests
+	// of the watch-only node may use the receive secret key family, as
+	// with an inbound connection whose macaroon carries the receive key
+	// permission.
+	ctx = signrpc.ContextWithReceiveKeyAccess(ctx)
+
 	//nolint:ll
 	switch reqType := req.GetSignRequestType().(type) {
 	case *watchonlyrpc.SignCoordinatorRequest_SharedKeyRequest:

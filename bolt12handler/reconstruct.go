@@ -19,7 +19,21 @@ import (
 	"github.com/lightningnetwork/lnd/tlv"
 )
 
+const (
+	// targetBlockInterval is the target time between blocks in seconds.
+	targetBlockInterval = 600
+
+	// expiryHeightMargin is the number of blocks that the envelope height
+	// bound allows on top of twice the blocks of the invoice expiry.
+	expiryHeightMargin = 6
+)
+
 var (
+	// errEnvelopeHeightExpired is returned for an envelope whose creation
+	// height is too far below the best block height.
+	errEnvelopeHeightExpired = errors.New("envelope expired by block " +
+		"height")
+
 	// errForeignPathID is returned for a payment whose path id this node
 	// did not make for its invoice envelope.
 	errForeignPathID = errors.New("payment path id does not match the " +
@@ -39,8 +53,8 @@ var (
 // invoices.Invoice from an invoice envelope and the offer store. It refuses
 // an envelope that the payment path id does not authenticate.
 type Reconstructor struct {
-	// pathIDKey checks the payment path ids that this node made.
-	pathIDKey  PathIDKey
+	// pathIDKeys checks the payment path ids that this node made.
+	pathIDKeys PathIDKeyRing
 	offerStore offers.Store
 
 	// activeChain is the genesis hash of the chain of this node. The
@@ -54,20 +68,25 @@ type Reconstructor struct {
 
 	// clock gives the time of the envelope expiry check.
 	clock clock.Clock
+
+	// bestHeight gives the block height of the envelope height bound.
+	bestHeight BestHeightFunc
 }
 
 // NewReconstructor creates a Reconstructor that checks payment path ids with
-// pathIDKey and reads offers from the offer store.
-func NewReconstructor(pathIDKey PathIDKey, offerStore offers.Store,
-	activeChain [32]byte, finalCLTVDelta uint16,
-	clk clock.Clock) *Reconstructor {
+// the keys of pathIDKeys and reads offers from the offer store. The clock and
+// the best height source give the time and the height of the expiry checks.
+func NewReconstructor(pathIDKeys PathIDKeyRing, offerStore offers.Store,
+	activeChain [32]byte, finalCLTVDelta uint16, clk clock.Clock,
+	bestHeight BestHeightFunc) *Reconstructor {
 
 	return &Reconstructor{
-		pathIDKey:      pathIDKey,
+		pathIDKeys:     pathIDKeys,
 		offerStore:     offerStore,
 		activeChain:    activeChain,
 		finalCLTVDelta: finalCLTVDelta,
 		clock:          clk,
+		bestHeight:     bestHeight,
 	}
 }
 
@@ -81,8 +100,10 @@ func (r *Reconstructor) ReconstructInvoice(ctx context.Context,
 
 	// Only this node can make a path id that matches the envelope, and
 	// the same check gives the preimage. So a payer can neither build nor
-	// change an envelope.
-	preimage, ok := r.pathIDKey.checkPaymentPathID(
+	// change an envelope. The key that verifies the path id also gives
+	// the preimage, so an invoice made under the previous key still
+	// settles with its own preimage.
+	preimage, _, ok := r.pathIDKeys.checkPaymentPathID(
 		pathID[:], EnvelopeBinding(envelopeBytes),
 	)
 	if !ok {
@@ -115,6 +136,10 @@ func (r *Reconstructor) ReconstructInvoice(ctx context.Context,
 		return nil, fmt.Errorf("envelope expired: created_at=%d, "+
 			"expiry=%d, now=%d",
 			data.CreatedAt, expiryTime, now)
+	}
+
+	if err := r.checkEnvelopeHeight(data, relExpiry); err != nil {
+		return nil, err
 	}
 
 	offer, err := r.offerStore.GetOfferByHash(ctx, offerHash)
@@ -178,6 +203,45 @@ func (r *Reconstructor) ReconstructInvoice(ctx context.Context,
 	}
 
 	return invoice, nil
+}
+
+// checkEnvelopeHeight returns an error when the best block height is past the
+// height bound of an envelope that records its creation height. The wall clock
+// check alone trusts the clock of the node at settlement. The height bound
+// limits the invoice life in blocks, whatever that clock says. An envelope
+// made before the creation height existed has only the wall clock check.
+func (r *Reconstructor) checkEnvelopeHeight(data *envelope.Data,
+	relExpirySecs uint64) error {
+
+	if data.CreatedHeight == 0 {
+		return nil
+	}
+
+	currentHeight, err := r.bestHeight()
+	if err != nil {
+		return fmt.Errorf("best block height: %w", err)
+	}
+
+	maxHeight := envelopeMaxHeight(data.CreatedHeight, relExpirySecs)
+	if uint64(currentHeight) > maxHeight {
+		return fmt.Errorf("%w: created_height=%d, max_height=%d, "+
+			"height=%d", errEnvelopeHeightExpired,
+			data.CreatedHeight, maxHeight, currentHeight)
+	}
+
+	return nil
+}
+
+// envelopeMaxHeight returns the last block height at which an invoice made at
+// createdHeight with a relative expiry of relExpirySecs seconds settles. It
+// allows twice the blocks that the expiry spans at the target block interval,
+// plus expiryHeightMargin blocks, so fast blocks do not end the invoice before
+// its wall clock expiry.
+func envelopeMaxHeight(createdHeight uint32, relExpirySecs uint64) uint64 {
+	blocks := (relExpirySecs + targetBlockInterval - 1) /
+		targetBlockInterval
+
+	return uint64(createdHeight) + 2*blocks + expiryHeightMargin
 }
 
 // checkOfferPrice returns an error when the envelope amount is below the

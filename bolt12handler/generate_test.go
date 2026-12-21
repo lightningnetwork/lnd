@@ -606,13 +606,62 @@ func TestGenerateInvoiceEnvelope(t *testing.T) {
 	require.NoError(t, err)
 
 	createdAt := result.Invoice.InvoiceCreatedAt.UnwrapOrFailV(t)
+	payerID := payerKey.PubKey().SerializeCompressed()
 	require.Equal(t, &envelope.Data{
-		OfferHash: fn.Some(offerHash),
-		PayerID:   [33]byte(payerKey.PubKey().SerializeCompressed()),
-		CreatedAt: uint64(createdAt),
-		Amount:    30000,
-		Quantity:  3,
+		OfferHash:     fn.Some(offerHash),
+		PayerID:       [33]byte(payerID),
+		CreatedAt:     uint64(createdAt),
+		Amount:        30000,
+		Quantity:      3,
+		CreatedHeight: testHeight,
 	}, data)
+}
+
+// TestGenerateInvoiceBestHeight verifies that the envelope records the best
+// block height of the config, and that an invoice is not made when the height
+// is unknown.
+func TestGenerateInvoiceBestHeight(t *testing.T) {
+	t.Parallel()
+
+	nodeKey := testKey(t)
+	offer := testOffer(t, nodeKey, 10000)
+	payerKey, _ := btcec.PrivKeyFromBytes([]byte{0xFF})
+	ir := testInvoiceRequest(t, offer, payerKey, 10000)
+	offerHash := [32]byte{0x09}
+
+	// envelopeOf returns the decoded envelope of the invoice that cfg
+	// makes for the request.
+	envelopeOf := func(cfg *InvoiceConfig) (*envelope.Data, error) {
+		builder := &fakePathBuilder{err: errors.New("no route")}
+		cfg.PathBuilder = builder
+
+		_, err := GenerateInvoice(
+			t.Context(), cfg, ir, offerHash, fn.None[KeyRef](),
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		return envelope.Decode(builder.gotEnvelope)
+	}
+
+	cfg := testInvoiceConfig(nodeKey)
+	cfg.BestHeight = fixedBestHeight(123_456)
+	data, err := envelopeOf(cfg)
+	require.NoError(t, err)
+	require.EqualValues(t, 123_456, data.CreatedHeight)
+
+	errNoHeight := errors.New("height not yet known")
+	cfg = testInvoiceConfig(nodeKey)
+	cfg.BestHeight = func() (uint32, error) {
+		return 0, errNoHeight
+	}
+	_, err = envelopeOf(cfg)
+	require.ErrorIs(t, err, errNoHeight)
+
+	cfg = testInvoiceConfig(nodeKey)
+	cfg.BestHeight = nil
+	require.ErrorContains(t, cfg.Validate(), "no best height source")
 }
 
 // TestGenerateInvoicePathID verifies that the path id of the invoice
@@ -635,10 +684,13 @@ func TestGenerateInvoicePathID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, result.PathID[:], builder.gotPathID)
 
-	preimage, ok := cfg.PathIDKey.checkPaymentPathID(
+	preimage, epoch, ok := cfg.PathIDKeys.checkPaymentPathID(
 		builder.gotPathID, EnvelopeBinding(builder.gotEnvelope),
 	)
 	require.True(t, ok)
+
+	// A new invoice uses the current key.
+	require.Equal(t, CurrentPathIDEpoch, epoch)
 	require.Equal(t, result.Preimage, preimage)
 	require.Equal(t, preimage.Hash(), result.PaymentHash)
 }
@@ -692,7 +744,7 @@ func TestGenerateInvoiceZeroPathIDKey(t *testing.T) {
 	ir := testInvoiceRequest(t, offer, payerKey, 10000)
 
 	cfg := testInvoiceConfig(nodeKey)
-	cfg.PathIDKey = PathIDKey{}
+	cfg.PathIDKeys = PathIDKeyRing{}
 
 	_, err := GenerateInvoice(
 		t.Context(), cfg, ir, [32]byte{}, fn.None[KeyRef](),

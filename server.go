@@ -392,9 +392,9 @@ type server struct {
 
 	controlTower routing.ControlTower
 
-	// bolt12PathIDKey computes the path ids of the blinded paths that this
-	// node makes to itself.
-	bolt12PathIDKey bolt12handler.PathIDKey
+	// bolt12PathIDKeys computes the path ids of the blinded paths that
+	// this node makes to itself.
+	bolt12PathIDKeys bolt12handler.PathIDKeyRing
 
 	authGossiper *discovery.AuthenticatedGossiper
 
@@ -488,6 +488,10 @@ type server struct {
 
 	// bolt12Replier sends invoice replies via onion messages.
 	bolt12Replier *bolt12handler.ServerOnionReplier
+
+	// bolt12ReceiveErr says why BOLT 12 receive is turned off. It is nil
+	// when the node runs BOLT 12 receive, or runs without BOLT 12 offers.
+	bolt12ReceiveErr error
 
 	// offerStore persists and queries BOLT 12 offers.
 	offerStore offers.Store
@@ -980,44 +984,23 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 	)
 
 	// BOLT 12 needs native SQL, so set it up only with the offer store.
+	// The current key comes from the receive key family, the legacy key
+	// from the node key. With a remote signer, the signer macaroon needs
+	// the signer:receivekey permission for the receive key family.
+	// Without it, BOLT 12 receive is turned off and the node runs on.
 	if s.offerStore != nil {
-		signer := bolt12handler.NewKeyRingSigner(
-			cc.KeyRing, nodeKeyDesc.KeyLocator,
-			nodeKeyECDH.PubKey(),
-		)
-		s.bolt12Replier = bolt12handler.NewServerOnionReplier(
-			s, s.findReplyRoute,
-		)
-
-		s.bolt12PathIDKey, err = bolt12handler.DerivePathIDKey(
-			nodeKeyECDH,
-		)
+		err := s.setupBolt12Receive(&bolt12ReceiveConfig{
+			keyRing:        cc.KeyRing,
+			nodeKeyLoc:     nodeKeyDesc.KeyLocator,
+			nodeKeyECDH:    nodeKeyECDH,
+			bestHeight:     s.cc.BestBlockTracker.BestHeight,
+			genesisHash:    *s.cfg.ActiveNetParams.GenesisHash,
+			finalCLTVDelta: uint16(cfg.Bitcoin.TimeLockDelta),
+			logger:         srvrLog,
+		}, &registryConfig)
 		if err != nil {
 			return nil, err
 		}
-
-		// Use the final CLTV delta of BOLT 11 invoices.
-		s.bolt12Handler, err = bolt12handler.NewHandler(
-			s.offerStore, s.bolt12Replier, signer,
-			s.bolt12PathIDKey,
-			s,
-			clock.NewDefaultClock(),
-			*s.cfg.ActiveNetParams.GenesisHash,
-			uint16(cfg.Bitcoin.TimeLockDelta),
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// The registry rebuilds a BOLT 12 invoice from the invoice
-		// envelope of each HTLC.
-		registryConfig.Bolt12Reconstructor =
-			bolt12handler.NewReconstructor(
-				s.bolt12PathIDKey, s.offerStore,
-				*s.cfg.ActiveNetParams.GenesisHash,
-				uint16(cfg.Bitcoin.TimeLockDelta),
-				registryConfig.Clock,
-			)
 	}
 
 	thresholdSats := btcutil.Amount(cfg.MaxFeeExposure)
@@ -4872,6 +4855,12 @@ func (s *server) CreateOffer(ctx context.Context,
 	publicNodeID bool,
 	pathCfg *lnrpc.BlindedPathConfig) (*offers.CreateOfferResult, error) {
 
+	// Without the receive keys, the node could neither make the offer
+	// paths nor answer a request for the offer.
+	if err := s.bolt12ReceiveStatus(); err != nil {
+		return nil, err
+	}
+
 	identity := fn.NewLeft[*btcec.PublicKey, offers.PathsBuilder](
 		s.identityECDH.PubKey(),
 	)
@@ -4906,7 +4895,7 @@ func (s *server) CreateOffer(ctx context.Context,
 		build := func(offerHash [32]byte) ([]lnwire.BlindedPath,
 			error) {
 
-			pathID := s.bolt12PathIDKey.New(
+			pathID := s.bolt12PathIDKeys.New(
 				bolt12handler.PathIDOffer, offerHash,
 			)
 
@@ -4931,6 +4920,7 @@ func (s *server) CreateOffer(ctx context.Context,
 			AbsoluteExpiry: absoluteExpiry,
 			QuantityMax:    quantityMax,
 			Chains:         chains,
+			KeyEpoch:       s.bolt12PathIDKeys.CurrentEpoch(),
 		},
 	)
 }

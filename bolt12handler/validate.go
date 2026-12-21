@@ -35,7 +35,9 @@ var (
 // request arrived on. pathKey is the path key that the request arrived under,
 // if it arrived on a blinded path, and pathID is the path_id of its final hop,
 // if any. For an offer with offer_paths, it returns the key behind the blinded
-// node id that the request arrived at.
+// node id that the request arrived at, and the epoch of the key that made the
+// path id. The caller must check that epoch against the key epoch that the
+// offer store holds for the offer, once it has looked the offer up.
 //
 // For an offer with offer_paths, the request must arrive on one of those
 // paths. The final hop of each offer path names this node by a blinded node id,
@@ -48,46 +50,49 @@ var (
 // path that someone else made to this node tells nothing about this node, so
 // the request counts as direct.
 //
-// Both checks need no state. The path id check runs first, because it is
-// cheap. The key derivation costs an ECDH with the node key, which can be a
-// remote signer call. A request on a wrong path then fails as fast as one for
-// an unknown offer, so its timing does not link a blinded offer to this node.
+// Both checks need no state. The path id is tried under each key of the ring,
+// so the offer store is not read before the path id is known to belong to the
+// offer. The path id check runs first, because it is cheap. The key derivation
+// costs an ECDH with the node key, which can be a remote signer call. A
+// request on a wrong path then fails as fast as one for an unknown offer, so
+// its timing does not link a blinded offer to this node.
 func CheckArrivalPath(ir *bolt12.InvoiceRequest, signer Signer,
-	key PathIDKey, pathKey *btcec.PublicKey,
-	pathID []byte) (fn.Option[KeyRef], error) {
+	keys PathIDKeyRing, pathKey *btcec.PublicKey,
+	pathID []byte) (fn.Option[KeyRef], uint32, error) {
 
 	none := fn.None[KeyRef]()
 
 	if !ir.OfferPaths.IsSome() {
-		if isOwnPath(key, pathID) {
-			return none, ErrArrivedOnBlindedPath
+		if isOwnPath(keys, pathID) {
+			return none, 0, ErrArrivedOnBlindedPath
 		}
 
-		return none, nil
+		return none, 0, nil
 	}
 	paths := ir.OfferPaths.ValOpt().UnwrapOr(lnwire.BlindedPaths{})
 
 	if pathKey == nil {
-		return none, ErrWrongArrivalPath
+		return none, 0, ErrWrongArrivalPath
 	}
 
 	offerHash, err := bolt12.OfferHashWithoutPaths(ir)
 	if err != nil {
-		return none, err
+		return none, 0, err
 	}
-	if !key.matches(PathIDOffer, pathID, offerHash) {
-		return none, ErrWrongArrivalPath
+	epoch, ok := keys.matchingEpoch(PathIDOffer, pathID, offerHash)
+	if !ok {
+		return none, 0, ErrWrongArrivalPath
 	}
 
 	arrivalKeyRef, err := blindedKeyRef(signer, pathKey)
 	if err != nil {
-		return none, fmt.Errorf("derive blinded node key: %w", err)
+		return none, 0, fmt.Errorf("derive blinded node key: %w", err)
 	}
 
 	arrivalID, err := signer.PubKey(arrivalKeyRef)
 	if err != nil {
-		return none, fmt.Errorf("derive arrival blinded node id: %w",
-			err)
+		return none, 0, fmt.Errorf("derive arrival blinded node id: "+
+			"%w", err)
 	}
 
 	found := false
@@ -104,17 +109,17 @@ func CheckArrivalPath(ir *bolt12.InvoiceRequest, signer Signer,
 		}
 	}
 	if !found {
-		return none, ErrWrongArrivalPath
+		return none, 0, ErrWrongArrivalPath
 	}
 
-	return fn.Some(arrivalKeyRef), nil
+	return fn.Some(arrivalKeyRef), epoch, nil
 }
 
 // isOwnPath reports whether pathID belongs to any kind of blinded path that
-// this node makes.
-func isOwnPath(key PathIDKey, pathID []byte) bool {
-	return key.isOurs(PathIDOffer, pathID) ||
-		key.isOurs(PathIDReply, pathID)
+// this node makes, under any key of the ring.
+func isOwnPath(keys PathIDKeyRing, pathID []byte) bool {
+	return keys.isOurs(PathIDOffer, pathID) ||
+		keys.isOurs(PathIDReply, pathID)
 }
 
 // validateInvoiceRequestForOffer performs the offer-specific validation of an

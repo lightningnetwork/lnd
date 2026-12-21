@@ -224,7 +224,8 @@ func newDispatchTest(t *testing.T, maxInflight int,
 	handler, err := NewHandler(
 		store, replier,
 		newPrivKeySigner(nodeKey), testPathIDKey(nodeKey), nil,
-		clock.NewDefaultClock(), testChainHash(), testFinalCLTVDelta,
+		clock.NewDefaultClock(), testBestHeight, testChainHash(),
+		testFinalCLTVDelta,
 	)
 	require.NoError(t, err)
 	handler.maxInflight = maxInflight
@@ -513,8 +514,8 @@ func TestHandlerDispatch(t *testing.T) {
 			newMockOfferStore(), &mockReplier{},
 			newPrivKeySigner(testKey(t)),
 			testPathIDKey(testKey(t)), nil,
-			clock.NewDefaultClock(), testChainHash(),
-			testFinalCLTVDelta,
+			clock.NewDefaultClock(), testBestHeight,
+			testChainHash(), testFinalCLTVDelta,
 		)
 		require.NoError(t, err)
 
@@ -534,8 +535,8 @@ func TestHandlerDispatch(t *testing.T) {
 			newMockOfferStore(), &mockReplier{},
 			newPrivKeySigner(testKey(t)),
 			testPathIDKey(testKey(t)), nil,
-			clock.NewDefaultClock(), testChainHash(),
-			testFinalCLTVDelta,
+			clock.NewDefaultClock(), testBestHeight,
+			testChainHash(), testFinalCLTVDelta,
 		)
 		require.NoError(t, err)
 
@@ -559,8 +560,8 @@ func TestHandlerDispatch(t *testing.T) {
 			newMockOfferStore(), &mockReplier{},
 			newPrivKeySigner(testKey(t)),
 			testPathIDKey(testKey(t)), nil,
-			clock.NewDefaultClock(), testChainHash(),
-			testFinalCLTVDelta,
+			clock.NewDefaultClock(), testBestHeight,
+			testChainHash(), testFinalCLTVDelta,
 		)
 		require.NoError(t, err)
 
@@ -594,8 +595,8 @@ func TestHandlerDispatch(t *testing.T) {
 				newMockOfferStore(), &mockReplier{},
 				newPrivKeySigner(testKey(t)),
 				testPathIDKey(testKey(t)), nil,
-				clock.NewDefaultClock(), testChainHash(),
-				testFinalCLTVDelta,
+				clock.NewDefaultClock(), testBestHeight,
+				testChainHash(), testFinalCLTVDelta,
 			)
 			require.NoError(t, err)
 

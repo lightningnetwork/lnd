@@ -275,7 +275,7 @@ func (r *ServerShell) CreateSubServer(configRegistry lnrpc.SubServerConfigDispat
 // provides an invalid transaction, then we'll return with an error.
 //
 // NOTE: The resulting signature should be void of a sighash byte.
-func (s *Server) SignOutputRaw(_ context.Context, in *SignReq) (*SignResp,
+func (s *Server) SignOutputRaw(ctx context.Context, in *SignReq) (*SignResp,
 	error) {
 
 	switch {
@@ -369,6 +369,14 @@ func (s *Server) SignOutputRaw(_ context.Context, in *SignReq) (*SignResp,
 				),
 				Index: uint32(protoLoc.KeyIndex),
 			}
+		}
+
+		// A reserved key family needs its own permission.
+		err = CheckKeyFamilyAccess(
+			ctx, s.cfg.MacService, keyLoc.Family,
+		)
+		if err != nil {
+			return nil, err
 		}
 
 		// Check what sign method was selected by the user so, we know
@@ -602,7 +610,7 @@ func (s *Server) ComputeInputScript(ctx context.Context,
 
 // SignMessage signs a message with the key specified in the key locator. The
 // returned signature is fixed-size LN wire format encoded.
-func (s *Server) SignMessage(_ context.Context,
+func (s *Server) SignMessage(ctx context.Context,
 	in *SignMessageReq) (*SignMessageResp, error) {
 
 	if in.Msg == nil {
@@ -638,6 +646,12 @@ func (s *Server) SignMessage(_ context.Context,
 	keyLocator := keychain.KeyLocator{
 		Family: keychain.KeyFamily(in.KeyLoc.KeyFamily),
 		Index:  uint32(in.KeyLoc.KeyIndex),
+	}
+
+	// A reserved key family needs its own permission.
+	err := CheckKeyFamilyAccess(ctx, s.cfg.MacService, keyLocator.Family)
+	if err != nil {
+		return nil, err
 	}
 
 	// Use the schnorr signature algorithm to sign the message.
@@ -777,7 +791,7 @@ func (s *Server) VerifyMessage(_ context.Context,
 // shouldn't be used anymore.
 // The resulting shared public key is serialized in the compressed format and
 // hashed with sha256, resulting in the final key length of 256bit.
-func (s *Server) DeriveSharedKey(_ context.Context, in *SharedKeyRequest) (
+func (s *Server) DeriveSharedKey(ctx context.Context, in *SharedKeyRequest) (
 	*SharedKeyResponse, error) {
 
 	// Check that EphemeralPubkey is valid.
@@ -818,6 +832,15 @@ func (s *Server) DeriveSharedKey(_ context.Context, in *SharedKeyRequest) (
 			KeyFamily: int32(keychain.KeyFamilyNodeKey),
 			KeyIndex:  0,
 		}
+	}
+
+	// A reserved key family needs its own permission. The raw public key
+	// is looked up within the named family only, so the family decides.
+	err = CheckKeyFamilyAccess(
+		ctx, s.cfg.MacService, keychain.KeyFamily(keyLoc.KeyFamily),
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// Check the caller is using either the key index or the raw public key
@@ -953,7 +976,7 @@ func secNonceToPubNonce(secNonce [musig2.SecNonceSize]byte,
 // all signing parties must be provided, including the public key of the local
 // signing key. If nonces of other parties are already known, they can be
 // submitted as well to reduce the number of RPC calls necessary later on.
-func (s *Server) MuSig2CreateSession(_ context.Context,
+func (s *Server) MuSig2CreateSession(ctx context.Context,
 	in *MuSig2SessionRequest) (*MuSig2SessionResponse, error) {
 
 	// Check the now mandatory version first. We made the version mandatory,
@@ -973,6 +996,12 @@ func (s *Server) MuSig2CreateSession(_ context.Context,
 	keyLoc := keychain.KeyLocator{
 		Family: keychain.KeyFamily(in.KeyLoc.KeyFamily),
 		Index:  uint32(in.KeyLoc.KeyIndex),
+	}
+
+	// A reserved key family needs its own permission.
+	err = CheckKeyFamilyAccess(ctx, s.cfg.MacService, keyLoc.Family)
+	if err != nil {
+		return nil, err
 	}
 
 	// Parse the public keys of all signing participants. This must also

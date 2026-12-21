@@ -236,6 +236,7 @@ type Offer struct {
 	Encoded    string
 	IsDisabled bool
 	CreatedAt  time.Time
+	KeyEpoch   int64
 }
 
 type Payment struct {

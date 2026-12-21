@@ -1,8 +1,8 @@
 -- name: InsertOffer :one
 INSERT INTO offers (
-    hash, encoded, created_at
+    hash, encoded, created_at, key_epoch
 ) VALUES (
-    $1, $2, $3
+    $1, $2, $3, $4
 ) RETURNING id;
 
 -- name: GetOfferByHash :one

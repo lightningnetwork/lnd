@@ -37,6 +37,13 @@ const (
 
 	// typePayerNote is the TLV type for the optional invreq_payer_note.
 	typePayerNote tlv.Type = 10
+
+	// typeCreatedHeight is the TLV type for the optional block height at
+	// which the invoice was made. The type is odd because an envelope
+	// made before the field existed lacks it, and a reader that predates
+	// the field skips it. The decoder of this package skips every unknown
+	// type, so the parity only documents that the record is optional.
+	typeCreatedHeight tlv.Type = 13
 )
 
 // ErrPayerNoteTooLong is returned for a payer note longer than
@@ -73,6 +80,11 @@ type Data struct {
 	// PayerNote is the invreq_payer_note of the request, at most
 	// MaxPayerNoteLen bytes. An empty note is not encoded.
 	PayerNote []byte
+
+	// CreatedHeight is the best block height of the node when the invoice
+	// was made. Zero means the envelope carries no height, as an envelope
+	// made before the field existed, and the field is then not encoded.
+	CreatedHeight uint32
 }
 
 // tu64 returns a record of a truncated uint64, which keeps the envelope small
@@ -82,6 +94,15 @@ func tu64(typ tlv.Type, val *uint64) tlv.Record {
 		typ, val, func() uint64 {
 			return tlv.SizeTUint64(*val)
 		}, tlv.ETUint64, tlv.DTUint64,
+	)
+}
+
+// tu32 returns a record of a truncated uint32.
+func tu32(typ tlv.Type, val *uint32) tlv.Record {
+	return tlv.MakeDynamicRecord(
+		typ, val, func() uint64 {
+			return tlv.SizeTUint32(*val)
+		}, tlv.ETUint32, tlv.DTUint32,
 	)
 }
 
@@ -119,6 +140,11 @@ func Encode(data *Data) ([]byte, error) {
 			typePayerNote, &payerNote,
 		))
 	}
+	if data.CreatedHeight > 0 {
+		records = append(records, tu32(
+			typeCreatedHeight, &data.CreatedHeight,
+		))
+	}
 
 	tlvStream, err := tlv.NewStream(records...)
 	if err != nil {
@@ -150,6 +176,7 @@ func Decode(b []byte) (*Data, error) {
 		tu64(typeAmount, &data.Amount),
 		tu64(typeQuantity, &data.Quantity),
 		tlv.MakePrimitiveRecord(typePayerNote, &payerNote),
+		tu32(typeCreatedHeight, &data.CreatedHeight),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create tlv stream: %w", err)

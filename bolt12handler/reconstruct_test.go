@@ -1,6 +1,7 @@
 package bolt12handler
 
 import (
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -50,7 +51,7 @@ func newTestReconstructor(t *testing.T) (*Reconstructor,
 
 	r := NewReconstructor(
 		testPathIDKey(nodeKey), store, testChainHash(),
-		testFinalCLTVDelta, clock.NewDefaultClock(),
+		testFinalCLTVDelta, clock.NewDefaultClock(), testBestHeight,
 	)
 
 	return r, nodeKey, offer
@@ -86,7 +87,7 @@ func buildTestEnvelope(t *testing.T, nodeKey *btcec.PrivateKey,
 	pathID, err := key.newPaymentPathID(binding)
 	require.NoError(t, err)
 
-	preimage, ok := key.checkPaymentPathID(pathID[:], binding)
+	preimage, _, ok := key.checkPaymentPathID(pathID[:], binding)
 	require.True(t, ok)
 
 	return &testEnvelope{
@@ -472,4 +473,174 @@ func TestReconstruct_OfferExpiredLater(t *testing.T) {
 
 	_, err = env.reconstruct(t, r)
 	require.NoError(t, err)
+}
+
+// TestEnvelopeMaxHeight pins the height bound of an envelope: twice the blocks
+// that the relative expiry spans at ten minutes a block, rounded up, plus six.
+func TestEnvelopeMaxHeight(t *testing.T) {
+	t.Parallel()
+
+	relExpiry := uint64(bolt12.DefaultInvoiceRelativeExpiry / time.Second)
+	require.EqualValues(t, 7200, relExpiry)
+	require.EqualValues(t, 1000+2*12+6, envelopeMaxHeight(1000, relExpiry))
+
+	// A part block counts as a block.
+	require.EqualValues(t, 1000+2*2+6, envelopeMaxHeight(1000, 601))
+	require.EqualValues(t, 1000+6, envelopeMaxHeight(1000, 0))
+
+	// The bound does not wrap for the largest height.
+	require.EqualValues(
+		t, uint64(math.MaxUint32)+30,
+		envelopeMaxHeight(math.MaxUint32, relExpiry),
+	)
+}
+
+// TestReconstruct_HeightBound verifies that an envelope that records its
+// creation height settles up to its height bound and not after it, whatever
+// the wall clock says, and that an envelope without a height is checked
+// against the wall clock only.
+func TestReconstruct_HeightBound(t *testing.T) {
+	t.Parallel()
+
+	const createdHeight = 800_000
+	relExpiry := uint64(bolt12.DefaultInvoiceRelativeExpiry / time.Second)
+	maxHeight := uint32(envelopeMaxHeight(createdHeight, relExpiry))
+	require.EqualValues(t, createdHeight+30, maxHeight)
+
+	tests := []struct {
+		name          string
+		createdHeight uint32
+		bestHeight    uint32
+		expired       bool
+	}{{
+		name:          "created height",
+		createdHeight: createdHeight,
+		bestHeight:    createdHeight,
+	}, {
+		name:          "last height",
+		createdHeight: createdHeight,
+		bestHeight:    maxHeight,
+	}, {
+		name:          "first expired height",
+		createdHeight: createdHeight,
+		bestHeight:    maxHeight + 1,
+		expired:       true,
+	}, {
+		name:       "no height, far later block",
+		bestHeight: math.MaxUint32,
+	}}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			r, nodeKey, offer := newTestReconstructor(t)
+			r.bestHeight = fixedBestHeight(test.bestHeight)
+
+			// The wall clock says the invoice is fresh, so only
+			// the height bound can refuse it.
+			env := buildTestEnvelope(t, nodeKey, &envelope.Data{
+				OfferHash:     fn.Some(offer.Hash),
+				CreatedAt:     uint64(time.Now().Unix()),
+				Amount:        testOfferPrice,
+				CreatedHeight: test.createdHeight,
+			})
+
+			inv, err := env.reconstruct(t, r)
+			if test.expired {
+				require.ErrorIs(
+					t, err, errEnvelopeHeightExpired,
+				)
+				require.Nil(t, inv)
+
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(
+				t, env.preimage, *inv.Terms.PaymentPreimage,
+			)
+		})
+	}
+}
+
+// TestReconstruct_HeightAndClock verifies that the height bound adds to the
+// wall clock check: an envelope within its height bound still fails after its
+// wall clock expiry.
+func TestReconstruct_HeightAndClock(t *testing.T) {
+	t.Parallel()
+
+	r, nodeKey, offer := newTestReconstructor(t)
+	r.bestHeight = fixedBestHeight(800_000)
+
+	createdAt := time.Now().Add(-bolt12.DefaultInvoiceRelativeExpiry)
+	env := buildTestEnvelope(t, nodeKey, &envelope.Data{
+		OfferHash:     fn.Some(offer.Hash),
+		CreatedAt:     uint64(createdAt.Unix()) - 1,
+		Amount:        testOfferPrice,
+		CreatedHeight: 800_000,
+	})
+
+	_, err := env.reconstruct(t, r)
+	require.ErrorContains(t, err, "envelope expired")
+	require.NotErrorIs(t, err, errEnvelopeHeightExpired)
+}
+
+// TestReconstruct_HeightUnknown verifies that an envelope with a creation
+// height does not settle when the best block height is unknown, and that an
+// envelope without one does not need the height.
+func TestReconstruct_HeightUnknown(t *testing.T) {
+	t.Parallel()
+
+	errNoHeight := errors.New("height not yet known")
+	noHeight := func() (uint32, error) {
+		return 0, errNoHeight
+	}
+
+	r, nodeKey, offer := newTestReconstructor(t)
+	r.bestHeight = noHeight
+
+	data := &envelope.Data{
+		OfferHash:     fn.Some(offer.Hash),
+		CreatedAt:     uint64(time.Now().Unix()),
+		Amount:        testOfferPrice,
+		CreatedHeight: 800_000,
+	}
+	_, err := buildTestEnvelope(t, nodeKey, data).reconstruct(t, r)
+	require.ErrorIs(t, err, errNoHeight)
+
+	data.CreatedHeight = 0
+	_, err = buildTestEnvelope(t, nodeKey, data).reconstruct(t, r)
+	require.NoError(t, err)
+}
+
+// TestReconstruct_HeightBinding verifies that the payment path id binds the
+// creation height: the path id of an envelope does not verify the same
+// envelope with another height, or with the height removed.
+func TestReconstruct_HeightBinding(t *testing.T) {
+	t.Parallel()
+
+	r, nodeKey, offer := newTestReconstructor(t)
+
+	data := &envelope.Data{
+		OfferHash:     fn.Some(offer.Hash),
+		CreatedAt:     uint64(time.Now().Unix()),
+		Amount:        testOfferPrice,
+		CreatedHeight: 800_000,
+	}
+	env := buildTestEnvelope(t, nodeKey, data)
+
+	for _, height := range []uint32{0, 800_001, testHeight} {
+		data.CreatedHeight = height
+		changed, err := envelope.Encode(data)
+		require.NoError(t, err)
+		require.NotEqual(
+			t, EnvelopeBinding(env.envelope),
+			EnvelopeBinding(changed),
+		)
+
+		_, err = r.ReconstructInvoice(
+			t.Context(), changed, env.pathID, env.paymentHash,
+		)
+		require.ErrorIs(t, err, errForeignPathID)
+	}
 }

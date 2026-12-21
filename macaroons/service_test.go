@@ -1,6 +1,7 @@
 package macaroons_test
 
 import (
+	"context"
 	"encoding/hex"
 	"path"
 	"testing"
@@ -361,4 +362,63 @@ func TestMacaroonVersionDecode(t *testing.T) {
 		err = service.CheckMacAuth(ctxb, testMacBytes, nil, "")
 		require.ErrorIs(t, err, macaroons.ErrInvalidID)
 	})
+}
+
+// TestCheckContextPermissions verifies that CheckContextPermissions accepts a
+// macaroon with the operation, refuses one without it, and does not accept a
+// uri permission in its place.
+func TestCheckContextPermissions(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	db := setupTestRootKeyStorage(t)
+	rootKeyStore, err := macaroons.NewRootKeyStorage(db)
+	require.NoError(t, err)
+	service, err := macaroons.NewService(
+		rootKeyStore, "lnd", false, macaroons.IPLockChecker,
+	)
+	require.NoError(t, err)
+	defer service.Close()
+
+	require.NoError(t, service.CreateUnlock(&defaultPw))
+
+	required := bakery.Op{Entity: "signer", Action: "receivekey"}
+	macContext := func(ops ...bakery.Op) context.Context {
+		mac, err := service.NewMacaroon(
+			ctx, macaroons.DefaultRootKeyID, ops...,
+		)
+		require.NoError(t, err)
+		macBytes, err := mac.M().MarshalBinary()
+		require.NoError(t, err)
+
+		md := metadata.New(map[string]string{
+			"macaroon": hex.EncodeToString(macBytes),
+		})
+
+		return metadata.NewIncomingContext(ctx, md)
+	}
+
+	// The operation is there.
+	err = service.CheckContextPermissions(
+		macContext(testOperation, required), required,
+	)
+	require.NoError(t, err)
+
+	// The operation is missing.
+	err = service.CheckContextPermissions(
+		macContext(testOperation), required,
+	)
+	require.Error(t, err)
+
+	// A uri permission does not stand in for the operation.
+	uriOp := bakery.Op{
+		Entity: macaroons.PermissionEntityCustomURI,
+		Action: "/signrpc.Signer/DeriveSharedKey",
+	}
+	err = service.CheckContextPermissions(macContext(uriOp), required)
+	require.Error(t, err)
+
+	// No macaroon at all.
+	err = service.CheckContextPermissions(ctx, required)
+	require.Error(t, err)
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
@@ -146,6 +147,18 @@ var remoteSignerTestCases = []*lntest.TestCase{
 		Name:     "taproot outbound",
 		TestFunc: testRemoteSignerTaprootOutbound,
 	},
+	{
+		Name:     "receive key",
+		TestFunc: testRemoteSignerReceiveKey,
+	},
+	{
+		Name:     "receive key outbound",
+		TestFunc: testRemoteSignerReceiveKeyOutbound,
+	},
+	{
+		Name:     "receive key admin macaroon",
+		TestFunc: testRemoteSignerReceiveKeyAdminMacaroon,
+	},
 }
 
 var (
@@ -198,6 +211,17 @@ type remoteSignerTestCase struct {
 	commitType lnrpc.CommitmentType
 	isOutbound bool
 	fn         func(tt *lntest.HarnessTest, wo, carol *node.HarnessNode)
+
+	// receiveKeyMacaroon makes the inbound watch-only node reach its
+	// signer with a macaroon that carries signer:receivekey instead of
+	// the admin macaroon of the signer.
+	receiveKeyMacaroon bool
+
+	// watchOnlyArgs are extra arguments of the watch-only node.
+	watchOnlyArgs []string
+
+	// signerFn, if set, runs instead of fn and also gets the signer.
+	signerFn func(tt *lntest.HarnessTest, signer, wo *node.HarnessNode)
 }
 
 // prepareInboundRemoteSignerTest prepares a test case using an inbound remote
@@ -284,6 +308,14 @@ func prepareInboundRemoteSignerTest(ht *lntest.HarnessTest,
 		)
 	}
 
+	// The admin macaroon of the signer does not carry signer:receivekey,
+	// so a watch-only node that needs the receive key family reaches its
+	// signer with a macaroon baked for it.
+	signerMacPath := signer.Cfg.AdminMacPath
+	if tc.receiveKeyMacaroon {
+		signerMacPath = bakeReceiveKeyMacaroon(ht, signer)
+	}
+
 	// WatchOnly is the node that has a watch-only wallet and uses the
 	// Signer node for any operation that requires access to private keys.
 	watchOnly := ht.NewNodeWatchOnly(
@@ -299,7 +331,7 @@ func prepareInboundRemoteSignerTest(ht *lntest.HarnessTest,
 			),
 			fmt.Sprintf(
 				"--remotesigner.macaroonpath=%s",
-				signer.Cfg.AdminMacPath,
+				signerMacPath,
 			),
 
 			// A single failed ping of the signer must not stop
@@ -314,7 +346,7 @@ func prepareInboundRemoteSignerTest(ht *lntest.HarnessTest,
 			// unreachable for over a minute stops the node,
 			// which in a test always indicates a real problem.
 			"--healthcheck.remotesigner.attempts=3",
-		}, commitArgs...),
+		}, append(commitArgs, tc.watchOnlyArgs...)...),
 		password, &lnrpc.WatchOnly{
 			MasterKeyBirthdayTimestamp: watchOnlyBirthday,
 			MasterKeyFingerprint:       nil,
@@ -404,7 +436,7 @@ func prepareOutboundRemoteSignerTest(ht *lntest.HarnessTest,
 			// transient pings of the signer instead of
 			// stopping the node after a single failure.
 			"--healthcheck.remotesigner.attempts=3",
-		}, commitArgs...),
+		}, append(commitArgs, tc.watchOnlyArgs...)...),
 		password, true,
 	)
 
@@ -479,17 +511,27 @@ func prepareOutboundRemoteSignerTest(ht *lntest.HarnessTest,
 func executeRemoteSignerTestCase(ht *lntest.HarnessTest,
 	tc remoteSignerTestCase) {
 
-	var watchOnly, carol *node.HarnessNode
+	var signer, watchOnly, carol *node.HarnessNode
 
 	if tc.isOutbound {
-		_, watchOnly, carol = prepareOutboundRemoteSignerTest(ht, tc)
+		signer, watchOnly, carol = prepareOutboundRemoteSignerTest(
+			ht, tc,
+		)
 	} else {
-		_, watchOnly, carol = prepareInboundRemoteSignerTest(ht, tc)
+		signer, watchOnly, carol = prepareInboundRemoteSignerTest(
+			ht, tc,
+		)
 	}
 
 	// Stop the watch-only node before harness cleanup can stop its signer
 	// and remove the credentials used by the remote signer health check.
 	defer ht.Shutdown(watchOnly)
+
+	if tc.signerFn != nil {
+		tc.signerFn(ht, signer, watchOnly)
+
+		return
+	}
 
 	tc.fn(ht, watchOnly, carol)
 }
@@ -1123,4 +1165,226 @@ func derivePath(key *hdkeychain.ExtendedKey, path []uint32) (
 	}
 
 	return currentKey, nil
+}
+
+// receiveKeyPermission is the macaroon permission that gives access to the
+// receive secret key family.
+var receiveKeyPermission = &lnrpc.MacaroonPermission{
+	Entity: "signer",
+	Action: "receivekey",
+}
+
+// bakeReceiveKeyMacaroon bakes a macaroon on hn with every permission of its
+// RPC methods plus signer:receivekey, writes it to a file and returns the
+// path of the file.
+func bakeReceiveKeyMacaroon(ht *lntest.HarnessTest,
+	hn *node.HarnessNode) string {
+
+	perms, err := hn.RPC.LN.ListPermissions(
+		ht.Context(), &lnrpc.ListPermissionsRequest{},
+	)
+	require.NoError(ht, err)
+
+	seen := make(map[string]struct{})
+	permissions := []*lnrpc.MacaroonPermission{receiveKeyPermission}
+	for _, list := range perms.MethodPermissions {
+		for _, perm := range list.Permissions {
+			key := perm.Entity + ":" + perm.Action
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+
+			permissions = append(permissions, perm)
+		}
+	}
+
+	baked, err := hn.RPC.LN.BakeMacaroon(
+		ht.Context(), &lnrpc.BakeMacaroonRequest{
+			Permissions:              permissions,
+			AllowExternalPermissions: true,
+		},
+	)
+	require.NoError(ht, err)
+
+	credential, err := hex.DecodeString(baked.GetMacaroon())
+	require.NoError(ht, err)
+
+	macPath := filepath.Join(ht.TempDir(), "receive-key.macaroon")
+	require.NoError(ht, os.WriteFile(macPath, credential, 0600))
+
+	return macPath
+}
+
+// receiveKeySignerClient returns a signer client of hn that uses a macaroon
+// baked with signer:receivekey.
+func receiveKeySignerClient(ht *lntest.HarnessTest,
+	hn *node.HarnessNode) signrpc.SignerClient {
+
+	baked, err := hn.RPC.LN.BakeMacaroon(
+		ht.Context(), &lnrpc.BakeMacaroonRequest{
+			Permissions: []*lnrpc.MacaroonPermission{
+				{Entity: "signer", Action: "generate"},
+				receiveKeyPermission,
+			},
+		},
+	)
+	require.NoError(ht, err)
+
+	mac, err := readMacaroonFromHex(baked.GetMacaroon())
+	require.NoError(ht, err)
+
+	conn, err := hn.ConnectRPCWithMacaroon(mac)
+	require.NoError(ht, err)
+	ht.Cleanup(func() {
+		_ = conn.Close()
+	})
+
+	return signrpc.NewSignerClient(conn)
+}
+
+// receiveRootRequest returns the DeriveSharedKey request of the first receive
+// root key.
+func receiveRootRequest() *signrpc.SharedKeyRequest {
+	point := keychain.ReceiveSecretPoint.SerializeCompressed()
+
+	return &signrpc.SharedKeyRequest{
+		EphemeralPubkey: point,
+		KeyLoc: &signrpc.KeyLocator{
+			KeyFamily: int32(keychain.KeyFamilyReceiveSecret),
+			KeyIndex:  int32(keychain.ReceiveRootFirstEpoch),
+		},
+	}
+}
+
+// requirePermissionDenied asserts that err is a PermissionDenied status that
+// names the signer:receivekey permission.
+func requirePermissionDenied(ht *lntest.HarnessTest, err error) {
+	require.Error(ht, err)
+	require.Equal(ht, codes.PermissionDenied, status.Code(err), err)
+	require.ErrorContains(ht, err, "signer:receivekey")
+}
+
+// runReceiveKeyAccess checks that the receive key family is reached only with
+// the signer:receivekey permission, on the signer and on the watch-only node.
+// If remoteAllowed is true, the watch-only node reaches the family through its
+// signer, and it gets the same shared key as the signer itself. Otherwise the
+// signer refuses the family to the watch-only node.
+func runReceiveKeyAccess(ht *lntest.HarnessTest, signer,
+	wo *node.HarnessNode, remoteAllowed bool) {
+
+	ctx := ht.Context()
+	req := receiveRootRequest()
+
+	// The admin macaroon of the signer does not reach the family.
+	_, err := signer.RPC.Signer.DeriveSharedKey(ctx, req)
+	requirePermissionDenied(ht, err)
+
+	// A macaroon with signer:receivekey does.
+	want, err := receiveKeySignerClient(ht, signer).DeriveSharedKey(
+		ctx, req,
+	)
+	require.NoError(ht, err)
+	require.Len(ht, want.SharedKey, 32)
+
+	// The watch-only node refuses the family to its own apps without the
+	// permission, before it asks its signer.
+	_, err = wo.RPC.Signer.DeriveSharedKey(ctx, req)
+	requirePermissionDenied(ht, err)
+
+	// With the permission the watch-only node asks its signer.
+	got, err := receiveKeySignerClient(ht, wo).DeriveSharedKey(ctx, req)
+	if !remoteAllowed {
+		require.ErrorContains(ht, err, "signer:receivekey")
+
+		return
+	}
+	require.NoError(ht, err)
+	require.Equal(ht, want.SharedKey, got.SharedKey)
+
+	// Other families stay reachable with the admin macaroon.
+	req.KeyLoc.KeyFamily = int32(keychain.KeyFamilyMultiSig)
+	adminKey, err := wo.RPC.Signer.DeriveSharedKey(ctx, req)
+	require.NoError(ht, err)
+	require.NotEqual(ht, want.SharedKey, adminKey.SharedKey)
+}
+
+// receiveKeyTestCase returns a test case that checks the access to the receive
+// key family. Where the database backend runs BOLT 12, the watch-only node
+// also turns BOLT 12 offers on, so its startup derives the receive root keys
+// through the signer. A watch-only node that the signer refuses the family
+// still starts, with BOLT 12 receive turned off.
+func receiveKeyTestCase(ht *lntest.HarnessTest, isOutbound,
+	receiveKeyMacaroon bool) remoteSignerTestCase {
+
+	// The outbound signer serves the family to the watch-only node it
+	// connects to without a macaroon.
+	remoteAllowed := isOutbound || receiveKeyMacaroon
+
+	bolt12 := ht.NativeSQLEnabled()
+	var watchOnlyArgs []string
+	if bolt12 {
+		watchOnlyArgs = []string{"--protocol.bolt12-offers"}
+	}
+
+	return remoteSignerTestCase{
+		isOutbound:         isOutbound,
+		receiveKeyMacaroon: receiveKeyMacaroon,
+		watchOnlyArgs:      watchOnlyArgs,
+		signerFn: func(tt *lntest.HarnessTest, signer,
+			wo *node.HarnessNode) {
+
+			runReceiveKeyAccess(tt, signer, wo, remoteAllowed)
+			if bolt12 {
+				runReceiveKeyOffer(tt, wo, remoteAllowed)
+			}
+		},
+	}
+}
+
+// runReceiveKeyOffer checks that the watch-only node creates an offer when its
+// signer serves it the receive key family, and that it refuses to create one
+// with the reason when BOLT 12 receive is turned off.
+func runReceiveKeyOffer(ht *lntest.HarnessTest, wo *node.HarnessNode,
+	remoteAllowed bool) {
+
+	resp, err := wo.RPC.Invoice.CreateOffer(
+		ht.Context(), &invoicesrpc.CreateOfferRequest{
+			Description:  "receive key",
+			AmountMsat:   10_000,
+			PublicNodeId: true,
+		},
+	)
+	if remoteAllowed {
+		require.NoError(ht, err)
+		require.NotEmpty(ht, resp.Offer)
+
+		return
+	}
+
+	require.Equal(ht, codes.FailedPrecondition, status.Code(err), err)
+	require.ErrorContains(ht, err, "BOLT 12 receive is turned off")
+	require.ErrorContains(ht, err, "signer:receivekey")
+}
+
+// testRemoteSignerReceiveKey tests that an inbound watch-only node whose
+// signer macaroon carries signer:receivekey reaches the receive key family of
+// its signer, while the apps of both nodes need the permission.
+func testRemoteSignerReceiveKey(ht *lntest.HarnessTest) {
+	executeRemoteSignerTestCase(ht, receiveKeyTestCase(ht, false, true))
+}
+
+// testRemoteSignerReceiveKeyOutbound tests that an outbound signer serves the
+// receive key family to its watch-only node, while the apps of both nodes
+// need the permission.
+func testRemoteSignerReceiveKeyOutbound(ht *lntest.HarnessTest) {
+	executeRemoteSignerTestCase(ht, receiveKeyTestCase(ht, true, false))
+}
+
+// testRemoteSignerReceiveKeyAdminMacaroon tests that the signer refuses the
+// receive key family to an inbound watch-only node that uses the admin
+// macaroon of the signer, and that such a node still starts with BOLT 12
+// offers on, with BOLT 12 receive turned off.
+func testRemoteSignerReceiveKeyAdminMacaroon(ht *lntest.HarnessTest) {
+	executeRemoteSignerTestCase(ht, receiveKeyTestCase(ht, false, false))
 }

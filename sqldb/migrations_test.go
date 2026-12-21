@@ -1,12 +1,14 @@
 package sqldb
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database"
@@ -54,6 +56,10 @@ func TestMigrations(t *testing.T) {
 		{
 			name: "TestInvoiceExpiryMigration",
 			test: testInvoiceExpiryMigration,
+		},
+		{
+			name: "TestOfferKeyEpochMigration",
+			test: testOfferKeyEpochMigration,
 		},
 	}
 
@@ -161,6 +167,68 @@ func testInvoiceExpiryMigration(t *testing.T, makeDB makeMigrationTestDB) {
 
 	require.NoError(t, err)
 	require.Equal(t, expected, invoices)
+}
+
+// testOfferKeyEpochMigration tests that the migration from version 18 to 19
+// gives every existing offer key epoch 0, that a new offer stores its key
+// epoch, and that running the migrations again changes nothing.
+func testOfferKeyEpochMigration(t *testing.T, makeDB makeMigrationTestDB) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Create a database with the offers table before the key epoch.
+	db, migrate := makeDB(t, 18)
+
+	// Store two offers with the schema of version 18. The generated
+	// query already names key_epoch, so write the rows directly.
+	createdAt := time.Unix(1_700_000_000, 0).UTC()
+	oldHashes := [][]byte{
+		bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32),
+	}
+	for i, hash := range oldHashes {
+		_, err := db.ExecContext(
+			ctx, `INSERT INTO offers (hash, encoded, is_disabled,
+			created_at) VALUES ($1, $2, $3, $4)`,
+			hash, fmt.Sprintf("lno1old%d", i), i == 1, createdAt,
+		)
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, migrate(TargetVersion(19)))
+
+	// The existing offers keep every field and get key epoch 0.
+	for i, hash := range oldHashes {
+		offer, err := db.GetOfferByHash(ctx, hash)
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprintf("lno1old%d", i), offer.Encoded)
+		require.Equal(t, i == 1, offer.IsDisabled)
+		require.Equal(t, createdAt, offer.CreatedAt.UTC())
+		require.Zero(t, offer.KeyEpoch)
+	}
+
+	// A new offer stores its key epoch.
+	newHash := bytes.Repeat([]byte{3}, 32)
+	_, err := db.InsertOffer(ctx, sqlc.InsertOfferParams{
+		Hash:      newHash,
+		Encoded:   "lno1new",
+		CreatedAt: createdAt,
+		KeyEpoch:  1,
+	})
+	require.NoError(t, err)
+
+	// Running the migrations again is a no-op.
+	require.NoError(t, migrate(TargetVersion(19)))
+	require.NoError(t, migrate(TargetLatest))
+
+	rows, err := db.ListOffers(ctx, sqlc.ListOffersParams{
+		IDCursor: 0,
+		NumLimit: 10,
+	})
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	require.Equal(t, []int64{0, 0, 1}, []int64{
+		rows[0].KeyEpoch, rows[1].KeyEpoch, rows[2].KeyEpoch,
+	})
 }
 
 // TestCustomMigration tests that a custom in-code migrations are correctly
@@ -745,6 +813,11 @@ func TestReleaseMigrationsHaveBolt12Tables(t *testing.T) {
 			Name:          "000018_bolt12_invoices",
 			Version:       21,
 			SchemaVersion: 18,
+		},
+		{
+			Name:          "000019_offer_key_epoch",
+			Version:       22,
+			SchemaVersion: 19,
 		},
 	} {
 		m := got[want.Name]

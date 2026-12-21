@@ -52,8 +52,7 @@ func TestCheckArrivalPath(t *testing.T) {
 	signer := newPrivKeySigner(nodeKey)
 	offer := testOffer(t, nodeKey, 1000)
 
-	key, err := DerivePathIDKey(signer)
-	require.NoError(t, err)
+	key := testPathIDKey(nodeKey)
 
 	payerKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
@@ -75,7 +74,7 @@ func TestCheckArrivalPath(t *testing.T) {
 	replyPathID := key.New(PathIDReply, [32]byte{2})
 
 	check := func(pathKey *btcec.PublicKey, pathID []byte) error {
-		_, err := CheckArrivalPath(ir, signer, key, pathKey, pathID)
+		_, _, err := CheckArrivalPath(ir, signer, key, pathKey, pathID)
 
 		return err
 	}
@@ -131,8 +130,7 @@ func TestCheckArrivalPathECDH(t *testing.T) {
 	signer := &ecdhCountingSigner{privKeySigner: newPrivKeySigner(nodeKey)}
 	offer := testOffer(t, nodeKey, 1000)
 
-	key, err := DerivePathIDKey(signer.privKeySigner)
-	require.NoError(t, err)
+	key := testPathIDKey(nodeKey)
 
 	payerKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
@@ -147,13 +145,18 @@ func TestCheckArrivalPathECDH(t *testing.T) {
 	setOfferPaths(ir, []*btcec.PublicKey{arrivalID})
 
 	otherPathID := key.New(PathIDOffer, [32]byte{1})
-	_, err = CheckArrivalPath(ir, signer, key, arrival, otherPathID[:])
+	_, _, err = CheckArrivalPath(
+		ir, signer, key, arrival, otherPathID[:],
+	)
 	require.ErrorIs(t, err, ErrWrongArrivalPath)
 	require.Zero(t, signer.ecdhCalls)
 
 	pathID := key.New(PathIDOffer, offerHash)
-	arrivalKey, err := CheckArrivalPath(ir, signer, key, arrival, pathID[:])
+	arrivalKey, epoch, err := CheckArrivalPath(
+		ir, signer, key, arrival, pathID[:],
+	)
 	require.NoError(t, err)
+	require.Equal(t, CurrentPathIDEpoch, epoch)
 	require.Equal(t, 1, signer.ecdhCalls)
 
 	got, err := signer.PubKey(arrivalKey.UnwrapOrFail(t))

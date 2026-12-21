@@ -53,6 +53,11 @@ type CreateOfferParams struct {
 	// When empty, the spec defaults to Bitcoin mainnet, so non-mainnet
 	// offers must set this.
 	Chains [][32]byte
+
+	// KeyEpoch is the epoch of the path id key that the paths builder of
+	// Identity makes the offer path ids under. The store keeps it with
+	// the offer.
+	KeyEpoch uint32
 }
 
 // CreateOfferResult reports a created offer. Hash is the lookup key in the
@@ -164,8 +169,9 @@ func CreateOffer(ctx context.Context, store Store, clk clock.Clock,
 
 	// The encoded string carries every offer field.
 	_, err = store.InsertOffer(ctx, &Offer{
-		Hash:    offerHash,
-		Encoded: encoded,
+		Hash:     offerHash,
+		Encoded:  encoded,
+		KeyEpoch: params.KeyEpoch,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("persist offer: %w", err)

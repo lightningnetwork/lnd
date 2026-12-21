@@ -705,6 +705,14 @@ func (w *WalletKit) ListLeases(ctx context.Context,
 func (w *WalletKit) DeriveNextKey(ctx context.Context,
 	req *KeyReq) (*signrpc.KeyDescriptor, error) {
 
+	// A reserved key family needs its own permission.
+	err := signrpc.CheckKeyFamilyAccess(
+		ctx, w.cfg.MacService, keychain.KeyFamily(req.KeyFamily),
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	nextKeyDesc, err := w.cfg.KeyRing.DeriveNextKey(
 		keychain.KeyFamily(req.KeyFamily),
 	)
@@ -725,6 +733,14 @@ func (w *WalletKit) DeriveNextKey(ctx context.Context,
 // KeyLocator.
 func (w *WalletKit) DeriveKey(ctx context.Context,
 	req *signrpc.KeyLocator) (*signrpc.KeyDescriptor, error) {
+
+	// A reserved key family needs its own permission.
+	err := signrpc.CheckKeyFamilyAccess(
+		ctx, w.cfg.MacService, keychain.KeyFamily(req.KeyFamily),
+	)
+	if err != nil {
+		return nil, err
+	}
 
 	keyDesc, err := w.cfg.KeyRing.DeriveKey(keychain.KeyLocator{
 		Family: keychain.KeyFamily(req.KeyFamily),
@@ -2530,7 +2546,7 @@ func addrTypeFromChangeAddressType(
 // perform any other tasks (such as coin selection, UTXO locking or
 // input/output/fee value validation, PSBT finalization). Any input that is
 // incomplete will be skipped.
-func (w *WalletKit) SignPsbt(_ context.Context, req *SignPsbtRequest) (
+func (w *WalletKit) SignPsbt(ctx context.Context, req *SignPsbtRequest) (
 	*SignPsbtResponse, error) {
 
 	packet, err := psbt.NewFromRawBytes(
@@ -2540,6 +2556,16 @@ func (w *WalletKit) SignPsbt(_ context.Context, req *SignPsbtRequest) (
 		log.Debugf("Error parsing PSBT: %v, raw input: %x", err,
 			req.FundedPsbt)
 		return nil, fmt.Errorf("error parsing PSBT: %w", err)
+	}
+
+	// The wallet signs an input with the lnd key that its BIP32
+	// derivation names, so a reserved key family needs its own
+	// permission.
+	err = signrpc.CheckKeyFamilyAccess(
+		ctx, w.cfg.MacService, psbtInputKeyFamilies(packet)...,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// Before we attempt to sign the packet, ensure that every input either
@@ -2576,6 +2602,35 @@ func (w *WalletKit) SignPsbt(_ context.Context, req *SignPsbtRequest) (
 	}, nil
 }
 
+// psbtInputKeyFamilies returns the lnd key families that the BIP32 and
+// Taproot BIP32 derivations of the inputs of the packet name, that is the
+// account of each path under the lnd purpose (m/1017'/coin'/family'/...).
+func psbtInputKeyFamilies(packet *psbt.Packet) []keychain.KeyFamily {
+	const purpose = keychain.BIP0043Purpose + hdkeychain.HardenedKeyStart
+
+	var families []keychain.KeyFamily
+	add := func(path []uint32) {
+		if len(path) < 3 || path[0] != purpose {
+			return
+		}
+
+		families = append(families, keychain.KeyFamily(
+			path[2]&^hdkeychain.HardenedKeyStart,
+		))
+	}
+
+	for _, in := range packet.Inputs {
+		for _, d := range in.Bip32Derivation {
+			add(d.Bip32Path)
+		}
+		for _, d := range in.TaprootBip32Derivation {
+			add(d.Bip32Path)
+		}
+	}
+
+	return families
+}
+
 // FinalizePsbt expects a partial transaction with all inputs and outputs fully
 // declared and tries to sign all inputs that belong to the wallet. Lnd must be
 // the last signer of the transaction. That means, if there are any unsigned
@@ -2587,7 +2642,7 @@ func (w *WalletKit) SignPsbt(_ context.Context, req *SignPsbtRequest) (
 // NOTE: This method does NOT publish the transaction once finalized. It is the
 // caller's responsibility to either publish the transaction on success or
 // unlock/release any locked UTXOs in case of an error in this method.
-func (w *WalletKit) FinalizePsbt(_ context.Context,
+func (w *WalletKit) FinalizePsbt(ctx context.Context,
 	req *FinalizePsbtRequest) (*FinalizePsbtResponse, error) {
 
 	// We'll assume the PSBT was funded by the default account unless
@@ -2609,6 +2664,14 @@ func (w *WalletKit) FinalizePsbt(_ context.Context,
 	// not complete. The wallet performs all other checks.
 	if packet.IsComplete() {
 		return nil, fmt.Errorf("PSBT is already fully signed")
+	}
+
+	// As in SignPsbt, a reserved key family needs its own permission.
+	err = signrpc.CheckKeyFamilyAccess(
+		ctx, w.cfg.MacService, psbtInputKeyFamilies(packet)...,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// Let the wallet do the heavy lifting. This will sign all inputs that

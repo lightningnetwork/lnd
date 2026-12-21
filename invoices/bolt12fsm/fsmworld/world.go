@@ -37,7 +37,8 @@ const (
 	KindPlain
 
 	// KindAMP is a spontaneous AMP HTLC under the hash; its reference is
-	// by payment address.
+	// by payment address. The invoice it makes is stored under AMPRowKey
+	// of its own payment address, never under the hash.
 	KindAMP
 )
 
@@ -116,6 +117,11 @@ type World struct {
 	row         RowKind
 	rowContract fsm.Contract
 	rowHtlcs    []fsm.Htlc
+
+	// ampRows lists the HTLCs that made a spontaneous AMP invoice. Each
+	// such invoice is stored under AMPRowKey of its own payment address,
+	// so it never holds the hash and no lookup by hash finds it.
+	ampRows []fsm.HtlcKey
 
 	offerDisabled bool
 
@@ -348,6 +354,7 @@ func (a Action) String() string {
 func (w *World) Apply(a Action) {
 	held, row, faults, errs := w.setHeld, w.row, w.faultsUsed,
 		w.cancelErrs
+	amps := len(w.ampRows)
 
 	w.applyAction(a)
 
@@ -362,6 +369,16 @@ func (w *World) Apply(a Action) {
 
 		w.violatef("hold: %v gave the hash of a memory set to another "+
 			"invoice", a)
+	}
+
+	// hold: no spontaneous AMP invoice is made for an HTLC under the
+	// hash of a live memory set. The AMP invoice would not take the
+	// hash, as it is stored under its own row key, but the registry
+	// refuses an AMP HTLC whose hash names a memory set, so that it is
+	// never taken for a payment of the set.
+	if held && len(w.ampRows) > amps {
+		w.violatef("hold: %v made a spontaneous AMP invoice under the "+
+			"hash of a memory set", a)
 	}
 
 	// cancel: a cancel of a memory set reaches its caller as an error
@@ -705,7 +722,7 @@ func (w *World) lookup(byHash bool) fsm.RowLookedUp {
 		return fsm.RowLookedUp{Lookup: fsm.LookupNone}
 
 	// An AMP reference is by its own payment address, which no row of
-	// this hash has.
+	// this hash has: an AMP invoice is stored under its own row key.
 	case h.kind == KindAMP:
 		return fsm.RowLookedUp{Lookup: fsm.LookupNone}
 
@@ -859,8 +876,10 @@ func (w *World) rowPath(key fsm.HtlcKey, o origin) {
 
 	h := w.htlcs[key]
 	switch w.req {
-	// The spontaneous AMP invoice takes the hash only if no row holds
-	// it.
+	// A row under the hash refuses the spontaneous AMP HTLC, as the
+	// registry looks up the HTLC's hash before it makes the invoice.
+	// Otherwise the invoice is made under AMPRowKey of the HTLC's
+	// payment address and holds the HTLC; the hash stays free.
 	case reqSpontaneous:
 		if w.row != RowNone {
 			w.resolve(key, outFail, "NotFound", true, o)
@@ -868,7 +887,7 @@ func (w *World) rowPath(key fsm.HtlcKey, o origin) {
 			return
 		}
 
-		w.row = RowForeign
+		w.ampRows = append(w.ampRows, key)
 		h.status = LinkOutside
 
 		return
@@ -993,6 +1012,10 @@ type Observation struct {
 	// SetHeld reports that the hash has a memory set.
 	SetHeld bool
 
+	// AMPRows counts the spontaneous AMP invoices, each under AMPRowKey
+	// of the payment address of the HTLC that made it.
+	AMPRows int
+
 	// CancelErrs and TimerErrs count the errors returned to cancels and
 	// to MPP timers.
 	CancelErrs int
@@ -1005,6 +1028,7 @@ func (w *World) Observe() Observation {
 		Links:      make(map[fsm.HtlcKey]LinkObs),
 		Row:        w.row,
 		SetHeld:    w.setHeld,
+		AMPRows:    len(w.ampRows),
 		CancelErrs: w.cancelErrs,
 		TimerErrs:  w.timerErrs,
 	}

@@ -85,6 +85,16 @@ const (
 	// paymentMigration is the version number for the payments migration
 	// that migrates KV payments to the native SQL schema.
 	paymentMigration = 14
+
+	// ampRowKeyMigration is the name of the code migration that stores
+	// spontaneous AMP invoices in the native SQL schema under a hash
+	// derived from their payment address. It is matched by name, so the
+	// function stays with its migration if the version is renumbered.
+	ampRowKeyMigration = "amp_invoice_row_key"
+
+	// ampRowKeyMigrationBatchSize is the number of spontaneous AMP
+	// invoices that the AMP row key migration reads in one query.
+	ampRowKeyMigrationBatchSize = 1000
 )
 
 // GrpcRegistrar is an interface that must be satisfied by an external subserver
@@ -1439,6 +1449,22 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 
 				migrations[i].MigrationFn = migFn
 			}
+		}
+
+		// The AMP row key migration only changes rows of the native
+		// SQL invoice tables, so it runs whether or not the KV
+		// migrations above are skipped.
+		for i := range migrations {
+			if migrations[i].Name != ampRowKeyMigration {
+				continue
+			}
+
+			ampMig := func(tx *sqlc.Queries) error {
+				return invoices.MigrateAMPRowKeys(
+					ctx, tx, ampRowKeyMigrationBatchSize,
+				)
+			}
+			migrations[i].MigrationFn = ampMig
 		}
 
 		// We need to apply all migrations to the native SQL store

@@ -155,6 +155,26 @@ UPDATE invoices
 SET amount_paid_msat = $2
 WHERE id = $1;
 
+-- name: FetchSpontaneousAMPInvoiceKeys :many
+-- FetchSpontaneousAMPInvoiceKeys returns the id, hash and payment address of
+-- the invoices that the invoice registry created for spontaneous AMP payments:
+-- AMP invoices with a payment address and no payment request. An AMP invoice
+-- added over RPC always has a payment request. id_cursor is an exclusive lower
+-- bound on the primary key for cursor-based pagination.
+SELECT id, hash, payment_addr
+FROM invoices
+WHERE is_amp = TRUE
+  AND (payment_request IS NULL OR payment_request = '')
+  AND payment_addr IS NOT NULL
+  AND id > @id_cursor
+ORDER BY id ASC
+LIMIT @num_limit;
+
+-- name: UpdateInvoiceHash :execrows
+UPDATE invoices
+SET hash = $2
+WHERE id = $1;
+
 -- name: NextInvoiceSettleIndex :one
 UPDATE invoice_sequences SET current_value = current_value + 1
 WHERE name = 'settle_index'

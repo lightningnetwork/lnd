@@ -83,6 +83,12 @@ type Querier interface {
 	FetchPendingSettleInvoices(ctx context.Context, arg FetchPendingSettleInvoicesParams) ([]Invoice, error)
 	FetchRouteLevelFirstHopCustomRecords(ctx context.Context, htlcAttemptIndices []int64) ([]PaymentAttemptFirstHopCustomRecord, error)
 	FetchSettledAMPSubInvoices(ctx context.Context, arg FetchSettledAMPSubInvoicesParams) ([]FetchSettledAMPSubInvoicesRow, error)
+	// FetchSpontaneousAMPInvoiceKeys returns the id, hash and payment address of
+	// the invoices that the invoice registry created for spontaneous AMP payments:
+	// AMP invoices with a payment address and no payment request. An AMP invoice
+	// added over RPC always has a payment request. id_cursor is an exclusive lower
+	// bound on the primary key for cursor-based pagination.
+	FetchSpontaneousAMPInvoiceKeys(ctx context.Context, arg FetchSpontaneousAMPInvoiceKeysParams) ([]FetchSpontaneousAMPInvoiceKeysRow, error)
 	// FilterInvoicesByAddIndex returns invoices whose add_index (primary key id)
 	// is greater than or equal to the given value, ordered by id. Because id is
 	// the primary key, this is always an efficient range scan on the clustered
@@ -277,6 +283,7 @@ type Querier interface {
 	UpdateInvoiceAmountPaid(ctx context.Context, arg UpdateInvoiceAmountPaidParams) (sql.Result, error)
 	UpdateInvoiceHTLC(ctx context.Context, arg UpdateInvoiceHTLCParams) error
 	UpdateInvoiceHTLCs(ctx context.Context, arg UpdateInvoiceHTLCsParams) error
+	UpdateInvoiceHash(ctx context.Context, arg UpdateInvoiceHashParams) (int64, error)
 	UpdateInvoiceState(ctx context.Context, arg UpdateInvoiceStateParams) (sql.Result, error)
 	UpsertAMPSubInvoice(ctx context.Context, arg UpsertAMPSubInvoiceParams) (sql.Result, error)
 	UpsertChanPolicyExtraType(ctx context.Context, arg UpsertChanPolicyExtraTypeParams) error

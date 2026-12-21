@@ -32,7 +32,7 @@ functions, each mixing a decision with the I/O that feeds it:
 | Foreign row | `dropForeignBolt12Set` | Drop the set and fail its held HTLCs | Hodl notifications |
 | MPP timer | `cancelSingleHtlc` | Cancel one held HTLC; delete an empty set | As set update |
 | Cancel | `cancelInvoiceImpl` | Write a canceled row; fail the held HTLCs | As set update |
-| Spontaneous AMP | `hasSpontaneousAMPCollision` | Refuse a new invoice under the hash of a set | Row lookups |
+| Spontaneous AMP | `hasSpontaneousAMPCollision` | Refuse an AMP HTLC under the hash of a set | Row lookups |
 | Invoice add | `AddInvoice` | Refuse a new invoice under the hash of an open set | `AddInvoice` |
 
 Every row of that table could only be exercised by running the registry, its
@@ -138,7 +138,9 @@ world replaces all of them with a model that a seed drives:
   and replays a held HTLC while that HTLC's MPP timer fires, a cancel or an
   add comes in, the node restarts, a foreign row is written, a store fault is
   armed (lookup fault, write fault, lost write acknowledgement, a row of
-  another invoice written between the lookup and the write).
+  another invoice written between the lookup and the write). The invoice of
+  a spontaneous AMP HTLC is modeled apart from the row of the hash, as the
+  registry stores it under `AMPRowKey` of its payment address.
 - **Interpretation** of the outbox, effect by effect, as the actor does it.
   A query returns the model's answer; a command changes the model (a link
   gets an outcome, a timer is armed, the memory set is kept or deleted). A
@@ -251,7 +253,7 @@ transition table below is exact.
 | `HtlcUpdate` | request | HTLC key; whether a rebuilt invoice exists. Sent after the generic checks (expiry, interceptor) passed. |
 | `TimerFired` | request | HTLC key |
 | `CancelRequested` | request | none |
-| `SpontaneousInvoice` | request | HTLC key of a new spontaneous AMP invoice under the hash |
+| `SpontaneousInvoice` | request | HTLC key of a spontaneous AMP HTLC under the hash; the invoice it would make is stored under `AMPRowKey` of its payment address, not under the hash |
 | `AddInvoice` | request | none; a new invoice under the hash, added through the registry |
 | `ForeignRowFound` | request | HTLC key of an arrival whose reference lookup found a row of another invoice |
 | `Restart` | request | none; forgets the set and any request |
@@ -305,7 +307,7 @@ how it is computed.
 | `AwaitingRebuild` | `Rebuilt` | `FailHtlc`, `Proceed` | A refused rebuild fails the HTLC. |
 | idle | `HtlcUpdate`, `TimerFired`, `CancelRequested` | `UseRow`, `LookupByHash`, `Evaluate` | Without a set the request runs on the row (or on the rebuilt invoice); with a set the row is looked up by hash first. |
 | `AwaitingRow` | `RowLookedUp` | `DeleteSet`, `FailHtlc`, `Evaluate`, `UseRow`, `ReturnError` | The own row replaces the set, and when it is canceled the held HTLCs fail as canceled; a foreign row drops the set; no row evaluates. |
-| idle | `SpontaneousInvoice` | `FailHtlc`, `UseRow` | A spontaneous invoice cannot take the hash of a set. |
+| idle | `SpontaneousInvoice` | `FailHtlc`, `UseRow` | A spontaneous AMP HTLC under the hash of a set fails. Its invoice would not take the hash, but the HTLC is not taken for a payment of the set. |
 | idle | `AddInvoice` | `UseRow`, `ReturnError` | A new invoice cannot take the hash of a set; without a set the store checks run. |
 | idle | `ForeignRowFound` | `DeleteSet`, `FailHtlc` | A set next to a foreign row goes, and its held HTLCs and the arriving HTLC fail. |
 | `AwaitingEvaluation` | `Evaluated` | `WriteRow`, `KeepSet`, `DeleteSet`, `HoldHtlc`, `StartTimer`, `SettleHtlc`, `FailHtlc`, `NotifyClients`, `ReturnError` | A released or canceled invoice is written first; otherwise the set is kept or deleted and the HTLC held or failed. |
@@ -469,7 +471,7 @@ in `AwaitingRow` and hands over to it.
 |---|---|---|
 | update | `HtlcUpdate`, `TimerFired`, `CancelRequested` | the updated invoice, the Open event of a new row, the outcomes, whether the request goes to the row, or the error |
 | add | `AddInvoice` | whether the add is refused (`ErrDuplicateInvoice`) |
-| spontaneous | `SpontaneousInvoice` | whether the spontaneous invoice fails |
+| spontaneous | `SpontaneousInvoice` | whether the spontaneous AMP HTLC fails |
 | foreign | `ForeignRowFound` | the outcomes of the set that goes |
 | snapshot | none | a copy of the memory set, for `lookupInvoice` |
 
@@ -553,7 +555,10 @@ Per action:
   acknowledgement was lost.
 - *hold*: an HTLC, a timer or an add through the registry never gives the
   hash of a memory set to another invoice; only a row written to the store
-  outside the registry can.
+  outside the registry can. No spontaneous AMP invoice is made for an HTLC
+  under the hash of a memory set: the invoice would be stored under
+  `AMPRowKey` and not take the hash, but the HTLC is refused so that it is
+  never taken for a payment of the set.
 - *cancel*: a cancel of a memory set fails only after a store fault, a
   foreign row, or when the own row already released the preimage.
 

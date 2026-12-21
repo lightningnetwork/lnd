@@ -156,6 +156,17 @@ var (
 			Version:       22,
 			SchemaVersion: 19,
 		},
+		{
+			Name:          "amp_invoice_row_key",
+			Version:       23,
+			SchemaVersion: 19,
+			// A migration function is attached to this migration
+			// at runtime. It stores each invoice that the invoice
+			// registry created for a spontaneous AMP payment under
+			// a hash derived from its payment address instead of
+			// the payment hash of the payment's first HTLC. The
+			// schema does not change.
+		},
 	}, migrationAdditions...)
 
 	// ErrMigrationMismatch is returned when a migrated record does not

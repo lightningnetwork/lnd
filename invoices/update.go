@@ -58,6 +58,19 @@ func (i *invoiceUpdateCtx) invoiceRef() InvoiceRef {
 	}
 }
 
+// invoiceHash returns the hash that names inv, an invoice that this HTLC pays,
+// in the store, in the expiry watcher and in notifications. This is the payment
+// hash of the HTLC, except for a spontaneous AMP invoice: the registry stores
+// it under AMPRowKey of its payment address, as the payment hash of its first
+// HTLC is chosen by the sender and not verified when the invoice is added.
+func (i *invoiceUpdateCtx) invoiceHash(inv *Invoice) lntypes.Hash {
+	if isSpontaneousAMP(inv) {
+		return AMPRowKey(inv.Terms.PaymentAddr)
+	}
+
+	return i.hash
+}
+
 // setID returns an identifier that identifies other possible HTLCs that this
 // particular one is related to. If nil is returned this means the HTLC is an
 // MPP or legacy payment, otherwise the HTLC belongs AMP payment.

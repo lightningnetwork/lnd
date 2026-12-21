@@ -47,8 +47,9 @@ type TimerFired struct {
 // CancelRequested is a cancel of the invoice of the hash.
 type CancelRequested struct{}
 
-// SpontaneousInvoice is a new spontaneous AMP invoice under the hash that
-// asks whether the hash is free.
+// SpontaneousInvoice is a spontaneous AMP HTLC under the hash that would make
+// a new invoice. The invoice is stored under its own row key, not under the
+// hash; the event asks whether a memory set holds the hash.
 type SpontaneousInvoice struct {
 	// Key is the HTLC that would make the invoice.
 	Key HtlcKey

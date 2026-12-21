@@ -41,10 +41,11 @@ var mutants = []mutant{
 		killer: "error:",
 	},
 	{
-		name:   "spontaneous invoice may take the hash of a memory set",
+		name: "spontaneous AMP HTLC under the hash of a memory set " +
+			"makes an invoice",
 		from:   "\tcase SpontaneousInvoice:\n\t\tif set.Held {",
 		to:     "\tcase SpontaneousInvoice:\n\t\tif false {",
-		killer: "hold:",
+		killer: "made a spontaneous AMP invoice under the hash",
 	},
 	{
 		name: "foreign row on arrival keeps the memory set",

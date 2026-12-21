@@ -1304,6 +1304,18 @@ func TestInvoiceRegistry(t *testing.T) {
 			name: "ReplayedHoldKeysendNearExpiry",
 			test: testReplayedHoldKeysendNearExpiry,
 		},
+		{
+			name: "AMPRowKeySettles",
+			test: testAMPRowKeySettles,
+		},
+		{
+			name: "AMPRowKeyHashStaysFree",
+			test: testAMPRowKeyHashStaysFree,
+		},
+		{
+			name: "AMPRowKeyExpiry",
+			test: testAMPRowKeyExpiry,
+		},
 	}
 
 	makeKeyValueDB := func(t *testing.T) (invpkg.InvoiceDB,
@@ -4561,15 +4573,28 @@ func testSpontaneousAmpPaymentImpl(
 			checkOpenSubscription()
 		}
 		if rejectedFirstShard {
-			_, err := ctx.registry.LookupInvoice(ctxb, child.Hash)
-			require.Error(t, err)
-			require.True(t,
-				errors.Is(err, invpkg.ErrInvoiceNotFound) ||
-					errors.Is(
-						err,
-						invpkg.ErrNoInvoicesCreated,
-					),
-			)
+			// The invoice would be stored under the AMP row key
+			// of its payment address and found by that address.
+			// Neither finds one, and neither does the HTLC hash.
+			refs := []invpkg.InvoiceRef{
+				invpkg.InvoiceRefByHash(child.Hash),
+				invpkg.InvoiceRefByHash(
+					invpkg.AMPRowKey(payAddr),
+				),
+				invpkg.InvoiceRefByAddr(payAddr),
+			}
+			for _, ref := range refs {
+				_, err := ctx.registry.LookupInvoiceByRef(
+					ctxb, ref,
+				)
+				notFound := errors.Is(
+					err, invpkg.ErrInvoiceNotFound,
+				)
+				noInvoices := errors.Is(
+					err, invpkg.ErrNoInvoicesCreated,
+				)
+				require.True(t, notFound || noInvoices, err)
+			}
 
 			select {
 			case <-allSubscriptions.NewInvoices:

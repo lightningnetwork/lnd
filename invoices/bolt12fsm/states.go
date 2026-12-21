@@ -140,9 +140,10 @@ func processIdle(set Set, ev Event) *Transition {
 		return to(&AwaitingArrival{HtlcSet: set, Req: req},
 			LookupReference{Key: e.Key})
 
-	// A spontaneous invoice under the hash of a memory set would take
-	// the hash that the set needs for its row, so the newcomer fails and
-	// the set stays.
+	// A spontaneous AMP invoice is stored under its own row key and
+	// takes no hash, but an HTLC whose hash names a memory set is not
+	// taken for a payment of the set: the newcomer fails and the set
+	// stays.
 	case SpontaneousInvoice:
 		if set.Held {
 			return to(idle(set),

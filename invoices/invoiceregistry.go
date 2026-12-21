@@ -1600,10 +1600,12 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 		setID := (*SetID)(ctx.setID())
 		var cancelSet bool
 
-		// An AMP invoice is looked up by payment address, while its
-		// child hash and set ID are independently unique. Check both
-		// indexes before inserting a new address so a collision remains
-		// an HTLC failure and never creates a placeholder row.
+		// A spontaneous AMP invoice is looked up by payment address
+		// and stored under AMPRowKey of that address, so its child
+		// hash takes no slot in the hash index. A child hash that
+		// names another invoice or an open BOLT 12 set, or a set ID
+		// that another invoice holds, still fails the HTLC before a
+		// row is added, so such an HTLC never creates an invoice.
 		if isNewInvoice && ctx.amp != nil {
 			collision, err := i.hasSpontaneousAMPCollision(
 				ctx, setID,
@@ -1841,7 +1843,9 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 		// possible that we MppTimeout the htlcs, and then our relevant
 		// expiry height could change.
 		if res.outcome == resultAccepted {
-			invoiceExpiry := makeInvoiceExpiry(ctx.hash, invoice)
+			invoiceExpiry := makeInvoiceExpiry(
+				ctx.invoiceHash(invoice), invoice,
+			)
 			if invoiceExpiry != nil {
 				invoicesToExpire = append(
 					invoicesToExpire, invoiceExpiry,
@@ -1883,9 +1887,10 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	// HTLCs, we'll go ahead and notify any clients waiting on the invoice
 	// state changes.
 	if addedInvoice != nil {
-		i.notifyClients(ctx.hash, addedInvoice, nil)
+		addedHash := ctx.invoiceHash(addedInvoice)
+		i.notifyClients(addedHash, addedInvoice, nil)
 
-		invoiceExpiry := makeInvoiceExpiry(ctx.hash, addedInvoice)
+		invoiceExpiry := makeInvoiceExpiry(addedHash, addedInvoice)
 		if invoiceExpiry != nil {
 			invoicesToExpire = append(
 				invoicesToExpire, invoiceExpiry,
@@ -1901,7 +1906,7 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 			setID = ctx.setID()
 		}
 
-		i.notifyClients(ctx.hash, invoice, setID)
+		i.notifyClients(ctx.invoiceHash(invoice), invoice, setID)
 	}
 
 	return resolution, invoicesToExpire, nil
@@ -1909,13 +1914,18 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 // hasSpontaneousAMPCollision checks whether a spontaneous AMP candidate's child
 // hash or set ID is already owned by an existing invoice.
+//
+// The row of a spontaneous AMP invoice is stored under AMPRowKey, so its child
+// hash no longer competes with another invoice for the hash index. The check of
+// the child hash stays as a second line of defence: an AMP payment whose child
+// hash names another invoice or an open BOLT 12 set is refused, so it cannot
+// be mistaken for that invoice's payment. The set ID check is needed, since
+// set IDs are unique across invoices.
 func (i *InvoiceRegistry) hasSpontaneousAMPCollision(ctx *invoiceUpdateCtx,
 	setID *SetID) (bool, error) {
 
 	// A BOLT 12 memory set has no row yet, so the lookups below do not
-	// see it. A spontaneous invoice under its hash would take the hash
-	// that the set needs for its row, so the newcomer fails and the set
-	// stays.
+	// see it. The newcomer fails and the set stays.
 	if i.bolt12SetHoldsHash(ctx.hash, ctx.circuitKey) {
 		return true, nil
 	}
@@ -2018,8 +2028,8 @@ func isInvoiceUpdateNotFoundErr(err error) bool {
 }
 
 // deleteSpontaneousInvoice removes an invoice that was just added for a
-// spontaneous HTLC using its exact payment hash, add index, and optional
-// payment address.
+// spontaneous HTLC using the exact hash it was stored under, its add index,
+// and its optional payment address.
 func (i *InvoiceRegistry) deleteSpontaneousInvoice(payHash lntypes.Hash,
 	invoice *Invoice) error {
 
@@ -2062,8 +2072,9 @@ func (i *InvoiceRegistry) addAndUpdateSpontaneousInvoice(
 	}
 
 	added := *candidate
+	addedHash := ctx.invoiceHash(&added)
 	addIndex, err := i.idb.AddInvoice(
-		context.Background(), &added, ctx.hash,
+		context.Background(), &added, addedHash,
 	)
 	if err != nil {
 		if errors.Is(err, ErrDuplicateInvoice) ||
@@ -2101,7 +2112,7 @@ func (i *InvoiceRegistry) addAndUpdateSpontaneousInvoice(
 		context.Background(), invoiceRef, setID, callback,
 	)
 	if err != nil {
-		cleanupErr := i.deleteSpontaneousInvoice(ctx.hash, &added)
+		cleanupErr := i.deleteSpontaneousInvoice(addedHash, &added)
 		if cleanupErr != nil {
 			return nil, nil, nil, false, errors.Join(
 				err, fmt.Errorf("unable to remove rejected "+
@@ -2120,7 +2131,7 @@ func (i *InvoiceRegistry) addAndUpdateSpontaneousInvoice(
 	}
 
 	if _, failed := resolution.(*HtlcFailResolution); failed {
-		cleanupErr := i.deleteSpontaneousInvoice(ctx.hash, &added)
+		cleanupErr := i.deleteSpontaneousInvoice(addedHash, &added)
 		if cleanupErr != nil {
 			return nil, nil, nil, false, fmt.Errorf(
 				"unable to remove rejected spontaneous "+

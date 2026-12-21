@@ -27,7 +27,8 @@ import (
 //   - settle: SettleHtlc only follows an acknowledged row write.
 //   - foreign: a transition that observes a row of another invoice under
 //     the hash (equivocation on arrival, a foreign row by hash, a duplicate
-//     write) ends with no memory set.
+//     write) ends with no memory set. A spontaneous AMP invoice is never
+//     such a row: it is stored under AMPRowKey of its payment address.
 //   - auth: an HTLC whose rebuild cannot succeed (forged, or without
 //     envelope) is never held or settled by the core.
 //   - busy: a serial caller never gets ErrBusy.
@@ -50,7 +51,11 @@ import (
 //
 //   - hold: an HTLC, a timer or a registry add never gives the hash of a
 //     live memory set to another invoice; only a write outside the
-//     registry can.
+//     registry can. No spontaneous AMP invoice is made for an HTLC under
+//     the hash of a live memory set. Such an invoice is stored under
+//     AMPRowKey of its payment address and would not take the hash, but
+//     the registry refuses the HTLC so that it is never taken for a
+//     payment of the set.
 //   - cancel: a cancel of a memory set fails only after a store fault, a
 //     foreign row, or when the own row already released the preimage.
 //

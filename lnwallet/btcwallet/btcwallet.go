@@ -2228,13 +2228,36 @@ func (b *BtcWallet) SubscribeTransactions() (lnwallet.TransactionSubscription,
 }
 
 // checkWalletSynced evaluates whether a wallet sync snapshot reports live tip
-// sync within the 2-hour freshness window, fetching the best chain header
-// timestamp while the wallet is still catching up.
+// sync within the 2-hour freshness window. When the wallet already has a
+// committed block timestamp it uses that directly without issuing redundant
+// chain RPCs, falling back to querying the chain backend only when the wallet
+// has not yet recorded a valid block timestamp.
+//
+// The returned timestamp is therefore that of the wallet's last committed
+// block whenever there is one. The snapshot doesn't tell a wallet that lags
+// behind a synced chain backend apart from one whose chain backend is still
+// syncing itself, so the wallet's timestamp is reported in both cases.
 func checkWalletSynced(info *base.SyncInfo,
 	chainSrc chain.Interface) (bool, int64, error) {
 
+	// The wallet commits the timestamp of the block header along with its
+	// sync tip. That timestamp can be missing, for instance while no block
+	// has been committed yet. It's then either the zero time, whose Unix
+	// time is negative, or the Unix epoch.
 	syncState := info.SyncedTo
+	hasTimestamp := syncState.Timestamp.Unix() > 0
+
 	if !info.Synced {
+		if hasTimestamp {
+			return false, syncState.Timestamp.Unix(), nil
+		}
+
+		// Without a committed block, the chain tip is all we can report
+		// progress with. Unlike the wallet's own timestamp, this needs
+		// two consecutive calls to observe the same chain tip, which
+		// isn't guaranteed if the backend is a set of nodes behind a
+		// load balancer. This is only reachable until the wallet has
+		// committed its first block.
 		bestHash, _, err := chainSrc.GetBestBlock()
 		if err != nil {
 			return false, 0, err
@@ -2247,13 +2270,17 @@ func checkWalletSynced(info *base.SyncInfo,
 		return false, bestHeader.Timestamp.Unix(), nil
 	}
 
-	bestTimestamp := syncState.Timestamp.Unix()
-	blockHeader, err := chainSrc.GetBlockHeader(&syncState.Hash)
-	if err != nil {
-		return false, 0, err
+	tipTimestamp := syncState.Timestamp
+	if !hasTimestamp {
+		blockHeader, err := chainSrc.GetBlockHeader(&syncState.Hash)
+		if err != nil {
+			return false, 0, err
+		}
+		tipTimestamp = blockHeader.Timestamp
 	}
 
-	if blockHeader.Timestamp.Before(time.Now().Add(-walletSyncTipMaxAge)) {
+	bestTimestamp := tipTimestamp.Unix()
+	if tipTimestamp.Before(time.Now().Add(-walletSyncTipMaxAge)) {
 		return false, bestTimestamp, nil
 	}
 

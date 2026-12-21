@@ -38,69 +38,52 @@ func derivePrivKeyByBIP32PathForTest(w *BtcWallet,
 }
 
 // TestIsSyncedWalletNotSyncedSuccess verifies that checkWalletSynced reports
-// unsynced wallets as false and returns the chain tip header timestamp for
-// catch-up progress reporting.
+// unsynced wallets as false without querying the chain backend when a valid
+// wallet timestamp is already recorded, and falls back to the chain tip header
+// timestamp when the wallet timestamp is missing or epoch zero.
 func TestIsSyncedWalletNotSyncedSuccess(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Configure a lagging wallet snapshot and mock the chain tip
-	// lookup needed during catch-up.
+	// Arrange: Configure lagging wallet snapshots with and without a
+	// committed block timestamp.
 	bestHash := chainhash.Hash{1}
 	otherHash := chainhash.Hash{2}
 	now := time.Unix(1_700_000_000, 0)
 	tipTime := now.Add(time.Hour)
 
-	chainBackend := &lnmock.MockChain{}
-	chainBackend.On("GetBestBlock").Return(
-		&bestHash, int32(10), nil,
-	).Once()
-	chainBackend.On("GetBlockHeader", &bestHash).Return(
-		&wire.BlockHeader{Timestamp: tipTime}, nil,
-	).Once()
-
-	info := &wallet.SyncInfo{
-		Synced: false,
-		SyncedTo: waddrmgr.BlockStamp{
-			Hash:      otherHash,
-			Height:    9,
-			Timestamp: now,
-		},
-	}
-
-	// Act: Evaluate sync status from the controller's live snapshot
-	// while the wallet lags behind the chain tip.
-	synced, bestTs, err := checkWalletSynced(info, chainBackend)
-
-	// Assert: Verify false is returned with the chain tip timestamp.
-	require.NoError(t, err)
-	require.False(t, synced)
-	require.Equal(t, tipTime.Unix(), bestTs)
-	chainBackend.AssertExpectations(t)
-}
-
-// TestIsSyncedHeaderFreshnessSuccess ensures that checkWalletSynced checks the
-// 2-hour freshness window directly against SyncedTo.Hash without issuing a
-// duplicate GetBestBlock call when the controller already reports synced.
-func TestIsSyncedHeaderFreshnessSuccess(t *testing.T) {
-	t.Parallel()
-
-	bestHash := chainhash.Hash{1}
-	now := time.Now()
-
 	testCases := []struct {
-		name      string
-		hdrTime   time.Time
-		expSynced bool
+		name           string
+		syncedTo       waddrmgr.BlockStamp
+		expectChainRPC bool
+		expTimestamp   int64
 	}{
 		{
-			name:      "fresh header reports synced",
-			hdrTime:   now,
-			expSynced: true,
+			name: "lagging wallet skips chain RPCs",
+			syncedTo: waddrmgr.BlockStamp{
+				Hash:      otherHash,
+				Height:    9,
+				Timestamp: now,
+			},
+			expectChainRPC: false,
+			expTimestamp:   now.Unix(),
 		},
 		{
-			name:      "stale header reports unsynced",
-			hdrTime:   now.Add(-3 * time.Hour),
-			expSynced: false,
+			name: "zero timestamp falls back to chain tip",
+			syncedTo: waddrmgr.BlockStamp{
+				Height: -1,
+			},
+			expectChainRPC: true,
+			expTimestamp:   tipTime.Unix(),
+		},
+		{
+			name: "epoch-zero falls back to chain tip",
+			syncedTo: waddrmgr.BlockStamp{
+				Hash:      otherHash,
+				Height:    0,
+				Timestamp: time.Unix(0, 0),
+			},
+			expectChainRPC: true,
+			expTimestamp:   tipTime.Unix(),
 		},
 	}
 
@@ -108,19 +91,117 @@ func TestIsSyncedHeaderFreshnessSuccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			// Arrange: Mock only GetBlockHeader on the synced tip
-			// hash to assert no duplicate GetBestBlock is called.
+			// Arrange: Mock the chain tip lookup only if it is
+			// needed, so that any other chain RPC fails the test.
 			chainBackend := &lnmock.MockChain{}
-			chainBackend.On("GetBlockHeader", &bestHash).Return(
-				&wire.BlockHeader{Timestamp: tc.hdrTime}, nil,
-			).Once()
+			if tc.expectChainRPC {
+				chainBackend.On("GetBestBlock").Return(
+					&bestHash, int32(10), nil,
+				).Once()
+				chainBackend.On(
+					"GetBlockHeader", &bestHash,
+				).Return(
+					&wire.BlockHeader{Timestamp: tipTime},
+					nil,
+				).Once()
+			}
+
+			info := &wallet.SyncInfo{
+				Synced:   false,
+				SyncedTo: tc.syncedTo,
+			}
+
+			// Act: Evaluate sync status from the controller's
+			// live snapshot while the wallet lags behind the
+			// chain tip.
+			synced, bestTs, err := checkWalletSynced(
+				info, chainBackend,
+			)
+
+			// Assert: Verify false is returned with the expected
+			// timestamp.
+			require.NoError(t, err)
+			require.False(t, synced)
+			require.Equal(t, tc.expTimestamp, bestTs)
+			chainBackend.AssertExpectations(t)
+		})
+	}
+}
+
+// TestIsSyncedHeaderFreshnessSuccess ensures that checkWalletSynced evaluates
+// the 2-hour freshness window directly from SyncedTo.Timestamp without calling
+// GetBlockHeader when a valid timestamp is present, and falls back to
+// GetBlockHeader(&SyncedTo.Hash) only when the timestamp is missing/epoch zero.
+func TestIsSyncedHeaderFreshnessSuccess(t *testing.T) {
+	t.Parallel()
+
+	bestHash := chainhash.Hash{1}
+	now := time.Now()
+
+	testCases := []struct {
+		name            string
+		walletTimestamp time.Time
+		hdrTime         time.Time
+		expectHeaderRPC bool
+		expSynced       bool
+		expTimestamp    int64
+	}{
+		{
+			name:            "fresh timestamp skips header RPC",
+			walletTimestamp: now,
+			expectHeaderRPC: false,
+			expSynced:       true,
+			expTimestamp:    now.Unix(),
+		},
+		{
+			name:            "stale timestamp skips header RPC",
+			walletTimestamp: now.Add(-3 * time.Hour),
+			expectHeaderRPC: false,
+			expSynced:       false,
+			expTimestamp:    now.Add(-3 * time.Hour).Unix(),
+		},
+		{
+			name:            "zero timestamp uses fresh header",
+			walletTimestamp: time.Time{},
+			hdrTime:         now,
+			expectHeaderRPC: true,
+			expSynced:       true,
+			expTimestamp:    now.Unix(),
+		},
+		{
+			name:            "epoch-zero uses stale header",
+			walletTimestamp: time.Unix(0, 0),
+			hdrTime:         now.Add(-3 * time.Hour),
+			expectHeaderRPC: true,
+			expSynced:       false,
+			expTimestamp:    now.Add(-3 * time.Hour).Unix(),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Mock GetBlockHeader on the synced tip hash
+			// only if it is needed, to assert that no chain RPC is
+			// issued otherwise.
+			chainBackend := &lnmock.MockChain{}
+			if tc.expectHeaderRPC {
+				chainBackend.On(
+					"GetBlockHeader", &bestHash,
+				).Return(
+					&wire.BlockHeader{
+						Timestamp: tc.hdrTime,
+					}, nil,
+				).Once()
+			}
 
 			info := &wallet.SyncInfo{
 				Synced: true,
 				SyncedTo: waddrmgr.BlockStamp{
 					Hash:      bestHash,
 					Height:    10,
-					Timestamp: tc.hdrTime,
+					Timestamp: tc.walletTimestamp,
 				},
 			}
 
@@ -133,7 +214,7 @@ func TestIsSyncedHeaderFreshnessSuccess(t *testing.T) {
 			// expectations.
 			require.NoError(t, err)
 			require.Equal(t, tc.expSynced, synced)
-			require.Equal(t, tc.hdrTime.Unix(), bestTs)
+			require.Equal(t, tc.expTimestamp, bestTs)
 			chainBackend.AssertExpectations(t)
 		})
 	}

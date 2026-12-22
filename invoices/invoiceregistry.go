@@ -666,6 +666,8 @@ func (i *InvoiceRegistry) AddInvoice(ctx context.Context, invoice *Invoice,
 	addIndex, err := i.idb.AddInvoice(ctx, invoice, paymentHash)
 	if err != nil {
 		i.Unlock()
+		i.watchStoredInvoice(ctx, paymentHash)
+
 		return 0, err
 	}
 
@@ -683,6 +685,35 @@ func (i *InvoiceRegistry) AddInvoice(ctx context.Context, invoice *Invoice,
 	}
 
 	return addIndex, nil
+}
+
+// watchStoredInvoice adds the invoice row of the hash, if there is one, to the
+// expiry watcher. It is used after a write that failed, because the store can
+// commit the write and still return an error, for example when the commit ack
+// is lost. The expiry comes from the row and not from the failed write, because
+// the row of a failed add can also be an older invoice with the same hash.
+//
+// NOTE: Must be called without the registry lock, like AddInvoices.
+func (i *InvoiceRegistry) watchStoredInvoice(ctx context.Context,
+	hash lntypes.Hash) {
+
+	// The write can fail because the context of the caller is done.
+	invoice, err := i.idb.LookupInvoice(
+		context.WithoutCancel(ctx), InvoiceRefByHash(hash),
+	)
+	switch {
+	case isInvoiceNotFound(err):
+		return
+
+	case err != nil:
+		log.Errorf("Invoice %v can miss its expiry: %v", hash, err)
+		return
+	}
+
+	invoiceExpiryRef := makeInvoiceExpiry(hash, &invoice)
+	if invoiceExpiryRef != nil {
+		i.expiryWatcher.AddInvoices(invoiceExpiryRef)
+	}
 }
 
 // LookupInvoice looks up an invoice by its payment hash (R-Hash), if found
@@ -1316,6 +1347,11 @@ func (i *InvoiceRegistry) NotifyExitHopHtlc(rHash lntypes.Hash,
 	)
 	i.Unlock()
 	if err != nil {
+		// The store can have committed the accept of a hold invoice.
+		// Watch it now, because its other HTLCs can be held by links
+		// that never replay them.
+		i.watchStoredInvoice(context.Background(), rHash)
+
 		return nil, err
 	}
 
@@ -1687,8 +1723,11 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 		// we can now add it to our invoice expiry watcher. We do not
 		// add invoices before they are fully accepted, because it is
 		// possible that we MppTimeout the htlcs, and then our relevant
-		// expiry height could change.
-		if res.outcome == resultAccepted {
+		// expiry height could change. A replay adds the invoice again,
+		// because an earlier call can commit the accept and still
+		// return an error, for example when the commit ack is lost. The
+		// watcher skips an entry that it already has.
+		if invoice.State == ContractAccepted {
 			invoiceExpiry := makeInvoiceExpiry(ctx.hash, invoice)
 			if invoiceExpiry != nil {
 				invoicesToExpire = append(

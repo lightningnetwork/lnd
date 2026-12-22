@@ -296,8 +296,8 @@ github.com/lightninglabs/gozmq v0.0.0-20191113021534-d20a764486bf h1:HZKvJUHlcXI
 github.com/lightninglabs/gozmq v0.0.0-20191113021534-d20a764486bf/go.mod h1:vxmQPeIQxPf6Jf9rM8R+B4rKBqLA2AjttNxkFBL2Plk=
 github.com/lightninglabs/migrate/v4 v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789 h1:7kX7vUgHUazAHcCJ6uzBDa4/2MEGEbMEfa01GtfqmTQ=
 github.com/lightninglabs/migrate/v4 v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789/go.mod h1:99BKpIi6ruaaXRM1A77eqZ+FWPQ3cfRa+ZVy5bmWMaY=
-github.com/lightninglabs/neutrino v0.18.1-0.20261212221151-3eaad906eb66 h1:l/z8K8goXkMLBLSsreOe6NYWofRUksYOwXlVma3rpKk=
-github.com/lightninglabs/neutrino v0.18.1-0.20261212221151-3eaad906eb66/go.mod h1:tT5+01Pmq9RPo1XGFViFbjC8mepVQbnjm2GhuZpfQ3M=
+github.com/lightninglabs/neutrino v0.18.1-0.20261221194936-dd18d568d719 h1:elKqY2T4APr6ozlTscTZptoB7LK2E8s7PxZ/3Dwn1mE=
+github.com/lightninglabs/neutrino v0.18.1-0.20261221194936-dd18d568d719/go.mod h1:tT5+01Pmq9RPo1XGFViFbjC8mepVQbnjm2GhuZpfQ3M=
 github.com/lightninglabs/neutrino/cache v1.1.4 h1:KVtvUmBwYr7eKtjfjHG/q6/cQlcrjHl23Gag+VdxF2g=
 github.com/lightninglabs/neutrino/cache v1.1.4/go.mod h1:ZqLzxghPggIRfNXeAZN1VtTKofMyK/ALI6niYsPH6OE=
 github.com/lightninglabs/protobuf-go-hex-display v1.36.11-hex-display h1:fjePiMfYbg3KodAiSXwkpGZpYdPeNd9VnggJWiY6AaY=

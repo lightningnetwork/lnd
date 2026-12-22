@@ -35,7 +35,7 @@ require (
 	github.com/jrick/logrotate v1.1.2
 	github.com/kkdai/bstream v1.0.0
 	github.com/klauspost/compress v1.18.5
-	github.com/lightninglabs/neutrino v0.18.1-0.20261212221151-3eaad906eb66
+	github.com/lightninglabs/neutrino v0.18.1-0.20261221194936-dd18d568d719
 	github.com/lightninglabs/neutrino/cache v1.1.4
 	github.com/lightningnetwork/lightning-onion v1.4.1
 	github.com/lightningnetwork/lnd/actor v0.0.9

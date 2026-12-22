@@ -189,6 +189,12 @@ const (
 	// to when attempting to perform a sync transition.
 	syncTransitionTimeout = 5 * time.Second
 
+	// queryReplyTimeout is how long we wait for the next ReplyChannelRange,
+	// or for the ReplyShortChanIDsEnd of a full batch, before we report the
+	// sync with the remote peer as stalled. It has to cover the time a slow
+	// peer needs to send us requestBatchSize channels.
+	queryReplyTimeout = 5 * time.Minute
+
 	// requestBatchSize is the maximum number of channels we will query the
 	// remote peer for in a QueryShortChanIDs message.
 	requestBatchSize = 500
@@ -317,6 +323,11 @@ type gossipSyncerCfg struct {
 	// historicalSyncFailed requests another peer for the initial historical
 	// sync when this peer's response cannot be used.
 	historicalSyncFailed func(*GossipSyncer, error)
+
+	// syncStalled is called each time this peer leaves our query
+	// unanswered for another queryReplyTimeout. The query remains
+	// outstanding.
+	syncStalled func(*GossipSyncer)
 
 	// noSyncChannels will prevent the GossipSyncer from spawning a
 	// channelGraphSyncer, meaning we will not try to reconcile unknown
@@ -628,6 +639,20 @@ func (g *GossipSyncer) handleSyncingChans(ctx context.Context) error {
 	return nil
 }
 
+// handleStall reports that the remote peer left our query unanswered.
+//
+// The syncer stays in its waiting state and carries on if the peer answers
+// after all. We can't send the peer another query before then, as a
+// ReplyShortChanIDsEnd doesn't identify the query that it completes.
+func (g *GossipSyncer) handleStall(state syncerState) {
+	log.Warnf("GossipSyncer(%x): no reply to our query for %v in state=%v",
+		g.cfg.peerPub[:], queryReplyTimeout, state)
+
+	if g.cfg.syncStalled != nil {
+		g.cfg.syncStalled(g)
+	}
+}
+
 // handleChanRangeError recovers from a peer response which cannot be used and
 // returns true when the syncer can continue serving the peer.
 func (g *GossipSyncer) handleChanRangeError(err error) bool {
@@ -726,6 +751,9 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 				log.Warnf("Unexpected message: %T in state=%v",
 					envelope.msg, state)
 
+			case <-time.After(queryReplyTimeout):
+				g.handleStall(state)
+
 			case <-g.cg.Done():
 				return
 
@@ -793,6 +821,9 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 
 				log.Warnf("Unexpected message: %T in state=%v",
 					envelope.msg, state)
+
+			case <-time.After(queryReplyTimeout):
+				g.handleStall(state)
 
 			case <-g.cg.Done():
 				return

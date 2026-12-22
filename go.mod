@@ -48,7 +48,7 @@ require (
 	github.com/lightningnetwork/lnd/sqldb v1.1.3
 	github.com/lightningnetwork/lnd/ticker v1.2.0
 	github.com/lightningnetwork/lnd/tlv v1.4.2
-	github.com/lightningnetwork/lnd/tor v1.2.1
+	github.com/lightningnetwork/lnd/tor v1.2.2
 	github.com/ltcsuite/ltcd v0.0.0-20190101042124-f37f8bf35796
 	github.com/miekg/dns v1.1.43
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2

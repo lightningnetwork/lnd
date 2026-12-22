@@ -1,0 +1,312 @@
+package discovery
+
+import (
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/ticker"
+	"github.com/stretchr/testify/require"
+)
+
+// stallHarness drives the peers of a SyncManager through an initial historical
+// sync. It must be used within a synctest bubble.
+type stallHarness struct {
+	*testing.T
+
+	mgr   *SyncManager
+	chans []lnwire.ShortChannelID
+}
+
+// stallPeer is a peer of a stallHarness along with its syncer.
+type stallPeer struct {
+	*mockPeer
+
+	h *stallHarness
+	s *GossipSyncer
+}
+
+// runStallTest runs the test with the given number of connected peers, the
+// first of which was asked to perform the initial historical sync.
+func runStallTest(t *testing.T, name string, numPeers int,
+	test func(h *stallHarness, peers []*stallPeer)) {
+
+	t.Run(name, func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			h := &stallHarness{
+				T:   t,
+				mgr: newTestSyncManager(numPeers + 1),
+			}
+
+			// The channels we have yet to learn about take two
+			// QueryShortChanIDs to request.
+			for i := range 2 * requestBatchSize {
+				h.chans = append(h.chans, lnwire.ShortChannelID{
+					BlockHeight: 1,
+					TxIndex:     uint32(i),
+				})
+			}
+
+			h.mgr.Start()
+			defer h.mgr.Stop()
+
+			peers := make([]*stallPeer, numPeers)
+			for i := range peers {
+				peers[i] = h.connect()
+			}
+			peers[0].assertRangeQuery()
+
+			test(h, peers)
+		})
+	})
+}
+
+// connect adds a new peer.
+func (h *stallHarness) connect() *stallPeer {
+	h.Helper()
+
+	peer := randPeer(h.T, h.mgr.quit)
+	require.NoError(h, h.mgr.InitSyncState(peer))
+	synctest.Wait()
+
+	return &stallPeer{
+		mockPeer: peer,
+		h:        h,
+		s:        assertSyncerExistence(h.T, h.mgr, peer),
+	}
+}
+
+// sleep lets the given time pass.
+func (h *stallHarness) sleep(d time.Duration) {
+	time.Sleep(d)
+	synctest.Wait()
+}
+
+// tick triggers a scheduled historical sync.
+func (h *stallHarness) tick() {
+	h.Helper()
+
+	force, ok := h.mgr.cfg.HistoricalSyncTicker.(*ticker.Force)
+	require.True(h, ok)
+	force.Force <- time.Now()
+	synctest.Wait()
+}
+
+// disconnect removes the peer.
+func (p *stallPeer) disconnect() {
+	p.h.mgr.PruneSyncState(p.PubKey())
+	synctest.Wait()
+}
+
+// assertRangeQuery asserts that a historical sync was started with the peer.
+func (p *stallPeer) assertRangeQuery() {
+	p.h.Helper()
+
+	assertMsgSent(p.h.T, p.mockPeer, &lnwire.QueryChannelRange{
+		FirstBlockHeight: 0,
+		NumBlocks:        latestKnownHeight,
+		QueryOptions:     lnwire.NewTimestampQueryOption(),
+	})
+}
+
+// assertChanQuery asserts that the peer was asked for the given channels.
+func (p *stallPeer) assertChanQuery(chans []lnwire.ShortChannelID) {
+	p.h.Helper()
+
+	require.Len(p.h, p.sentMsgs, 1)
+	msg := <-p.sentMsgs
+	query, ok := msg.(*lnwire.QueryShortChanIDs)
+	require.True(p.h, ok, "unexpected message %T", msg)
+	require.Equal(p.h, chans, query.ShortChanIDs)
+}
+
+// assertIdle asserts that the peer wasn't sent anything.
+func (p *stallPeer) assertIdle() {
+	p.h.Helper()
+
+	require.Empty(p.h, p.sentMsgs)
+}
+
+// replyRange answers our QueryChannelRange with all channels.
+func (p *stallPeer) replyRange() {
+	p.h.Helper()
+
+	require.NoError(p.h, p.s.ProcessQueryMsg(&lnwire.ReplyChannelRange{
+		NumBlocks:    latestKnownHeight,
+		Complete:     1,
+		ShortChanIDs: p.h.chans,
+	}, nil))
+
+	series, ok := p.s.cfg.channelSeries.(*mockChannelGraphTimeSeries)
+	require.True(p.h, ok)
+	<-series.filterReq
+	series.filterResp <- p.h.chans
+	synctest.Wait()
+}
+
+// replyInvalidRange answers our QueryChannelRange with blocks that we didn't
+// ask for.
+func (p *stallPeer) replyInvalidRange() {
+	p.h.Helper()
+
+	require.NoError(p.h, p.s.ProcessQueryMsg(&lnwire.ReplyChannelRange{
+		NumBlocks: latestKnownHeight + 1,
+		Complete:  1,
+	}, nil))
+	synctest.Wait()
+}
+
+// replyEnd completes the answer to our QueryShortChanIDs.
+func (p *stallPeer) replyEnd() {
+	p.h.Helper()
+
+	require.NoError(p.h, p.s.ProcessQueryMsg(
+		&lnwire.ReplyShortChanIDsEnd{Complete: 1}, nil,
+	))
+	synctest.Wait()
+}
+
+// completeSync answers all queries of a historical sync, and asserts that we
+// then consider the graph as synced and request graph updates from the peer.
+func (p *stallPeer) completeSync() {
+	p.h.Helper()
+
+	p.replyRange()
+	p.assertChanQuery(p.h.chans[:requestBatchSize])
+	p.replyEnd()
+	p.assertChanQuery(p.h.chans[requestBatchSize:])
+	require.False(p.h, p.h.mgr.IsGraphSynced())
+	p.replyEnd()
+	p.assertSynced()
+}
+
+// assertSynced asserts that the graph is synced and that we request graph
+// updates from the peer.
+func (p *stallPeer) assertSynced() {
+	p.h.Helper()
+
+	require.True(p.h, p.h.mgr.IsGraphSynced())
+	assertActiveGossipTimestampRange(p.h.T, p.mockPeer)
+	assertSyncerStatus(p.h.T, p.s, chansSynced, ActiveSync)
+}
+
+// TestSyncManagerStalledHistoricalSyncer asserts that the initial historical
+// sync completes if peers stop answering our queries.
+func TestSyncManagerStalledHistoricalSyncer(t *testing.T) {
+	t.Parallel()
+
+	// A peer which never answers is replaced after the timeout. If it
+	// answers later on, we don't ask it for the channels again.
+	runStallTest(t, "silent on range query", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		h.sleep(queryReplyTimeout - time.Nanosecond)
+		peers[1].assertIdle()
+		h.sleep(time.Nanosecond)
+		peers[1].assertRangeQuery()
+		peers[1].completeSync()
+
+		peers[0].assertIdle()
+		peers[0].replyRange()
+		peers[0].assertIdle()
+		require.Equal(h, chansSynced, peers[0].s.syncState())
+	})
+
+	// The late reply to the last query of the stalled peer must not mark
+	// the graph as synced, as its sync was taken over.
+	runStallTest(t, "silent on channel query", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		peers[0].replyRange()
+		peers[0].assertChanQuery(h.chans[:requestBatchSize])
+		peers[0].replyEnd()
+		peers[0].assertChanQuery(h.chans[requestBatchSize:])
+
+		h.sleep(queryReplyTimeout)
+		require.Equal(h, waitingQueryChanReply, peers[0].s.syncState())
+		peers[1].assertRangeQuery()
+
+		peers[0].replyEnd()
+		require.False(h, h.mgr.IsGraphSynced())
+
+		peers[1].completeSync()
+	})
+
+	// The sync is handed on until it reaches a peer which answers.
+	runStallTest(t, "two silent peers", 3, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		h.sleep(queryReplyTimeout)
+		second, third := peers[1], peers[2]
+		if len(second.sentMsgs) == 0 {
+			second, third = third, second
+		}
+		second.assertRangeQuery()
+		third.assertIdle()
+
+		h.sleep(queryReplyTimeout)
+		third.assertRangeQuery()
+		third.completeSync()
+	})
+
+	// Without another peer, we wait for as long as it takes.
+	runStallTest(t, "no other peer", 1, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		h.sleep(3 * queryReplyTimeout)
+		peers[0].completeSync()
+	})
+
+	// If the stalled peer completes the sync after all, we promote it at
+	// the next timeout of its replacement, and the replacement once it is
+	// done as well.
+	runStallTest(t, "stalled peer completes", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		h.chans = nil
+
+		h.sleep(queryReplyTimeout)
+		peers[1].assertRangeQuery()
+		peers[0].replyRange()
+		require.True(h, h.mgr.IsGraphSynced())
+
+		h.sleep(queryReplyTimeout)
+		peers[0].assertSynced()
+
+		peers[1].replyRange()
+		peers[1].assertSynced()
+	})
+
+	// That a peer was replaced must not affect its next sync.
+	runStallTest(t, "replaced peer syncs again", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		h.sleep(queryReplyTimeout)
+		peers[1].assertRangeQuery()
+		peers[0].replyInvalidRange()
+		peers[1].disconnect()
+
+		// The invalid reply excludes the peer from one scheduled sync.
+		h.tick()
+		peers[0].assertIdle()
+		h.tick()
+		peers[0].assertRangeQuery()
+		peers[0].completeSync()
+	})
+
+	// A peer which connects after the stall takes over at the next timeout.
+	runStallTest(t, "peer connects later", 1, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		h.sleep(queryReplyTimeout + time.Second)
+		peer := h.connect()
+		peer.assertIdle()
+
+		h.sleep(queryReplyTimeout)
+		peer.assertRangeQuery()
+		peer.completeSync()
+	})
+}

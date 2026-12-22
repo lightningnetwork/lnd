@@ -483,6 +483,12 @@ type GossipSyncer struct {
 	// state.
 	newChansToQuery []lnwire.ShortChannelID
 
+	// superseded is true if another peer took over our stalled sync. We
+	// then end the sync once no query is outstanding.
+	//
+	// NOTE: This field is guarded by the embedded mutex.
+	superseded bool
+
 	cfg gossipSyncerCfg
 
 	// syncedSignal is a channel that, if set, will be closed when the
@@ -653,6 +659,36 @@ func (g *GossipSyncer) handleStall(state syncerState) {
 	}
 }
 
+// supersede lets the syncer know that another peer took over its stalled sync.
+func (g *GossipSyncer) supersede() {
+	g.Lock()
+	defer g.Unlock()
+
+	g.superseded = true
+}
+
+// endSupersededSync ends the sync in progress if another peer took it over, so
+// that we don't download the same channels from both. The graph isn't marked as
+// synced. It must only be called when no query is outstanding.
+func (g *GossipSyncer) endSupersededSync() bool {
+	g.Lock()
+	defer g.Unlock()
+
+	if !g.superseded {
+		return false
+	}
+
+	log.Infof("GossipSyncer(%x): ending sync which another peer took over",
+		g.cfg.peerPub[:])
+
+	g.superseded = false
+	g.newChansToQuery = nil
+	g.resetHistoricalSyncState()
+	g.setSyncState(chansSynced)
+
+	return true
+}
+
 // handleChanRangeError recovers from a peer response which cannot be used and
 // returns true when the syncer can continue serving the peer.
 func (g *GossipSyncer) handleChanRangeError(err error) bool {
@@ -697,6 +733,10 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 		// understand, as we'll as responding to any other queries by
 		// them.
 		case syncingChans:
+			if g.endSupersededSync() {
+				continue
+			}
+
 			err := g.handleSyncingChans(ctx)
 			if err != nil {
 				log.Debugf("GossipSyncer(%x): exiting due to "+
@@ -765,6 +805,10 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 		// the remote party knows of that we don't yet know of
 		// ourselves.
 		case queryNewChannels:
+			if g.endSupersededSync() {
+				continue
+			}
+
 			// First, we'll attempt to continue our channel
 			// synchronization by continuing to send off another
 			// query chunk.
@@ -2238,7 +2282,12 @@ func (g *GossipSyncer) handleHistoricalSync(req *historicalSyncReq) {
 	// starting from the genesis block.
 	g.resetHistoricalSyncState()
 	g.genHistoricalChanRangeQuery = true
+
+	g.Lock()
+	g.superseded = false
 	g.setSyncState(syncingChans)
+	g.Unlock()
+
 	close(req.doneChan)
 }
 

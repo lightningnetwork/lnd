@@ -3950,3 +3950,46 @@ func TestGossipSyncerReportsStall(t *testing.T) {
 		require.Zero(t, numStalls.Load())
 	})
 }
+
+// TestGossipSyncerSupersededBetweenPages asserts that a syncer whose sync was
+// taken over by another peer doesn't request the next page of channels.
+func TestGossipSyncerSupersededBetweenPages(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		msgChan, syncer, chanSeries := newTestSyncer(
+			lnwire.NewShortChanIDFromInt(10), defaultEncoding,
+			defaultChunkSize,
+		)
+		syncer.cfg.bestHeight = func() uint32 {
+			return 2 * historicalChanRangeQueryBlocks
+		}
+		syncer.cfg.markGraphSynced = func() {
+			t.Error("graph marked as synced")
+		}
+		syncer.setSyncState(chansSynced)
+		syncer.setSyncType(PassiveSync)
+		syncer.Start()
+		defer syncer.Stop()
+
+		require.NoError(t, syncer.historicalSync())
+		synctest.Wait()
+		<-msgChan
+		syncer.supersede()
+
+		// The first page has no channels that are new to us, so the
+		// second one would be next.
+		require.NoError(t, syncer.ProcessQueryMsg(
+			&lnwire.ReplyChannelRange{
+				NumBlocks: historicalChanRangeQueryBlocks,
+				Complete:  1,
+			}, nil,
+		))
+		<-chanSeries.filterReq
+		chanSeries.filterResp <- nil
+		synctest.Wait()
+
+		require.Equal(t, chansSynced, syncer.syncState())
+		require.Empty(t, msgChan)
+	})
+}

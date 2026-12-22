@@ -206,6 +206,9 @@ type SyncManager struct {
 	// historical sync using the response they received.
 	failedHistoricalSyncs chan *failedHistoricalSync
 
+	// stalledSyncs receives syncers whose peer left our query unanswered.
+	stalledSyncs chan *GossipSyncer
+
 	// syncersMu guards the read and write access to the activeSyncers and
 	// inactiveSyncers maps below.
 	syncersMu sync.Mutex
@@ -273,6 +276,7 @@ func newSyncManager(cfg *SyncManagerCfg) *SyncManager {
 		newSyncers:            make(chan *newSyncer),
 		staleSyncers:          make(chan *staleSyncer),
 		failedHistoricalSyncs: make(chan *failedHistoricalSync),
+		stalledSyncs:          make(chan *GossipSyncer),
 		activeSyncers: make(
 			map[route.Vertex]*GossipSyncer, cfg.NumActiveSyncers,
 		),
@@ -557,6 +561,45 @@ func (m *SyncManager) syncerHandler() {
 					setInitialHistoricalSyncer(s)
 				}
 			}
+
+		// A peer left our query unanswered. If the initial historical
+		// sync depends on it, we'll let another peer take over. If
+		// there is none, we keep waiting for this one, and look again
+		// when it reports the next timeout.
+		case stalled := <-m.stalledSyncs:
+			if stalled != initialHistoricalSyncer {
+				continue
+			}
+
+			// Another peer may have completed the sync by now. We
+			// still wait for the signal of this one, as it can only
+			// be promoted once it is done.
+			if m.IsGraphSynced() {
+				m.promoteSyncers()
+
+				continue
+			}
+
+			// By excluding the peer from here on, we hand the sync
+			// on at most once per peer, even if all are slow.
+			failedHistoricalSyncers[stalled.cfg.peerPub] =
+				struct{}{}
+
+			s := m.forceHistoricalSync(failedHistoricalSyncers)
+			if s == nil {
+				log.Debug("No eligible replacement found for " +
+					"stalled historical sync")
+
+				continue
+			}
+
+			log.Infof("Replaced stalled historical "+
+				"GossipSyncer(%x) with GossipSyncer(%x)",
+				stalled.cfg.peerPub, s.cfg.peerPub)
+
+			stalled.supersede()
+			setInitialHistoricalSyncer(s)
+
 		// Our initial historical sync signal has completed, so we'll
 		// nil all of the relevant fields as they're no longer needed.
 		case <-initialHistoricalSyncSignal:
@@ -811,6 +854,13 @@ func (m *SyncManager) createGossipSyncer(peer lnpeer.Peer) *GossipSyncer {
 		},
 		historicalSyncFailed: func(s *GossipSyncer, err error) {
 			m.reportHistoricalSyncFailure(s, err)
+		},
+		syncStalled: func(s *GossipSyncer) {
+			select {
+			case m.stalledSyncs <- s:
+			case <-s.cg.Done():
+			case <-m.quit:
+			}
 		},
 		ignoreHistoricalFilters:  m.cfg.IgnoreHistoricalFilters,
 		bestHeight:               m.cfg.BestHeight,

@@ -2,14 +2,14 @@
 
 ## Supported Versions
 
-Lightning Labs maintains the <ins>**two most recent lnd release lines**</ins>: the current major line and the one immediately before it. Both maintained lines receive security fixes. When a fix lands on the current line and applies to the previous line, it is normally backported and shipped in a minor release on that line.
+Lightning Labs maintains <ins>**only the most recent lnd release line**</ins>: the current major line. Security fixes are shipped in minor releases on that line and are not backported to earlier lines.
 
 lnd releases are tagged `v0.MAJOR.MINOR-beta` — the middle component is the major version, so `v0.21` and `v0.20` are different release lines.
 
-When a new major release ships, the older of the two maintained lines reaches end of life that day. An end-of-life line receives **no further releases of any kind, including security fixes**. If a vulnerability affects an end-of-life line, the remedy is an upgrade to a maintained line.
+When a new major release ships, the previous line reaches end of life that day. An end-of-life line receives **no further releases of any kind, including security fixes**. If a vulnerability affects an end-of-life line, the remedy is an upgrade to the maintained line.
 
 > [!IMPORTANT]
-> We recommend running the latest minor release of the most recent major line you are able to upgrade to. A maintained line only protects you if you are on its latest minor release.
+> We recommend running the latest minor release of the current major line. The maintained line only protects you if you are on its latest minor release.
 
 The full support policy, including the per-line maintenance table and the advisory disclosure schedule, is published at https://security.lightning.engineering/lifecycle/
 

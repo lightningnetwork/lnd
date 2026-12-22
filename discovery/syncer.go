@@ -667,6 +667,22 @@ func (g *GossipSyncer) supersede() {
 	g.superseded = true
 }
 
+// reclaimSync lets the syncer carry on with its sync even if another peer took
+// it over before, and returns true if there is a sync in progress.
+func (g *GossipSyncer) reclaimSync() bool {
+	g.Lock()
+	defer g.Unlock()
+
+	switch g.syncState() {
+	case chansSynced, syncerIdle:
+		return false
+	}
+
+	g.superseded = false
+
+	return true
+}
+
 // endSupersededSync ends the sync in progress if another peer took it over, so
 // that we don't download the same channels from both. The graph isn't marked as
 // synced. It must only be called when no query is outstanding.

@@ -310,3 +310,146 @@ func TestSyncManagerStalledHistoricalSyncer(t *testing.T) {
 		peer.completeSync()
 	})
 }
+
+// TestSyncManagerLostHistoricalReplacement asserts that the initial historical
+// sync completes if the peer which took over from a stalled one doesn't
+// complete it either.
+func TestSyncManagerLostHistoricalReplacement(t *testing.T) {
+	t.Parallel()
+
+	// If the replacement is gone, the sync carries on with the stalled
+	// peer once it answers.
+	runStallTest(t, "disconnects", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		h.sleep(queryReplyTimeout)
+		peers[1].assertRangeQuery()
+		peers[1].disconnect()
+
+		peers[0].assertIdle()
+		peers[0].completeSync()
+	})
+
+	// The same goes for a replacement with an invalid reply.
+	runStallTest(t, "invalid reply", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		h.sleep(queryReplyTimeout)
+		peers[1].assertRangeQuery()
+		peers[1].replyInvalidRange()
+
+		peers[0].assertIdle()
+		peers[0].completeSync()
+	})
+
+	// If the stalled peer still doesn't answer, another one takes over.
+	runStallTest(t, "disconnects, peer connects later", 2,
+		func(h *stallHarness, peers []*stallPeer) {
+			h.sleep(queryReplyTimeout)
+			peers[1].assertRangeQuery()
+			peers[1].disconnect()
+
+			peer := h.connect()
+			h.sleep(queryReplyTimeout)
+			peer.assertRangeQuery()
+			peer.completeSync()
+		},
+	)
+
+	// If we don't wait for any peer, the next one to connect starts the
+	// sync over right away.
+	runStallTest(t, "disconnects, no peer left", 2,
+		func(h *stallHarness, peers []*stallPeer) {
+			peers[0].replyInvalidRange()
+			peers[1].assertRangeQuery()
+			peers[1].disconnect()
+
+			peer := h.connect()
+			peer.assertRangeQuery()
+			peer.completeSync()
+		},
+	)
+
+	// A peer which answered after it was replaced has ended its sync. If
+	// its replacement disconnects, the peer is asked again.
+	runStallTest(t, "disconnects after late answer", 2,
+		func(h *stallHarness, peers []*stallPeer) {
+			h.sleep(queryReplyTimeout)
+			peers[1].assertRangeQuery()
+			peers[0].replyRange()
+			peers[0].assertIdle()
+
+			peers[1].disconnect()
+			peers[0].assertRangeQuery()
+			peers[0].completeSync()
+		},
+	)
+
+	// It is also asked again if its replacement stalls.
+	runStallTest(t, "stalls after late answer", 2,
+		func(h *stallHarness, peers []*stallPeer) {
+			h.sleep(queryReplyTimeout)
+			peers[1].assertRangeQuery()
+			peers[0].replyRange()
+			peers[0].assertIdle()
+
+			h.sleep(queryReplyTimeout)
+			peers[0].assertRangeQuery()
+			peers[0].completeSync()
+		},
+	)
+
+	// If the stalled peer has completed the sync by the time all others
+	// are gone, the remaining passive peers are promoted.
+	runStallTest(t, "disconnects after late completion", 3,
+		func(h *stallHarness, peers []*stallPeer) {
+			h.chans = nil
+
+			// An invalid reply rules out the first peer.
+			peers[0].replyInvalidRange()
+			second, third := peers[1], peers[2]
+			if len(second.sentMsgs) == 0 {
+				second, third = third, second
+			}
+			second.assertRangeQuery()
+
+			h.sleep(queryReplyTimeout)
+			third.assertRangeQuery()
+			second.replyRange()
+			require.True(h, h.mgr.IsGraphSynced())
+
+			second.disconnect()
+			third.disconnect()
+			peers[0].assertSynced()
+		},
+	)
+
+	// If both peers take longer than the timeout for each reply, they must
+	// not keep taking over from each other.
+	runStallTest(t, "both slow", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		h.sleep(queryReplyTimeout)
+		peers[1].assertRangeQuery()
+		h.sleep(time.Minute)
+		peers[0].replyRange()
+
+		// Here, the replacement stalls as well and the first peer is
+		// asked again, but the replacement may carry on.
+		h.sleep(queryReplyTimeout)
+		peers[0].assertRangeQuery()
+		peers[1].replyRange()
+		peers[1].assertChanQuery(h.chans[:requestBatchSize])
+		h.sleep(queryReplyTimeout + time.Minute)
+		peers[1].replyEnd()
+		peers[1].assertChanQuery(h.chans[requestBatchSize:])
+		h.sleep(queryReplyTimeout + time.Minute)
+		peers[1].replyEnd()
+		require.True(h, h.mgr.IsGraphSynced())
+
+		// The first peer never answered this time. We notice at its
+		// next timeout that there is nothing left to wait for.
+		h.sleep(queryReplyTimeout)
+		peers[1].assertSynced()
+	})
+}

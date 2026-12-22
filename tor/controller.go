@@ -11,6 +11,7 @@ import (
 	"net/textproto"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -629,39 +630,57 @@ func computeHMAC256(key, message []byte) []byte {
 	return mac.Sum(nil)
 }
 
+// parseTorVersion parses a Tor version string of the format
+// major.minor.revision.build (with an optional "-prerelease" suffix on the
+// build component) into its four non-negative integer components.
+func parseTorVersion(version string) ([4]uint64, error) {
+	var parsed [4]uint64
+
+	parts := strings.Split(version, ".")
+	if len(parts) != 4 {
+		return parsed, errors.New("version string is not of the " +
+			"format major.minor.revision.build")
+	}
+
+	// It's possible that the build number (the last part of the version
+	// string) includes a pre-release string, e.g. rc, beta, etc., so we'll
+	// strip that suffix before parsing.
+	build, _, _ := strings.Cut(parts[3], "-")
+	parts[3] = build
+
+	// Each component must be an unsigned decimal number, so a sign prefix
+	// is rejected along with anything else that isn't a digit.
+	for i, part := range parts {
+		n, err := strconv.ParseUint(part, 10, 32)
+		if err != nil {
+			return parsed, fmt.Errorf("invalid version component "+
+				"%q in %q: %w", part, version, err)
+		}
+		parsed[i] = n
+	}
+
+	return parsed, nil
+}
+
 // supportsV3 is a helper function that parses the current version of the Tor
 // server and determines whether it supports creating v3 onion services through
 // Tor's control port. The version string should be of the format:
 //
 //	major.minor.revision.build
 func supportsV3(version string) error {
-	// We'll split the minimum Tor version that's supported and the given
-	// version in order to individually compare each number.
-	parts := strings.Split(version, ".")
-	if len(parts) != 4 {
-		return errors.New("version string is not of the format " +
-			"major.minor.revision.build")
+	ver, err := parseTorVersion(version)
+	if err != nil {
+		return err
 	}
 
-	// It's possible that the build number (the last part of the version
-	// string) includes a pre-release string, e.g. rc, beta, etc., so we'll
-	// parse that as well.
-	build := strings.Split(parts[len(parts)-1], "-")
-	parts[len(parts)-1] = build[0]
-
-	// Ensure that each part of the version string corresponds to a number.
-	for _, part := range parts {
-		if _, err := strconv.Atoi(part); err != nil {
-			return err
-		}
+	minVer, err := parseTorVersion(MinTorVersion)
+	if err != nil {
+		return err
 	}
 
-	// Once we've determined we have a proper version string of the format
-	// major.minor.revision.build, we can just do a string comparison to
-	// determine if it satisfies the minimum version supported.
-	if version < MinTorVersion {
-		return fmt.Errorf("version %v below minimum version supported "+
-			"%v", version, MinTorVersion)
+	if slices.Compare(ver[:], minVer[:]) < 0 {
+		return fmt.Errorf("version %v below minimum version "+
+			"supported %v", version, MinTorVersion)
 	}
 
 	return nil

@@ -898,6 +898,40 @@ func TestBolt12LostWriteAckUsesRow(t *testing.T) {
 	requirePendingSettleRow(t, ctx, preimage.Hash(), 1, 2)
 }
 
+// TestBolt12CancelLostWriteAck verifies that a repeated CancelInvoice call
+// fails the held HTLC of a memory set when the first call wrote the canceled
+// row but returned an error.
+func TestBolt12CancelLostWriteAck(t *testing.T) {
+	t.Parallel()
+
+	base, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
+	cfg := defaultRegistryConfig()
+	cfg.Bolt12Reconstructor = reconstructor
+	ctx := newTestContext(
+		t, &cfg, func(*testing.T) (invpkg.InvoiceDB, *clock.TestClock) {
+			return &lostAckDB{InvoiceDB: base.idb}, base.clock
+		},
+	)
+	hash := preimage.Hash()
+
+	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	// The canceled row exists, but the link doesn't know yet.
+	err := ctx.registry.CancelInvoice(t.Context(), hash)
+	require.ErrorIs(t, err, errAddInvoice)
+	stored, err := ctx.registry.LookupInvoice(t.Context(), hash)
+	require.NoError(t, err)
+	require.Equal(t, invpkg.ContractCanceled, stored.State)
+	requireHeld(t, hodlChan)
+
+	// The retry finds the row and tells the link.
+	require.NoError(t, ctx.registry.CancelInvoice(t.Context(), hash))
+	checkFailResolution(
+		t, receiveResolution(t, hodlChan), invpkg.ResultCanceled,
+	)
+}
+
 // TestBolt12RefusesHtlcWithoutPathID verifies that a memory set refuses a
 // plain HTLC that does not pay through its blinded path, even when the HTLC
 // pays the whole amount.

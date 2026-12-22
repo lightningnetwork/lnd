@@ -1289,6 +1289,18 @@ func TestInvoiceRegistry(t *testing.T) {
 			test: testResolveExitHopHtlcAtExpiry,
 		},
 		{
+			name: "SettleHodlInvoiceLostAck",
+			test: testSettleHodlInvoiceLostAck,
+		},
+		{
+			name: "CancelInvoiceLostAck",
+			test: testCancelInvoiceLostAck,
+		},
+		{
+			name: "ResolveExitHopHtlcAtExpiryLostAck",
+			test: testResolveExitHopHtlcAtExpiryLostAck,
+		},
+		{
 			name: "ReplayedAMPHtlcNearExpiry",
 			test: testReplayedAMPHtlcNearExpiry,
 		},

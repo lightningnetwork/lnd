@@ -771,7 +771,6 @@ func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 	var (
 		preimage        lntypes.Preimage
 		preimageFound   bool
-		canceledKeys    map[CircuitKey]struct{}
 		invoiceCanceled bool
 	)
 
@@ -780,7 +779,6 @@ func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 		// SQL transaction retries after a serialization conflict.
 		preimage = lntypes.Preimage{}
 		preimageFound = false
-		canceledKeys = nil
 		invoiceCanceled = false
 
 		// AMP child preimages are scoped to the set and hash. A regular
@@ -843,18 +841,11 @@ func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 			)
 		}
 
-		canceledKeys = make(map[CircuitKey]struct{})
 		if invoice.State == ContractAccepted {
 			// A fully accepted hold invoice cannot remain accepted
 			// after one of its HTLCs expires. Cancel it atomically
-			// so
-			// a concurrent SettleHodlInvoice cannot release the
+			// so a concurrent SettleHodlInvoice cannot release the
 			// preimage afterward.
-			for htlcKey, invoiceHtlc := range invoice.Htlcs {
-				if invoiceHtlc.State == HtlcStateAccepted {
-					canceledKeys[htlcKey] = struct{}{}
-				}
-			}
 			invoiceCanceled = true
 
 			return &InvoiceUpdateDesc{
@@ -870,12 +861,12 @@ func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 				"invoice in state %v", key, invoice.State)
 		}
 
-		canceledKeys[key] = struct{}{}
-
 		return &InvoiceUpdateDesc{
-			UpdateType:  CancelHTLCsUpdate,
-			CancelHtlcs: canceledKeys,
-			SetID:       setIDHint,
+			UpdateType: CancelHTLCsUpdate,
+			CancelHtlcs: map[CircuitKey]struct{}{
+				key: {},
+			},
+			SetID: setIDHint,
 		}, nil
 	}
 
@@ -896,14 +887,17 @@ func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 		return preimage, true, nil
 	}
 
-	for canceledKey := range canceledKeys {
-		htlc, ok := invoice.Htlcs[canceledKey]
-		if !ok || htlc.State != HtlcStateCanceled {
+	// Go by the stored state and not by what this call changed. An earlier
+	// call can commit the cancel and still return an error, for example
+	// when the commit ack is lost, and then the links don't know yet. An
+	// HTLC whose link was told before has no subscriber anymore.
+	for htlcKey, htlc := range invoice.Htlcs {
+		if htlc.State != HtlcStateCanceled {
 			continue
 		}
 
 		i.notifyHodlSubscribers(NewFailResolution(
-			canceledKey, int32(htlc.AcceptHeight),
+			htlcKey, int32(htlc.AcceptHeight),
 			ResultExpiryTooSoon,
 		))
 	}
@@ -1960,14 +1954,20 @@ func (i *InvoiceRegistry) addAndUpdateSpontaneousInvoice(
 	return updated, &added, resolution, updateSubscribers, nil
 }
 
-// SettleHodlInvoice sets the preimage of a hodl invoice.
+// SettleHodlInvoice sets the preimage of a hodl invoice. If the preimage was
+// released before, ErrInvoiceAlreadySettled is returned after links and
+// resolvers that still wait for a resolution are notified.
 func (i *InvoiceRegistry) SettleHodlInvoice(ctx context.Context,
 	preimage lntypes.Preimage) error {
 
 	i.Lock()
 	defer i.Unlock()
 
+	var alreadySettled bool
 	updateInvoice := func(invoice *Invoice) (*InvoiceUpdateDesc, error) {
+		// The callback can run again when the transaction is retried.
+		alreadySettled = invoice.State.PreimageReleased()
+
 		switch invoice.State {
 		case ContractOpen:
 			return nil, ErrInvoiceStillOpen
@@ -1975,8 +1975,11 @@ func (i *InvoiceRegistry) SettleHodlInvoice(ctx context.Context,
 		case ContractCanceled:
 			return nil, ErrInvoiceAlreadyCanceled
 
+		// An earlier call can commit the settle and still return an
+		// error, for example when the commit ack is lost. Leave the
+		// invoice as is, but notify from its stored state below.
 		case ContractSettled, ContractPendingSettle:
-			return nil, ErrInvoiceAlreadySettled
+			return nil, nil
 		}
 
 		return &InvoiceUpdateDesc{
@@ -2006,19 +2009,19 @@ func (i *InvoiceRegistry) SettleHodlInvoice(ctx context.Context,
 		return err
 	}
 
-	log.Debugf("Invoice%v: settled with preimage %v", invoiceRef,
-		invoice.Terms.PaymentPreimage)
+	log.Debugf("Invoice%v: settled with preimage %v, already_settled=%v",
+		invoiceRef, invoice.Terms.PaymentPreimage, alreadySettled)
 
 	// Wait for the final outcome of the htlcs before the links and
 	// resolvers learn the preimage.
 	i.trackPendingSettles(hash, invoice)
 
-	// In the callback, we marked the invoice as pending settle.
-	// UpdateInvoice will have seen this and should have moved all htlcs
-	// that were accepted to the pending settle state. In the loop below,
-	// we go through all of these and notify links and resolvers that are
-	// waiting for resolution. Any htlcs that were already settled before,
-	// will be notified again. This isn't necessary but doesn't hurt
+	// The invoice was marked as pending settle, by this call or an earlier
+	// one. UpdateInvoice will have seen this and should have moved all
+	// htlcs that were accepted to the pending settle state. In the loop
+	// below, we go through all of these and notify links and resolvers that
+	// are waiting for resolution. Any htlcs that were already settled
+	// before, will be notified again. This isn't necessary but doesn't hurt
 	// either.
 	for key, htlc := range invoice.Htlcs {
 		if !htlc.State.PreimageReleased() {
@@ -2031,6 +2034,11 @@ func (i *InvoiceRegistry) SettleHodlInvoice(ctx context.Context,
 
 		i.notifyHodlSubscribers(resolution)
 	}
+
+	if alreadySettled {
+		return ErrInvoiceAlreadySettled
+	}
+
 	i.notifyClients(hash, invoice, nil)
 
 	return nil
@@ -2071,14 +2079,24 @@ func (i *InvoiceRegistry) cancelInvoiceImpl(ctx context.Context,
 	ref := InvoiceRefByHash(payHash)
 	log.Debugf("Invoice%v: canceling invoice", ref)
 
+	var alreadyCanceled bool
 	updateInvoice := func(invoice *Invoice) (*InvoiceUpdateDesc, error) {
+		// An earlier call can commit the cancel and still return an
+		// error, for example when the commit ack is lost. Leave the
+		// invoice as is, but notify from its stored state below. The
+		// callback can run again when the transaction is retried.
+		alreadyCanceled = invoice.State == ContractCanceled
+		if alreadyCanceled {
+			return nil, nil
+		}
+
 		if !shouldCancel(invoice.State, cancelAccepted) {
 			return nil, nil
 		}
 
 		// Move invoice to the canceled state. Rely on validation in
 		// channeldb to return an error if the invoice is already
-		// settled or canceled.
+		// settled.
 		return &InvoiceUpdateDesc{
 			UpdateType: CancelInvoiceUpdate,
 			State: &InvoiceStateUpdateDesc{
@@ -2095,13 +2113,6 @@ func (i *InvoiceRegistry) cancelInvoiceImpl(ctx context.Context,
 	invoice, err := i.updateInvoice(
 		ctx, invoiceRef, setID, nil, updateInvoice,
 	)
-
-	// Implement idempotency by returning success if the invoice was already
-	// canceled.
-	if errors.Is(err, ErrInvoiceAlreadyCanceled) {
-		log.Debugf("Invoice%v: already canceled", ref)
-		return nil
-	}
 	if err != nil {
 		return err
 	}
@@ -2113,13 +2124,14 @@ func (i *InvoiceRegistry) cancelInvoiceImpl(ctx context.Context,
 		return nil
 	}
 
-	log.Debugf("Invoice%v: canceled", ref)
+	log.Debugf("Invoice%v: canceled, already_canceled=%v", ref,
+		alreadyCanceled)
 
-	// In the callback, some htlcs may have been moved to the canceled
-	// state. We now go through all of these and notify links and resolvers
-	// that are waiting for resolution. Any htlcs that were already canceled
-	// before, will be notified again. This isn't necessary but doesn't hurt
-	// either.
+	// Some htlcs may have been moved to the canceled state, by this call or
+	// an earlier one. We now go through all of these and notify links and
+	// resolvers that are waiting for resolution. Any htlcs that were
+	// already canceled before, will be notified again. This isn't necessary
+	// but doesn't hurt either.
 	// For AMP invoices we fetched all AMP HTLCs for all sub AMP invoices
 	// here so we can clean up all of them.
 	for key, htlc := range invoice.Htlcs {
@@ -2132,6 +2144,12 @@ func (i *InvoiceRegistry) cancelInvoiceImpl(ctx context.Context,
 				key, int32(htlc.AcceptHeight), ResultCanceled,
 			),
 		)
+	}
+
+	// Implement idempotency by returning success if the invoice was already
+	// canceled.
+	if alreadyCanceled {
+		return nil
 	}
 
 	i.notifyClients(payHash, invoice, nil)

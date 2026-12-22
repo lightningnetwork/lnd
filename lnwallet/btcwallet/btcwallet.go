@@ -2228,36 +2228,25 @@ func (b *BtcWallet) SubscribeTransactions() (lnwallet.TransactionSubscription,
 }
 
 // checkWalletSynced evaluates whether a wallet sync snapshot reports live tip
-// sync within the 2-hour freshness window, fetching the best chain header
-// timestamp while the wallet is still catching up.
-func checkWalletSynced(info *base.SyncInfo,
-	chainSrc chain.Interface) (bool, int64, error) {
-
-	syncState := info.SyncedTo
+// sync within the 2-hour freshness window. The reported timestamp is that of
+// the chain tip the snapshot compared the wallet with, so a wallet that is
+// still catching up reports the chain's progress.
+//
+// Everything comes from the one chain read SyncInfo made. Asking the chain
+// source again for a header can reach a different backend node behind a load
+// balancer, one that doesn't have the block yet (lnd#11851).
+func checkWalletSynced(info *base.SyncInfo, now time.Time) (bool, int64) {
+	tipTime := info.ChainTip.Timestamp
 	if !info.Synced {
-		bestHash, _, err := chainSrc.GetBestBlock()
-		if err != nil {
-			return false, 0, err
-		}
-		bestHeader, err := chainSrc.GetBlockHeader(bestHash)
-		if err != nil {
-			return false, 0, err
-		}
-
-		return false, bestHeader.Timestamp.Unix(), nil
+		return false, tipTime.Unix()
 	}
 
-	bestTimestamp := syncState.Timestamp.Unix()
-	blockHeader, err := chainSrc.GetBlockHeader(&syncState.Hash)
-	if err != nil {
-		return false, 0, err
+	// A synced wallet's tip is the chain tip, so its age is the tip's.
+	if tipTime.Before(now.Add(-walletSyncTipMaxAge)) {
+		return false, tipTime.Unix()
 	}
 
-	if blockHeader.Timestamp.Before(time.Now().Add(-walletSyncTipMaxAge)) {
-		return false, bestTimestamp, nil
-	}
-
-	return true, bestTimestamp, nil
+	return true, tipTime.Unix()
 }
 
 // IsSynced returns a boolean indicating if from the PoV of the wallet, it has
@@ -2273,7 +2262,9 @@ func (b *BtcWallet) IsSynced() (bool, int64, error) {
 		return false, 0, err
 	}
 
-	return checkWalletSynced(info, b.chain)
+	synced, bestTimestamp := checkWalletSynced(info, time.Now())
+
+	return synced, bestTimestamp, nil
 }
 
 // WaitForSync waits for the managed wallet's live readiness. Neutrino also

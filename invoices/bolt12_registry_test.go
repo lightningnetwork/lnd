@@ -841,6 +841,13 @@ func (l *lostAckDB) AddInvoice(ctx context.Context, invoice *invpkg.Invoice,
 	return 0, errAddInvoice
 }
 
+// otherPathID returns a path id that differs from pathID.
+func otherPathID(pathID chainhash.Hash) chainhash.Hash {
+	pathID[0] ^= 0xff
+
+	return pathID
+}
+
 // TestBolt12LostWriteAckUsesRow verifies that the row wins over a stale memory
 // set after a lost commit ack. Part 1 is held in a memory set. Part 2 completes
 // the set, and i.idb.AddInvoice commits the PendingSettle row but returns an
@@ -850,6 +857,31 @@ func (l *lostAckDB) AddInvoice(ctx context.Context, invoice *invpkg.Invoice,
 // paid.
 func TestBolt12LostWriteAckUsesRow(t *testing.T) {
 	t.Parallel()
+
+	tests := []struct {
+		name string
+
+		// otherPath is true when an HTLC with another payment address
+		// arrives before the timer.
+		otherPath bool
+	}{
+		{name: "timer"},
+		{name: "other path before timer", otherPath: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			testBolt12LostWriteAckUsesRow(t, test.otherPath)
+		})
+	}
+}
+
+// testBolt12LostWriteAckUsesRow runs one case of
+// TestBolt12LostWriteAckUsesRow.
+func testBolt12LostWriteAckUsesRow(t *testing.T, otherPath bool) {
+	t.Helper()
 
 	// The registry under test uses the store of base through lostAckDB,
 	// so each write of a row commits and returns an error.
@@ -876,6 +908,17 @@ func TestBolt12LostWriteAckUsesRow(t *testing.T) {
 	)
 	require.ErrorIs(t, err, errAddInvoice)
 	requirePendingSettleRow(t, ctx, preimage.Hash(), 1, 2)
+
+	// An HTLC with the same hash and another payment address does not
+	// match the row. Only that HTLC fails: the row is the set's own and
+	// counts part 1 as paid.
+	if otherPath {
+		res, _ := notifyBolt12Shard(
+			t, ctx, preimage, otherPathID(pathID), 3,
+		)
+		checkFailResolution(t, res, invpkg.ResultInvoiceNotFound)
+		requireHeld(t, hodlChan)
+	}
 
 	// Step 3: the MPP timer of part 1 fires. cancelSingleHtlc reads the
 	// PendingSettle row, and its callback changes nothing because the
@@ -1228,6 +1271,25 @@ func TestBolt12LostCancelAckFailsHeldParts(t *testing.T) {
 			},
 		},
 		{
+			name: "other path",
+			after: func(t *testing.T, ctx *testContext,
+				hash lntypes.Hash, pathID chainhash.Hash) {
+
+				payload := bolt12Payload(
+					otherPathID(pathID), testInvoiceAmount,
+				)
+				res, err := ctx.registry.NotifyExitHopHtlc(
+					hash, testInvoiceAmount/2,
+					testHtlcExpiry, testCurrentHeight,
+					getCircuitKey(3), nil, nil, payload,
+				)
+				require.NoError(t, err)
+				checkFailResolution(
+					t, res, invpkg.ResultInvoiceNotFound,
+				)
+			},
+		},
+		{
 			name: "second cancel",
 			after: func(t *testing.T, ctx *testContext,
 				hash lntypes.Hash, _ chainhash.Hash) {
@@ -1298,4 +1360,70 @@ func TestBolt12LostCancelAckFailsHeldParts(t *testing.T) {
 			)
 		})
 	}
+}
+
+// hashLookupFaultDB fails the lookups by payment hash alone while fail is set.
+type hashLookupFaultDB struct {
+	invpkg.InvoiceDB
+
+	fail atomic.Bool
+}
+
+// errHashLookup is the error of a lookup that hashLookupFaultDB fails.
+var errHashLookup = errors.New("lookup by hash failed")
+
+// LookupInvoice fails a lookup without a payment address while fail is set.
+func (f *hashLookupFaultDB) LookupInvoice(ctx context.Context,
+	ref invpkg.InvoiceRef) (invpkg.Invoice, error) {
+
+	if f.fail.Load() && ref.PayAddr() == nil {
+		return invpkg.Invoice{}, errHashLookup
+	}
+
+	return f.InvoiceDB.LookupInvoice(ctx, ref)
+}
+
+// TestBolt12OtherPathLookupFaultKeepsSet verifies that a memory set stays when
+// an HTLC does not match the row under its hash and the registry cannot read
+// whose row it is. The next update that reads the row decides.
+func TestBolt12OtherPathLookupFaultKeepsSet(t *testing.T) {
+	t.Parallel()
+
+	base, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
+	db := &hashLookupFaultDB{InvoiceDB: &lostAckDB{InvoiceDB: base.idb}}
+	cfg := defaultRegistryConfig()
+	cfg.Bolt12Reconstructor = reconstructor
+	ctx := newTestContext(
+		t, &cfg, func(*testing.T) (invpkg.InvoiceDB, *clock.TestClock) {
+			return db, base.clock
+		},
+	)
+	hash := preimage.Hash()
+
+	// The canceled row of the set commits, but the registry gets an error
+	// and keeps the memory set.
+	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+	err := ctx.registry.CancelInvoice(t.Context(), hash)
+	require.ErrorIs(t, err, errAddInvoice)
+
+	// An HTLC with another payment address fails. The registry cannot read
+	// the row by hash, so part 1 stays held.
+	db.fail.Store(true)
+	resolution, _ = notifyBolt12Shard(
+		t, ctx, preimage, otherPathID(pathID), 2,
+	)
+	checkFailResolution(t, resolution, invpkg.ResultInvoiceNotFound)
+	requireHeld(t, hodlChan)
+
+	// With the store back, the next such HTLC finds the canceled row of
+	// the set, and part 1 fails as canceled.
+	db.fail.Store(false)
+	resolution, _ = notifyBolt12Shard(
+		t, ctx, preimage, otherPathID(pathID), 3,
+	)
+	checkFailResolution(t, resolution, invpkg.ResultInvoiceNotFound)
+	checkFailResolution(
+		t, receiveResolution(t, hodlChan), invpkg.ResultCanceled,
+	)
 }

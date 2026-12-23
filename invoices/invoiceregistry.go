@@ -1404,8 +1404,9 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 	// Its rebuild could refuse an HTLC that the set already counts.
 	case inMemory && held:
 
-	// A row of another invoice under the hash (ErrInvRefEquivocation) is
-	// not rebuilt: the write of the complete set would fail on the hash.
+	// An HTLC whose payment address differs from the row under its hash
+	// (ErrInvRefEquivocation) is not rebuilt: the write of the complete set
+	// would fail on the hash.
 	case (inMemory || isNoInvoiceRow(err)) && i.rebuildsBolt12(ctx):
 		// Each HTLC of a set runs the rebuild, so each HTLC passes
 		// the checks of the envelope, the expiry and the offer.
@@ -1429,11 +1430,12 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 		return ctx.failRes(ResultInvoiceNotFound), nil, nil
 
-	// A row of another invoice holds the hash. A memory set of the hash
-	// can then never be written, so it goes and its held HTLCs fail. A
-	// spontaneous HTLC fails here too: its write would fail on the hash.
+	// The row under the hash has another payment address than this HTLC,
+	// so the HTLC fails. A spontaneous HTLC fails here too: its write would
+	// fail on the hash. The row can belong to a memory set of the hash, or
+	// to another invoice, which decides the outcome of the held HTLCs.
 	case errors.Is(err, ErrInvRefEquivocation):
-		i.dropForeignBolt12Set(ctx.hash)
+		i.reconcileBolt12Set(context.Background(), ctx.hash)
 
 		return NewFailResolution(
 			ctx.circuitKey, ctx.currentHeight,

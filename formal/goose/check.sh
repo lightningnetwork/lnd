@@ -14,7 +14,8 @@ OUT="$(mktemp -d)"
 trap 'rm -rf "${OUT}"' EXIT
 
 # PACKAGES lists the translated packages, as go list names them.
-PACKAGES=("${LND}/fn/v2" "${LND}/protofsm" "${LND}/invoices/bolt12fsm")
+PACKAGES=("${LND}/fn/v2" "${LND}/protofsm" "${LND}/invoices/bolt12fsm"
+    "${LND}/invoices/invfsm")
 
 cd "${SCRIPT_DIR}"
 
@@ -67,6 +68,16 @@ translate() {
             mkdir -p "$(dirname "Lnd/${file}")"
             cp "${OUT}/${file}" "Lnd/${file}"
         elif ! cmp "Lnd/${file}" "${OUT}/${file}"; then
+            stale=1
+        fi
+
+        # A large package is split into the files of a directory.
+        file="${file%.lean}"
+        [[ -d "${OUT}/${file}" || -d "Lnd/${file}" ]] || continue
+        if [[ "${UPDATE:-0}" == "1" ]]; then
+            rm -rf "Lnd/${file}"
+            cp -R "${OUT}/${file}" "Lnd/${file}"
+        elif ! diff -r "Lnd/${file}" "${OUT}/${file}"; then
             stale=1
         fi
     done

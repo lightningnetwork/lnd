@@ -1,4 +1,70 @@
-# Goose proofs of the BOLT 12 receive states
+# Goose proofs of the invoice cores
+
+Two packages have proofs here. For the pure core of the invoice registry,
+`invoices/invfsm`, every transition and every rule is proved;
+[The invoice core](#the-invoice-core) has the details. The rest of this file is about the first spike, on the
+BOLT 12 receive states of `invoices/bolt12fsm`, and about the shared setup.
+
+## The invoice core
+
+`Lnd/Spec/InvoiceStep.lean` states the transition function of an invoice as a
+pure Lean function, `InvFsm.step`. One theorem ties it to the Go code, and the
+others are about `step`, so they hold for the Go code too.
+
+### Proved
+
+| Theorem | Statement |
+|---|---|
+| `wp_ProcessEvent` | for each of the six states, every event and every environment, `ProcessEvent` returns the next state and the effects of `step`, in the same order, or `ErrUnexpected` where `step` has no transition. No path panics. |
+| `wp_DecidePay`, `wp_DecideSettle`, `wp_DecideCancel`, `wp_DecideTimeout`, `wp_DecideExpire`, `wp_DecideOutcome` | the rules that the store update runs return what the Lean rules return |
+| `step_protocol` | a transition emits at most one query to the store, as its last effect; the next state is idle exactly when there is none |
+| `step_answers` | a state that waits for the store has a transition for every result that its query can have |
+| `step_conserves` | a step answers an HTLC that waits once, or lets it wait on. Only the answer "held" adds a waiter, and only an unsubscribe drops one. |
+| `step_true` | a waiter hears "settle" only if the stored HTLC is released, and "fail" only if it is neither held nor released, on the row that the event brings. The part about "fail" says nothing for an event without a row |
+| `step_ok` | no hold and no waiter is in the entry twice, and every waiter has a hold |
+| `no_lost_resolution` | in every world that `InvoiceWorld.lean` can reach, with failed reads, writes that commit and report an error, and restarts: if the entry is idle and not stale, each HTLC that waits is accepted on the row or in the memory set |
+| `no_lost_event` | in the same worlds, for an entry that isn't stale and holds no memory set, the state that the clients heard last, if any, is the state of the row, or canceled if the row is gone |
+| `stale_heals` | a stale entry loads its row at the first tick after its retry time, and a load that works clears the mark |
+| `set_taken` | what holds when an HTLC joins a set or completes it: the invoice is open, the address and the totals match, the expiry is far enough, and the set completes only with the full amount |
+| `single_taken`, `pay_taken` | the same for an HTLC without a set, and for the choice between the two |
+| `decided_state`, `invoice_moves` | an invoice only goes from open to accepted, settle pending or canceled, from accepted to settle pending or canceled, and from settle pending to settled, or to canceled if a released HTLC was lost on chain |
+| `canceled_state`, `cancel_resolves` | a canceled invoice doesn't get an accepted HTLC, and a cancel leaves none |
+| `released_stays` | an HTLC whose preimage we released stays released, or lost if the final outcome says so |
+
+### Assumed
+
+* **The translation.** Goose, the Perennial semantics of Go, and the generated
+  `Assumptions` class are trusted. Package initialization is assumed to have
+  set `ErrUnexpected`.
+* **The row.** The caller passes a row with each event that says there is one,
+  and nothing writes to it meanwhile (`neededRow`).
+* **The store.** Only the queries of this state machine change the row, apart
+  from the deletion of a canceled invoice. A load returns the whole row, and
+  one that finds no row means that there is none. A successful insert means
+  that there was no row. A partial view leaves out only HTLCs that didn't
+  change. A collected canceled row has no accepted HTLC.
+* **The caller.** An evaluated memory set isn't partial, and a spontaneous
+  request leaves it open. A request is well formed (`Request.Fine`).
+  `InvoiceRules.apply` is a Lean model of how the caller applies a decision to
+  a row; the Go code that does it isn't translated.
+* **Termination.** The theorems are about partial correctness.
+
+### Only tested
+
+`Entry.Idle`, `Entry.HeightBound`, `Entry.NextWake` and the functions of
+`cursor.go` are translated but have no proof. The theorems about the world
+don't cover the events of AMP sets (`TellSets`). Everything around the core,
+i.e. the turns, the claims on an address, the feeders, the clients and the SQL
+and key-value stores, is covered by the simulation, the comparison with the
+current registry and the unit tests in `invoices`.
+
+### Notes
+
+* A Go function with many paths should be split the way the specification is.
+  The proof visits the product of all branches, and `Loading.found` only went
+  through after `settleDoubt` became its own method.
+
+## The BOLT 12 receive states
 
 A spike: can we prove that the Go code of `invoices/bolt12fsm` does what a
 Lean specification says, for every input? The other Lean model
@@ -7,10 +73,10 @@ Lean specification says, for every input? The other Lean model
 Go code itself to Lean, and [Perennial](https://github.com/mit-pdos/perennial/tree/lean)
 gives the translation a semantics to prove things about.
 
-The answer is yes. One whole transition is done, under the assumptions below.
-The rest of the package is open.
+The answer is yes. One whole transition of `invoices/bolt12fsm` is done, under
+the assumptions below. The rest of that package is open.
 
-## What is proved
+### What is proved
 
 | Theorem | Statement |
 |---|---|
@@ -57,7 +123,8 @@ and 1 GB of disk. Later runs take about 20 seconds.
 
 The script translates the current Go code and compares the result with the
 checked-in files byte for byte. So a change of the logic in
-`invoices/bolt12fsm`, `protofsm` or the used part of `fn/v2` fails the check
+`invoices/invfsm`, `invoices/bolt12fsm`, `protofsm` or the used part of `fn/v2`
+fails the check
 until the translation is rewritten and the proofs hold again.
 
 The generated files of `fn/v2` and `protofsm` hold 74 `sorry`, for generic
@@ -102,7 +169,7 @@ left out by the settings.
   a zero for a non-zero maximum only. The model should state both rules, and
   then no divergence is left.
 
-## Notes for the next proof
+## Notes for the next proof of a BOLT 12 state
 
 The proof of `AwaitingWrite.ProcessEvent` is mostly `wp_auto`, `wp_apply` and
 framing. What cost time:
@@ -117,7 +184,7 @@ framing. What cost time:
 6. `interface.mkOk T #l` has no usable injectivity. A method specification
    states the points-to of its receiver instead of using `ownState`.
 
-## Next steps
+## Next steps for `bolt12fsm`
 
 1. Prove the six assumed functions, then the other helpers, about 15 in
    total. About 8 have a loop over a slice and need a loop invariant.
@@ -125,9 +192,9 @@ framing. What cost time:
    `AwaitingArrival`, `AwaitingRebuild`, `AwaitingRow` and
    `AwaitingEvaluation`.
 3. Carry `step_protocol` and `step_inv` over to the Go methods.
-4. Run `check.sh` in CI when `invoices/bolt12fsm`, `protofsm`, `fn` or this
-   directory changes, with `.lake` cached by the Perennial commit and the
-   Lean version.
+4. Run `check.sh` in CI when `invoices/invfsm`, `invoices/bolt12fsm`,
+   `protofsm`, `fn` or this directory changes, with `.lake` cached by the
+   Perennial commit and the Lean version.
 5. Move the pure rules of the guards to their own package and prove them.
 
 The generic driver `protofsm.ApplyEvents` is translated, but not in scope.

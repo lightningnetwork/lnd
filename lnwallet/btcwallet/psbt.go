@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -1472,6 +1473,15 @@ func Bip32DerivationFromKeyDesc(keyDesc keychain.KeyDescriptor,
 
 // Bip32DerivationFromAddress returns the default and Taproot BIP-0032 key
 // derivation information from the given wallet address metadata.
+//
+// The wallet holds the master key fingerprint as the big-endian integer of the
+// four BIP-0032 fingerprint bytes, while the PSBT codec serializes the
+// MasterKeyFingerprint integer of a record in little-endian byte order, see
+// https://github.com/btcsuite/btcd/issues/1796. Both returned records
+// therefore hold the wallet's integer with its bytes reversed, which makes
+// them serialize the fingerprint bytes in BIP-0032 order. The fingerprint of a
+// record must not be compared with a wallet fingerprint without the same
+// conversion.
 func Bip32DerivationFromAddress(
 	addr *wallet.AddressInfo) (*psbt.Bip32Derivation,
 	*psbt.TaprootBip32Derivation, string, error) {
@@ -1488,8 +1498,8 @@ func Bip32DerivationFromAddress(
 
 	var masterKeyFingerprint uint32
 	if addr.Derivation.MasterKeyFingerprint != nil {
-		masterKeyFingerprint = uint32(
-			*addr.Derivation.MasterKeyFingerprint,
+		masterKeyFingerprint = bits.ReverseBytes32(
+			uint32(*addr.Derivation.MasterKeyFingerprint),
 		)
 	}
 

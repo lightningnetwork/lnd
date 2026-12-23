@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -206,6 +207,13 @@ type SyncManager struct {
 	// historical sync using the response they received.
 	failedHistoricalSyncs chan *failedHistoricalSync
 
+	// stalledSyncs receives syncers whose peer left our query unanswered.
+	stalledSyncs chan *GossipSyncer
+
+	// completedSyncs is signaled whenever a historical sync with any peer
+	// completes.
+	completedSyncs chan struct{}
+
 	// syncersMu guards the read and write access to the activeSyncers and
 	// inactiveSyncers maps below.
 	syncersMu sync.Mutex
@@ -273,6 +281,8 @@ func newSyncManager(cfg *SyncManagerCfg) *SyncManager {
 		newSyncers:            make(chan *newSyncer),
 		staleSyncers:          make(chan *staleSyncer),
 		failedHistoricalSyncs: make(chan *failedHistoricalSync),
+		stalledSyncs:          make(chan *GossipSyncer),
+		completedSyncs:        make(chan struct{}, 1),
 		activeSyncers: make(
 			map[route.Vertex]*GossipSyncer, cfg.NumActiveSyncers,
 		),
@@ -342,17 +352,35 @@ func (m *SyncManager) syncerHandler() {
 		// disconnected.
 		initialHistoricalSyncSignal chan struct{}
 
+		// syncCompleted is true if a historical sync with any peer has
+		// completed since we started the one with the
+		// initialHistoricalSyncer, which then doesn't need to be
+		// replaced. Unlike IsGraphSynced, this isn't true yet if we
+		// sync again after we lost all peers.
+		syncCompleted bool
+
 		// failedHistoricalSyncers contains peers which rejected a
 		// channel range reply since the previous scheduled historical
 		// sync. Keeping them out of immediate replacements and the next
 		// scheduled pick prevents a small set of bad peers from cycling
 		// indefinitely.
 		failedHistoricalSyncers = make(map[route.Vertex]struct{})
+
+		// stalledHistoricalSyncers contains peers which stalled during
+		// the initial historical sync since the previous scheduled one.
+		// Unlike failed peers, they are asked again if no other peer is
+		// left.
+		stalledHistoricalSyncers = make(map[route.Vertex]struct{})
+
+		// retriedStalledSyncer is true if we asked a peer in the above
+		// set again since the previous scheduled historical sync.
+		retriedStalledSyncer bool
 	)
 
 	setInitialHistoricalSyncer := func(s *GossipSyncer) {
 		initialHistoricalSyncer = s
 		initialHistoricalSyncSignal = s.ResetSyncedSignal()
+		syncCompleted = false
 
 		// Restart the timer for our new historical sync peer. This will
 		// ensure that all initial syncers receive an equivalent
@@ -361,6 +389,41 @@ func (m *SyncManager) syncerHandler() {
 		// disconnects just before the ticker fires.
 		m.cfg.HistoricalSyncTicker.Pause()
 		m.cfg.HistoricalSyncTicker.Resume()
+	}
+
+	// replaceLostSyncer starts a historical sync with another peer after
+	// the initialHistoricalSyncer disconnected or failed. It returns nil if
+	// no peer is eligible, or if another one has completed the sync.
+	replaceLostSyncer := func() *GossipSyncer {
+		if syncCompleted {
+			return nil
+		}
+
+		return m.forceHistoricalSync(failedHistoricalSyncers)
+	}
+
+	// handleNoReplacement is called when the initialHistoricalSyncer is
+	// gone and wasn't replaced. We may still be waiting for a peer which it
+	// took over from, so we depend on that one again. Otherwise, the next
+	// peer to connect starts the sync over.
+	handleNoReplacement := func() {
+		initialHistoricalSyncer = nil
+		initialHistoricalSyncSignal = nil
+
+		if syncCompleted {
+			return
+		}
+
+		for _, s := range m.GossipSyncers() {
+			if s.reclaimSync() {
+				log.Debugf("Resuming initial historical sync "+
+					"with GossipSyncer(%x)", s.cfg.peerPub)
+
+				setInitialHistoricalSyncer(s)
+
+				return
+			}
+		}
 	}
 
 	for {
@@ -504,10 +567,12 @@ func (m *SyncManager) syncerHandler() {
 			log.Debug("Finding replacement for initial " +
 				"historical sync")
 
-			s := m.forceHistoricalSync(failedHistoricalSyncers)
+			s := replaceLostSyncer()
 			if s == nil {
 				log.Debug("No eligible replacement found " +
 					"for initial historical sync")
+				handleNoReplacement()
+
 				continue
 			}
 
@@ -539,14 +604,13 @@ func (m *SyncManager) syncerHandler() {
 				log.Debug("Finding replacement for failed " +
 					"historical sync")
 
-				s := m.forceHistoricalSync(
-					failedHistoricalSyncers,
-				)
+				s := replaceLostSyncer()
 				if s == nil {
 					msg := "No eligible " +
 						"replacement found for " +
 						"failed historical sync"
 					log.Debug(msg)
+					handleNoReplacement()
 				} else {
 					log.Debugf("Replaced failed "+
 						"historical GossipSyncer(%v) "+
@@ -557,6 +621,71 @@ func (m *SyncManager) syncerHandler() {
 					setInitialHistoricalSyncer(s)
 				}
 			}
+
+		// A peer left our query unanswered. If the initial historical
+		// sync depends on it, we'll let another peer take over. If
+		// there is none, we keep waiting for this one, and look again
+		// when it reports the next timeout.
+		case stalled := <-m.stalledSyncs:
+			if stalled != initialHistoricalSyncer {
+				continue
+			}
+
+			// Another peer may have completed the sync by now. We
+			// still wait for the signal of this one, as it can only
+			// be promoted once it is done.
+			if syncCompleted {
+				continue
+			}
+
+			stalledHistoricalSyncers[stalled.cfg.peerPub] =
+				struct{}{}
+
+			// We prefer a peer which hasn't stalled before. It
+			// takes over for good, which happens at most once per
+			// peer, even if all of them are slow.
+			excluded := maps.Clone(failedHistoricalSyncers)
+			maps.Copy(excluded, stalledHistoricalSyncers)
+
+			s := m.forceHistoricalSync(excluded)
+			switch {
+			case s != nil:
+				stalled.supersede()
+
+			// Otherwise, we ask one that has answered since it
+			// stalled. As it may be slow as well, the current peer
+			// may carry on, so that peers can't keep taking over
+			// from each other without ever completing the sync. We
+			// only do so once per scheduled sync. If every peer
+			// looks slow, the cause may be on our side, and each
+			// additional sync would add to it.
+			case !retriedStalledSyncer:
+				s = m.forceHistoricalSync(
+					failedHistoricalSyncers,
+				)
+				retriedStalledSyncer = s != nil
+			}
+			if s == nil {
+				log.Debug("No eligible replacement found for " +
+					"stalled historical sync")
+
+				continue
+			}
+
+			log.Infof("Replaced stalled historical "+
+				"GossipSyncer(%x) with GossipSyncer(%x)",
+				stalled.cfg.peerPub, s.cfg.peerPub)
+
+			setInitialHistoricalSyncer(s)
+
+		// A historical sync has completed, though not necessarily the
+		// one we track, e.g. if a stalled peer answered after all. We
+		// can begin receiving new graph updates at tip from all peers
+		// that are done.
+		case <-m.completedSyncs:
+			syncCompleted = true
+			m.promoteSyncers()
+
 		// Our initial historical sync signal has completed, so we'll
 		// nil all of the relevant fields as they're no longer needed.
 		case <-initialHistoricalSyncSignal:
@@ -638,6 +767,8 @@ func (m *SyncManager) syncerHandler() {
 			// replacements and one scheduled pick. Clear the set
 			// to keep this a bounded retry delay, not a ban.
 			clear(failedHistoricalSyncers)
+			clear(stalledHistoricalSyncers)
+			retriedStalledSyncer = false
 
 			if s == nil {
 				continue
@@ -811,6 +942,13 @@ func (m *SyncManager) createGossipSyncer(peer lnpeer.Peer) *GossipSyncer {
 		},
 		historicalSyncFailed: func(s *GossipSyncer, err error) {
 			m.reportHistoricalSyncFailure(s, err)
+		},
+		syncStalled: func(s *GossipSyncer) {
+			select {
+			case m.stalledSyncs <- s:
+			case <-s.cg.Done():
+			case <-m.quit:
+			}
 		},
 		ignoreHistoricalFilters:  m.cfg.IgnoreHistoricalFilters,
 		bestHeight:               m.cfg.BestHeight,
@@ -1130,6 +1268,11 @@ func (m *SyncManager) gossipSyncers() map[route.Vertex]*GossipSyncer {
 // completed.
 func (m *SyncManager) markGraphSynced() {
 	atomic.StoreInt32(&m.initialHistoricalSyncCompleted, 1)
+
+	select {
+	case m.completedSyncs <- struct{}{}:
+	default:
+	}
 }
 
 // IsGraphSynced determines whether we've completed our initial historical sync.

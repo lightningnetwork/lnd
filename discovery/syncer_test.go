@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -3871,4 +3872,126 @@ func TestGossipSyncerStateHandlerErrors(t *testing.T) {
 			assertSyncerExitsCleanly(t, syncer, 2*time.Second)
 		})
 	}
+}
+
+// TestGossipSyncerReportsStall asserts that a syncer reports each
+// queryReplyTimeout its peer lets pass without answering our query, and that it
+// carries on with the sync if the peer answers after all.
+func TestGossipSyncerReportsStall(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		msgChan, syncer, chanSeries := newTestSyncer(
+			lnwire.NewShortChanIDFromInt(10), defaultEncoding,
+			defaultChunkSize,
+		)
+
+		syncer.cfg.channelSeries = newStallSeries(chanSeries)
+
+		var numStalls atomic.Int32
+		syncer.cfg.syncStalled = func(s *GossipSyncer) {
+			require.Equal(t, syncer, s)
+			numStalls.Add(1)
+		}
+
+		syncer.Start()
+		defer syncer.Stop()
+
+		// assertStalls lets the peer ignore the pending query for two
+		// timeouts. We expect a report for each, and no other query.
+		assertStalls := func(state syncerState) {
+			t.Helper()
+
+			numStalls.Store(0)
+			synctest.Wait()
+			<-msgChan
+
+			time.Sleep(queryReplyTimeout - time.Nanosecond)
+			synctest.Wait()
+			require.Zero(t, numStalls.Load())
+
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			require.EqualValues(t, 1, numStalls.Load())
+
+			time.Sleep(queryReplyTimeout)
+			synctest.Wait()
+			require.EqualValues(t, 2, numStalls.Load())
+
+			require.Equal(t, state, syncer.syncState())
+			require.Empty(t, msgChan)
+		}
+
+		assertStalls(waitingQueryRangeReply)
+
+		// The peer answers with a channel that is new to us.
+		newChans := []lnwire.ShortChannelID{{BlockHeight: 1}}
+		query := syncer.curQueryRangeMsg
+		require.NoError(t, syncer.ProcessQueryMsg(
+			&lnwire.ReplyChannelRange{
+				FirstBlockHeight: query.FirstBlockHeight,
+				NumBlocks:        query.NumBlocks,
+				Complete:         1,
+				ShortChanIDs:     newChans,
+			}, nil,
+		))
+		<-chanSeries.filterReq
+		chanSeries.filterResp <- newChans
+
+		assertStalls(waitingQueryChanReply)
+
+		require.NoError(t, syncer.ProcessQueryMsg(
+			&lnwire.ReplyShortChanIDsEnd{Complete: 1}, nil,
+		))
+		synctest.Wait()
+		require.Equal(t, chansSynced, syncer.syncState())
+
+		// Once the sync has ended, there is nothing left to report.
+		numStalls.Store(0)
+		time.Sleep(2 * queryReplyTimeout)
+		require.Zero(t, numStalls.Load())
+	})
+}
+
+// TestGossipSyncerSupersededBetweenPages asserts that a syncer whose sync was
+// taken over by another peer doesn't request the next page of channels.
+func TestGossipSyncerSupersededBetweenPages(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		msgChan, syncer, chanSeries := newTestSyncer(
+			lnwire.NewShortChanIDFromInt(10), defaultEncoding,
+			defaultChunkSize,
+		)
+		syncer.cfg.bestHeight = func() uint32 {
+			return 2 * historicalChanRangeQueryBlocks
+		}
+		syncer.cfg.markGraphSynced = func() {
+			t.Error("graph marked as synced")
+		}
+		syncer.setSyncState(chansSynced)
+		syncer.setSyncType(PassiveSync)
+		syncer.Start()
+		defer syncer.Stop()
+
+		require.NoError(t, syncer.historicalSync())
+		synctest.Wait()
+		<-msgChan
+		syncer.supersede()
+
+		// The first page has no channels that are new to us, so the
+		// second one would be next.
+		require.NoError(t, syncer.ProcessQueryMsg(
+			&lnwire.ReplyChannelRange{
+				NumBlocks: historicalChanRangeQueryBlocks,
+				Complete:  1,
+			}, nil,
+		))
+		<-chanSeries.filterReq
+		chanSeries.filterResp <- nil
+		synctest.Wait()
+
+		require.Equal(t, chansSynced, syncer.syncState())
+		require.Empty(t, msgChan)
+	})
 }

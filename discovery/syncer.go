@@ -189,6 +189,11 @@ const (
 	// to when attempting to perform a sync transition.
 	syncTransitionTimeout = 5 * time.Second
 
+	// queryReplyTimeout is how long we wait for the next ReplyChannelRange,
+	// or for any channels of the batch we asked for to be added to the
+	// graph, before we report the sync with the remote peer as stalled.
+	queryReplyTimeout = 5 * time.Minute
+
 	// requestBatchSize is the maximum number of channels we will query the
 	// remote peer for in a QueryShortChanIDs message.
 	requestBatchSize = 500
@@ -317,6 +322,11 @@ type gossipSyncerCfg struct {
 	// historicalSyncFailed requests another peer for the initial historical
 	// sync when this peer's response cannot be used.
 	historicalSyncFailed func(*GossipSyncer, error)
+
+	// syncStalled is called each time this peer leaves our query
+	// unanswered for another queryReplyTimeout. The query remains
+	// outstanding.
+	syncStalled func(*GossipSyncer)
 
 	// noSyncChannels will prevent the GossipSyncer from spawning a
 	// channelGraphSyncer, meaning we will not try to reconcile unknown
@@ -471,6 +481,18 @@ type GossipSyncer struct {
 	// for from the waitingQueryChanReply state to the queryNewChannels
 	// state.
 	newChansToQuery []lnwire.ShortChannelID
+
+	// superseded is true if another peer took over our stalled sync. We
+	// then end the sync once no query is outstanding.
+	//
+	// NOTE: This field is guarded by the embedded mutex.
+	superseded bool
+
+	// pendingChans is the batch of channels that we last asked the peer
+	// for, and pendingMsgs is the number of messages the graph had for them
+	// when we last checked. Both are only accessed by channelGraphSyncer.
+	pendingChans []lnwire.ShortChannelID
+	pendingMsgs  int
 
 	cfg gossipSyncerCfg
 
@@ -628,6 +650,94 @@ func (g *GossipSyncer) handleSyncingChans(ctx context.Context) error {
 	return nil
 }
 
+// handleStall reports that the remote peer left our query unanswered.
+//
+// The syncer stays in its waiting state and carries on if the peer answers
+// after all. We can't send the peer another query before then, as a
+// ReplyShortChanIDsEnd doesn't identify the query that it completes.
+//
+// We only warn about the first timeout of a query, as the peer may stay silent
+// for as long as it is connected.
+func (g *GossipSyncer) handleStall(state syncerState, firstTimeout bool) {
+	logf := log.Debugf
+	if firstTimeout {
+		logf = log.Warnf
+	}
+	logf("GossipSyncer(%x): no reply to our query for %v in state=%v",
+		g.cfg.peerPub[:], queryReplyTimeout, state)
+
+	if g.cfg.syncStalled != nil {
+		g.cfg.syncStalled(g)
+	}
+}
+
+// batchProgressed returns true if any part of the batch that we wait for was
+// added to the graph since the last call. In that case, the peer, our own
+// connection or our validation is slow, but the peer hasn't stalled. Channels
+// that we rejected don't count, as they aren't added to the graph.
+func (g *GossipSyncer) batchProgressed() bool {
+	msgs, err := g.cfg.channelSeries.FetchChanAnns(
+		g.cfg.chainHash, g.pendingChans,
+	)
+	if err != nil {
+		log.Errorf("GossipSyncer(%x): unable to check progress of "+
+			"query: %v", g.cfg.peerPub[:], err)
+
+		return false
+	}
+
+	progressed := len(msgs) > g.pendingMsgs
+	g.pendingMsgs = len(msgs)
+
+	return progressed
+}
+
+// supersede lets the syncer know that another peer took over its stalled sync.
+func (g *GossipSyncer) supersede() {
+	g.Lock()
+	defer g.Unlock()
+
+	g.superseded = true
+}
+
+// reclaimSync lets the syncer carry on with its sync even if another peer took
+// it over before, and returns true if there is a sync in progress.
+func (g *GossipSyncer) reclaimSync() bool {
+	g.Lock()
+	defer g.Unlock()
+
+	switch g.syncState() {
+	case chansSynced, syncerIdle:
+		return false
+	}
+
+	g.superseded = false
+
+	return true
+}
+
+// endSupersededSync ends the sync in progress if another peer took it over, so
+// that we don't download the same channels from both. The graph isn't marked as
+// synced. It must only be called when no query is outstanding.
+func (g *GossipSyncer) endSupersededSync() bool {
+	g.Lock()
+	defer g.Unlock()
+
+	if !g.superseded {
+		return false
+	}
+
+	log.Infof("GossipSyncer(%x): ending sync which another peer took over",
+		g.cfg.peerPub[:])
+
+	g.superseded = false
+	g.newChansToQuery = nil
+	g.resetHistoricalSyncState()
+	g.setSyncState(chansSynced)
+
+	return true
+}
+
 // handleChanRangeError recovers from a peer response which cannot be used and
 // returns true when the syncer can continue serving the peer.
 func (g *GossipSyncer) handleChanRangeError(err error) bool {
@@ -658,9 +768,18 @@ func (g *GossipSyncer) handleChanRangeError(err error) bool {
 func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 	defer g.cg.WgDone()
 
+	// stalled is true if the outstanding query has timed out before.
+	var stalled bool
+
 	for {
 		state := g.syncState()
 		syncType := g.SyncType()
+
+		if state != waitingQueryRangeReply &&
+			state != waitingQueryChanReply {
+
+			stalled = false
+		}
 
 		log.Debugf("GossipSyncer(%x): state=%v, type=%v",
 			g.cfg.peerPub[:], state, syncType)
@@ -672,6 +791,10 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 		// understand, as we'll as responding to any other queries by
 		// them.
 		case syncingChans:
+			if g.endSupersededSync() {
+				continue
+			}
+
 			err := g.handleSyncingChans(ctx)
 			if err != nil {
 				log.Debugf("GossipSyncer(%x): exiting due to "+
@@ -726,6 +849,10 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 				log.Warnf("Unexpected message: %T in state=%v",
 					envelope.msg, state)
 
+			case <-time.After(queryReplyTimeout):
+				g.handleStall(state, !stalled)
+				stalled = true
+
 			case <-g.cg.Done():
 				return
 
@@ -737,6 +864,13 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 		// the remote party knows of that we don't yet know of
 		// ourselves.
 		case queryNewChannels:
+			// If there is nothing left to ask for, then the peer
+			// has given us all channels, and we let the sync
+			// complete even if another peer took it over.
+			if len(g.newChansToQuery) > 0 && g.endSupersededSync() {
+				continue
+			}
+
 			// First, we'll attempt to continue our channel
 			// synchronization by continuing to send off another
 			// query chunk.
@@ -793,6 +927,18 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 
 				log.Warnf("Unexpected message: %T in state=%v",
 					envelope.msg, state)
+
+			case <-time.After(queryReplyTimeout):
+				if g.batchProgressed() {
+					log.Debugf("GossipSyncer(%x): peer is "+
+						"slow to answer our query",
+						g.cfg.peerPub[:])
+
+					continue
+				}
+
+				g.handleStall(state, !stalled)
+				stalled = true
 
 			case <-g.cg.Done():
 				return
@@ -1019,6 +1165,9 @@ func (g *GossipSyncer) synchronizeChanIDs(ctx context.Context) (bool, error) {
 
 	log.Infof("GossipSyncer(%x): querying for %v new channels",
 		g.cfg.peerPub[:], len(queryChunk))
+
+	g.pendingChans = queryChunk
+	g.pendingMsgs = 0
 
 	// Change the state before sending the query msg.
 	g.setSyncState(waitingQueryChanReply)
@@ -2003,8 +2152,9 @@ func (g *GossipSyncer) ProcessQueryMsg(msg lnwire.Message, peerQuit <-chan struc
 
 		return nil
 
-	// Reply messages should only be expected in states where we're
-	// waiting for a reply.
+	// Reply messages should only be expected in the state where we're
+	// waiting for a reply of this type. We turn away all others here, so
+	// that they can't restart the timeout of the query we wait on.
 	case *lnwire.ReplyChannelRange, *lnwire.ReplyShortChanIDsEnd:
 		g.Lock()
 		// Snapshot both the state and the current
@@ -2018,8 +2168,11 @@ func (g *GossipSyncer) ProcessQueryMsg(msg lnwire.Message, peerQuit <-chan struc
 		gen := g.chanRangeQueryGen.Load()
 		g.Unlock()
 
-		if syncState != waitingQueryRangeReply &&
-			syncState != waitingQueryChanReply {
+		expectedState := waitingQueryRangeReply
+		if _, ok := m.(*lnwire.ReplyShortChanIDsEnd); ok {
+			expectedState = waitingQueryChanReply
+		}
+		if syncState != expectedState {
 			return fmt.Errorf("unexpected msg %T received in "+
 				"state %v", msg, syncState)
 		}
@@ -2207,7 +2360,12 @@ func (g *GossipSyncer) handleHistoricalSync(req *historicalSyncReq) {
 	// starting from the genesis block.
 	g.resetHistoricalSyncState()
 	g.genHistoricalChanRangeQuery = true
+
+	g.Lock()
+	g.superseded = false
 	g.setSyncState(syncingChans)
+	g.Unlock()
+
 	close(req.doneChan)
 }
 

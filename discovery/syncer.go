@@ -190,9 +190,8 @@ const (
 	syncTransitionTimeout = 5 * time.Second
 
 	// queryReplyTimeout is how long we wait for the next ReplyChannelRange,
-	// or for the ReplyShortChanIDsEnd of a full batch, before we report the
-	// sync with the remote peer as stalled. It has to cover the time a slow
-	// peer needs to send us requestBatchSize channels.
+	// or for any channels of the batch we asked for to be added to the
+	// graph, before we report the sync with the remote peer as stalled.
 	queryReplyTimeout = 5 * time.Minute
 
 	// requestBatchSize is the maximum number of channels we will query the
@@ -489,6 +488,12 @@ type GossipSyncer struct {
 	// NOTE: This field is guarded by the embedded mutex.
 	superseded bool
 
+	// pendingChans is the batch of channels that we last asked the peer
+	// for, and pendingMsgs is the number of messages the graph had for them
+	// when we last checked. Both are only accessed by channelGraphSyncer.
+	pendingChans []lnwire.ShortChannelID
+	pendingMsgs  int
+
 	cfg gossipSyncerCfg
 
 	// syncedSignal is a channel that, if set, will be closed when the
@@ -664,6 +669,27 @@ func (g *GossipSyncer) handleStall(state syncerState, firstTimeout bool) {
 	if g.cfg.syncStalled != nil {
 		g.cfg.syncStalled(g)
 	}
+}
+
+// batchProgressed returns true if any part of the batch that we wait for was
+// added to the graph since the last call. In that case, the peer, our own
+// connection or our validation is slow, but the peer hasn't stalled. Channels
+// that we rejected don't count, as they aren't added to the graph.
+func (g *GossipSyncer) batchProgressed() bool {
+	msgs, err := g.cfg.channelSeries.FetchChanAnns(
+		g.cfg.chainHash, g.pendingChans,
+	)
+	if err != nil {
+		log.Errorf("GossipSyncer(%x): unable to check progress of "+
+			"query: %v", g.cfg.peerPub[:], err)
+
+		return false
+	}
+
+	progressed := len(msgs) > g.pendingMsgs
+	g.pendingMsgs = len(msgs)
+
+	return progressed
 }
 
 // supersede lets the syncer know that another peer took over its stalled sync.
@@ -903,6 +929,14 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 					envelope.msg, state)
 
 			case <-time.After(queryReplyTimeout):
+				if g.batchProgressed() {
+					log.Debugf("GossipSyncer(%x): peer is "+
+						"slow to answer our query",
+						g.cfg.peerPub[:])
+
+					continue
+				}
+
 				g.handleStall(state, !stalled)
 				stalled = true
 
@@ -1131,6 +1165,9 @@ func (g *GossipSyncer) synchronizeChanIDs(ctx context.Context) (bool, error) {
 
 	log.Infof("GossipSyncer(%x): querying for %v new channels",
 		g.cfg.peerPub[:], len(queryChunk))
+
+	g.pendingChans = queryChunk
+	g.pendingMsgs = 0
 
 	// Change the state before sending the query msg.
 	g.setSyncState(waitingQueryChanReply)

@@ -1,22 +1,82 @@
 package discovery
 
 import (
+	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/ticker"
 	"github.com/stretchr/testify/require"
 )
+
+// stallSeries is a mockChannelGraphTimeSeries which knows of the announcements
+// of the channels that were added to it.
+type stallSeries struct {
+	*mockChannelGraphTimeSeries
+
+	mu    sync.Mutex
+	added map[lnwire.ShortChannelID]struct{}
+	err   error
+}
+
+func newStallSeries(mock *mockChannelGraphTimeSeries) *stallSeries {
+	added := make(map[lnwire.ShortChannelID]struct{})
+
+	return &stallSeries{
+		mockChannelGraphTimeSeries: mock,
+		added:                      added,
+	}
+}
+
+// FetchChanAnns returns the announcements of all given channels that we know.
+func (s *stallSeries) FetchChanAnns(_ chainhash.Hash,
+	chans []lnwire.ShortChannelID) ([]lnwire.Message, error) {
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var msgs []lnwire.Message
+	for _, scid := range chans {
+		if _, ok := s.added[scid]; ok {
+			msgs = append(msgs, &lnwire.ChannelAnnouncement1{
+				ShortChannelID: scid,
+			})
+		}
+	}
+
+	return msgs, s.err
+}
+
+// add adds the channels to the graph.
+func (s *stallSeries) add(chans ...lnwire.ShortChannelID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, scid := range chans {
+		s.added[scid] = struct{}{}
+	}
+}
+
+// setErr lets all further lookups fail.
+func (s *stallSeries) setErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.err = err
+}
 
 // stallHarness drives the peers of a SyncManager through an initial historical
 // sync. It must be used within a synctest bubble.
 type stallHarness struct {
 	*testing.T
 
-	mgr   *SyncManager
-	chans []lnwire.ShortChannelID
+	mgr    *SyncManager
+	series *stallSeries
+	chans  []lnwire.ShortChannelID
 }
 
 // stallPeer is a peer of a stallHarness along with its syncer.
@@ -40,6 +100,12 @@ func runStallTest(t *testing.T, name string, numPeers int,
 				T:   t,
 				mgr: newTestSyncManager(numPeers + 1),
 			}
+
+			cfg := &h.mgr.cfg
+			mock, ok := cfg.ChanSeries.(*mockChannelGraphTimeSeries)
+			require.True(t, ok)
+			h.series = newStallSeries(mock)
+			cfg.ChanSeries = h.series
 
 			// The channels we have yet to learn about take two
 			// QueryShortChanIDs to request.
@@ -140,10 +206,8 @@ func (p *stallPeer) replyRange() {
 		ShortChanIDs: p.h.chans,
 	}, nil))
 
-	series, ok := p.s.cfg.channelSeries.(*mockChannelGraphTimeSeries)
-	require.True(p.h, ok)
-	<-series.filterReq
-	series.filterResp <- p.h.chans
+	<-p.h.series.filterReq
+	p.h.series.filterResp <- p.h.chans
 	synctest.Wait()
 }
 
@@ -258,6 +322,51 @@ func TestSyncManagerStalledHistoricalSyncer(t *testing.T) {
 		h.sleep(queryReplyTimeout)
 		third.assertRangeQuery()
 		third.completeSync()
+	})
+
+	// A peer isn't replaced for as long as some channels of the current
+	// batch are added to the graph within each timeout.
+	runStallTest(t, "slow channel query", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		first := h.chans[:requestBatchSize]
+		second := h.chans[requestBatchSize:]
+
+		peers[0].replyRange()
+		peers[0].assertChanQuery(first)
+		for i := range 3 {
+			h.series.add(first[i])
+			h.sleep(queryReplyTimeout)
+			peers[1].assertIdle()
+		}
+
+		// The next batch is tracked on its own.
+		peers[0].replyEnd()
+		peers[0].assertChanQuery(second)
+		h.series.add(second[0])
+		h.sleep(queryReplyTimeout)
+		peers[1].assertIdle()
+
+		// More channels of the previous batch make no difference.
+		h.series.add(first...)
+		h.sleep(queryReplyTimeout)
+		peers[1].assertRangeQuery()
+		peers[1].completeSync()
+	})
+
+	// If we can't tell whether there was any progress, we assume that there
+	// was none.
+	runStallTest(t, "progress unknown", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		peers[0].replyRange()
+		peers[0].assertChanQuery(h.chans[:requestBatchSize])
+		h.series.add(h.chans...)
+		h.series.setErr(errors.New("graph unavailable"))
+
+		h.sleep(queryReplyTimeout)
+		peers[1].assertRangeQuery()
+		peers[1].completeSync()
 	})
 
 	// Replies of the wrong type don't buy a peer more time.

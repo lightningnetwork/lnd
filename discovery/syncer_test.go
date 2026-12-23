@@ -3886,6 +3886,8 @@ func TestGossipSyncerReportsStall(t *testing.T) {
 			defaultChunkSize,
 		)
 
+		syncer.cfg.channelSeries = newStallSeries(chanSeries)
+
 		var numStalls atomic.Int32
 		syncer.cfg.syncStalled = func(s *GossipSyncer) {
 			require.Equal(t, syncer, s)

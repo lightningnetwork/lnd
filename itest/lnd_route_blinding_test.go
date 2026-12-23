@@ -20,6 +20,7 @@ import (
 	"github.com/lightningnetwork/lnd/lntest/node"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/record"
+	"github.com/lightningnetwork/lnd/routing/blindedpath"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -696,6 +697,33 @@ func testBlindedRouteInvoices(ht *lntest.HarnessTest) {
 
 	// Now let Alice pay the invoice.
 	ht.CompletePaymentRequests(alice, []string{invoice.PaymentRequest})
+}
+
+// testBlindedInvoiceAboveInbound tests that a node refuses a blinded invoice
+// when no channel has usable inbound for the full amount.
+func testBlindedInvoiceAboveInbound(ht *lntest.HarnessTest) {
+	ctx, testCase := newBlindedForwardTest(ht)
+	defer testCase.cleanup()
+
+	// Carol funds the channel to Dave, so the inbound of Dave is the
+	// capacity minus the fees and the reserve of Carol.
+	testCase.setupNetwork(ctx, false)
+	dave := testCase.dave
+
+	// The full channel amount is above the inbound of Dave, so the
+	// invoice must be refused.
+	dave.RPC.AddInvoiceAssertErr(&lnrpc.Invoice{
+		Value:     int64(chanAmt),
+		IsBlinded: true,
+	}, blindedpath.ErrInsufficientInbound.Error())
+
+	// An amount below the inbound still gets a blinded invoice.
+	invoice := dave.RPC.AddInvoice(&lnrpc.Invoice{
+		Value:     10_000,
+		IsBlinded: true,
+	})
+	payReq := dave.RPC.DecodePayReq(invoice.PaymentRequest)
+	require.NotEmpty(ht, payReq.BlindedPaths)
 }
 
 // testReceiverBlindedError tests handling of errors from the receiving node in

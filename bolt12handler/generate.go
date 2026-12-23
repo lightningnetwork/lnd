@@ -19,6 +19,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/routing"
+	"github.com/lightningnetwork/lnd/routing/blindedpath"
 	"github.com/lightningnetwork/lnd/tlv"
 )
 
@@ -141,9 +142,12 @@ type InvoiceResult struct {
 // GenerateInvoice creates a BOLT 12 invoice in response to a validated invoice
 // request. The invoice mirrors the request. The invoice envelope records
 // offerHash, the hash of the offer that the request answers. If
-// cfg.PathBuilder is nil or fails, the invoice uses a single-hop blinded path
-// to this node, unless the offer hides the node. An invoice that hides the
-// node never names it, so it fails with errNoBlindedOfferPath instead.
+// cfg.PathBuilder is nil or fails for another reason, the invoice uses a
+// single-hop blinded path to this node, unless the offer hides the node. An
+// invoice that hides the node never names it, so it fails with
+// errNoBlindedOfferPath instead. If our active channels together lack usable
+// inbound for the amount, it fails with blindedpath.ErrInsufficientInbound and
+// uses no single-hop path.
 // arrivalKey is the key behind the blinded node id that the request arrived
 // at, and an offer without offer_issuer_id needs it. If ctx ends during the
 // path search, GenerateInvoice returns the error of ctx.
@@ -228,6 +232,11 @@ func GenerateInvoice(ctx context.Context, cfg *InvoiceConfig,
 		switch {
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
+
+		// The single-hop path cannot carry more than the summed
+		// inbound, so it is skipped.
+		case errors.Is(err, blindedpath.ErrInsufficientInbound):
+			return nil, err
 
 		case err != nil:
 			log.Debugf("Multi-hop payment path construction "+

@@ -1630,17 +1630,21 @@ func (s *sqlInvoiceUpdater) UpdateAmpState(setID [32]byte,
 
 	switch newState.State {
 	case HtlcStateSettled:
-		nextSettleIndex, err := s.db.NextInvoiceSettleIndex(s.ctx)
-		if err != nil {
-			return err
+		// We get here for each HTLC of the set. The set has one settle
+		// index, which the first of them takes. The row keeps it, so
+		// the invoice that we return has to keep it as well.
+		if s.invoice.AMPState[setID].SettleIndex == 0 {
+			next, err := s.db.NextInvoiceSettleIndex(s.ctx)
+			if err != nil {
+				return err
+			}
+			settleIndex = sqldb.SQLInt64(next)
+
+			// We'll also update the settle time.
+			settledAt = sqldb.SQLTime(s.updateTime.UTC())
 		}
 
-		settleIndex = sqldb.SQLInt64(nextSettleIndex)
-
-		// If the invoice is settled, we'll also update the settle time.
-		settledAt = sqldb.SQLTime(s.updateTime.UTC())
-
-		err = s.db.OnAMPSubInvoiceSettled(
+		err := s.db.OnAMPSubInvoiceSettled(
 			s.ctx, sqlc.OnAMPSubInvoiceSettledParams{
 				AddedAt:   s.updateTime.UTC(),
 				InvoiceID: int64(s.invoice.AddIndex),

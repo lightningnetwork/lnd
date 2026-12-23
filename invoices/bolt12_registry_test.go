@@ -377,6 +377,53 @@ func TestBolt12RefusesShardAfterOfferDisabled(t *testing.T) {
 	requireNoInvoice(t, ctx, preimage.Hash())
 }
 
+// TestBolt12RefusesKeysendForSet verifies that a keysend HTLC with the hash of
+// a memory set neither joins the set nor adds an invoice of its own.
+func TestBolt12RefusesKeysendForSet(t *testing.T) {
+	t.Parallel()
+
+	base, reconstructor, preimage, pathID := newBolt12RegistryContext(t)
+	cfg := defaultRegistryConfig()
+	cfg.Bolt12Reconstructor = reconstructor
+	cfg.AcceptKeySend = true
+	ctx := newTestContext(
+		t, &cfg, func(*testing.T) (invpkg.InvoiceDB, *clock.TestClock) {
+			return base.idb, base.clock
+		},
+	)
+
+	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	resolution, _ = notifyBolt12Payload(
+		t, ctx, preimage, &mockPayload{
+			customRecords: record.CustomSet{
+				record.KeySendType: preimage[:],
+			},
+		}, 2,
+	)
+	checkFailResolution(t, resolution, invpkg.ResultInvoiceNotFound)
+
+	requireHeld(t, hodlChan)
+	require.True(t, ctx.registry.HasBolt12Set(preimage.Hash()))
+	requireNoInvoice(t, ctx, preimage.Hash())
+}
+
+// TestBolt12SettleOfSetFails verifies that a memory set can't be settled like a
+// hold invoice, and that the caller learns of it.
+func TestBolt12SettleOfSetFails(t *testing.T) {
+	t.Parallel()
+
+	ctx, _, preimage, pathID := newBolt12RegistryContext(t)
+	resolution, hodlChan := notifyBolt12Shard(t, ctx, preimage, pathID, 1)
+	require.Nil(t, resolution)
+
+	// The registries differ in which error they return.
+	require.Error(t, ctx.registry.SettleHodlInvoice(t.Context(), preimage))
+	requireHeld(t, hodlChan)
+	require.True(t, ctx.registry.HasBolt12Set(preimage.Hash()))
+}
+
 // TestBolt12SettlesInvoiceWithoutOffer verifies that an invoice that answers
 // an invoice request without an offer settles from its row. Such an invoice is
 // stored when it is created, so it never goes through the reconstructor.
@@ -879,11 +926,17 @@ func TestBolt12LostWriteAckUsesRow(t *testing.T) {
 
 	// Step 3: the MPP timer of part 1 fires. cancelSingleHtlc reads the
 	// PendingSettle row, and its callback changes nothing because the
-	// invoice is not Open. Part 1 stays held.
+	// invoice is not Open. Part 1 stays held. The second implementation
+	// settles part 1 as soon as it reads the row.
 	ref := invpkg.InvoiceRefByHashAndAddr(preimage.Hash(), pathID)
 	require.NoError(t, ctx.registry.CancelSingleHtlc(
 		ref, getCircuitKey(1), invpkg.ResultMppTimeout,
 	))
+	if testRegistryV2 {
+		checkSettleResolution(
+			t, receiveResolution(t, hodlChan), preimage,
+		)
+	}
 	requireHeld(t, hodlChan)
 
 	// Step 4: the link replays part 2, which settles from the row. The
@@ -894,7 +947,11 @@ func TestBolt12LostWriteAckUsesRow(t *testing.T) {
 	)
 	require.NoError(t, err)
 	checkSettleResolution(t, resolution, preimage)
-	checkSettleResolution(t, receiveResolution(t, hodlChan), preimage)
+	if !testRegistryV2 {
+		checkSettleResolution(
+			t, receiveResolution(t, hodlChan), preimage,
+		)
+	}
 	requirePendingSettleRow(t, ctx, preimage.Hash(), 1, 2)
 }
 

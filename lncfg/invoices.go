@@ -44,6 +44,10 @@ type Invoices struct {
 	// the invoice state PENDING_SETTLE and the invoice HTLC states
 	// PENDING_SETTLE and FAILED.
 	UseStatusPendingSettle bool `long:"usestatuspendingsettle" description:"If true, invoice RPCs report the PENDING_SETTLE and FAILED states. By default, pending states map to ACCEPTED and failed HTLCs map to CANCELED. Single-invoice subscriptions in the default mode send the initial state and skip later pending-settle updates."`
+
+	// RegistryV2 selects the second implementation of the invoice
+	// registry.
+	RegistryV2 bool `long:"registry-v2" description:"Use the experimental invoice registry that is built from state machines and one actor. It stores invoices in the same way and answers the same calls, so it can be turned on and off between restarts."`
 }
 
 // Validate checks that the various invoice config options are sane.

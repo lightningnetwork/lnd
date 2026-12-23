@@ -874,6 +874,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		GcCanceledInvoicesOnTheFly:  cfg.GcCanceledInvoicesOnTheFly,
 		KeysendHoldTime:             cfg.KeysendHoldTime,
 		HtlcInterceptor:             invoiceHtlcModifier,
+		RegistryV2:                  cfg.Invoices.RegistryV2,
 	}
 
 	v1Graph := graphdb.NewVersionedGraph(

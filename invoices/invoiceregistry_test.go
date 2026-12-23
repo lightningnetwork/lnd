@@ -2673,6 +2673,7 @@ func testSettleHoldInvoice(t *testing.T,
 	expiryWatcher := invpkg.NewInvoiceExpiryWatcher(
 		cfg.Clock, 0, uint32(testCurrentHeight), nil, newMockNotifier(),
 	)
+	cfg.RegistryV2 = testRegistryV2
 	registry := invpkg.NewRegistry(idb, expiryWatcher, &cfg)
 
 	err := registry.Start()
@@ -2870,6 +2871,7 @@ func testCancelHoldInvoice(t *testing.T,
 	expiryWatcher := invpkg.NewInvoiceExpiryWatcher(
 		cfg.Clock, 0, uint32(testCurrentHeight), nil, newMockNotifier(),
 	)
+	cfg.RegistryV2 = testRegistryV2
 	registry := invpkg.NewRegistry(idb, expiryWatcher, &cfg)
 
 	err := registry.Start()
@@ -3468,6 +3470,7 @@ func testInvoiceExpiryWithRegistry(t *testing.T,
 	expiryWatcher := invpkg.NewInvoiceExpiryWatcher(
 		cfg.Clock, 0, uint32(testCurrentHeight), nil, newMockNotifier(),
 	)
+	cfg.RegistryV2 = testRegistryV2
 	registry := invpkg.NewRegistry(idb, expiryWatcher, &cfg)
 
 	// First prefill the Channel DB with some pre-existing invoices,
@@ -3583,6 +3586,7 @@ func testOldInvoiceRemovalOnStart(t *testing.T,
 	expiryWatcher := invpkg.NewInvoiceExpiryWatcher(
 		cfg.Clock, 0, uint32(testCurrentHeight), nil, newMockNotifier(),
 	)
+	cfg.RegistryV2 = testRegistryV2
 	registry := invpkg.NewRegistry(idb, expiryWatcher, &cfg)
 
 	// First prefill the Channel DB with some pre-existing expired invoices.

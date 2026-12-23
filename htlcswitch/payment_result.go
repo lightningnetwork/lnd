@@ -51,6 +51,11 @@ var (
 		"attempt entries exist in store",
 	)
 
+	// ErrRemoteRouterDisabled is returned when InitAttempt is called on an
+	// external-lifecycle store after DisableRemoteRouter removed the
+	// external lifecycle marker.
+	ErrRemoteRouterDisabled = errors.New("remote router has been disabled")
+
 	// externalLifecycleMarkerBucket is a top-level bucket whose
 	// existence indicates that the payment lifecycle is managed
 	// externally. It prevents a local-mode binary from cleaning the
@@ -159,6 +164,16 @@ type networkResultStore struct {
 	// its read-then-write sequence from concurrent calls, and it maintains
 	// consistency between the database state and result subscribers.
 	attemptIDMtx *multimutex.Mutex[uint64]
+
+	// externalLifecycle records whether the store operates under an
+	// external router lifecycle (switchrpc).
+	externalLifecycle bool
+
+	// lifecycleMtx serializes external-lifecycle InitAttempt calls (RLock)
+	// against DisableRemoteRouter (Lock) so a concurrent disable cannot
+	// remove the external lifecycle marker while an attempt insert is in
+	// flight under snapshot isolation (such as Postgres repeatable-read).
+	lifecycleMtx sync.RWMutex
 }
 
 func newNetworkResultStore(db kvdb.Backend,
@@ -212,13 +227,18 @@ func newNetworkResultStore(db kvdb.Backend,
 	}
 
 	return &networkResultStore{
-		backend:      db,
-		results:      make(map[uint64][]chan *networkResult),
-		attemptIDMtx: multimutex.NewMutex[uint64](),
+		backend:           db,
+		results:           make(map[uint64][]chan *networkResult),
+		attemptIDMtx:      multimutex.NewMutex[uint64](),
+		externalLifecycle: externalLifecycle,
 	}, nil
 }
 
 // InitAttempt initializes the payment attempt with the given attemptID.
+//
+// If the store operates under external lifecycle management and
+// DisableRemoteRouter has removed the external lifecycle marker, this method
+// returns ErrRemoteRouterDisabled without writing any attempt state.
 //
 // If any record (even a pending result placeholder) already exists in the
 // store, this method returns ErrPaymentIDAlreadyExists. This guarantees that
@@ -233,6 +253,14 @@ func newNetworkResultStore(db kvdb.Backend,
 // NOTE: This is part of the AttemptStore interface. Subscribed clients do not
 // receive notice of this initialization.
 func (store *networkResultStore) InitAttempt(attemptID uint64) error {
+	// Hold a shared lifecycle lock across external attempt initialization
+	// before acquiring attemptIDMtx so DisableRemoteRouter cannot race and
+	// clear the external marker before this transaction commits.
+	if store.externalLifecycle {
+		store.lifecycleMtx.RLock()
+		defer store.lifecycleMtx.RUnlock()
+	}
+
 	// We get a mutex for this attempt ID to serialize init, store, and
 	// subscribe operations. This is needed to ensure consistency between
 	// the database state and the subscribers in case of concurrent calls.
@@ -240,6 +268,15 @@ func (store *networkResultStore) InitAttempt(attemptID uint64) error {
 	defer store.attemptIDMtx.Unlock(attemptID)
 
 	err := kvdb.Update(store.backend, func(tx kvdb.RwTx) error {
+		// Reject new external attempts once DisableRemoteRouter has
+		// cleared the marker so restarting under a local binary cannot
+		// discard un-tracked attempts.
+		if store.externalLifecycle &&
+			tx.ReadBucket(externalLifecycleMarkerBucket) == nil {
+
+			return ErrRemoteRouterDisabled
+		}
+
 		// Check if any attempt by this ID is already initialized or
 		// whether a result for the attempt exists in the store.
 		existingResult, err := fetchResult(tx, attemptID)
@@ -304,6 +341,13 @@ func (store *networkResultStore) InitAttempt(attemptID uint64) error {
 	if err != nil {
 		if errors.Is(err, ErrPaymentIDAlreadyExists) {
 			return ErrPaymentIDAlreadyExists
+		}
+
+		// Return ErrRemoteRouterDisabled unwrapped because no attempt
+		// state was written, so callers treat it as a definitive
+		// rejection rather than an ambiguous init that must be retried.
+		if errors.Is(err, ErrRemoteRouterDisabled) {
+			return ErrRemoteRouterDisabled
 		}
 
 		// If any unexpected internal error occurs (such as a database
@@ -378,6 +422,28 @@ func (store *networkResultStore) notifySubscribers(attemptID uint64,
 
 	delete(store.results, attemptID)
 	store.resultsMtx.Unlock()
+}
+
+// HasAttempt reports whether any attempt record (pending or terminal) already
+// exists in the store for the given attempt ID. It acquires the per-attempt
+// lock to serialize the read with concurrent mutations for the same ID, then
+// releases the lock on return; callers that validate before initializing still
+// rely on InitAttempt to arbitrate concurrent new sends for the same ID.
+func (store *networkResultStore) HasAttempt(attemptID uint64) (bool, error) {
+	store.attemptIDMtx.Lock(attemptID)
+	defer store.attemptIDMtx.Unlock(attemptID)
+
+	_, err := store.GetResult(attemptID)
+	switch {
+	case err == nil, errors.Is(err, ErrAttemptResultPending):
+		return true, nil
+
+	case errors.Is(err, ErrPaymentIDNotFound):
+		return false, nil
+
+	default:
+		return false, err
+	}
 }
 
 // SubscribeResult is used to get the HTLC attempt result for the given attempt
@@ -862,6 +928,12 @@ func newInternalFailureResult(linkErr *LinkError) (*networkResult, error) {
 // DisableRemoteRouter checks for attempt entries in the network result store
 // and if none are found, deletes the remote router marker from the database.
 func (store *networkResultStore) DisableRemoteRouter() error {
+	// Acquire an exclusive lifecycle lock so every in-flight external
+	// InitAttempt commits or rolls back before checking emptiness and
+	// deleting the external lifecycle marker.
+	store.lifecycleMtx.Lock()
+	defer store.lifecycleMtx.Unlock()
+
 	return store.backend.Update(func(tx kvdb.RwTx) error {
 		// First, check if there are any attempt entries.
 		bucket := tx.ReadBucket(networkResultStoreBucketKey)

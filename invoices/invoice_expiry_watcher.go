@@ -14,6 +14,16 @@ import (
 	"github.com/lightningnetwork/lnd/zpay32"
 )
 
+const (
+	// minExpiryRetryDelay is the delay before the first retry of a cancel
+	// that failed.
+	minExpiryRetryDelay = time.Second
+
+	// maxExpiryRetryDelay caps the backoff between retries of a cancel that
+	// failed.
+	maxExpiryRetryDelay = time.Minute
+)
+
 // invoiceExpiry is a vanity interface for different invoice expiry types
 // which implement the priority queue item interface, used to improve code
 // readability.
@@ -27,7 +37,13 @@ var _ invoiceExpiry = (*invoiceExpiryTs)(nil)
 type invoiceExpiryTs struct {
 	PaymentHash lntypes.Hash
 	Expiry      time.Time
-	Keysend     bool
+
+	// Force is true if the invoice is also canceled when it is accepted.
+	Force bool
+
+	// retryDelay is the time that this entry waits since the last failed
+	// cancel. It is zero if no cancel failed yet.
+	retryDelay time.Duration
 }
 
 // Less implements PriorityQueueItem.Less such that the top item in the
@@ -104,6 +120,11 @@ type InvoiceExpiryWatcher struct {
 	// active htlcs.
 	blockExpiryQueue queue.PriorityQueue
 
+	// queuedHeights holds the entries of blockExpiryQueue. A link replays
+	// its held htlcs on each reconnect, and each replay adds the same entry
+	// again.
+	queuedHeights map[invoiceExpiryHeight]struct{}
+
 	// newInvoices channel is used to wake up the main loop when a new
 	// invoices is added.
 	newInvoices chan []invoiceExpiry
@@ -125,6 +146,7 @@ func NewInvoiceExpiryWatcher(clock clock.Clock,
 		blockExpiryDelta: expiryDelta,
 		currentHeight:    startHeight,
 		currentHash:      startHash,
+		queuedHeights:    make(map[invoiceExpiryHeight]struct{}),
 		newInvoices:      make(chan []invoiceExpiry),
 		quit:             make(chan struct{}),
 	}
@@ -237,7 +259,14 @@ func makeTimestampExpiry(paymentHash lntypes.Hash,
 	return &invoiceExpiryTs{
 		PaymentHash: paymentHash,
 		Expiry:      expiry,
-		Keysend:     len(invoice.PaymentRequest) == 0,
+
+		// Don't force-cancel already accepted invoices. An exception to
+		// this are auto-generated keysend invoices. Because those move
+		// to the Accepted state directly after being opened, the expiry
+		// field would never be used. Enabling cancellation for accepted
+		// keysend invoices creates a safety mechanism that can prevents
+		// channel force-closes.
+		Force: len(invoice.PaymentRequest) == 0,
 	}
 }
 
@@ -314,14 +343,8 @@ func (ew *InvoiceExpiryWatcher) cancelNextExpiredInvoice() {
 			return
 		}
 
-		// Don't force-cancel already accepted invoices. An exception to
-		// this are auto-generated keysend invoices. Because those move
-		// to the Accepted state directly after being opened, the expiry
-		// field would never be used. Enabling cancellation for accepted
-		// keysend invoices creates a safety mechanism that can prevents
-		// channel force-closes.
-		ew.expireInvoice(top.PaymentHash, top.Keysend)
 		ew.timestampExpiryQueue.Pop()
+		ew.expireInvoice(top.PaymentHash, top.Force, top.retryDelay)
 	}
 }
 
@@ -337,16 +360,21 @@ func (ew *InvoiceExpiryWatcher) cancelNextHeightExpiredInvoice() {
 		return
 	}
 
+	ew.blockExpiryQueue.Pop()
+	delete(ew.queuedHeights, *top)
+
 	// We always force-cancel block-based expiry so that we can
 	// cancel invoices that have been accepted but not yet resolved.
 	// This helps us avoid force closes.
-	ew.expireInvoice(top.paymentHash, true)
-	ew.blockExpiryQueue.Pop()
+	ew.expireInvoice(top.paymentHash, true, 0)
 }
 
-// expireInvoice attempts to expire an invoice and logs an error if we get an
-// unexpected error.
-func (ew *InvoiceExpiryWatcher) expireInvoice(hash lntypes.Hash, force bool) {
+// expireInvoice attempts to expire an invoice. If we get an unexpected error,
+// it is logged and the cancel is tried again after a delay. The delay doubles
+// from lastDelay, which is zero for the first try.
+func (ew *InvoiceExpiryWatcher) expireInvoice(hash lntypes.Hash, force bool,
+	lastDelay time.Duration) {
+
 	err := ew.cancelInvoice(hash, force)
 	switch {
 	case err == nil:
@@ -355,13 +383,34 @@ func (ew *InvoiceExpiryWatcher) expireInvoice(hash lntypes.Hash, force bool) {
 
 	case errors.Is(err, ErrInvoiceAlreadySettled):
 
-	case errors.Is(err, ErrInvoiceNotFound):
+	case isInvoiceNotFound(err):
 		// It's possible that the user has manually canceled the invoice
 		// which will then be deleted by the garbage collector resulting
 		// in an ErrInvoiceNotFound error.
 
+	case errors.Is(err, ErrHTLCAlreadySettled):
+		// An AMP invoice stays open after a payment, but it can't be
+		// canceled anymore.
+		log.Debugf("Paid invoice not canceled: %v", hash)
+
 	default:
-		log.Errorf("Unable to cancel invoice: %v: %v", hash, err)
+		// The invoice can hold accepted htlcs, or canceled ones that
+		// the links don't know of yet, so we can't drop it. A failed
+		// height-based expiry is also retried by time, because the next
+		// block can be too late.
+		delay := min(
+			max(2*lastDelay, minExpiryRetryDelay),
+			maxExpiryRetryDelay,
+		)
+		log.Errorf("Unable to cancel invoice, retrying in %v: %v: %v",
+			delay, hash, err)
+
+		ew.timestampExpiryQueue.Push(&invoiceExpiryTs{
+			PaymentHash: hash,
+			Expiry:      ew.clock.Now().Add(delay),
+			Force:       force,
+			retryDelay:  delay,
+		})
 	}
 }
 
@@ -378,9 +427,15 @@ func (ew *InvoiceExpiryWatcher) pushInvoices(invoices []invoiceExpiry) {
 			}
 
 		case *invoiceExpiryHeight:
-			if expiry != nil {
-				ew.blockExpiryQueue.Push(expiry)
+			if expiry == nil {
+				continue
 			}
+			if _, ok := ew.queuedHeights[*expiry]; ok {
+				continue
+			}
+
+			ew.queuedHeights[*expiry] = struct{}{}
+			ew.blockExpiryQueue.Push(expiry)
 
 		default:
 			log.Errorf("unexpected queue item: %T", inv)

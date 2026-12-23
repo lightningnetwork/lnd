@@ -1,15 +1,22 @@
 package htlcswitch
 
 import (
+	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/chainntnfs"
+	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/htlcswitch/hop"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lntest/mock"
+	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -313,4 +320,199 @@ func TestDecayedLogStorageAndRetrieval(t *testing.T) {
 	if cltv != value {
 		t.Fatalf("Value retrieved doesn't match value stored")
 	}
+}
+
+// TestDecayedLogPutBatchIdempotent asserts that writing the same batch again
+// after a restart doesn't report its own entries as replays, while entries that
+// were written by anything else are still detected.
+func TestDecayedLogPutBatchIdempotent(t *testing.T) {
+	t.Parallel()
+
+	dbPath := t.TempDir()
+
+	d, _, legacyHash, stop, err := startup(dbPath, false)
+	require.NoError(t, err)
+
+	// putBatch writes the hashes as a single batch and returns the replays.
+	putBatch := func(log sphinx.ReplayLog, id []byte,
+		hashes ...*sphinx.HashPrefix) *sphinx.ReplaySet {
+
+		batch := sphinx.NewBatch(id)
+		for i, hash := range hashes {
+			err := batch.Put(uint16(i), hash, cltv+uint32(i))
+			require.NoError(t, err)
+		}
+
+		replays, err := log.PutBatch(batch)
+		require.NoError(t, err)
+
+		return replays
+	}
+
+	var (
+		id1, id2 = []byte("batch-1"), []byte("batch-2")
+		hash1    = &sphinx.HashPrefix{1}
+		hash2    = &sphinx.HashPrefix{2}
+		hash3    = &sphinx.HashPrefix{3}
+	)
+
+	// Entries without a batch ID have the format of older versions.
+	require.NoError(t, d.Put(legacyHash, cltv))
+
+	// The first batch contains a replay of the legacy entry, and a
+	// duplicate of its own first entry.
+	assertFirstBatch := func(log sphinx.ReplayLog) {
+		replays := putBatch(log, id1, hash1, hash2, legacyHash, hash1)
+		require.Equal(t, 2, replays.Size())
+		require.True(t, replays.Contains(2))
+		require.True(t, replays.Contains(3))
+	}
+	assertFirstBatch(d)
+
+	// Restart the log and write the same batch again. The result must not
+	// change.
+	stop()
+	d, _, _, stop, err = startup(dbPath, false)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	assertFirstBatch(d)
+
+	// Each entry must have kept its own CLTV.
+	for i, hash := range []*sphinx.HashPrefix{hash1, hash2} {
+		value, err := d.Get(hash)
+		require.NoError(t, err)
+		require.Equal(t, cltv+uint32(i), value)
+	}
+
+	// The same hash in a different batch is a replay, also when that batch
+	// is written twice.
+	for range 2 {
+		replays := putBatch(d, id2, hash3, hash1)
+		require.Equal(t, 1, replays.Size())
+		require.True(t, replays.Contains(1))
+	}
+
+	// A batch without an ID must not match entries without a batch ID.
+	replays := putBatch(d, nil, legacyHash)
+	require.True(t, replays.Contains(0))
+}
+
+// TestChannelLinkRestartAfterReplayLogCommit asserts that a link forwards an
+// HTLC if lnd stopped after the HTLC's onion was committed to the replay log,
+// but before its forwarding package was marked as processed. The same onion in
+// another forwarding package must still be rejected.
+func TestChannelLinkRestartAfterReplayLogCommit(t *testing.T) {
+	t.Parallel()
+
+	harness, err := newSingleLinkTestHarness(
+		t, btcutil.SatoshiPerBitcoin*5, 0,
+	)
+	require.NoError(t, err)
+	require.IsType(t, &channelLink{}, harness.aliceLink)
+	//nolint:forcetypeassert
+	link := harness.aliceLink.(*channelLink)
+	t.Cleanup(func() { link.cg.Quit() })
+	link.mailBox = newMemoryMailBox(&mailBoxConfig{})
+
+	// Create a real onion that asks our node to forward the HTLC.
+	nodeKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	nextKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	sessionKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	hopData := &sphinx.HopData{
+		ForwardAmount: 10000,
+		OutgoingCltv:  testStartingHeight + 30,
+	}
+	binary.BigEndian.PutUint64(hopData.NextAddress[:], 1)
+	payload, err := sphinx.NewLegacyHopPayload(hopData)
+	require.NoError(t, err)
+	finalPayload, err := sphinx.NewLegacyHopPayload(&sphinx.HopData{})
+	require.NoError(t, err)
+
+	path := sphinx.PaymentPath{
+		{NodePub: *nodeKey.PubKey(), HopPayload: payload},
+		{NodePub: *nextKey.PubKey(), HopPayload: finalPayload},
+	}
+	add := &lnwire.UpdateAddHTLC{
+		Amount:      11000,
+		Expiry:      testStartingHeight + 40,
+		PaymentHash: [32]byte{1},
+	}
+	packet, err := sphinx.NewOnionPacket(
+		&path, sessionKey, add.PaymentHash[:],
+		sphinx.DeterministicPacketFiller,
+	)
+	require.NoError(t, err)
+	var onion bytes.Buffer
+	require.NoError(t, packet.Encode(&onion))
+	copy(add.OnionBlob[:], onion.Bytes())
+
+	// Store the onion in two locked-in forwarding packages.
+	db := testChannelStateDB(t, link.channel).GetParentDB()
+	packager := channeldb.NewChannelPackager(link.ShortChanID())
+	for height := uint64(1); height <= 2; height++ {
+		pkg := channeldb.NewFwdPkg(
+			link.ShortChanID(), height,
+			[]channeldb.LogUpdate{{UpdateMsg: add}}, nil,
+		)
+		require.NoError(t, kvdb.Update(db, func(tx kvdb.RwTx) error {
+			return packager.AddFwdPkg(tx, pkg)
+		}, func() {}))
+	}
+	pkgs, err := link.channel.LoadFwdPkgs()
+	require.NoError(t, err)
+	require.Len(t, pkgs, 2)
+
+	// newProcessor opens the replay log, as done on startup.
+	dbPath := t.TempDir()
+	newProcessor := func() (*hop.OnionProcessor, func()) {
+		replayLog, _, _, stop, err := startup(dbPath, false)
+		require.NoError(t, err)
+
+		return hop.NewOnionProcessor(sphinx.NewRouter(
+			&sphinx.PrivKeyECDH{PrivKey: nodeKey}, replayLog,
+		)), stop
+	}
+
+	// Commit the onion of the first package to the replay log, and stop
+	// before the package is marked as processed.
+	processor, stop := newProcessor()
+	resps, err := processor.DecodeHopIterators(
+		pkgs[0].ID(), []hop.DecodeHopIteratorRequest{{
+			OnionReader:    bytes.NewReader(add.OnionBlob[:]),
+			RHash:          add.PaymentHash[:],
+			IncomingCltv:   add.Expiry,
+			IncomingAmount: add.Amount,
+		}}, false,
+	)
+	require.NoError(t, err)
+	require.Len(t, resps, 1)
+	require.Equal(t, lnwire.CodeNone, resps[0].FailCode)
+	stop()
+
+	// After the restart, only the first package must be forwarded.
+	processor, stop = newProcessor()
+	t.Cleanup(stop)
+	link.cfg.DecodeHopIterators = processor.DecodeHopIterators
+
+	var packets []*htlcPacket
+	link.cfg.ForwardPackets = func(_ <-chan struct{}, _ bool,
+		batch ...*htlcPacket) error {
+
+		packets = append(packets, batch...)
+
+		return nil
+	}
+
+	require.Equal(t, channeldb.FwdStateLockedIn, pkgs[0].State)
+	link.processRemoteAdds(pkgs[0])
+	require.Len(t, packets, 1)
+	require.True(t, pkgs[0].FwdFilter.Contains(0))
+
+	link.processRemoteAdds(pkgs[1])
+	require.Len(t, packets, 1)
+	require.False(t, pkgs[1].FwdFilter.Contains(0))
 }

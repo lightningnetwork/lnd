@@ -1,6 +1,7 @@
 package htlcswitch
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,12 +17,18 @@ const (
 	// defaultDbDirectory is the default directory where our decayed log
 	// will store our (sharedHash, CLTV) key-value pairs.
 	defaultDbDirectory = "sharedhashes"
+
+	// cltvSize is the size in bytes of the serialized CLTV expiry that
+	// every value in the sharedHashBucket starts with.
+	cltvSize = 4
 )
 
 var (
 	// sharedHashBucket is a bucket which houses the first HashPrefixSize
 	// bytes of a received HTLC's hashed shared secret as the key and the HTLC's
-	// CLTV expiry as the value.
+	// CLTV expiry as the value. Entries written by PutBatch append the ID of
+	// their batch to the CLTV expiry. Entries written by Put or by older
+	// versions consist of the CLTV expiry only.
 	sharedHashBucket = []byte("shared-hash")
 )
 
@@ -319,14 +326,18 @@ func (d *DecayedLog) Put(hash *sphinx.HashPrefix, cltv uint32) error {
 // Each hashed secret is inserted with a corresponding time value, dictating
 // when the entry will be evicted from the log.
 //
+// The batch ID is stored along with each entry, so that writing the same batch
+// again doesn't report its own entries as replays. This happens if we stopped
+// after the batch was written, but before its forwarding package was marked as
+// processed.
+//
 // TODO(yy): remove this method and use `Put` instead.
 func (d *DecayedLog) PutBatch(b *sphinx.Batch) (*sphinx.ReplaySet, error) {
 	// Since batched boltdb txns may be executed multiple times before
 	// succeeding, we will create a new replay set for each invocation to
 	// avoid any side-effects. If the txn is successful, this replay set
 	// will be merged with the replay set computed during batch construction
-	// to generate the complete replay set. If this batch was previously
-	// processed, the replay set will be deserialized from disk.
+	// to generate the complete replay set.
 	var replays *sphinx.ReplaySet
 	if err := kvdb.Batch(d.db, func(tx kvdb.RwTx) error {
 		sharedHashes := tx.ReadWriteBucket(sharedHashBucket)
@@ -334,23 +345,29 @@ func (d *DecayedLog) PutBatch(b *sphinx.Batch) (*sphinx.ReplaySet, error) {
 			return ErrDecayedLogCorrupted
 		}
 
-		// The CLTV will be stored into scratch and then stored into the
-		// sharedHashBucket.
-		var scratch [4]byte
-
 		replays = sphinx.NewReplaySet()
 		err := b.ForEach(func(seqNum uint16, hashPrefix *sphinx.HashPrefix, cltv uint32) error {
-			// Retrieve the bytes which represents the CLTV
+			// If this hash prefix has been recorded before, the
+			// packet is being replayed, unless the entry was
+			// written by an earlier attempt of this same batch.
 			valueBytes := sharedHashes.Get(hashPrefix[:])
 			if valueBytes != nil {
-				replays.Add(seqNum)
+				if !isBatchEntry(valueBytes, b.ID) {
+					replays.Add(seqNum)
+				}
+
 				return nil
 			}
 
-			// Serialize the cltv value and write an entry keyed by
-			// the hash prefix.
-			binary.BigEndian.PutUint32(scratch[:], cltv)
-			return sharedHashes.Put(hashPrefix[:], scratch[:])
+			// Serialize the cltv value and the batch ID, and write
+			// an entry keyed by the hash prefix. The value must
+			// remain valid for the life of the transaction, so we
+			// can't share a buffer between entries.
+			value := make([]byte, cltvSize, cltvSize+len(b.ID))
+			binary.BigEndian.PutUint32(value, cltv)
+			value = append(value, b.ID...)
+
+			return sharedHashes.Put(hashPrefix[:], value)
 		})
 		if err != nil {
 			return err
@@ -370,6 +387,16 @@ func (d *DecayedLog) PutBatch(b *sphinx.Batch) (*sphinx.ReplaySet, error) {
 	b.IsCommitted = true
 
 	return replays, nil
+}
+
+// isBatchEntry returns true if the given sharedHashBucket value was written by
+// the batch with the given ID. Entries without a batch ID never match.
+func isBatchEntry(value, batchID []byte) bool {
+	if len(batchID) == 0 || len(value) <= cltvSize {
+		return false
+	}
+
+	return bytes.Equal(value[cltvSize:], batchID)
 }
 
 // A compile time check to see if DecayedLog adheres to the PersistLog

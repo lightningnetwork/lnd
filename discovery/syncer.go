@@ -821,7 +821,10 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 		// the remote party knows of that we don't yet know of
 		// ourselves.
 		case queryNewChannels:
-			if g.endSupersededSync() {
+			// If there is nothing left to ask for, then the peer
+			// has given us all channels, and we let the sync
+			// complete even if another peer took it over.
+			if len(g.newChansToQuery) > 0 && g.endSupersededSync() {
 				continue
 			}
 

@@ -215,8 +215,9 @@ func TestSyncManagerStalledHistoricalSyncer(t *testing.T) {
 		require.Equal(h, chansSynced, peers[0].s.syncState())
 	})
 
-	// The late reply to the last query of the stalled peer must not mark
-	// the graph as synced, as its sync was taken over.
+	// The late reply to the last query of the stalled peer completes the
+	// sync, even though another peer took it over. Both are promoted once
+	// the replacement is done as well.
 	runStallTest(t, "silent on channel query", 2, func(h *stallHarness,
 		peers []*stallPeer) {
 
@@ -229,10 +230,17 @@ func TestSyncManagerStalledHistoricalSyncer(t *testing.T) {
 		require.Equal(h, waitingQueryChanReply, peers[0].s.syncState())
 		peers[1].assertRangeQuery()
 
-		peers[0].replyEnd()
 		require.False(h, h.mgr.IsGraphSynced())
+		peers[0].replyEnd()
+		require.True(h, h.mgr.IsGraphSynced())
 
-		peers[1].completeSync()
+		peers[1].replyRange()
+		peers[1].assertChanQuery(h.chans[:requestBatchSize])
+		peers[1].replyEnd()
+		peers[1].assertChanQuery(h.chans[requestBatchSize:])
+		peers[1].replyEnd()
+		peers[0].assertSynced()
+		peers[1].assertSynced()
 	})
 
 	// The sync is handed on until it reaches a peer which answers.

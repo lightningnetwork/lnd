@@ -359,6 +359,10 @@ func (m *SyncManager) syncerHandler() {
 		// Unlike failed peers, they are asked again if no other peer is
 		// left.
 		stalledHistoricalSyncers = make(map[route.Vertex]struct{})
+
+		// retriedStalledSyncer is true if we asked a peer in the above
+		// set again since the previous scheduled historical sync.
+		retriedStalledSyncer bool
 	)
 
 	setInitialHistoricalSyncer := func(s *GossipSyncer) {
@@ -625,17 +629,22 @@ func (m *SyncManager) syncerHandler() {
 			maps.Copy(excluded, stalledHistoricalSyncers)
 
 			s := m.forceHistoricalSync(excluded)
-			if s != nil {
+			switch {
+			case s != nil:
 				stalled.supersede()
-			} else {
-				// Otherwise, we ask one that has answered since
-				// it stalled. As it may be slow as well, the
-				// current peer may carry on, so that peers
-				// can't keep taking over from each other
-				// without ever completing the sync.
+
+			// Otherwise, we ask one that has answered since it
+			// stalled. As it may be slow as well, the current peer
+			// may carry on, so that peers can't keep taking over
+			// from each other without ever completing the sync. We
+			// only do so once per scheduled sync. If every peer
+			// looks slow, the cause may be on our side, and each
+			// additional sync would add to it.
+			case !retriedStalledSyncer:
 				s = m.forceHistoricalSync(
 					failedHistoricalSyncers,
 				)
+				retriedStalledSyncer = s != nil
 			}
 			if s == nil {
 				log.Debug("No eligible replacement found for " +
@@ -732,6 +741,7 @@ func (m *SyncManager) syncerHandler() {
 			// to keep this a bounded retry delay, not a ban.
 			clear(failedHistoricalSyncers)
 			clear(stalledHistoricalSyncers)
+			retriedStalledSyncer = false
 
 			if s == nil {
 				continue

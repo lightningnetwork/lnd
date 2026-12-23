@@ -439,6 +439,77 @@ func TestSyncManagerLostHistoricalReplacement(t *testing.T) {
 		},
 	)
 
+	// If all peers keep stalling, we only ask one of them again until the
+	// next scheduled sync, rather than adding a sync with each timeout.
+	runStallTest(t, "asked again once per scheduled sync", 4,
+		func(h *stallHarness, peers []*stallPeer) {
+			// asked returns the only peer that was sent a query.
+			asked := func() *stallPeer {
+				var peer *stallPeer
+				for _, p := range peers {
+					if len(p.sentMsgs) == 0 {
+						continue
+					}
+					require.Nil(h, peer)
+					peer = p
+				}
+				require.NotNil(h, peer)
+				peer.assertRangeQuery()
+
+				return peer
+			}
+
+			// Each peer takes over once, and the one before it
+			// answers late.
+			current := peers[0]
+			for range len(peers) - 1 {
+				h.sleep(queryReplyTimeout)
+				next := asked()
+				current.replyRange()
+				current.assertIdle()
+				current = next
+			}
+
+			// Now, one is asked again, but no other after that.
+			h.sleep(queryReplyTimeout)
+			asked()
+			h.sleep(3 * queryReplyTimeout)
+			for _, p := range peers {
+				p.assertIdle()
+			}
+
+			// The scheduled sync starts over with one of the two
+			// remaining peers. The other one takes over from it,
+			// and the first is asked again.
+			h.tick()
+			first := asked()
+			h.sleep(queryReplyTimeout)
+			asked()
+			first.replyRange()
+			first.assertIdle()
+			h.sleep(queryReplyTimeout)
+			require.Same(h, first, asked())
+			first.completeSync()
+		},
+	)
+
+	// If the only peer sends an invalid reply, we must not depend on it
+	// any longer. It returns to chansSynced without having synced.
+	runStallTest(t, "no other peer after invalid reply", 1,
+		func(h *stallHarness, peers []*stallPeer) {
+			peers[0].replyInvalidRange()
+			peers[0].assertIdle()
+			assertSyncerStatus(
+				h.T, peers[0].s, chansSynced, PassiveSync,
+			)
+			require.False(h, h.mgr.IsGraphSynced())
+
+			peer := h.connect()
+			peer.assertRangeQuery()
+			peer.completeSync()
+		},
+	)
+
 	// If the stalled peer has completed the sync by the time all others
 	// are gone, the remaining passive peers are promoted.
 	runStallTest(t, "disconnects after late completion", 3,

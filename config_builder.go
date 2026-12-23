@@ -85,6 +85,11 @@ const (
 	// paymentMigration is the version number for the payments migration
 	// that migrates KV payments to the native SQL schema.
 	paymentMigration = 14
+
+	// nativeSQLTxRetryBudget is the longest we keep retrying a native SQL
+	// store transaction that fails with a serialization error. It matches
+	// the budget of the kvdb SQL backend.
+	nativeSQLTxRetryBudget = 2 * time.Minute
 )
 
 // GrpcRegistrar is an interface that must be satisfied by an external subserver
@@ -1496,11 +1501,20 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 				"detected.")
 		}
 
+		// Under Postgres, the native SQL stores can see bursts of
+		// serialization failures when many payments and invoices
+		// update at once. We bound their retries by time instead of a
+		// fixed attempt count, like the kvdb backend does, so a
+		// transaction that keeps losing for a few seconds can still
+		// commit once the burst passes.
+		txRetryOpt := sqldb.WithTxRetryBudget(nativeSQLTxRetryBudget)
+
 		// Create the invoice store.
 		invoiceExecutor := sqldb.NewTransactionExecutor(
 			baseDB, func(tx *sql.Tx) invoices.SQLInvoiceQueries {
 				return baseDB.WithTx(tx)
 			},
+			txRetryOpt,
 		)
 
 		// A node that turns BOLT 12 offers off still shows its BOLT
@@ -1519,6 +1533,7 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 				func(tx *sql.Tx) offers.SQLOfferQueries {
 					return baseDB.WithTx(tx)
 				},
+				txRetryOpt,
 			)
 
 			dbs.OfferDB = offers.NewSQLStore(
@@ -1531,6 +1546,7 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 			baseDB, func(tx *sql.Tx) graphdb.SQLQueries {
 				return baseDB.WithTx(tx)
 			},
+			txRetryOpt,
 		)
 
 		graphStore, err = graphdb.NewSQLStore(
@@ -1553,6 +1569,7 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 			baseDB, func(tx *sql.Tx) paymentsdb.SQLQueries {
 				return baseDB.WithTx(tx)
 			},
+			txRetryOpt,
 		)
 
 		sqlPaymentsDB, err := paymentsdb.NewSQLStore(

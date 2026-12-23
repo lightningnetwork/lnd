@@ -8,7 +8,9 @@
 # matching <version>", which fails every Postgres test in the package.
 #
 # The version must match the library's default (V15 in its config.go). If the
-# two drift apart the library ignores this copy and downloads its own.
+# two drift apart the library ignores this copy and downloads its own. When
+# bumping VERSION, also update EMBEDDED_POSTGRES_VERSION in
+# .github/workflows/main.yml and the pinned jar SHA-256 hashes below.
 
 set -euo pipefail
 
@@ -38,6 +40,29 @@ case "$(uname -m)" in
         ;;
 esac
 
+# Pinned SHA-256 hashes of the Maven Central jar for each supported os/arch and
+# version. Checked against the downloaded jar instead of fetching a .sha256
+# file from the same host. Uses a case statement for macOS bash 3.2 support.
+case "$os-$arch:$VERSION" in
+    linux-amd64:15.3.0)
+        want="ecf023809071c1f5b3538445bec0a190a9068ee1e76f2fc12cb5ed3dff032ca2"
+        ;;
+    linux-arm64v8:15.3.0)
+        want="deed2c47435d0350569b9178b2a3bf858c162cc4ecb4f3d810e3b6e1f95395a7"
+        ;;
+    darwin-amd64:15.3.0)
+        want="88059150f277ee5003c8ec65548e776d6ed009773ec842895b224c5c4fd14d30"
+        ;;
+    darwin-arm64v8:15.3.0)
+        want="baa20fdc74f6d142a977aef22976256967c7c9e5df65bd1ea470f23c51677fc0"
+        ;;
+    *)
+        echo "No pinned SHA-256 hash for $os-$arch version $VERSION;" \
+            "update $0 before using this version." >&2
+        exit 1
+        ;;
+esac
+
 name="embedded-postgres-binaries-$os-$arch"
 target="$CACHE_DIR/$name-$VERSION.txz"
 
@@ -60,31 +85,37 @@ fetch() {
         --output "$2" "$1"
 }
 
+sha256_file() {
+    if command -v sha256sum > /dev/null; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
+
 url=""
 for host in $MAVEN_HOSTS; do
-    url="$host/$path"
-    if fetch "$url" "$tmp/postgres.jar" &&
-        fetch "$url.sha256" "$tmp/postgres.jar.sha256"; then
-        break
+    candidate="$host/$path"
+    if ! fetch "$candidate" "$tmp/postgres.jar"; then
+        echo "Could not fetch $candidate, trying the next host." >&2
+        continue
     fi
-    echo "Could not fetch $url, trying the next host." >&2
-    url=""
+
+    got=$(sha256_file "$tmp/postgres.jar")
+
+    if [[ "$want" != "$got" ]]; then
+        echo "Checksum mismatch for $candidate: want pinned $want, got $got" \
+            >&2
+        rm -f "$tmp/postgres.jar"
+        continue
+    fi
+
+    url="$candidate"
+    break
 done
 
 if [[ -z "$url" ]]; then
-    echo "Could not fetch $path from any of: $MAVEN_HOSTS" >&2
-    exit 1
-fi
-
-want=$(tr -d '[:space:]' < "$tmp/postgres.jar.sha256")
-if command -v sha256sum > /dev/null; then
-    got=$(sha256sum "$tmp/postgres.jar" | cut -d' ' -f1)
-else
-    got=$(shasum -a 256 "$tmp/postgres.jar" | cut -d' ' -f1)
-fi
-
-if [[ "$want" != "$got" ]]; then
-    echo "Checksum mismatch for $url: want $want, got $got" >&2
+    echo "Could not fetch verified $path from any of: $MAVEN_HOSTS" >&2
     exit 1
 fi
 

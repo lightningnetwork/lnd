@@ -275,6 +275,14 @@ func TestInvoices(t *testing.T) {
 			test.test(t, makeKeyValueDB)
 		})
 
+		t.Run(test.name+"_Memory", func(t *testing.T) {
+			test.test(t, func(*testing.T) invpkg.InvoiceDB {
+				return newMemStore(
+					clock.NewTestClock(testNow),
+				)
+			})
+		})
+
 		t.Run(test.name+"_SQLite", func(t *testing.T) {
 			test.test(t,
 				func(t *testing.T) invpkg.InvoiceDB {

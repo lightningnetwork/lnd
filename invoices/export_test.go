@@ -1,8 +1,29 @@
 package invoices
 
+import "github.com/lightningnetwork/lnd/lntypes"
+
 // CancelSingleHtlc runs the cancel of an HTLC timer for the tests.
 func (i *InvoiceRegistry) CancelSingleHtlc(ref InvoiceRef, key CircuitKey,
 	result FailResolutionResult) error {
 
 	return i.cancelSingleHtlc(ref, key, result)
+}
+
+// Bolt12SetCount returns the number of BOLT 12 memory sets for the tests.
+func (i *InvoiceRegistry) Bolt12SetCount() int {
+	i.bolt12SetsMtx.Lock()
+	defer i.bolt12SetsMtx.Unlock()
+
+	return len(i.bolt12Sets)
+}
+
+// HasBolt12Set returns whether the registry holds a BOLT 12 memory set for
+// the hash, for the tests.
+func (i *InvoiceRegistry) HasBolt12Set(hash lntypes.Hash) bool {
+	i.bolt12SetsMtx.Lock()
+	defer i.bolt12SetsMtx.Unlock()
+
+	_, ok := i.bolt12Sets[hash]
+
+	return ok
 }

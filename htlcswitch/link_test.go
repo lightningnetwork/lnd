@@ -8882,14 +8882,18 @@ func TestTotalForwardingFee(t *testing.T) {
 	}
 }
 
-// TestChannelLinkUpdateShortChanIDStaleWrite asserts that the confirmed SCID of
-// a zero-conf channel survives a commitment update that the link persists
+// TestChannelLinkUpdateShortChanIDStaleWrite asserts that the confirmed SCID
+// and funding height survive a commitment update that the link persists
 // from its own channel state after the funding manager stored the SCID through
 // a different instance of that state. Such a write puts the link's stale zero
-// SCID back on disk, so the link must not only reload the SCID from disk.
+// SCID and height back on disk, so reloading them is insufficient.
 func TestChannelLinkUpdateShortChanIDStaleWrite(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: build a single-link harness, persist the funding
+	// confirmation height and real SCID through a separate channel
+	// instance, and then overwrite disk with a commitment update from the
+	// link's stale in-memory state.
 	const chanAmt = btcutil.SatoshiPerBitcoin * 5
 	const chanReserve = btcutil.SatoshiPerBitcoin * 1
 	harness, err := newSingleLinkTestHarness(t, chanAmt, chanReserve)
@@ -8905,28 +8909,55 @@ func TestChannelLinkUpdateShortChanIDStaleWrite(t *testing.T) {
 	}
 
 	// The funding manager holds its own instance of the channel state,
-	// and stores the confirmed SCID through it.
+	// and stores the first confirmation height and SCID through it.
 	fundingChan, err := harness.aliceRestore()
 	require.NoError(t, err)
+	require.NoError(t, fundingChan.State().MarkConfirmationHeight(
+		realScid.BlockHeight,
+	))
 	require.NoError(t, fundingChan.State().MarkRealScid(realScid))
 
 	// Before the link is told about it, it persists a commitment update,
 	// which rewrites the channel info from its own state, where the SCID
-	// is still zero.
+	// and confirmation height are still zero.
 	commit := linkState.LocalCommitment
 	_, err = linkState.UpdateCommitment(&commit, nil)
 	require.NoError(t, err)
 
+	// Capture the live local commitment tx pointer before the SCID update
+	// so we can confirm the link updates in place without replacing its
+	// live commitment state.
+	beforeCommitTx := linkState.LocalCommitment.CommitTx
+	require.NotNil(t, beforeCommitTx)
+
+	// Act: notify the link of the confirmed short channel ID.
 	_, err = link.UpdateShortChanID(realScid)
 	require.NoError(t, err)
 
-	// The link's state carries the confirmed SCID, and so does the state
-	// on disk.
-	require.Equal(t, realScid, linkState.ZeroConfRealScid())
+	// Assert: the live commitment tx pointer was preserved in place, the
+	// confirmed SCID and funding height are repaired on disk, and a
+	// subsequent commitment write continues to preserve both fields.
+	require.Same(t, beforeCommitTx, linkState.LocalCommitment.CommitTx)
 
-	diskChan, err := harness.aliceRestore()
+	// Check the repair on disk before another commitment can mask it.
+	assertDisk := func() {
+		t.Helper()
+
+		diskChan, err := harness.aliceRestore()
+		require.NoError(t, err)
+
+		state := diskChan.State()
+		require.Equal(t, realScid, state.ZeroConfRealScid())
+		require.Equal(t, realScid.BlockHeight, state.ConfirmationHeight)
+	}
+	assertDisk()
+
+	// The next commitment must preserve both fields from the live state.
+	require.Equal(t, realScid, linkState.ZeroConfRealScid())
+	require.Equal(t, realScid.BlockHeight, linkState.ConfirmationHeight)
+	_, err = linkState.UpdateCommitment(&commit, nil)
 	require.NoError(t, err)
-	require.Equal(t, realScid, diskChan.State().ZeroConfRealScid())
+	assertDisk()
 }
 
 // TestChannelLinkResolutionSettlePersistsPreimage asserts that a settle which

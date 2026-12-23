@@ -2094,8 +2094,9 @@ func (g *GossipSyncer) ProcessQueryMsg(msg lnwire.Message, peerQuit <-chan struc
 
 		return nil
 
-	// Reply messages should only be expected in states where we're
-	// waiting for a reply.
+	// Reply messages should only be expected in the state where we're
+	// waiting for a reply of this type. We turn away all others here, so
+	// that they can't restart the timeout of the query we wait on.
 	case *lnwire.ReplyChannelRange, *lnwire.ReplyShortChanIDsEnd:
 		g.Lock()
 		// Snapshot both the state and the current
@@ -2109,8 +2110,11 @@ func (g *GossipSyncer) ProcessQueryMsg(msg lnwire.Message, peerQuit <-chan struc
 		gen := g.chanRangeQueryGen.Load()
 		g.Unlock()
 
-		if syncState != waitingQueryRangeReply &&
-			syncState != waitingQueryChanReply {
+		expectedState := waitingQueryRangeReply
+		if _, ok := m.(*lnwire.ReplyShortChanIDsEnd); ok {
+			expectedState = waitingQueryChanReply
+		}
+		if syncState != expectedState {
 			return fmt.Errorf("unexpected msg %T received in "+
 				"state %v", msg, syncState)
 		}

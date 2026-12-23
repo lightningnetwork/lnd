@@ -252,6 +252,38 @@ func TestSyncManagerStalledHistoricalSyncer(t *testing.T) {
 		third.completeSync()
 	})
 
+	// Replies of the wrong type don't buy a peer more time.
+	runStallTest(t, "wrong reply to range query", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		h.sleep(queryReplyTimeout - time.Minute)
+		require.Error(h, peers[0].s.ProcessQueryMsg(
+			&lnwire.ReplyShortChanIDsEnd{Complete: 1}, nil,
+		))
+
+		h.sleep(time.Minute)
+		peers[1].assertRangeQuery()
+		peers[1].completeSync()
+	})
+	runStallTest(t, "wrong reply to channel query", 2, func(h *stallHarness,
+		peers []*stallPeer) {
+
+		peers[0].replyRange()
+		peers[0].assertChanQuery(h.chans[:requestBatchSize])
+
+		h.sleep(queryReplyTimeout - time.Minute)
+		require.Error(h, peers[0].s.ProcessQueryMsg(
+			&lnwire.ReplyChannelRange{
+				NumBlocks: latestKnownHeight,
+				Complete:  1,
+			}, nil,
+		))
+
+		h.sleep(time.Minute)
+		peers[1].assertRangeQuery()
+		peers[1].completeSync()
+	})
+
 	// Without another peer, we wait for as long as it takes.
 	runStallTest(t, "no other peer", 1, func(h *stallHarness,
 		peers []*stallPeer) {

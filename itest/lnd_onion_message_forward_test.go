@@ -58,6 +58,11 @@ func testOnionMessageForwarding(ht *lntest.HarnessTest) {
 	alice, bob, carol := nodes[0], nodes[1], nodes[2]
 	bobCarolChan := chanPoints[1]
 
+	// Subscribe Carol to onion messages once for all the test cases.
+	// The subscribe call returns after the server confirms
+	// registration, before Alice sends the first message.
+	messages := subscribeOnionMessages(ht, carol)
+
 	testCases := []onionMessageTestCase{
 		{
 			name: "forward via next node id",
@@ -114,25 +119,6 @@ func testOnionMessageForwarding(ht *lntest.HarnessTest) {
 			onionMsg, _ := onionmessage.BuildOnionMessage(
 				ht.T, blindedPath, finalPayloads,
 			)
-
-			// Subscribe to onion messages on Carol before sending.
-			msgClient, cancel := carol.RPC.SubscribeOnionMessages()
-			defer cancel()
-
-			messages := make(chan *lnrpc.OnionMessageUpdate)
-			go func() {
-				for {
-					msg, err := msgClient.Recv()
-					if err != nil {
-						return
-					}
-					select {
-					case messages <- msg:
-					case <-ht.Context().Done():
-						return
-					}
-				}
-			}()
 
 			// Send the message from Alice to the first hop.
 			pathKey := blindedPath.SessionKey.PubKey().

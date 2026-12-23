@@ -90,6 +90,7 @@ import (
 	"github.com/tv42/zbase32"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"gopkg.in/macaroon-bakery.v2/bakery"
@@ -9006,6 +9007,13 @@ func (r *rpcServer) SubscribeOnionMessages(
 		return err
 	}
 	defer client.Cancel()
+
+	// Signal registration before forwarding any messages. Using headers
+	// keeps the first stream update a real onion message for old clients.
+	err = server.SendHeader(metadata.Pairs("onion-subscribed", "true"))
+	if err != nil {
+		return err
+	}
 
 	for {
 		select {

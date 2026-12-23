@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
@@ -757,12 +758,20 @@ func (h *HarnessRPC) SubscribeOnionMessages() (OnionMessageClient,
 
 	req := &lnrpc.SubscribeOnionMessagesRequest{}
 
-	// SubscribeCustomMessages needs to have the context alive for the
-	// entire test case as the returned client will be used for send and
-	// receive events stream. Thus we use runCtx here instead of a timeout
-	// context.
+	// Bound registration only. Once subscribed, the stream must stay
+	// alive for the rest of the test.
+	timer := time.AfterFunc(DefaultTimeout, cancel)
+	defer timer.Stop()
+
 	stream, err := h.LN.SubscribeOnionMessages(ctxt, req)
 	h.NoError(err, "SubscribeOnionMessages")
+
+	// Opening the client stream does not imply server registration.
+	// Wait for the explicit acknowledgement without consuming a message.
+	header, err := stream.Header()
+	require.True(h, timer.Stop(), "onion subscription timed out")
+	h.NoError(err, "SubscribeOnionMessages header")
+	require.Equal(h, []string{"true"}, header.Get("onion-subscribed"))
 
 	return stream, cancel
 }

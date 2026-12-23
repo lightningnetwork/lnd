@@ -224,6 +224,10 @@ func (m *mockFinalHtlcSource) InferFinalHtlcs(keys []invpkg.CircuitKey) (
 
 var _ invpkg.FinalHtlcSource = (*mockFinalHtlcSource)(nil)
 
+// testRegistryV2 selects the second implementation of the registry for the
+// tests of this package. All of them have to pass on both.
+var testRegistryV2 = os.Getenv("LND_TEST_REGISTRY_V2") != ""
+
 func defaultRegistryConfig() invpkg.RegistryConfig {
 	return invpkg.RegistryConfig{
 		FinalCltvRejectDelta: testFinalCltvRejectDelta,
@@ -261,6 +265,7 @@ func newTestContext(t *testing.T,
 	}
 
 	// Instantiate and start the invoice ctx.registry.
+	cfg.RegistryV2 = testRegistryV2
 	registry := invpkg.NewRegistry(idb, expiryWatcher, &cfg)
 
 	require.NoError(t, registry.Start())

@@ -681,6 +681,7 @@ func (w *swarmWorld) startRegistry() {
 		Bolt12Reconstructor:  w.recon,
 	}
 
+	cfg.RegistryV2 = testRegistryV2
 	w.registry = invpkg.NewRegistry(w.store, watcher, &cfg)
 	if err := w.registry.Start(); err != nil {
 		w.t.Fatalf("start registry: %v", err)

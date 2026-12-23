@@ -85,6 +85,10 @@ func (i *InvoiceRegistry) trackPendingSettles(hash lntypes.Hash,
 func (i *InvoiceRegistry) finalizeHtlc(ctx context.Context,
 	outcome FinalHtlcOutcome) error {
 
+	if i.v2 != nil {
+		return i.v2.finalize(ctx, outcome)
+	}
+
 	// Most outcomes are for forwarded htlcs, so check without blocking
 	// invoice processing first.
 	i.RLock()
@@ -156,17 +160,29 @@ func (i *InvoiceRegistry) finalizeHtlc(ctx context.Context,
 	return nil
 }
 
+// pendingSettleKeys returns the htlcs that wait for their final outcome.
+func (i *InvoiceRegistry) pendingSettleKeys() []CircuitKey {
+	if i.v2 != nil {
+		return i.v2.pendingKeys()
+	}
+
+	i.RLock()
+	defer i.RUnlock()
+
+	keys := make([]CircuitKey, 0, len(i.pendingSettles))
+	for key := range i.pendingSettles {
+		keys = append(keys, key)
+	}
+
+	return keys
+}
+
 // reconcilePendingSettles recovers ordinary outcomes missed by the live
 // subscription. A completed channel is only fallback evidence: re-read the
 // records after scanning so a concurrent durable failure overrides inferred
 // success before any invoice is credited.
 func (i *InvoiceRegistry) reconcilePendingSettles(ctx context.Context) error {
-	i.RLock()
-	keys := make([]CircuitKey, 0, len(i.pendingSettles))
-	for key := range i.pendingSettles {
-		keys = append(keys, key)
-	}
-	i.RUnlock()
+	keys := i.pendingSettleKeys()
 
 	// Most ticks have no pending work, so avoid channel scans while idle.
 	if len(keys) == 0 {
@@ -216,7 +232,11 @@ func (i *InvoiceRegistry) reconcilePendingSettles(ctx context.Context) error {
 	// A failed invoice write must not hold up other outcomes. The failed
 	// key remains tracked and will be retried by the next reconciliation.
 	var errs []error
-	for _, outcome := range outcomes {
+	for _, key := range keys {
+		outcome, ok := outcomes[key]
+		if !ok {
+			continue
+		}
 		if err := i.finalizeHtlc(ctx, outcome); err != nil {
 			errs = append(errs, err)
 		}

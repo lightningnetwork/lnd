@@ -94,6 +94,10 @@ type RegistryConfig struct {
 	// envelopes of their HTLCs. When nil, the registry rebuilds no
 	// invoice.
 	Bolt12Reconstructor Bolt12Reconstructor
+
+	// RegistryV2 selects the second implementation of the registry, which
+	// is described in docs/invoice_registry_core.md.
+	RegistryV2 bool
 }
 
 // htlcReleaseEvent describes an htlc auto-release event. It is used to release
@@ -246,6 +250,10 @@ type InvoiceRegistry struct {
 	// tests set it.
 	beforeHodlSubscribe func(CircuitKey)
 
+	// v2 is the second implementation of the registry. If it is set, then
+	// it does all the work.
+	v2 *registryV2
+
 	wg   sync.WaitGroup
 	quit chan struct{}
 }
@@ -259,7 +267,7 @@ func NewRegistry(idb InvoiceDB, expiryWatcher *InvoiceExpiryWatcher,
 
 	notificationClients := make(map[uint32]*InvoiceSubscription)
 	singleNotificationClients := make(map[uint32]*SingleInvoiceSubscription)
-	return &InvoiceRegistry{
+	registry := &InvoiceRegistry{
 		idb:                       idb,
 		notificationClients:       notificationClients,
 		singleNotificationClients: singleNotificationClients,
@@ -278,6 +286,11 @@ func NewRegistry(idb InvoiceDB, expiryWatcher *InvoiceExpiryWatcher,
 		pendingSettles:      make(map[CircuitKey]lntypes.Hash),
 		quit:                make(chan struct{}),
 	}
+	if cfg.RegistryV2 {
+		registry.v2 = newRegistryV2(registry)
+	}
+
+	return registry
 }
 
 // scanInvoicesOnStart will scan all invoices on start and add active invoices
@@ -332,6 +345,15 @@ func (i *InvoiceRegistry) Start() error {
 	if i.started.Swap(true) {
 		return fmt.Errorf("InvoiceRegistry started more than once")
 	}
+	if i.v2 != nil {
+		err := i.v2.start(context.Background())
+		if err != nil {
+			_ = i.Stop()
+		}
+
+		return err
+	}
+
 	// Start InvoiceExpiryWatcher and prepopulate it with existing
 	// active invoices.
 	err = i.expiryWatcher.Start(
@@ -379,9 +401,15 @@ func (i *InvoiceRegistry) Stop() error {
 	}
 
 	close(i.quit)
+	if i.v2 != nil {
+		i.v2.cancel()
+	}
 
 	i.wg.Wait()
 
+	if i.v2 != nil {
+		i.v2.stop()
+	}
 	i.stopBolt12Sets()
 
 	log.Debug("InvoiceRegistry shutdown complete")
@@ -747,6 +775,10 @@ func (i *InvoiceRegistry) deliverSingleBacklogEvents(ctx context.Context,
 func (i *InvoiceRegistry) AddInvoice(ctx context.Context, invoice *Invoice,
 	paymentHash lntypes.Hash) (uint64, error) {
 
+	if i.v2 != nil {
+		return i.v2.addInvoice(ctx, invoice, paymentHash)
+	}
+
 	i.Lock()
 
 	ref := InvoiceRefByHash(paymentHash)
@@ -854,6 +886,10 @@ func (i *InvoiceRegistry) LookupAMPHtlcPreimage(ctx context.Context,
 func (i *InvoiceRegistry) ResolveExitHopHtlcAtExpiry(ctx context.Context,
 	hash lntypes.Hash, setID *[32]byte, key CircuitKey) (
 	lntypes.Preimage, bool, error) {
+
+	if i.v2 != nil {
+		return i.v2.resolveAtExpiry(ctx, hash, setID, key)
+	}
 
 	i.Lock()
 	defer i.Unlock()
@@ -1374,6 +1410,9 @@ func (i *InvoiceRegistry) NotifyExitHopHtlc(rHash lntypes.Hash,
 		pathID:               payload.PathID(),
 		totalAmtMsat:         payload.TotalAmtMsat(),
 		invoiceEnvelope:      payload.InvoiceEnvelope(),
+	}
+	if i.v2 != nil {
+		return i.v2.notifyExitHopHtlc(&ctx, hodlChan)
 	}
 
 	// Only spontaneous AMP and keysend processing needs replay detection
@@ -2149,6 +2188,10 @@ func (i *InvoiceRegistry) addAndUpdateSpontaneousInvoice(
 func (i *InvoiceRegistry) SettleHodlInvoice(ctx context.Context,
 	preimage lntypes.Preimage) error {
 
+	if i.v2 != nil {
+		return i.v2.settleHodlInvoice(ctx, preimage)
+	}
+
 	i.Lock()
 	defer i.Unlock()
 
@@ -2225,6 +2268,10 @@ func (i *InvoiceRegistry) SettleHodlInvoice(ctx context.Context,
 // payment hash.
 func (i *InvoiceRegistry) CancelInvoice(ctx context.Context,
 	payHash lntypes.Hash) error {
+
+	if i.v2 != nil {
+		return i.v2.cancelInvoice(ctx, payHash)
+	}
 
 	return i.cancelInvoiceImpl(ctx, payHash, true)
 }
@@ -2485,6 +2532,10 @@ func (i *invoiceSubscriptionKit) notify(event *invoiceEvent) error {
 func (i *InvoiceRegistry) SubscribeNotifications(ctx context.Context,
 	addIndex, settleIndex uint64) (*InvoiceSubscription, error) {
 
+	if i.v2 != nil {
+		return i.v2.subscribeAll(ctx, addIndex, settleIndex)
+	}
+
 	client := &InvoiceSubscription{
 		NewInvoices:     make(chan *Invoice),
 		SettledInvoices: make(chan *Invoice),
@@ -2586,6 +2637,10 @@ func (i *InvoiceRegistry) SubscribeNotifications(ctx context.Context,
 // caller to receive async notifications for a specific invoice.
 func (i *InvoiceRegistry) SubscribeSingleInvoice(ctx context.Context,
 	hash lntypes.Hash) (*SingleInvoiceSubscription, error) {
+
+	if i.v2 != nil {
+		return i.v2.subscribeSingle(ctx, hash)
+	}
 
 	client := &SingleInvoiceSubscription{
 		Updates: make(chan *Invoice),
@@ -2753,6 +2808,14 @@ func (i *InvoiceRegistry) hodlSubscribe(subscriber chan<- interface{},
 
 // HodlUnsubscribeAll cancels the subscription.
 func (i *InvoiceRegistry) HodlUnsubscribeAll(subscriber chan<- interface{}) {
+	if i.v2 != nil {
+		// This only fails on shutdown, and then nothing is sent
+		// anymore.
+		_ = i.v2.ask(&v2Unsubscribe{sub: subscriber})
+
+		return
+	}
+
 	i.hodlSubscriptionsMux.Lock()
 	defer i.hodlSubscriptionsMux.Unlock()
 

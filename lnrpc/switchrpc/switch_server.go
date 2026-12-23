@@ -249,13 +249,18 @@ func (r *ServerShell) CreateSubServer(
 // after a timeout or disconnection. Retries MUST use the exact same
 // attempt id to allow the server to correctly detect duplicate requests.
 //
-// The server guarantees safety against duplicate attempts by following a
-// "write-ahead" style approach. Upon receiving a request, it first writes a
-// durable record of the intent to dispatch the payment, marking the attempt as
-// PENDING. Only after this record is secured does it proceed with validation
-// and dispatch. If any of these subsequent steps fail, the server synchronously
-// transitions the PENDING record to a final FAILED state, ensuring attempts are
-// not "orphaned" in an initialized but not actually dispatched state.
+// The server first checks whether attempt_id is already recorded in the store
+// so retries of previously dispatched attempts receive AlreadyExists even if
+// validation rules have tightened across versions. For new attempts, the
+// server runs stateless request validation before mutating durable state:
+// malformed fields fail immediately with InvalidArgument after confirming no
+// record exists and without initializing attempt_id, leaving attempt_id
+// unconsumed by this request (unless a concurrent request initializes it). For
+// well-formed new requests, the server follows a "write-ahead" approach: it
+// writes a durable PENDING record first, and only then proceeds with dynamic
+// channel selection and dispatch. If any post-initialization step fails, the
+// server attempts to persist a final FAILED state; if that write fails, the
+// record can remain PENDING until startup orphan cleanup runs.
 //
 // A client interacting with this RPC must handle four distinct categories of
 // outcomes, determined by the gRPC status code:
@@ -279,9 +284,12 @@ func (r *ServerShell) CreateSubServer(
 // duplicate in-flight HTLC.
 //
 // 4. DEFINITIVE FAILURE (gRPC code FailedPrecondition, InvalidArgument, etc.):
-// The HTLC was not and will not be dispatched. The client should fail the
-// attempt and may retry with a new route. To prevent orphaned records, the
-// server transitions the PENDING attempt to a FAILED state.
+// The HTLC was not and will not be dispatched by this request.
+// InvalidArgument failures from stateless request validation do not
+// initialize or change the attempt ID's record; once an attempt has been
+// initialized, the server attempts to persist FAILED (if that write fails,
+// the record can remain PENDING until restart cleanup) and the client may
+// retry with a new attempt ID.
 //
 // In the case of a FailedPrecondition or Unavailable failure, the gRPC error
 // may include a SendOnionFailureDetails message with additional context for
@@ -289,17 +297,55 @@ func (r *ServerShell) CreateSubServer(
 func (s *Server) SendOnion(_ context.Context,
 	req *SendOnionRequest) (*SendOnionResponse, error) {
 
-	// First, we initialize the attempt in our persistent store. This serves
-	// as a durable record of our intent to send and gates the attempt id
-	// for concurrent callers, allowing them to safely retry.
-	//
-	// NOTE: This durable write MUST happen before any dynamic validation
-	// (e.g., liquidity, peer connectivity). This ordering guarantees that a
-	// client's retry of a timed-out request will receive a stable acknowle-
-	// dgement as duplicate, rather than a new, misleading transient error.
-	// This prevents the client from incorrectly concluding the original
-	// attempt failed, which would risk a duplicate attempt.
 	attemptID := req.AttemptId
+
+	// Share one duplicate-acknowledgment status across all three duplicate
+	// detection paths so retries, init races, and duplicate dispatches emit
+	// the same client signal.
+	alreadyExistsErr := func() error {
+		return status.Errorf(
+			codes.AlreadyExists,
+			"payment with attempt ID %d already exists", attemptID,
+		)
+	}
+
+	// Check whether an attempt record already exists before running
+	// stateless validation so retries of previously dispatched attempts
+	// keep returning AlreadyExists even after validation rules tighten.
+	exists, lookupErr := s.cfg.AttemptStore.HasAttempt(attemptID)
+	if lookupErr != nil {
+		// An unreadable store leaves the attempt's existence unknown,
+		// so wrap the error in ErrAmbiguousAttemptInit to return an
+		// indefinite Unavailable status requiring the client to retry
+		// the same attempt ID.
+		log.Errorf("Unable to check attempt id=%d: %v", attemptID,
+			lookupErr)
+
+		ambiguousErr := fmt.Errorf("%w: %w",
+			htlcswitch.ErrAmbiguousAttemptInit, lookupErr)
+
+		return nil, marshallDispatchFailure(ambiguousErr)
+	}
+	if exists {
+		log.Debugf("Attempt id=%v already exists", attemptID)
+
+		return nil, alreadyExistsErr()
+	}
+
+	// Perform pure stateless request validation before mutating the attempt
+	// store so InvalidArgument rejections do not burn attempt_id or store
+	// a synthetic failure that causes retries to return AlreadyExists.
+	firstHop, chanID, htlcAdd, validationErr := validateSendOnionRequest(
+		req,
+	)
+	if validationErr != nil {
+		return nil, validationErr
+	}
+
+	// Now initialize the attempt in our persistent store. This serves as a
+	// durable record of our intent to send before any dynamic validation
+	// (e.g., liquidity or peer connectivity) so a client retrying an
+	// ambiguous timeout receives a stable duplicate acknowledgement.
 	initErr := s.cfg.AttemptStore.InitAttempt(attemptID)
 	if initErr != nil {
 		// A record for this attempt ID already exists. This indicates a
@@ -310,35 +356,48 @@ func (s *Server) SendOnion(_ context.Context,
 		if errors.Is(initErr, htlcswitch.ErrPaymentIDAlreadyExists) {
 			log.Debugf("Attempt id=%v already exists", attemptID)
 
-			return nil, status.Errorf(codes.AlreadyExists,
-				"payment with attempt ID %d already exists",
-				attemptID)
+			return nil, alreadyExistsErr()
 		}
 
-		// If we receive an initialization error, we'll return the error
-		// directly to the caller so they can handle the ambiguity.
+		// If the remote router was disabled, reject new external
+		// attempts so local cleanup cannot discard un-tracked attempts.
+		if errors.Is(initErr, htlcswitch.ErrRemoteRouterDisabled) {
+			return nil, status.Errorf(
+				codes.FailedPrecondition,
+				"unable to send onion: %v", initErr,
+			)
+		}
+
+		// If we receive an unexpected initialization error, return an
+		// indefinite failure so the caller can retry.
 		log.Errorf("Unable to initialize attempt id=%d: %v", attemptID,
 			initErr)
 
 		return nil, marshallDispatchFailure(initErr)
 	}
 
-	// Perform all RPC-level pre-dispatch checks.
-	chanID, htlcAdd, validationErr := s.validateAndPrepareOnion(req)
+	// If the caller specified first_hop_pubkey instead of a concrete
+	// channel ID, perform dynamic channel selection now that the attempt
+	// record exists.
+	if firstHop != nil {
+		var err error
+		chanID, err = s.findEligibleChannelID(firstHop, htlcAdd.Amount)
+		if err != nil {
+			log.Warnf("Channel selection failed for attempt %d: "+
+				"%v. Failing pending attempt.", req.AttemptId,
+				err)
 
-	// If request validation fails, we transition the attempt from an
-	// initialized to a terminally failed state to prevent an orphaned
-	// attempt. An orphaned PENDING record would cause any subsequent
-	// TrackOnion call for this attempt to hang indefinitely.
-	if validationErr != nil {
-		log.Warnf("Validation failed for attempt %d: %v. Failing "+
-			"pending attempt.", req.AttemptId, validationErr)
+			s.failPendingAttempt(
+				req.AttemptId, "channel selection failure",
+			)
 
-		s.failPendingAttempt(req.AttemptId, "validation failure")
-
-		// Return the original, more specific validation error to the
-		// client.
-		return nil, validationErr
+			return nil, status.Errorf(
+				codes.FailedPrecondition,
+				"unable to find eligible channel for "+
+					"pubkey=%x: %v",
+				firstHop.SerializeCompressed(), err,
+			)
+		}
 	}
 
 	log.Debugf("Dispatching HTLC attempt(id=%v, amt=%v) for payment=%x "+
@@ -354,9 +413,7 @@ func (s *Server) SendOnion(_ context.Context,
 			log.Debugf("Duplicate dispatch for attempt id=%v",
 				attemptID)
 
-			return nil, status.Errorf(codes.AlreadyExists,
-				"payment with attempt ID %d already exists",
-				attemptID)
+			return nil, alreadyExistsErr()
 		}
 
 		// For any other dispatch error, we transition the attempt to a
@@ -395,17 +452,19 @@ func (s *Server) failPendingAttempt(attemptID uint64, context string) {
 	}
 }
 
-// validateAndPrepareOnion performs the pre-checks and preparation for a
-// SendOnion request. It returns the channel ID, the HTLC to be sent, and any
-// validation error. All returned errors are gRPC status errors suitable for
-// returning directly to the caller.
-func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
+// validateSendOnionRequest performs pure stateless validation on a
+// SendOnionRequest and constructs the outgoing UpdateAddHTLC payload along
+// with either a parsed first-hop public key (requiring dynamic channel
+// selection) or an explicit short channel ID. All returned errors are gRPC
+// InvalidArgument status errors.
+func validateSendOnionRequest(req *SendOnionRequest) (*btcec.PublicKey,
 	lnwire.ShortChannelID, *lnwire.UpdateAddHTLC, error) {
 
 	var (
-		chanID  lnwire.ShortChannelID
-		htlcAdd *lnwire.UpdateAddHTLC
-		err     error
+		firstHop *btcec.PublicKey
+		chanID   lnwire.ShortChannelID
+		htlcAdd  *lnwire.UpdateAddHTLC
+		err      error
 	)
 
 	if len(req.OnionBlob) != lnwire.OnionPacketSize {
@@ -415,14 +474,15 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 			len(req.OnionBlob), lnwire.OnionPacketSize,
 		)
 
-		return chanID, htlcAdd, err
+		return nil, chanID, htlcAdd, err
 	}
 
 	if len(req.PaymentHash) == 0 {
 		err = status.Error(
-			codes.InvalidArgument, "payment hash is required")
+			codes.InvalidArgument, "payment hash is required",
+		)
 
-		return chanID, htlcAdd, err
+		return nil, chanID, htlcAdd, err
 	}
 
 	if req.Amount <= 0 {
@@ -430,7 +490,7 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 			"amount must be greater than zero",
 		)
 
-		return chanID, htlcAdd, err
+		return nil, chanID, htlcAdd, err
 	}
 
 	var (
@@ -447,33 +507,23 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 				"first_hop_chan_id",
 		)
 
-		return chanID, htlcAdd, err
+		return nil, chanID, htlcAdd, err
 
 	case channelIDSet:
 		// Case 1: The caller provided the first hop chan id directly.
 		chanID = lnwire.NewShortChanIDFromInt(req.FirstHopChanId)
 
 	case pubkeySet:
-		// Case 2: Convert the first hop pubkey into a format usable by
-		// the forwarding subsystem.
-		firstHop, parseErr := btcec.ParsePubKey(req.FirstHopPubkey)
+		// Case 2: Parse the first-hop public key cleanly before
+		// initializing durable attempt state.
+		var parseErr error
+		firstHop, parseErr = btcec.ParsePubKey(req.FirstHopPubkey)
 		if parseErr != nil {
 			err = status.Errorf(codes.InvalidArgument,
 				"invalid first hop pubkey=%x: %v",
 				req.FirstHopPubkey, parseErr)
 
-			return chanID, htlcAdd, err
-		}
-
-		// Find an eligible channel ID for the given first-hop pubkey.
-		chanID, err = s.findEligibleChannelID(firstHop, amount)
-		if err != nil {
-			err = status.Errorf(codes.FailedPrecondition,
-				"unable to find eligible channel for "+
-					"pubkey=%x: %v",
-				firstHop.SerializeCompressed(), err)
-
-			return chanID, htlcAdd, err
+			return nil, chanID, htlcAdd, err
 		}
 	}
 
@@ -483,7 +533,7 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 			"invalid payment_hash=%x: %v", req.PaymentHash,
 			parseErr)
 
-		return chanID, htlcAdd, err
+		return nil, chanID, htlcAdd, err
 	}
 
 	var blindingPoint lnwire.BlindingPointRecord
@@ -493,7 +543,7 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 			err = status.Errorf(codes.InvalidArgument,
 				"invalid blinding point: %v", parseErr)
 
-			return chanID, htlcAdd, err
+			return nil, chanID, htlcAdd, err
 		}
 
 		blindingPoint = tlv.SomeRecordT(
@@ -503,9 +553,9 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 		)
 	}
 
-	// Craft an HTLC packet to send to the htlcswitch. The metadata within
-	// this packet will be used to route the payment through the network,
-	// starting with the first-hop.
+	// Craft an HTLC packet and run full wire encoding (including TLV
+	// merging, custom-record bounds, key collisions, and MaxMsgBody size
+	// enforcement) before InitAttempt.
 	htlcAdd = &lnwire.UpdateAddHTLC{
 		Amount:        amount,
 		Expiry:        req.Timelock,
@@ -516,7 +566,18 @@ func (s *Server) validateAndPrepareOnion(req *SendOnionRequest) (
 		ExtraData:     lnwire.ExtraOpaqueData(req.ExtraData),
 	}
 
-	return chanID, htlcAdd, err
+	var wireBuf bytes.Buffer
+	_, wireErr := lnwire.WriteMessage(&wireBuf, htlcAdd, 0)
+	if wireErr != nil {
+		err = status.Errorf(
+			codes.InvalidArgument,
+			"invalid wire HTLC payload: %v", wireErr,
+		)
+
+		return nil, chanID, nil, err
+	}
+
+	return firstHop, chanID, htlcAdd, nil
 }
 
 // findEligibleChannelID attempts to find an eligible channel based on the

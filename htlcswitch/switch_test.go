@@ -34,6 +34,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/ticker"
+	testifymock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -6393,6 +6394,17 @@ func TestSwitchOrphanCleanup(t *testing.T) {
 				)
 				_, err = s.circuits.CommitCircuits(circuit)
 				require.NoError(t, err, "commit failed")
+
+				// Confirm the half-open circuit is present in
+				// memory before restart so a missing fixture
+				// cannot pass as successful orphan removal.
+				inKey := CircuitKey{
+					ChanID: hop.Source,
+					HtlcID: attemptID,
+				}
+				require.NotNil(
+					t, s.circuits.LookupCircuit(inKey),
+				)
 			},
 		},
 	}
@@ -6453,8 +6465,182 @@ func TestSwitchOrphanCleanup(t *testing.T) {
 			// We expect a FailTemporaryNodeFailure.
 			_, ok = reason.(*lnwire.FailTemporaryNodeFailure)
 			require.True(t, ok, "expected temp node failure")
+
+			// Verify no orphan circuit remains in memory and that
+			// the failed attempt can be deleted cleanly.
+			inKey := CircuitKey{
+				ChanID: hop.Source,
+				HtlcID: attemptID,
+			}
+			require.Nil(t, s2.circuits.LookupCircuit(inKey))
+
+			delRes, err := s2.attemptStore.DeleteAttempts(
+				[]uint64{attemptID},
+			)
+			require.NoError(t, err)
+			require.Equal(t, DeletionOK, delRes[attemptID])
+
+			// Query switch after deletion: a surviving half-open
+			// circuit could still affect lookup, so
+			// ErrPaymentIDNotFound confirms cleanup.
+			_, getErr := s2.GetAttemptResult(
+				attemptID, lntypes.Hash{},
+				newMockDeobfuscator(),
+			)
+			require.ErrorIs(t, getErr, ErrPaymentIDNotFound)
 		})
 	}
+}
+
+// mockOrphanCircuitMap asserts circuit-map lookups and deletions during orphan
+// cleanup via testify mock expectations.
+type mockOrphanCircuitMap struct {
+	testifymock.Mock
+	CircuitMap
+}
+
+var _ CircuitMap = (*mockOrphanCircuitMap)(nil)
+
+// LookupCircuit delegates circuit lookup to testify mock so tests can supply
+// half-open or keystoned circuits.
+func (m *mockOrphanCircuitMap) LookupCircuit(
+	inKey CircuitKey) *PaymentCircuit {
+
+	args := m.Called(inKey)
+	circuit, _ := args.Get(0).(*PaymentCircuit)
+
+	return circuit
+}
+
+// DeleteCircuits delegates circuit deletion to testify mock so tests can verify
+// whether half-open circuits are removed and inject deletion errors.
+func (m *mockOrphanCircuitMap) DeleteCircuits(inKeys ...CircuitKey) error {
+	args := m.Called(inKeys)
+
+	return args.Error(0)
+}
+
+// mockOrphanAttemptStore asserts attempt-store reads and rollback calls during
+// orphan cleanup via testify mock expectations.
+type mockOrphanAttemptStore struct {
+	testifymock.Mock
+	AttemptStore
+}
+
+var _ AttemptStore = (*mockOrphanAttemptStore)(nil)
+
+// FetchPendingAttempts returns the configured list of pending attempt IDs.
+func (m *mockOrphanAttemptStore) FetchPendingAttempts() ([]uint64, error) {
+	args := m.Called()
+	pending, _ := args.Get(0).([]uint64)
+
+	return pending, args.Error(1)
+}
+
+// FailPendingAttempt delegates pending-attempt failure to testify mock so tests
+// can verify whether an attempt is transitioned to failed.
+func (m *mockOrphanAttemptStore) FailPendingAttempt(attemptID uint64,
+	reason *LinkError) error {
+
+	args := m.Called(attemptID, reason)
+
+	return args.Error(0)
+}
+
+// TestSwitchOrphanCleanupDeleteCircuitError verifies that when deleting a
+// half-open orphan circuit fails during startup cleanup,
+// cleanupOrphanedAttempts skips FailPendingAttempt so the attempt remains
+// pending until the next startup rather than becoming deletable while the
+// circuit still exists.
+func TestSwitchOrphanCleanupDeleteCircuitError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure a pending attempt whose circuit has no keystone
+	// and a circuit map whose DeleteCircuits call fails, while expecting no
+	// FailPendingAttempt call on the attempt store.
+	const attemptID = uint64(77)
+	inKey := CircuitKey{
+		ChanID: hop.Source,
+		HtlcID: attemptID,
+	}
+	halfOpenCircuit := &PaymentCircuit{
+		Incoming: inKey,
+	}
+
+	mockStore := &mockOrphanAttemptStore{}
+	mockStore.On("FetchPendingAttempts").Return(
+		[]uint64{attemptID}, nil,
+	).Once()
+
+	mockCircuits := &mockOrphanCircuitMap{}
+	mockCircuits.On("LookupCircuit", inKey).Return(
+		halfOpenCircuit,
+	).Once()
+	mockCircuits.On("DeleteCircuits", []CircuitKey{inKey}).Return(
+		errors.New("disk write failed"),
+	).Once()
+
+	sw := &Switch{
+		attemptStore: mockStore,
+		circuits:     mockCircuits,
+	}
+
+	// Act: execute startup orphan cleanup against the mocked switch
+	// dependencies.
+	err := sw.cleanupOrphanedAttempts()
+
+	// Assert: startup cleanup returns nil without aborting switch startup,
+	// attempted to delete the half-open circuit, and never called
+	// FailPendingAttempt.
+	require.NoError(t, err)
+	mockCircuits.AssertExpectations(t)
+	mockStore.AssertExpectations(t)
+}
+
+// TestSwitchOrphanCleanupPreservesKeystonedCircuit verifies that startup orphan
+// cleanup leaves a pending attempt whose circuit already has an outgoing
+// keystone untouched in both the circuit map and the attempt store.
+func TestSwitchOrphanCleanupPreservesKeystonedCircuit(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure a pending attempt backed by a fully open circuit
+	// with a non-nil Outgoing keystone, expecting neither DeleteCircuits
+	// nor FailPendingAttempt to be invoked.
+	const attemptID = uint64(88)
+	inKey := CircuitKey{
+		ChanID: hop.Source,
+		HtlcID: attemptID,
+	}
+	outKey := CircuitKey{
+		ChanID: lnwire.NewShortChanIDFromInt(123),
+		HtlcID: 5,
+	}
+	openCircuit := &PaymentCircuit{
+		Incoming: inKey,
+		Outgoing: &outKey,
+	}
+
+	mockStore := &mockOrphanAttemptStore{}
+	mockStore.On("FetchPendingAttempts").Return(
+		[]uint64{attemptID}, nil,
+	).Once()
+
+	mockCircuits := &mockOrphanCircuitMap{}
+	mockCircuits.On("LookupCircuit", inKey).Return(openCircuit).Once()
+
+	sw := &Switch{
+		attemptStore: mockStore,
+		circuits:     mockCircuits,
+	}
+
+	// Act: execute startup orphan cleanup against the keystoned circuit.
+	err := sw.cleanupOrphanedAttempts()
+
+	// Assert: cleanup succeeds and neither deletes the open circuit nor
+	// fails the legitimate in-flight attempt.
+	require.NoError(t, err)
+	mockCircuits.AssertExpectations(t)
+	mockStore.AssertExpectations(t)
 }
 
 // TestExtractResult is a unit test for the extractResult function. It verifies

@@ -484,7 +484,8 @@ func (c *ChannelStateDB) MarkChannelOpen(channel *OpenChannel,
 	}, func() {})
 }
 
-// MarkChannelRealScid marks the zero-conf channel's confirmed ShortChannelID.
+// MarkChannelRealScid stores a zero-conf channel's confirmed ShortChannelID
+// and funding confirmation height in the same transaction.
 func (c *ChannelStateDB) MarkChannelRealScid(channel *OpenChannel,
 	realScid lnwire.ShortChannelID) error {
 
@@ -505,6 +506,7 @@ func (c *ChannelStateDB) MarkChannelRealScid(channel *OpenChannel,
 		}
 
 		diskChannel.SetConfirmedScidForStore(realScid)
+		diskChannel.ConfirmationHeight = realScid.BlockHeight
 
 		return putOpenChannel(chanBucket, diskChannel)
 	}, func() {})

@@ -526,8 +526,8 @@ func (c *OpenChannel) MarkAsOpen(openLoc lnwire.ShortChannelID) error {
 	return nil
 }
 
-// MarkRealScid marks the zero-conf channel's confirmed ShortChannelID. This
-// should only be done if IsZeroConf returns true.
+// MarkRealScid records a zero-conf channel's confirmed ShortChannelID and
+// funding confirmation height. Only call this for zero-conf channels.
 func (c *OpenChannel) MarkRealScid(realScid lnwire.ShortChannelID) error {
 	c.Lock()
 	defer c.Unlock()
@@ -536,7 +536,10 @@ func (c *OpenChannel) MarkRealScid(realScid lnwire.ShortChannelID) error {
 		return err
 	}
 
+	// Keep both fields in sync so subsequent commitment writes preserve
+	// the funding height even if another channel instance recorded it.
 	c.confirmedScid = realScid
+	c.ConfirmationHeight = realScid.BlockHeight
 
 	return nil
 }

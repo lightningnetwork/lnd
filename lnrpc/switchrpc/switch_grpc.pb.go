@@ -47,6 +47,10 @@ type SwitchClient interface {
 	//4. DEFINITIVE FAILURE (gRPC code FailedPrecondition, InvalidArgument,
 	//etc.): The HTLC was not and will not be dispatched. The client should
 	//fail the attempt and may retry with a new route and/or attempt_id.
+	//InvalidArgument is returned by stateless request validation after
+	//confirming no attempt record exists for attempt_id and without recording
+	//durable state, leaving attempt_id unconsumed by this request (unless a
+	//concurrent request initializes it).
 	//
 	//In the case of a FailedPrecondition or Unavailable failure, the gRPC
 	//error may include a SendOnionFailureDetails message with additional
@@ -107,7 +111,8 @@ type SwitchClient interface {
 	//DisableRemoteRouter marks the database as no longer being used by a remote
 	//router. This is useful for migrating from a remote router setup back to the
 	//default embedded router. This RPC will fail if there are any attempt entries
-	//remaining in the network result store.
+	//remaining in the network result store. Once it succeeds, SendOnion rejects
+	//new attempts with FailedPrecondition.
 	DisableRemoteRouter(ctx context.Context, in *DisableRemoteRouterRequest, opts ...grpc.CallOption) (*DisableRemoteRouterResponse, error)
 }
 
@@ -197,6 +202,10 @@ type SwitchServer interface {
 	//4. DEFINITIVE FAILURE (gRPC code FailedPrecondition, InvalidArgument,
 	//etc.): The HTLC was not and will not be dispatched. The client should
 	//fail the attempt and may retry with a new route and/or attempt_id.
+	//InvalidArgument is returned by stateless request validation after
+	//confirming no attempt record exists for attempt_id and without recording
+	//durable state, leaving attempt_id unconsumed by this request (unless a
+	//concurrent request initializes it).
 	//
 	//In the case of a FailedPrecondition or Unavailable failure, the gRPC
 	//error may include a SendOnionFailureDetails message with additional
@@ -257,7 +266,8 @@ type SwitchServer interface {
 	//DisableRemoteRouter marks the database as no longer being used by a remote
 	//router. This is useful for migrating from a remote router setup back to the
 	//default embedded router. This RPC will fail if there are any attempt entries
-	//remaining in the network result store.
+	//remaining in the network result store. Once it succeeds, SendOnion rejects
+	//new attempts with FailedPrecondition.
 	DisableRemoteRouter(context.Context, *DisableRemoteRouterRequest) (*DisableRemoteRouterResponse, error)
 	mustEmbedUnimplementedSwitchServer()
 }

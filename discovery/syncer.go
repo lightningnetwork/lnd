@@ -650,8 +650,15 @@ func (g *GossipSyncer) handleSyncingChans(ctx context.Context) error {
 // The syncer stays in its waiting state and carries on if the peer answers
 // after all. We can't send the peer another query before then, as a
 // ReplyShortChanIDsEnd doesn't identify the query that it completes.
-func (g *GossipSyncer) handleStall(state syncerState) {
-	log.Warnf("GossipSyncer(%x): no reply to our query for %v in state=%v",
+//
+// We only warn about the first timeout of a query, as the peer may stay silent
+// for as long as it is connected.
+func (g *GossipSyncer) handleStall(state syncerState, firstTimeout bool) {
+	logf := log.Debugf
+	if firstTimeout {
+		logf = log.Warnf
+	}
+	logf("GossipSyncer(%x): no reply to our query for %v in state=%v",
 		g.cfg.peerPub[:], queryReplyTimeout, state)
 
 	if g.cfg.syncStalled != nil {
@@ -735,9 +742,18 @@ func (g *GossipSyncer) handleChanRangeError(err error) bool {
 func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 	defer g.cg.WgDone()
 
+	// stalled is true if the outstanding query has timed out before.
+	var stalled bool
+
 	for {
 		state := g.syncState()
 		syncType := g.SyncType()
+
+		if state != waitingQueryRangeReply &&
+			state != waitingQueryChanReply {
+
+			stalled = false
+		}
 
 		log.Debugf("GossipSyncer(%x): state=%v, type=%v",
 			g.cfg.peerPub[:], state, syncType)
@@ -808,7 +824,8 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 					envelope.msg, state)
 
 			case <-time.After(queryReplyTimeout):
-				g.handleStall(state)
+				g.handleStall(state, !stalled)
+				stalled = true
 
 			case <-g.cg.Done():
 				return
@@ -886,7 +903,8 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 					envelope.msg, state)
 
 			case <-time.After(queryReplyTimeout):
-				g.handleStall(state)
+				g.handleStall(state, !stalled)
+				stalled = true
 
 			case <-g.cg.Done():
 				return

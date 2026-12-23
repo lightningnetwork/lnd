@@ -280,8 +280,8 @@ func TestSyncManagerStalledHistoricalSyncer(t *testing.T) {
 	})
 
 	// The late reply to the last query of the stalled peer completes the
-	// sync, even though another peer took it over. Both are promoted once
-	// the replacement is done as well.
+	// sync, even though another peer took it over. It's promoted right
+	// away, and the replacement once it is done as well.
 	runStallTest(t, "silent on channel query", 2, func(h *stallHarness,
 		peers []*stallPeer) {
 
@@ -296,14 +296,13 @@ func TestSyncManagerStalledHistoricalSyncer(t *testing.T) {
 
 		require.False(h, h.mgr.IsGraphSynced())
 		peers[0].replyEnd()
-		require.True(h, h.mgr.IsGraphSynced())
+		peers[0].assertSynced()
 
 		peers[1].replyRange()
 		peers[1].assertChanQuery(h.chans[:requestBatchSize])
 		peers[1].replyEnd()
 		peers[1].assertChanQuery(h.chans[requestBatchSize:])
 		peers[1].replyEnd()
-		peers[0].assertSynced()
 		peers[1].assertSynced()
 	})
 
@@ -409,24 +408,29 @@ func TestSyncManagerStalledHistoricalSyncer(t *testing.T) {
 		peers[0].completeSync()
 	})
 
-	// If the stalled peer completes the sync after all, we promote it at
-	// the next timeout of its replacement, and the replacement once it is
-	// done as well.
-	runStallTest(t, "stalled peer completes", 2, func(h *stallHarness,
+	// If the stalled peer completes the sync after all, we promote it right
+	// away, and no longer need to replace the peer that took over.
+	runStallTest(t, "stalled peer completes", 3, func(h *stallHarness,
 		peers []*stallPeer) {
 
 		h.chans = nil
 
 		h.sleep(queryReplyTimeout)
-		peers[1].assertRangeQuery()
+		second, third := peers[1], peers[2]
+		if len(second.sentMsgs) == 0 {
+			second, third = third, second
+		}
+		second.assertRangeQuery()
 		peers[0].replyRange()
-		require.True(h, h.mgr.IsGraphSynced())
+		peers[0].assertSynced()
+		third.assertSynced()
 
 		h.sleep(queryReplyTimeout)
-		peers[0].assertSynced()
+		peers[0].assertIdle()
+		third.assertIdle()
 
-		peers[1].replyRange()
-		peers[1].assertSynced()
+		second.replyRange()
+		second.assertSynced()
 	})
 
 	// That a peer was replaced must not affect its next sync.
@@ -619,8 +623,9 @@ func TestSyncManagerLostHistoricalReplacement(t *testing.T) {
 		},
 	)
 
-	// If the stalled peer has completed the sync by the time all others
-	// are gone, the remaining passive peers are promoted.
+	// If the stalled peer completes the sync, all passive peers that are
+	// done are promoted, and it no longer matters if we lose the
+	// replacement.
 	runStallTest(t, "disconnects after late completion", 3,
 		func(h *stallHarness, peers []*stallPeer) {
 			h.chans = nil
@@ -636,13 +641,92 @@ func TestSyncManagerLostHistoricalReplacement(t *testing.T) {
 			h.sleep(queryReplyTimeout)
 			third.assertRangeQuery()
 			second.replyRange()
-			require.True(h, h.mgr.IsGraphSynced())
-
-			second.disconnect()
-			third.disconnect()
+			second.assertSynced()
 			peers[0].assertSynced()
+
+			// There is no need to start another sync.
+			third.disconnect()
+			second.assertIdle()
+			peers[0].assertIdle()
 		},
 	)
+	runStallTest(t, "invalid reply after late completion", 2,
+		func(h *stallHarness, peers []*stallPeer) {
+			h.chans = nil
+
+			h.sleep(queryReplyTimeout)
+			peers[1].assertRangeQuery()
+			peers[0].replyRange()
+			peers[0].assertSynced()
+
+			peers[1].replyInvalidRange()
+			peers[0].assertIdle()
+		},
+	)
+
+	// If we lose the replacement after that, we don't depend on any other
+	// peer that is still stalled either.
+	runStallTest(t, "disconnects after late completion, one stalled", 3,
+		func(h *stallHarness, peers []*stallPeer) {
+			h.chans = nil
+
+			h.sleep(queryReplyTimeout)
+			second, third := peers[1], peers[2]
+			if len(second.sentMsgs) == 0 {
+				second, third = third, second
+			}
+			second.assertRangeQuery()
+			h.sleep(queryReplyTimeout)
+			third.assertRangeQuery()
+
+			second.replyRange()
+			second.assertSynced()
+			third.disconnect()
+
+			h.sleep(2 * queryReplyTimeout)
+			second.assertIdle()
+			peers[0].assertIdle()
+		},
+	)
+
+	// If we lose all peers, we sync again with the next one to connect. The
+	// graph is still considered synced from before, but that sync must be
+	// replaced as well if it can't be completed.
+	runResyncTest := func(name string, lose func(*stallHarness,
+		*stallPeer)) {
+
+		runStallTest(t, name, 1, func(h *stallHarness,
+			peers []*stallPeer) {
+
+			h.chans = nil
+			peers[0].replyRange()
+			peers[0].assertSynced()
+			peers[0].disconnect()
+
+			first := h.connect()
+			first.assertRangeQuery()
+			second := h.connect()
+			assertActiveGossipTimestampRange(h.T, second.mockPeer)
+
+			lose(h, first)
+			second.assertRangeQuery()
+			second.replyRange()
+			second.assertIdle()
+		})
+	}
+	runResyncTest("resync, disconnects", func(_ *stallHarness,
+		p *stallPeer) {
+
+		p.disconnect()
+	})
+	runResyncTest("resync, invalid reply", func(_ *stallHarness,
+		p *stallPeer) {
+
+		p.replyInvalidRange()
+	})
+	runResyncTest("resync, stalls", func(h *stallHarness, _ *stallPeer) {
+		h.sleep(queryReplyTimeout)
+	})
 
 	// If both peers take longer than the timeout for each reply, they must
 	// not keep taking over from each other.
@@ -665,11 +749,9 @@ func TestSyncManagerLostHistoricalReplacement(t *testing.T) {
 		peers[1].assertChanQuery(h.chans[requestBatchSize:])
 		h.sleep(queryReplyTimeout + time.Minute)
 		peers[1].replyEnd()
-		require.True(h, h.mgr.IsGraphSynced())
 
-		// The first peer never answered this time. We notice at its
-		// next timeout that there is nothing left to wait for.
-		h.sleep(queryReplyTimeout)
+		// The first peer never answered this time, but there is nothing
+		// left to wait for.
 		peers[1].assertSynced()
 	})
 }

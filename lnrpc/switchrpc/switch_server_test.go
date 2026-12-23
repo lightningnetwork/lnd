@@ -15,10 +15,45 @@ import (
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// strictAttemptStoreMock asserts expected AttemptStore mutations via testify
+// mock expectations.
+type strictAttemptStoreMock struct {
+	mock.Mock
+	htlcswitch.AttemptStore
+}
+
+var _ htlcswitch.AttemptStore = (*strictAttemptStoreMock)(nil)
+
+// InitAttempt delegates attempt initialization to mock.Mock so tests can verify
+// exact call expectations.
+func (m *strictAttemptStoreMock) InitAttempt(attemptID uint64) error {
+	args := m.Called(attemptID)
+
+	return args.Error(0)
+}
+
+// FailPendingAttempt delegates pending-attempt rollback to mock.Mock so tests
+// can verify pre-initialization failures never mutate the store.
+func (m *strictAttemptStoreMock) FailPendingAttempt(attemptID uint64,
+	reason *htlcswitch.LinkError) error {
+
+	args := m.Called(attemptID, reason)
+
+	return args.Error(0)
+}
+
+// HasAttempt delegates attempt existence checks to mock.Mock.
+func (m *strictAttemptStoreMock) HasAttempt(attemptID uint64) (bool, error) {
+	args := m.Called(attemptID)
+
+	return args.Bool(0), args.Error(1)
+}
 
 // TestSendOnion is a unit test that rigorously verifies the behavior of the
 // SendOnion RPC handler in isolation. It ensures that the server correctly
@@ -246,10 +281,16 @@ func TestSendOnion(t *testing.T) {
 			t.Parallel()
 
 			// Create a new server for each test case to ensure
-			// isolation.
+			// isolation. The outer mockAttemptStore supplies each
+			// case's init and failure behavior, while the embedded
+			// strictAttemptStoreMock verifies one HasAttempt lookup
+			// for the request ID after case setup.
+			lookupStore := &strictAttemptStoreMock{}
 			server, _, err := New(&Config{
 				HtlcDispatcher: &mockPayer{},
-				AttemptStore:   &mockAttemptStore{},
+				AttemptStore: &mockAttemptStore{
+					AttemptStore: lookupStore,
+				},
 			})
 			require.NoError(t, err)
 
@@ -260,6 +301,18 @@ func TestSendOnion(t *testing.T) {
 				tc.setup(t, server, req)
 			}
 
+			// Arrange: expect SendOnion to check HasAttempt once
+			// for the request's attempt ID before running
+			// validation or dispatch.
+			lookupStore.On("HasAttempt", req.AttemptId).Return(
+				false, nil,
+			).Once()
+			t.Cleanup(func() { lookupStore.AssertExpectations(t) })
+
+			// Act: invoke SendOnion with the configured request so
+			// it performs the existence lookup before request
+			// validation, attempt initialization, and HTLC
+			// dispatch.
 			resp, err := server.SendOnion(t.Context(), req)
 
 			// If we expected OK, assert a nil error and non-nil

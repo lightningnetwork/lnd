@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -206,6 +207,9 @@ type SyncManager struct {
 	// historical sync using the response they received.
 	failedHistoricalSyncs chan *failedHistoricalSync
 
+	// stalledSyncs reports unanswered queries on a particular connection.
+	stalledSyncs chan *GossipSyncer
+
 	// syncersMu guards the read and write access to the activeSyncers and
 	// inactiveSyncers maps below.
 	syncersMu sync.Mutex
@@ -273,6 +277,7 @@ func newSyncManager(cfg *SyncManagerCfg) *SyncManager {
 		newSyncers:            make(chan *newSyncer),
 		staleSyncers:          make(chan *staleSyncer),
 		failedHistoricalSyncs: make(chan *failedHistoricalSync),
+		stalledSyncs:          make(chan *GossipSyncer),
 		activeSyncers: make(
 			map[route.Vertex]*GossipSyncer, cfg.NumActiveSyncers,
 		),
@@ -476,6 +481,23 @@ func (m *SyncManager) syncerHandler() {
 				setInitialHistoricalSyncer(s)
 			}
 
+		// Only disconnect the peer blocking initial graph sync. The
+		// normal disconnect path below will select a replacement. A
+		// fresh connection cannot receive the old query's untagged
+		// ReplyShortChanIDsEnd.
+		case stalled := <-m.stalledSyncs:
+			if stalled != initialHistoricalSyncer || m.IsGraphSynced() {
+				continue
+			}
+
+			err := fmt.Errorf("initial gossip sync stalled in "+
+				"%v for %v", stalled.syncState(), queryReplyTimeout)
+			log.Warnf("Disconnecting peer %x: %v",
+				stalled.cfg.peerPub, err)
+
+			// Disconnect can block while the peer shuts down.
+			go stalled.cfg.disconnect(err)
+
 		// An existing peer has disconnected, so we'll tear down its
 		// corresponding GossipSyncer.
 		case staleSyncer := <-m.staleSyncers:
@@ -498,9 +520,11 @@ func (m *SyncManager) syncerHandler() {
 				continue
 			}
 
-			// Otherwise, our initialHistoricalSyncer corresponds to
-			// the peer being disconnected, so we'll have to find a
-			// replacement.
+			// Clear the old attempt even if no replacement is
+			// available, so a newly connected peer can start one.
+			initialHistoricalSyncer = nil
+			initialHistoricalSyncSignal = nil
+
 			log.Debug("Finding replacement for initial " +
 				"historical sync")
 
@@ -812,6 +836,14 @@ func (m *SyncManager) createGossipSyncer(peer lnpeer.Peer) *GossipSyncer {
 		historicalSyncFailed: func(s *GossipSyncer, err error) {
 			m.reportHistoricalSyncFailure(s, err)
 		},
+		syncStalled: func(s *GossipSyncer) {
+			select {
+			case m.stalledSyncs <- s:
+			case <-s.cg.Done():
+			case <-m.quit:
+			}
+		},
+		disconnect:               peer.Disconnect,
 		ignoreHistoricalFilters:  m.cfg.IgnoreHistoricalFilters,
 		bestHeight:               m.cfg.BestHeight,
 		markGraphSynced:          m.markGraphSynced,

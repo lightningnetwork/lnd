@@ -1558,18 +1558,19 @@ func parseChannelPoint(ctx *cli.Context) (*lnrpc.ChannelPoint, error) {
 		return nil, fmt.Errorf("funding txid argument missing")
 	}
 
+	var index string
 	switch {
 	case ctx.IsSet("output_index"):
-		channelPoint.OutputIndex = uint32(ctx.Int("output_index"))
+		index = ctx.String("output_index")
 	case args.Present():
-		index, err := strconv.ParseUint(args.First(), 10, 32)
-		if err != nil {
-			return nil, fmt.Errorf("unable to decode output "+
-				"index: %w", err)
-		}
-		channelPoint.OutputIndex = uint32(index)
+		index = args.First()
 	default:
-		channelPoint.OutputIndex = 0
+		return channelPoint, nil
+	}
+
+	channelPoint.OutputIndex, err = parseOutputIndex(index)
+	if err != nil {
+		return nil, err
 	}
 
 	return channelPoint, nil
@@ -2582,15 +2583,25 @@ var updateChannelPolicyCommand = cli.Command{
 	Action: actionDecorator(updateChannelPolicy),
 }
 
+// parseOutputIndex checks the index fits the RPC field before converting it.
+func parseOutputIndex(s string) (uint32, error) {
+	index, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("unable to decode output index: %w", err)
+	}
+
+	return uint32(index), nil
+}
+
 func parseChanPoint(s string) (*lnrpc.ChannelPoint, error) {
 	split := strings.Split(s, ":")
 	if len(split) != 2 || len(split[0]) == 0 || len(split[1]) == 0 {
 		return nil, errBadChanPoint
 	}
 
-	index, err := strconv.ParseInt(split[1], 10, 64)
+	index, err := parseOutputIndex(split[1])
 	if err != nil {
-		return nil, fmt.Errorf("unable to decode output index: %w", err)
+		return nil, err
 	}
 
 	txid, err := chainhash.NewHashFromStr(split[0])
@@ -2602,7 +2613,7 @@ func parseChanPoint(s string) (*lnrpc.ChannelPoint, error) {
 		FundingTxid: &lnrpc.ChannelPoint_FundingTxidBytes{
 			FundingTxidBytes: txid[:],
 		},
-		OutputIndex: uint32(index),
+		OutputIndex: index,
 	}, nil
 }
 

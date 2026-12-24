@@ -79,6 +79,54 @@ func TestParseChanPoint(t *testing.T) {
 	}
 }
 
+// TestChannelPointIndexRange checks that all three input forms enforce
+// the range of the output index in the RPC request.
+func TestChannelPointIndexRange(t *testing.T) {
+	t.Parallel()
+
+	txid := strings.Repeat("ab", 32)
+	for _, tc := range []struct {
+		index string
+		want  uint32
+		valid bool
+	}{
+		{"0", 0, true},
+		{"4294967295", math.MaxUint32, true},
+		{"-1", 0, false},
+		{"4294967296", 0, false},
+	} {
+		t.Run(tc.index, func(t *testing.T) {
+			inputs := [][]string{
+				{"--chan_point", txid + ":" + tc.index},
+				{txid, tc.index},
+			}
+			// The named flag uses the platform's int width.
+			if _, err := strconv.Atoi(tc.index); err == nil {
+				inputs = append(inputs, []string{
+					"--output_index", tc.index, txid,
+				})
+			}
+
+			for _, args := range inputs {
+				set := flag.NewFlagSet("", flag.ContinueOnError)
+				set.String("chan_point", "", "")
+				set.Int("output_index", 0, "")
+				require.NoError(t, set.Parse(args))
+
+				ctx := cli.NewContext(nil, set, nil)
+				point, err := parseChannelPoint(ctx)
+				if !tc.valid {
+					require.Error(t, err, args)
+					continue
+				}
+
+				require.NoError(t, err, args)
+				require.Equal(t, tc.want, point.OutputIndex)
+			}
+		})
+	}
+}
+
 // TestParseTimeLockDelta tests parseTimeLockDelta with various
 // valid and invalid input values and verifies the output.
 func TestParseTimeLockDelta(t *testing.T) {

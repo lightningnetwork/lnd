@@ -357,6 +357,10 @@ func deriveBlindedRouteForwardingInfo(r *sphinxHopIterator,
 			"non-final blinded hop")
 	}
 
+	// The marker lives in the recipient's encrypted data for blinded
+	// hops, since the sender does not write the payload of those hops.
+	payload.upgradeAccountability = routeData.UpgradeAccountability.IsSome()
+
 	payload.FwdInfo = ForwardingInfo{
 		NextHop:         nextHop,
 		AmountToForward: fwdAmt,

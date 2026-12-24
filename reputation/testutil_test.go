@@ -2,6 +2,7 @@ package reputation
 
 import (
 	"encoding/binary"
+	"errors"
 	"time"
 
 	"github.com/lightningnetwork/lnd/clock"
@@ -28,4 +29,25 @@ func chanID(v uint64) lnwire.ChannelID {
 // advance moves a test clock forward by d.
 func advance(c *clock.TestClock, d time.Duration) {
 	c.SetTime(c.Now().Add(d))
+}
+
+// errTest is a sentinel error injected into test doubles.
+var errTest = errors.New("test error")
+
+// forward builds a ForwardRequest from the plain values most tests use.
+func forward(in models.CircuitKey, inChan, outChan lnwire.ChannelID, inAmt,
+	outAmt, fee lnwire.MilliSatoshi, cltv, height uint32,
+	accountable bool) ForwardRequest {
+
+	return ForwardRequest{
+		Incoming:     in,
+		IncomingChan: inChan,
+		OutgoingChan: outChan,
+		IncomingAmt:  inAmt,
+		OutgoingAmt:  outAmt,
+		Fee:          fee,
+		IncomingCltv: cltv,
+		Height:       height,
+		Accountable:  accountable,
+	}
 }

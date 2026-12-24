@@ -5313,6 +5313,7 @@ func createRPCOpenChannel(ctx context.Context, r *rpcServer,
 		channel.PendingHtlcs[i] = &lnrpc.HTLC{
 			Incoming:            htlc.Incoming,
 			Amount:              int64(htlc.Amt.ToSatoshis()),
+			AmountMsat:          uint64(htlc.Amt),
 			HashLock:            rHash[:],
 			ExpirationHeight:    htlc.RefundTimeout,
 			HtlcIndex:           htlc.HtlcIndex,

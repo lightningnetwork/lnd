@@ -1139,9 +1139,502 @@ func TestSwitchPackagerLoadChannelFwdPkgsSetErrors(t *testing.T) {
 	require.ErrorContains(t, err, ch2.String())
 }
 
+// TestLoadCompletedFwdPkgHeights verifies that LoadCompletedFwdPkgHeights
+// identifies only FwdStateCompleted packages by inspecting filter metadata
+// without reading HTLC payload buckets, and properly reports corruption.
+func TestLoadCompletedFwdPkgHeights(t *testing.T) {
+	t.Parallel()
+
+	db := makeFwdPkgDB(t, "")
+	ch1 := lnwire.NewShortChanIDFromInt(1)
+	ch2 := lnwire.NewShortChanIDFromInt(2)
+	packager := chanstate.NewChannelPackager(ch1)
+	otherPackager := chanstate.NewChannelPackager(ch2)
+
+	loadCompleted := func(p *chanstate.ChannelPackager) ([]uint64, error) {
+		var heights []uint64
+		err := kvdb.View(db, func(tx kvdb.RTx) error {
+			var err error
+			heights, err = p.LoadCompletedFwdPkgHeights(tx)
+
+			return err
+		}, func() {
+			heights = nil
+		})
+
+		return heights, err
+	}
+
+	// Before the root bucket exists, querying should succeed with no
+	// completed heights.
+	heights, err := loadCompleted(packager)
+	require.NoError(t, err)
+	require.Empty(t, heights)
+
+	adds := testAdds()
+	settleFails := testSettleFails()
+
+	// Populate ch1 with packages in every lifecycle state:
+	// - height 1: FwdStateLockedIn (no fwd filter)
+	// - height 2: FwdStateProcessed with unacked adds
+	// - height 3: FwdStateProcessed with unacked settle/fails
+	// - height 4: empty package, fwd filter set -> FwdStateCompleted
+	// - height 5: adds + settle/fails, fwd filter set and all acked
+	//             -> FwdStateCompleted
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		pkg1 := chanstate.NewFwdPkg(ch1, 1, adds, settleFails)
+		if err := packager.AddFwdPkg(tx, pkg1); err != nil {
+			return err
+		}
+
+		pkg2 := chanstate.NewFwdPkg(ch1, 2, adds, nil)
+		if err := packager.AddFwdPkg(tx, pkg2); err != nil {
+			return err
+		}
+		err := packager.SetFwdFilter(tx, 2, pkg2.FwdFilter)
+		if err != nil {
+			return err
+		}
+
+		pkg3 := chanstate.NewFwdPkg(ch1, 3, nil, settleFails)
+		if err := packager.AddFwdPkg(tx, pkg3); err != nil {
+			return err
+		}
+		err = packager.SetFwdFilter(tx, 3, pkg3.FwdFilter)
+		if err != nil {
+			return err
+		}
+
+		pkg4 := chanstate.NewFwdPkg(ch1, 4, nil, nil)
+		if err := packager.AddFwdPkg(tx, pkg4); err != nil {
+			return err
+		}
+		err = packager.SetFwdFilter(tx, 4, pkg4.FwdFilter)
+		if err != nil {
+			return err
+		}
+
+		pkg5 := chanstate.NewFwdPkg(ch1, 5, adds, settleFails)
+		if err := packager.AddFwdPkg(tx, pkg5); err != nil {
+			return err
+		}
+		err = packager.SetFwdFilter(tx, 5, pkg5.FwdFilter)
+		if err != nil {
+			return err
+		}
+
+		for i := range adds {
+			err := packager.AckAddHtlcs(tx, chanstate.AddRef{
+				Height: 5,
+				Index:  uint16(i),
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		for i := range settleFails {
+			err := packager.AckSettleFails(
+				tx, chanstate.SettleFailRef{
+					Source: ch1,
+					Height: 5,
+					Index:  uint16(i),
+				},
+			)
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}, func() {})
+	require.NoError(t, err)
+
+	// Querying a channel with no bucket should return empty.
+	heights, err = loadCompleted(otherPackager)
+	require.NoError(t, err)
+	require.Empty(t, heights)
+
+	// Only heights 4 and 5 should be returned as completed.
+	heights, err = loadCompleted(packager)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{4, 5}, heights)
+
+	// Corrupt an HTLC payload inside height 5's add-updates bucket to
+	// confirm LoadCompletedFwdPkgHeights never touches HTLC payload
+	// buckets.
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		root := tx.ReadWriteBucket(chanstate.FwdPackagesBucketKey())
+		var sourceKey, heightKey [8]byte
+		binary.BigEndian.PutUint64(sourceKey[:], ch1.ToUint64())
+		binary.BigEndian.PutUint64(heightKey[:], 5)
+
+		heightBkt := root.NestedReadWriteBucket(sourceKey[:]).
+			NestedReadWriteBucket(heightKey[:])
+		addBkt := heightBkt.NestedReadWriteBucket([]byte("add-updates"))
+
+		return addBkt.Put([]byte{0, 0}, []byte("not-a-valid-htlc"))
+	}, func() {})
+	require.NoError(t, err)
+
+	heights, err = loadCompleted(packager)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{4, 5}, heights)
+
+	// Missing ackFilterKey on a height bucket should return
+	// ErrCorruptedFwdPkg.
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		root := tx.ReadWriteBucket(chanstate.FwdPackagesBucketKey())
+		var sourceKey, heightKey [8]byte
+		binary.BigEndian.PutUint64(sourceKey[:], ch1.ToUint64())
+		binary.BigEndian.PutUint64(heightKey[:], 4)
+
+		heightBkt := root.NestedReadWriteBucket(sourceKey[:]).
+			NestedReadWriteBucket(heightKey[:])
+
+		return heightBkt.Delete([]byte("ack-filter-key"))
+	}, func() {})
+	require.NoError(t, err)
+
+	_, err = loadCompleted(packager)
+	require.ErrorIs(t, err, chanstate.ErrCorruptedFwdPkg)
+
+	// A non-8-byte key in a source bucket should return ErrCorruptedFwdPkg.
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		root := tx.ReadWriteBucket(chanstate.FwdPackagesBucketKey())
+		var sourceKey [8]byte
+		binary.BigEndian.PutUint64(sourceKey[:], ch2.ToUint64())
+		sourceBkt, err := root.CreateBucketIfNotExists(sourceKey[:])
+		if err != nil {
+			return err
+		}
+
+		return sourceBkt.Put([]byte("bad"), []byte{1})
+	}, func() {})
+	require.NoError(t, err)
+
+	_, err = loadCompleted(otherPackager)
+	require.ErrorIs(t, err, chanstate.ErrCorruptedFwdPkg)
+}
+
+// TestLoadCompletedFwdPkgHeightsCorrupted verifies that a completed package
+// which LoadFwdPkgs refuses to load for a missing bucket or an invalid filter
+// isn't reported as completed, and thereby as removable, by
+// LoadCompletedFwdPkgHeights either.
+func TestLoadCompletedFwdPkgHeightsCorrupted(t *testing.T) {
+	t.Parallel()
+
+	const height = 1
+
+	tests := []struct {
+		name string
+
+		// corrupt damages the bucket of the package.
+		corrupt func(heightBkt kvdb.RwBucket) error
+
+		// errIs is the error both loaders are expected to return. If
+		// nil, any error is accepted.
+		errIs error
+	}{
+		{
+			name: "missing add bucket",
+			corrupt: func(heightBkt kvdb.RwBucket) error {
+				return heightBkt.DeleteNestedBucket(
+					[]byte("add-updates"),
+				)
+			},
+			errIs: chanstate.ErrCorruptedFwdPkg,
+		},
+		{
+			name: "missing settle fail bucket",
+			corrupt: func(heightBkt kvdb.RwBucket) error {
+				return heightBkt.DeleteNestedBucket(
+					[]byte("fail-settle-updates"),
+				)
+			},
+			errIs: chanstate.ErrCorruptedFwdPkg,
+		},
+		{
+			name: "missing settle fail filter",
+			corrupt: func(heightBkt kvdb.RwBucket) error {
+				return heightBkt.Delete(
+					[]byte("settle-fail-filter-key"),
+				)
+			},
+			errIs: chanstate.ErrCorruptedFwdPkg,
+		},
+		{
+			name: "invalid fwd filter",
+			corrupt: func(heightBkt kvdb.RwBucket) error {
+				return heightBkt.Put(
+					[]byte("fwd-filter-key"), []byte{0},
+				)
+			},
+		},
+		{
+			name: "invalid ack filter",
+			corrupt: func(heightBkt kvdb.RwBucket) error {
+				return heightBkt.Put(
+					[]byte("ack-filter-key"), []byte{0},
+				)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			db := makeFwdPkgDB(t, "")
+			source := lnwire.NewShortChanIDFromInt(1)
+			packager := chanstate.NewChannelPackager(source)
+
+			// Write an empty package and mark it as processed,
+			// which completes it.
+			err := kvdb.Update(db, func(tx kvdb.RwTx) error {
+				pkg := chanstate.NewFwdPkg(
+					source, height, nil, nil,
+				)
+				err := packager.AddFwdPkg(tx, pkg)
+				if err != nil {
+					return err
+				}
+
+				return packager.SetFwdFilter(
+					tx, height, pkg.FwdFilter,
+				)
+			}, func() {})
+			require.NoError(t, err)
+
+			loadCompleted := func() ([]uint64, error) {
+				var heights []uint64
+				err := kvdb.View(db, func(tx kvdb.RTx) error {
+					var err error
+					heights, err = packager.
+						LoadCompletedFwdPkgHeights(tx)
+
+					return err
+				}, func() {
+					heights = nil
+				})
+
+				return heights, err
+			}
+
+			loadAll := func() error {
+				return kvdb.View(db, func(tx kvdb.RTx) error {
+					_, err := packager.LoadFwdPkgs(tx)
+
+					return err
+				}, func() {})
+			}
+
+			// The intact package loads and is completed.
+			require.NoError(t, loadAll())
+			heights, err := loadCompleted()
+			require.NoError(t, err)
+			require.Equal(t, []uint64{height}, heights)
+
+			err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+				root := tx.ReadWriteBucket(
+					chanstate.FwdPackagesBucketKey(),
+				)
+
+				var sourceKey, heightKey [8]byte
+				binary.BigEndian.PutUint64(
+					sourceKey[:], source.ToUint64(),
+				)
+				binary.BigEndian.PutUint64(heightKey[:], height)
+
+				heightBkt := root.
+					NestedReadWriteBucket(sourceKey[:]).
+					NestedReadWriteBucket(heightKey[:])
+
+				return test.corrupt(heightBkt)
+			}, func() {})
+			require.NoError(t, err)
+
+			// Both loaders now reject the package.
+			loadErr := loadAll()
+			_, completedErr := loadCompleted()
+			require.Error(t, loadErr)
+			require.Error(t, completedErr)
+
+			if test.errIs != nil {
+				require.ErrorIs(t, loadErr, test.errIs)
+				require.ErrorIs(t, completedErr, test.errIs)
+			}
+		})
+	}
+}
+
+// TestRemovePkgs verifies batched forwarding package deletion semantics,
+// including empty input, partial subset deletion, and error cases.
+func TestRemovePkgs(t *testing.T) {
+	t.Parallel()
+
+	db := makeFwdPkgDB(t, "")
+	ch1 := lnwire.NewShortChanIDFromInt(1)
+	ch2 := lnwire.NewShortChanIDFromInt(2)
+	packager := chanstate.NewChannelPackager(ch1)
+	missingPackager := chanstate.NewChannelPackager(ch2)
+
+	// Empty height list is a no-op even before the root bucket exists.
+	err := kvdb.Update(db, func(tx kvdb.RwTx) error {
+		return packager.RemovePkgs(tx)
+	}, func() {})
+	require.NoError(t, err)
+
+	// Add 5 packages at heights 1..5.
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		for h := uint64(1); h <= 5; h++ {
+			pkg := chanstate.NewFwdPkg(ch1, h, nil, nil)
+			if err := packager.AddFwdPkg(tx, pkg); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}, func() {})
+	require.NoError(t, err)
+
+	// Remove heights 1, 3, and 5 in one call; heights 2 and 4 must remain.
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		return packager.RemovePkgs(tx, 1, 3, 5)
+	}, func() {})
+	require.NoError(t, err)
+
+	remaining := loadFwdPkgs(t, db, packager)
+	require.Len(t, remaining, 2)
+	require.Equal(t, uint64(2), remaining[0].Height)
+	require.Equal(t, uint64(4), remaining[1].Height)
+
+	// Attempting to remove a non-existent height returns ErrBucketNotFound.
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		return packager.RemovePkgs(tx, 2, 999)
+	}, func() {})
+	require.ErrorIs(t, err, kvdb.ErrBucketNotFound)
+
+	// Because the transaction aborted, height 2 must still be present.
+	remaining = loadFwdPkgs(t, db, packager)
+	require.Len(t, remaining, 2)
+
+	// Attempting to remove from a missing source bucket returns
+	// ErrCorruptedFwdPkg.
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		return missingPackager.RemovePkgs(tx, 1)
+	}, func() {})
+	require.ErrorIs(t, err, chanstate.ErrCorruptedFwdPkg)
+}
+
+// BenchmarkLoadCompletedFwdPkgHeights compares full deserialization via
+// LoadFwdPkgs against the metadata-only LoadCompletedFwdPkgHeights scan across
+// a channel with 500 completed forwarding packages containing HTLC payloads.
+func BenchmarkLoadCompletedFwdPkgHeights(b *testing.B) {
+	const numPkgs = 500
+
+	db, cleanup, err := kvdb.GetTestBackend(b.TempDir(), "fwdpkg")
+	require.NoError(b, err)
+	b.Cleanup(cleanup)
+
+	scid := lnwire.NewShortChanIDFromInt(1)
+	packager := chanstate.NewChannelPackager(scid)
+	adds := testAdds()
+	settleFails := testSettleFails()
+
+	err = kvdb.Update(db, func(tx kvdb.RwTx) error {
+		for h := uint64(1); h <= numPkgs; h++ {
+			pkg := chanstate.NewFwdPkg(scid, h, adds, settleFails)
+			if err := packager.AddFwdPkg(tx, pkg); err != nil {
+				return err
+			}
+			err := packager.SetFwdFilter(tx, h, pkg.FwdFilter)
+			if err != nil {
+				return err
+			}
+
+			for i := range adds {
+				err := packager.AckAddHtlcs(
+					tx, chanstate.AddRef{
+						Height: h,
+						Index:  uint16(i),
+					},
+				)
+				if err != nil {
+					return err
+				}
+			}
+
+			for i := range settleFails {
+				err := packager.AckSettleFails(
+					tx, chanstate.SettleFailRef{
+						Source: scid,
+						Height: h,
+						Index:  uint16(i),
+					},
+				)
+				if err != nil {
+					return err
+				}
+			}
+		}
+
+		return nil
+	}, func() {})
+	require.NoError(b, err)
+
+	b.Run("LoadFwdPkgs", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+
+		for range b.N {
+			var completed int
+			err := kvdb.View(db, func(tx kvdb.RTx) error {
+				pkgs, err := packager.LoadFwdPkgs(tx)
+				if err != nil {
+					return err
+				}
+				for _, pkg := range pkgs {
+					if pkg.State ==
+						chanstate.FwdStateCompleted {
+
+						completed++
+					}
+				}
+
+				return nil
+			}, func() {
+				completed = 0
+			})
+			require.NoError(b, err)
+			require.Equal(b, numPkgs, completed)
+		}
+	})
+
+	b.Run("LoadCompletedFwdPkgHeights", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+
+		for range b.N {
+			var heights []uint64
+			err := kvdb.View(db, func(tx kvdb.RTx) error {
+				var err error
+				heights, err = packager.
+					LoadCompletedFwdPkgHeights(tx)
+
+				return err
+			}, func() {
+				heights = nil
+			})
+			require.NoError(b, err)
+			require.Len(b, heights, numPkgs)
+		}
+	})
+}
+
 // makeFwdPkgDB initializes a test database for forwarding packages. If the
 // provided path is an empty, it will create a temp dir/file to use.
-func makeFwdPkgDB(t *testing.T, path string) kvdb.Backend { // nolint:unparam
+func makeFwdPkgDB(t testing.TB, path string) kvdb.Backend { //nolint:unparam
 	if path == "" {
 		path = filepath.Join(t.TempDir(), "fwdpkg.db")
 	}

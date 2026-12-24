@@ -876,6 +876,7 @@ func (r *rpcServer) addDeps(ctx context.Context, s *server,
 		s.getNodeAnnouncement, s.updateAndBroadcastSelfNode, parseAddr,
 		rpcsLog, s.aliasMgr, r.implCfg.AuxDataParser,
 		invoiceHtlcModifier, offerCreator, bolt12Backend,
+		s.paymentSequencer.NextID,
 	)
 	if err != nil {
 		return err

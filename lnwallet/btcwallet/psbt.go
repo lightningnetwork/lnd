@@ -291,22 +291,29 @@ func (b *BtcWallet) evaluateSpendablePsbtOrigin(ctx context.Context,
 	}, true, nil
 }
 
-// extractPsbtInputTweaks parses lnd's proprietary single or double key tweaks
+// extractPsbtInputTweaks parses lnd's proprietary single and double key tweaks
 // from in.Unknowns because pinned btcwallet PsbtManager only accepts explicit
 // InputTweaks options and ignores Unknowns tweak records.
+//
+// Both tweaks can be present at once: second-level HTLC signing for aux
+// channels attaches the revocation (double) tweak and the per-HTLC-index
+// (single) tweak. They are collected whatever order they appear in, so the
+// PSBT path derives the same key as the direct signing path.
 func extractPsbtInputTweaks(in *psbt.PInput) ([]byte, *btcec.PrivateKey) {
+	var (
+		singleTweak []byte
+		doubleTweak *btcec.PrivateKey
+	)
 	for _, u := range in.Unknowns {
 		if bytes.Equal(u.Key, PsbtKeyTypeInputSignatureTweakSingle) {
-			return u.Value, nil
+			singleTweak = u.Value
 		}
 		if bytes.Equal(u.Key, PsbtKeyTypeInputSignatureTweakDouble) {
-			doubleTweak, _ := btcec.PrivKeyFromBytes(u.Value)
-
-			return nil, doubleTweak
+			doubleTweak, _ = btcec.PrivKeyFromBytes(u.Value)
 		}
 	}
 
-	return nil, nil
+	return singleTweak, doubleTweak
 }
 
 // preparePsbtInput converts lnd's proprietary key tweaks into InputTweaks,
@@ -319,11 +326,14 @@ func (b *BtcWallet) preparePsbtInput(ctx context.Context, idx int,
 
 	singleTweak, doubleTweak := extractPsbtInputTweaks(origIn)
 
+	// A single tweak on its own does not depend on the base public key.
+	// Together with a double tweak it is folded into the combined tweak
+	// that is built below, once the base public key is known.
 	var (
 		selectedTweak wallet.KeyTweak
 		haveTweak     bool
 	)
-	if singleTweak != nil {
+	if singleTweak != nil && doubleTweak == nil {
 		var err error
 		selectedTweak, err = buildKeyTweak(nil, singleTweak, nil)
 		if err != nil {
@@ -377,7 +387,7 @@ func (b *BtcWallet) preparePsbtInput(ctx context.Context, idx int,
 
 			if !haveTweak && needDoublePub {
 				selectedTweak, err = buildKeyTweak(
-					match.basePub, nil, doubleTweak,
+					match.basePub, singleTweak, doubleTweak,
 				)
 				if err != nil {
 					return psbtPreparedInput{}, fmt.Errorf(

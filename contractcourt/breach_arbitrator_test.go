@@ -3728,7 +3728,7 @@ func TestUpdateBreachInfoCountsFinalTaprootRevokedFunds(t *testing.T) {
 			SpendingTx:        &wire.MsgTx{TxIn: []*wire.TxIn{{}}},
 			SpenderInputIndex: 0,
 		},
-	}})
+	}}, fn.None[lnwallet.AuxContractResolver]())
 
 	// Assert: The amount contributes to both the total and revoked-funds
 	// tallies and is removed from the remaining breach set.
@@ -3784,7 +3784,7 @@ func TestUpdateBreachInfoSecondLevelConversionNoAlias(t *testing.T) {
 			SpenderInputIndex: 0,
 			SpendingHeight:    42,
 		},
-	}})
+	}}, fn.None[lnwallet.AuxContractResolver]())
 
 	updateBreachInfo(breachInfo, []spend{{
 		index: 0,
@@ -3792,7 +3792,7 @@ func TestUpdateBreachInfoSecondLevelConversionNoAlias(t *testing.T) {
 			SpendingTx:        &wire.MsgTx{TxIn: []*wire.TxIn{{}}},
 			SpenderInputIndex: 0,
 		},
-	}})
+	}}, fn.None[lnwallet.AuxContractResolver]())
 
 	// Assert: The converted output keeps its own second-level tweak and
 	// output, while the original HTLC output remains untouched.
@@ -3959,11 +3959,14 @@ func testSecondLevelRevokeSig(t *testing.T,
 		},
 	}
 
+	noAux := fn.None[lnwallet.AuxContractResolver]()
 	if sameUpdate {
-		updateBreachInfo(breachInfo, []spend{conversion, removal})
+		updateBreachInfo(
+			breachInfo, []spend{conversion, removal}, noAux,
+		)
 	} else {
-		updateBreachInfo(breachInfo, []spend{conversion})
-		updateBreachInfo(breachInfo, []spend{removal})
+		updateBreachInfo(breachInfo, []spend{conversion}, noAux)
+		updateBreachInfo(breachInfo, []spend{removal}, noAux)
 	}
 
 	// Assert: Sign a justice transaction that spends the converted output,

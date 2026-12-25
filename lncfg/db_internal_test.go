@@ -2,13 +2,17 @@ package lncfg
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btclog/v2"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/kvdb/sqlite"
+	"github.com/lightningnetwork/lnd/sqldb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -257,4 +261,182 @@ func TestNativeSQLWalletRejectsLegacyBoltError(t *testing.T) {
 
 	// Assert startup refuses with migration guidance instead of opening.
 	require.ErrorContains(t, err, "automatic migration is not supported")
+}
+
+// TestCompactSqliteDB verifies that compacting a SQLite database shrinks its
+// file after data was deleted, and that databases which can't be compacted are
+// left alone.
+func TestCompactSqliteDB(t *testing.T) {
+	t.Parallel()
+
+	const (
+		numRows = 2 * sqliteCompactBatchPages
+		numKept = 10
+	)
+
+	// createDB creates a database with the given auto_vacuum mode and
+	// deletes all but a few of its rows, then returns the path of the file.
+	createDB := func(t *testing.T, autoVacuum string) string {
+		dbPath := filepath.Join(t.TempDir(), SqliteChannelDBName)
+		db, err := sql.Open("sqlite", fmt.Sprintf(
+			"%s?_pragma=auto_vacuum=%s&_pragma=journal_mode=WAL&"+
+				"_pragma=synchronous=off", dbPath, autoVacuum,
+		))
+		require.NoError(t, err)
+
+		_, err = db.Exec("CREATE TABLE kv (id INTEGER PRIMARY KEY, " +
+			"value BLOB)")
+		require.NoError(t, err)
+
+		// Only a single row of this size fits on a page, so more than
+		// one batch is needed to release all of them.
+		_, err = db.Exec("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL "+
+			"SELECT i+1 FROM c WHERE i < ?) INSERT INTO kv "+
+			"SELECT i, zeroblob(3000) FROM c", numRows)
+		require.NoError(t, err)
+
+		// Keep the last rows, so that used pages must be moved before
+		// the file can be truncated.
+		_, err = db.Exec(
+			"DELETE FROM kv WHERE id <= ?", numRows-numKept,
+		)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+
+		return dbPath
+	}
+
+	fileSize := func(t *testing.T, dbPath string) int64 {
+		info, err := os.Stat(dbPath)
+		require.NoError(t, err)
+
+		return info.Size()
+	}
+
+	t.Run("incremental", func(t *testing.T) {
+		t.Parallel()
+
+		dbPath := createDB(t, "incremental")
+		sizeBefore := fileSize(t, dbPath)
+
+		err := compactSqliteDB(
+			t.Context(), nil, dbPath, time.Second, btclog.Disabled,
+		)
+		require.NoError(t, err)
+		require.Less(t, fileSize(t, dbPath), sizeBefore/100)
+
+		// The remaining data must be intact.
+		db, err := sql.Open("sqlite", dbPath)
+		require.NoError(t, err)
+		defer db.Close()
+
+		var numLeft int
+		err = db.QueryRow(
+			"SELECT COUNT(*) FROM kv WHERE value = zeroblob(3000)",
+		).Scan(&numLeft)
+		require.NoError(t, err)
+		require.Equal(t, numKept, numLeft)
+
+		var integrity string
+		err = db.QueryRow("PRAGMA integrity_check").Scan(&integrity)
+		require.NoError(t, err)
+		require.Equal(t, "ok", integrity)
+	})
+
+	t.Run("no auto vacuum", func(t *testing.T) {
+		t.Parallel()
+
+		dbPath := createDB(t, "none")
+		sizeBefore := fileSize(t, dbPath)
+
+		err := compactSqliteDB(
+			t.Context(), nil, dbPath, time.Second, btclog.Disabled,
+		)
+		require.NoError(t, err)
+		require.Equal(t, sizeBefore, fileSize(t, dbPath))
+	})
+
+	t.Run("shutdown", func(t *testing.T) {
+		t.Parallel()
+
+		dbPath := createDB(t, "incremental")
+		sizeBefore := fileSize(t, dbPath)
+
+		quit := make(chan struct{})
+		close(quit)
+		err := compactSqliteDB(
+			t.Context(), quit, dbPath, time.Second, btclog.Disabled,
+		)
+		require.ErrorContains(t, err, "shutting down")
+		require.Equal(t, sizeBefore, fileSize(t, dbPath))
+	})
+
+	t.Run("missing file", func(t *testing.T) {
+		t.Parallel()
+
+		dbPath := filepath.Join(t.TempDir(), SqliteChannelDBName)
+		err := compactSqliteDB(
+			t.Context(), nil, dbPath, time.Second, btclog.Disabled,
+		)
+		require.NoError(t, err)
+		require.NoFileExists(t, dbPath)
+	})
+}
+
+// TestGetBackendsSqliteAutoCompact verifies that opening the SQLite backends
+// only compacts the database files if db.sqlite-auto-compact is set.
+func TestGetBackendsSqliteAutoCompact(t *testing.T) {
+	t.Parallel()
+
+	if !kvdb.SqliteBackend {
+		t.Skip("kvdb_sqlite build tag not set")
+	}
+
+	for _, autoCompact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("%v", autoCompact), func(t *testing.T) {
+			t.Parallel()
+
+			cfg := DefaultDB()
+			cfg.Backend = SqliteBackend
+			cfg.UseNativeSQL = true
+			cfg.SqliteAutoCompact = autoCompact
+
+			// Leave free pages behind in the native SQL database,
+			// which is created with lnd's own settings.
+			tmpDir := t.TempDir()
+			require.NoError(t, cfg.Init(t.Context(), tmpDir))
+			store, err := sqldb.NewSqliteStore(
+				cfg.Sqlite,
+				filepath.Join(tmpDir, SqliteNativeDBName),
+			)
+			require.NoError(t, err)
+			for _, stmt := range []string{
+				"CREATE TABLE test (value BLOB)",
+				"INSERT INTO test VALUES (zeroblob(1000000))",
+				"DELETE FROM test",
+			} {
+				_, err := store.DB.Exec(stmt)
+				require.NoError(t, err)
+			}
+			require.NoError(t, store.DB.Close())
+
+			backends, err := cfg.GetBackends(
+				t.Context(), nil, tmpDir, tmpDir, tmpDir, false,
+				false, btclog.Disabled,
+			)
+			require.NoError(t, err)
+			defer func() {
+				for _, closeFunc := range backends.CloseFuncs {
+					require.NoError(t, closeFunc())
+				}
+			}()
+
+			var freePages int
+			err = backends.NativeSQLStore.GetBaseDB().QueryRow(
+				"PRAGMA freelist_count",
+			).Scan(&freePages)
+			require.NoError(t, err)
+			require.Equal(t, autoCompact, freePages == 0)
+		})
+	}
 }

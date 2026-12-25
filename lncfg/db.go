@@ -52,6 +52,17 @@ const (
 
 	defaultPostgresMaxConnections = 50
 
+	// sqliteAutoVacuumIncremental is the value that SQLite's auto_vacuum
+	// pragma reports for a database that tracks its free pages, but only
+	// releases them when asked to with the incremental_vacuum pragma.
+	sqliteAutoVacuumIncremental = 2
+
+	// sqliteCompactBatchPages is the number of free pages that are released
+	// per transaction when compacting a SQLite database. Using batches
+	// allows the WAL file to be checkpointed in between, so it doesn't grow
+	// with the total number of free pages.
+	sqliteCompactBatchPages = 10_000
+
 	// NSChannelDB is the namespace name that we use for the combined graph
 	// and channel state DB.
 	NSChannelDB = "channeldb"
@@ -98,6 +109,8 @@ type DB struct {
 	Postgres *sqldb.PostgresConfig `group:"postgres" namespace:"postgres" description:"Postgres settings."`
 
 	Sqlite *sqldb.SqliteConfig `group:"sqlite" namespace:"sqlite" description:"Sqlite settings."`
+
+	SqliteAutoCompact bool `long:"sqlite-auto-compact" description:"Whether the SQLite databases used within lnd should automatically be compacted on every startup. This returns the disk space of deleted data to the file system. Startup is blocked until the compaction is complete, which can take a long time if a lot of data was deleted. This option has no effect if the sqlite backend is not in use."`
 
 	UseNativeSQL bool `long:"use-native-sql" description:"If set to true, native SQL will be used instead of KV emulation for tables that support it. Subsystems which support native SQL tables: Invoices, Graph."`
 
@@ -584,6 +597,31 @@ func (db *DB) GetBackends(ctx context.Context, quit <-chan struct{}, chanDBPath,
 		// users to native SQL.
 		sqliteConfig := GetSqliteConfigKVDB(db.Sqlite)
 		sqliteConfig.Quit = quit
+
+		// Compact the database files before opening any of the
+		// backends below, so that there are no other connections that
+		// compete for the write lock.
+		if db.SqliteAutoCompact {
+			dbPaths := []string{
+				filepath.Join(chanDBPath, SqliteChannelDBName),
+				filepath.Join(chanDBPath, SqliteNativeDBName),
+				filepath.Join(walletDBPath, SqliteChainDBName),
+				filepath.Join(
+					towerServerDBPath, SqliteTowerDBName,
+				),
+			}
+			for _, dbPath := range dbPaths {
+				err := compactSqliteDB(
+					ctx, quit, dbPath,
+					db.Sqlite.BusyTimeout, logger,
+				)
+				if err != nil {
+					return nil, fmt.Errorf("error "+
+						"compacting sqlite DB %s: %w",
+						dbPath, err)
+				}
+			}
+		}
 
 		// Note that for sqlite, we put kv tables for the channel.db,
 		// wtclient.db and sphinxreplay.db all in the channel.sqlite db.
@@ -1299,6 +1337,110 @@ func SignetChallengeDigest(challenge []byte) []byte {
 	_ = wire.WriteVarBytes(&buf, 0, challenge)
 
 	return chainhash.DoubleHashB(buf.Bytes())
+}
+
+// compactSqliteDB returns the free pages of the SQLite database at dbPath to
+// the file system. SQLite keeps the pages of deleted data in the database file
+// for later reuse, so without this the file never shrinks. A database file that
+// doesn't exist is skipped.
+func compactSqliteDB(ctx context.Context, quit <-chan struct{}, dbPath string,
+	busyTimeout time.Duration, logger btclog.Logger) error {
+
+	if !lnrpc.FileExists(dbPath) {
+		return nil
+	}
+
+	// Use the same durability settings that lnd uses by default for its
+	// SQLite databases.
+	sqliteOptions := make(url.Values)
+	for _, option := range []string{
+		fmt.Sprintf("busy_timeout=%d", busyTimeout.Milliseconds()),
+		"synchronous=full",
+		"fullfsync=true",
+	} {
+		sqliteOptions.Add("_pragma", option)
+	}
+
+	db, err := sql.Open("sqlite", dbPath+"?"+sqliteOptions.Encode())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+	db.SetMaxOpenConns(1)
+
+	queryPragma := func(name string) (int64, error) {
+		var value int64
+		err := db.QueryRowContext(ctx, "PRAGMA "+name).Scan(&value)
+
+		return value, err
+	}
+
+	freePages, err := queryPragma("freelist_count")
+	if err != nil {
+		return err
+	}
+	if freePages == 0 {
+		return nil
+	}
+
+	// The auto_vacuum mode of a database is fixed once it has tables. If it
+	// isn't incremental, then incremental_vacuum is a no-op.
+	autoVacuum, err := queryPragma("auto_vacuum")
+	if err != nil {
+		return err
+	}
+	if autoVacuum != sqliteAutoVacuumIncremental {
+		logger.Warnf("Skipping compaction of %s, which wasn't created "+
+			"with auto_vacuum=incremental", dbPath)
+
+		return nil
+	}
+
+	pageSize, err := queryPragma("page_size")
+	if err != nil {
+		return err
+	}
+
+	logger.Infof("Compacting %s, releasing %d bytes of free space", dbPath,
+		freePages*pageSize)
+
+	start := time.Now()
+	for freePages > 0 {
+		// Every batch is its own transaction, so it is safe to stop in
+		// between. The next startup continues where we left off.
+		select {
+		case <-quit:
+			return errors.New("shutting down")
+		default:
+		}
+
+		_, err := db.ExecContext(ctx, fmt.Sprintf(
+			"PRAGMA incremental_vacuum(%d)",
+			sqliteCompactBatchPages,
+		))
+		if err != nil {
+			return err
+		}
+
+		remaining, err := queryPragma("freelist_count")
+		if err != nil {
+			return err
+		}
+		if remaining >= freePages {
+			return fmt.Errorf("no progress with %d free pages left",
+				remaining)
+		}
+		freePages = remaining
+
+		logger.Debugf("Compacting %s, %d free pages left", dbPath,
+			freePages)
+	}
+
+	logger.Infof("Compacted %s in %v", dbPath, time.Since(start))
+
+	return nil
 }
 
 // warnExistingBoltDBs checks if there is an existing bbolt database in the

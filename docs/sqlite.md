@@ -50,8 +50,31 @@ fullfsync=true // Only meaningful on a Mac.
 
 ## Auto-compaction
 
-To activate auto-compaction on startup, the `incremental_vacuum` pragma option
-should be used:
+SQLite keeps the disk space of deleted data in the database file and reuses it
+for new data. This means that the file does not shrink on its own after deleting
+data, for example with `lncli deletepayments` or `lncli deletefwdhistory`.
+
+To return this space to the file system, set the following option and restart
+`lnd`:
+```
+db.sqlite-auto-compact=true
+```
+
+The database files are then compacted once on every startup, before `lnd` opens
+them. Startup is blocked until the compaction is complete, which can take a long
+time if a lot of data was deleted. Interrupting it is safe, the next startup
+continues where it left off. Note that:
+
+* Only the space of data that was actually deleted can be returned. The state of
+  channels that were closed with the sqlite backend, including their revocation
+  logs, is currently kept in `channel.sqlite`.
+* A database that was not created with `auto_vacuum=incremental` is skipped with
+  a warning.
+* The `wallet.sqlite` and `neutrino.sqlite` files are not compacted.
+
+Alternatively, the `incremental_vacuum` pragma option can be used. It is run for
+every new database connection, not only on startup, and needs the write lock of
+the database each time:
 ```
 // Use N to restrict the maximum number of pages to be removed from the 
 // freelist.
@@ -68,5 +91,5 @@ db.backend=sqlite
 db.sqlite.timeout=0
 db.sqlite.busytimeout=10s
 db.sqlite.pragmaoptions=temp_store=memory
-db.sqlite.pragmaoptions=incremental_vacuum
+db.sqlite-auto-compact=true
 ```

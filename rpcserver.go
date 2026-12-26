@@ -3055,7 +3055,7 @@ func (r *rpcServer) CloseChannel(in *lnrpc.CloseChannelRequest,
 		}
 
 		maxFee := chainfee.SatPerKVByte(
-			in.MaxFeePerVbyte * 1000,
+			in.GetMaxFeePerVbyte() * 1000,
 		).FeePerKWeight()
 
 		// In case the max fee was specified, we check if it's less than
@@ -3099,7 +3099,7 @@ func (r *rpcServer) CloseChannel(in *lnrpc.CloseChannelRequest,
 			)
 		} else {
 			maxFee := chainfee.SatPerKVByte(
-				in.MaxFeePerVbyte * 1000,
+				in.GetMaxFeePerVbyte() * 1000,
 			).FeePerKWeight()
 			updateChan, errChan = r.server.htlcSwitch.CloseLink(
 				updateStream.Context(), chanPoint,

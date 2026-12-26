@@ -2197,10 +2197,14 @@ message CloseChannelRequest {
         uint64 sat_per_vbyte = 6;
     }
 
-    // The maximum fee rate the closer is willing to pay.
-    //
-    // NOTE: This field is only respected if we're the initiator of the channel.
-    uint64 max_fee_per_vbyte = 7;
+    // An optional maximum fee rate the closer is willing to pay.
+    oneof max_fee_rate {
+        // The maximum fee rate in sat/vbyte the closer is willing to pay.
+        //
+        // NOTE: This field is only respected if we're the initiator of the
+        // channel.
+        uint64 max_fee_per_vbyte = 7;
+    }
 
     // If true, then the rpc call will not block while it awaits a closing txid
     // to be broadcasted to the mempool. To obtain the closing tx one has to

@@ -7150,10 +7150,12 @@ type CloseChannelRequest struct {
 	//
 	//	*CloseChannelRequest_SatPerVbyte
 	ManualFeeRate isCloseChannelRequest_ManualFeeRate `protobuf_oneof:"manual_fee_rate"`
-	// The maximum fee rate the closer is willing to pay.
+	// An optional maximum fee rate the closer is willing to pay.
 	//
-	// NOTE: This field is only respected if we're the initiator of the channel.
-	MaxFeePerVbyte uint64 `protobuf:"varint,7,opt,name=max_fee_per_vbyte,json=maxFeePerVbyte,proto3" json:"max_fee_per_vbyte,omitempty"`
+	// Types that are valid to be assigned to MaxFeeRate:
+	//
+	//	*CloseChannelRequest_MaxFeePerVbyte
+	MaxFeeRate isCloseChannelRequest_MaxFeeRate `protobuf_oneof:"max_fee_rate"`
 	// If true, then the rpc call will not block while it awaits a closing txid
 	// to be broadcasted to the mempool. To obtain the closing tx one has to
 	// listen to the stream for the particular updates. Moreover if a coop close
@@ -7248,9 +7250,18 @@ func (x *CloseChannelRequest) GetSatPerVbyte() uint64 {
 	return 0
 }
 
+func (x *CloseChannelRequest) GetMaxFeeRate() isCloseChannelRequest_MaxFeeRate {
+	if x != nil {
+		return x.MaxFeeRate
+	}
+	return nil
+}
+
 func (x *CloseChannelRequest) GetMaxFeePerVbyte() uint64 {
 	if x != nil {
-		return x.MaxFeePerVbyte
+		if x, ok := x.MaxFeeRate.(*CloseChannelRequest_MaxFeePerVbyte); ok {
+			return x.MaxFeePerVbyte
+		}
 	}
 	return 0
 }
@@ -7273,6 +7284,20 @@ type CloseChannelRequest_SatPerVbyte struct {
 }
 
 func (*CloseChannelRequest_SatPerVbyte) isCloseChannelRequest_ManualFeeRate() {}
+
+type isCloseChannelRequest_MaxFeeRate interface {
+	isCloseChannelRequest_MaxFeeRate()
+}
+
+type CloseChannelRequest_MaxFeePerVbyte struct {
+	// The maximum fee rate in sat/vbyte the closer is willing to pay.
+	//
+	// NOTE: This field is only respected if we're the initiator of the
+	// channel.
+	MaxFeePerVbyte uint64 `protobuf:"varint,7,opt,name=max_fee_per_vbyte,json=maxFeePerVbyte,proto3,oneof"`
+}
+
+func (*CloseChannelRequest_MaxFeePerVbyte) isCloseChannelRequest_MaxFeeRate() {}
 
 type CloseStatusUpdate struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -19866,7 +19891,7 @@ const file_lightning_proto_rawDesc = "" +
 	"\asuccess\x18\x02 \x01(\bR\asuccess\x12@\n" +
 	"\x12local_close_output\x18\x03 \x01(\v2\x12.lnrpc.CloseOutputR\x10localCloseOutput\x12B\n" +
 	"\x13remote_close_output\x18\x04 \x01(\v2\x12.lnrpc.CloseOutputR\x11remoteCloseOutput\x12A\n" +
-	"\x12additional_outputs\x18\x05 \x03(\v2\x12.lnrpc.CloseOutputR\x11additionalOutputs\"\xd4\x02\n" +
+	"\x12additional_outputs\x18\x05 \x03(\v2\x12.lnrpc.CloseOutputR\x11additionalOutputs\"\xe6\x02\n" +
 	"\x13CloseChannelRequest\x128\n" +
 	"\rchannel_point\x18\x01 \x01(\v2\x13.lnrpc.ChannelPointR\fchannelPoint\x12\x14\n" +
 	"\x05force\x18\x02 \x01(\bR\x05force\x12\x1f\n" +
@@ -19875,10 +19900,11 @@ const file_lightning_proto_rawDesc = "" +
 	"\fsat_per_byte\x18\x04 \x01(\x03B\x02\x18\x01R\n" +
 	"satPerByte\x12)\n" +
 	"\x10delivery_address\x18\x05 \x01(\tR\x0fdeliveryAddress\x12$\n" +
-	"\rsat_per_vbyte\x18\x06 \x01(\x04H\x00R\vsatPerVbyte\x12)\n" +
-	"\x11max_fee_per_vbyte\x18\a \x01(\x04R\x0emaxFeePerVbyte\x12\x17\n" +
+	"\rsat_per_vbyte\x18\x06 \x01(\x04H\x00R\vsatPerVbyte\x12+\n" +
+	"\x11max_fee_per_vbyte\x18\a \x01(\x04H\x01R\x0emaxFeePerVbyte\x12\x17\n" +
 	"\ano_wait\x18\b \x01(\bR\x06noWaitB\x11\n" +
-	"\x0fmanual_fee_rate\"\xd3\x01\n" +
+	"\x0fmanual_fee_rateB\x0e\n" +
+	"\fmax_fee_rate\"\xd3\x01\n" +
 	"\x11CloseStatusUpdate\x12;\n" +
 	"\rclose_pending\x18\x01 \x01(\v2\x14.lnrpc.PendingUpdateH\x00R\fclosePending\x12:\n" +
 	"\n" +
@@ -21717,6 +21743,7 @@ func file_lightning_proto_init() {
 	}
 	file_lightning_proto_msgTypes[69].OneofWrappers = []any{
 		(*CloseChannelRequest_SatPerVbyte)(nil),
+		(*CloseChannelRequest_MaxFeePerVbyte)(nil),
 	}
 	file_lightning_proto_msgTypes[70].OneofWrappers = []any{
 		(*CloseStatusUpdate_ClosePending)(nil),

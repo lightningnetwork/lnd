@@ -1114,7 +1114,9 @@ func closeChannel(ctx *cli.Context) error {
 			SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
 		},
 		DeliveryAddress: ctx.String("delivery_addr"),
-		MaxFeePerVbyte:  ctx.Uint64("max_fee_rate"),
+		MaxFeeRate: &lnrpc.CloseChannelRequest_MaxFeePerVbyte{
+			MaxFeePerVbyte: ctx.Uint64("max_fee_rate"),
+		},
 		// This makes sure that a coop close will also be executed if
 		// active HTLCs are present on the channel.
 		NoWait: true,

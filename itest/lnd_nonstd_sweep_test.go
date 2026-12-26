@@ -86,9 +86,11 @@ func testNonStdSweepInner(ht *lntest.HarnessTest, address string) {
 	// Make Carol call SendCoins with the SendAll flag and the created
 	// address.
 	sendReq := &lnrpc.SendCoinsRequest{
-		Addr:        address,
-		SatPerVbyte: 1,
-		SendAll:     true,
+		Addr: address,
+		ManualFeeRate: &lnrpc.SendCoinsRequest_SatPerVbyte{
+			SatPerVbyte: 1,
+		},
+		SendAll: true,
 	}
 
 	// If a non-standard transaction was created, then this SendCoins call

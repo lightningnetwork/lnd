@@ -314,8 +314,10 @@ func openChannel(ctx *cli.Context) error {
 
 	minConfs := int32(ctx.Uint64("min_confs"))
 	req := &lnrpc.OpenChannelRequest{
-		TargetConf:                 int32(ctx.Int64("conf_target")),
-		SatPerVbyte:                ctx.Uint64("sat_per_vbyte"),
+		TargetConf: int32(ctx.Int64("conf_target")),
+		ManualFeeRate: &lnrpc.OpenChannelRequest_SatPerVbyte{
+			SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
+		},
 		MinHtlcMsat:                ctx.Int64("min_htlc_msat"),
 		RemoteCsvDelay:             uint32(ctx.Uint64("remote_csv_delay")),
 		MinConfs:                   minConfs,
@@ -857,8 +859,10 @@ func batchOpenChannel(ctx *cli.Context) error {
 
 	minConfs := int32(ctx.Uint64("min_confs"))
 	req := &lnrpc.BatchOpenChannelRequest{
-		TargetConf:            int32(ctx.Int64("conf_target")),
-		SatPerVbyte:           int64(ctx.Uint64("sat_per_vbyte")),
+		TargetConf: int32(ctx.Int64("conf_target")),
+		ManualFeeRate: &lnrpc.BatchOpenChannelRequest_SatPerVbyte{
+			SatPerVbyte: int64(ctx.Uint64("sat_per_vbyte")),
+		},
 		MinConfs:              minConfs,
 		SpendUnconfirmed:      minConfs == 0,
 		Label:                 ctx.String("label"),
@@ -1062,7 +1066,7 @@ func checkPsbtFlags(req *lnrpc.OpenChannelRequest) error {
 		return fmt.Errorf("specifying minimum confirmations for PSBT " +
 			"funding is not supported")
 	}
-	if req.TargetConf != 0 || req.SatPerVbyte != 0 {
+	if req.TargetConf != 0 || req.GetSatPerVbyte() != 0 {
 		return fmt.Errorf("setting fee estimation parameters not " +
 			"supported for PSBT funding")
 	}

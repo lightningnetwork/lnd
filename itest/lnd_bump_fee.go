@@ -399,8 +399,10 @@ func runBumpFee(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 	bumpFeeReq = &walletrpc.BumpFeeRequest{
 		Outpoint: op,
 		// We use a force param to create the sweeping tx immediately.
-		Immediate:   true,
-		SatPerVbyte: testFeeRate,
+		Immediate: true,
+		ManualFeeRate: &walletrpc.BumpFeeRequest_SatPerVbyte{
+			SatPerVbyte: testFeeRate,
+		},
 	}
 	alice.RPC.BumpFee(bumpFeeReq)
 
@@ -533,8 +535,10 @@ func runBumpFee(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 	bumpFeeReq = &walletrpc.BumpFeeRequest{
 		Outpoint: op,
 		// We use a force param to create the sweeping tx immediately.
-		Immediate:   true,
-		SatPerVbyte: startFeeRate,
+		Immediate: true,
+		ManualFeeRate: &walletrpc.BumpFeeRequest_SatPerVbyte{
+			SatPerVbyte: startFeeRate,
+		},
 		// The budget and the deadline delta must be set together.
 		Budget:        smallBudget,
 		DeadlineDelta: 1,

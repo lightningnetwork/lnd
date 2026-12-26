@@ -3490,12 +3490,12 @@ type BumpFeeRequest struct {
 	//
 	// Deprecated: Marked as deprecated in walletrpc/walletkit.proto.
 	Force bool `protobuf:"varint,4,opt,name=force,proto3" json:"force,omitempty"`
+	// An optional starting fee rate for the fee function.
 	//
-	//Optional. The starting fee rate, expressed in sat/vbyte, that will be used
-	//to spend the input with initially. This value will be used by the sweeper's
-	//fee function as its starting fee rate. When not set, the sweeper will use
-	//the estimated fee rate using the `target_conf` as the starting fee rate.
-	SatPerVbyte uint64 `protobuf:"varint,5,opt,name=sat_per_vbyte,json=satPerVbyte,proto3" json:"sat_per_vbyte,omitempty"`
+	// Types that are valid to be assigned to ManualFeeRate:
+	//
+	//	*BumpFeeRequest_SatPerVbyte
+	ManualFeeRate isBumpFeeRequest_ManualFeeRate `protobuf_oneof:"manual_fee_rate"`
 	//
 	//Optional. Whether this input will be swept immediately. When set to true,
 	//the sweeper will sweep this input without waiting for the next block.
@@ -3577,9 +3577,18 @@ func (x *BumpFeeRequest) GetForce() bool {
 	return false
 }
 
+func (x *BumpFeeRequest) GetManualFeeRate() isBumpFeeRequest_ManualFeeRate {
+	if x != nil {
+		return x.ManualFeeRate
+	}
+	return nil
+}
+
 func (x *BumpFeeRequest) GetSatPerVbyte() uint64 {
 	if x != nil {
-		return x.SatPerVbyte
+		if x, ok := x.ManualFeeRate.(*BumpFeeRequest_SatPerVbyte); ok {
+			return x.SatPerVbyte
+		}
 	}
 	return 0
 }
@@ -3604,6 +3613,22 @@ func (x *BumpFeeRequest) GetDeadlineDelta() uint32 {
 	}
 	return 0
 }
+
+type isBumpFeeRequest_ManualFeeRate interface {
+	isBumpFeeRequest_ManualFeeRate()
+}
+
+type BumpFeeRequest_SatPerVbyte struct {
+	//
+	//Optional. The starting fee rate, expressed in sat/vbyte, that will be
+	//used to spend the input with initially. This value will be used by the
+	//sweeper's fee function as its starting fee rate. When not set, the
+	//sweeper will use the estimated fee rate using the `target_conf` as the
+	//starting fee rate.
+	SatPerVbyte uint64 `protobuf:"varint,5,opt,name=sat_per_vbyte,json=satPerVbyte,proto3,oneof"`
+}
+
+func (*BumpFeeRequest_SatPerVbyte) isBumpFeeRequest_ManualFeeRate() {}
 
 type BumpFeeResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -5228,18 +5253,19 @@ const file_walletrpc_walletkit_proto_rawDesc = "" +
 	"\x0fmaturity_height\x18\x0f \x01(\rR\x0ematurityHeight\"\x16\n" +
 	"\x14PendingSweepsRequest\"W\n" +
 	"\x15PendingSweepsResponse\x12>\n" +
-	"\x0epending_sweeps\x18\x01 \x03(\v2\x17.walletrpc.PendingSweepR\rpendingSweeps\"\x9f\x02\n" +
+	"\x0epending_sweeps\x18\x01 \x03(\v2\x17.walletrpc.PendingSweepR\rpendingSweeps\"\xb4\x02\n" +
 	"\x0eBumpFeeRequest\x12+\n" +
 	"\boutpoint\x18\x01 \x01(\v2\x0f.lnrpc.OutPointR\boutpoint\x12\x1f\n" +
 	"\vtarget_conf\x18\x02 \x01(\rR\n" +
 	"targetConf\x12$\n" +
 	"\fsat_per_byte\x18\x03 \x01(\rB\x02\x18\x01R\n" +
 	"satPerByte\x12\x18\n" +
-	"\x05force\x18\x04 \x01(\bB\x02\x18\x01R\x05force\x12\"\n" +
-	"\rsat_per_vbyte\x18\x05 \x01(\x04R\vsatPerVbyte\x12\x1c\n" +
+	"\x05force\x18\x04 \x01(\bB\x02\x18\x01R\x05force\x12$\n" +
+	"\rsat_per_vbyte\x18\x05 \x01(\x04H\x00R\vsatPerVbyte\x12\x1c\n" +
 	"\timmediate\x18\x06 \x01(\bR\timmediate\x12\x16\n" +
 	"\x06budget\x18\a \x01(\x04R\x06budget\x12%\n" +
-	"\x0edeadline_delta\x18\b \x01(\rR\rdeadlineDelta\")\n" +
+	"\x0edeadline_delta\x18\b \x01(\rR\rdeadlineDeltaB\x11\n" +
+	"\x0fmanual_fee_rate\")\n" +
 	"\x0fBumpFeeResponse\x12\x16\n" +
 	"\x06status\x18\x01 \x01(\tR\x06status\"\xf7\x01\n" +
 	"\x18BumpForceCloseFeeRequest\x122\n" +
@@ -5642,6 +5668,9 @@ func file_walletrpc_walletkit_proto_init() {
 		(*ImportTapscriptRequest_FullKeyOnly)(nil),
 	}
 	file_walletrpc_walletkit_proto_msgTypes[36].OneofWrappers = []any{}
+	file_walletrpc_walletkit_proto_msgTypes[47].OneofWrappers = []any{
+		(*BumpFeeRequest_SatPerVbyte)(nil),
+	}
 	file_walletrpc_walletkit_proto_msgTypes[52].OneofWrappers = []any{
 		(*ListSweepsResponse_TransactionDetails)(nil),
 		(*ListSweepsResponse_TransactionIds)(nil),

@@ -1072,17 +1072,19 @@ func (h *HarnessTest) prepareOpenChannel(srcNode, destNode *node.HarnessNode,
 
 	// Prepare the request.
 	return &lnrpc.OpenChannelRequest{
-		NodePubkey:           destNode.PubKey[:],
-		LocalFundingAmount:   int64(p.Amt),
-		PushSat:              int64(p.PushAmt),
-		Private:              p.Private,
-		TargetConf:           confTarget,
-		MinConfs:             minConfs,
-		SpendUnconfirmed:     p.SpendUnconfirmed,
-		MinHtlcMsat:          int64(p.MinHtlc),
-		RemoteMaxHtlcs:       uint32(p.RemoteMaxHtlcs),
-		FundingShim:          p.FundingShim,
-		SatPerVbyte:          uint64(p.SatPerVByte),
+		NodePubkey:         destNode.PubKey[:],
+		LocalFundingAmount: int64(p.Amt),
+		PushSat:            int64(p.PushAmt),
+		Private:            p.Private,
+		TargetConf:         confTarget,
+		MinConfs:           minConfs,
+		SpendUnconfirmed:   p.SpendUnconfirmed,
+		MinHtlcMsat:        int64(p.MinHtlc),
+		RemoteMaxHtlcs:     uint32(p.RemoteMaxHtlcs),
+		FundingShim:        p.FundingShim,
+		ManualFeeRate: &lnrpc.OpenChannelRequest_SatPerVbyte{
+			SatPerVbyte: uint64(p.SatPerVByte),
+		},
 		RemoteChanReserveSat: p.RemoteChanReserveSat,
 		CommitmentType:       p.CommitmentType,
 		ZeroConf:             p.ZeroConf,
@@ -1358,7 +1360,9 @@ func (h *HarnessTest) CloseChannelAssertPending(hn *node.HarnessNode,
 	}
 
 	closeOpts.feeRate.WhenSome(func(feeRate chainfee.SatPerVByte) {
-		closeReq.SatPerVbyte = uint64(feeRate)
+		closeReq.ManualFeeRate = &lnrpc.CloseChannelRequest_SatPerVbyte{
+			SatPerVbyte: uint64(feeRate),
+		}
 	})
 
 	var (
@@ -1405,7 +1409,7 @@ func (h *HarnessTest) CloseChannelAssertPending(hn *node.HarnessNode,
 			notifyRate = pendingClose.ClosePending.FeePerKw / 250
 		}
 		if closeOpts.localTxOnly &&
-			notifyRate != closeReq.SatPerVbyte {
+			notifyRate != closeReq.GetSatPerVbyte() {
 
 			continue
 		}

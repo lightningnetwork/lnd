@@ -1185,9 +1185,9 @@ func validateBumpFeeRequest(in *BumpFeeRequest, estimator chainfee.Estimator) (
 	// Get the specified fee rate if set.
 	satPerKwOpt := fn.None[chainfee.SatPerKWeight]()
 
-	if in.SatPerVbyte != 0 {
+	if in.GetSatPerVbyte() != 0 {
 		satPerKw := chainfee.SatPerVByte(
-			in.SatPerVbyte,
+			in.GetSatPerVbyte(),
 		).FeePerKWeight()
 		satPerKwOpt = fn.Some(satPerKw)
 	}
@@ -1468,9 +1468,11 @@ func (w *WalletKit) BumpForceCloseFee(_ context.Context,
 		// by the mempool rules.
 		params, existing, err := w.prepareSweepParams(
 			&BumpFeeRequest{
-				Outpoint:      lnrpcOutpoint,
-				TargetConf:    in.TargetConf,
-				SatPerVbyte:   in.StartingFeerate,
+				Outpoint:   lnrpcOutpoint,
+				TargetConf: in.TargetConf,
+				ManualFeeRate: &BumpFeeRequest_SatPerVbyte{
+					SatPerVbyte: in.StartingFeerate,
+				},
 				Immediate:     in.Immediate,
 				Budget:        in.Budget,
 				DeadlineDelta: in.DeadlineDelta,

@@ -353,11 +353,13 @@ func bumpFee(ctx *cli.Context) error {
 	}
 
 	resp, err := client.BumpFee(ctxc, &walletrpc.BumpFeeRequest{
-		Outpoint:      protoOutPoint,
-		TargetConf:    uint32(ctx.Uint64("conf_target")),
-		Immediate:     immediate,
-		Budget:        ctx.Uint64("budget"),
-		SatPerVbyte:   ctx.Uint64("sat_per_vbyte"),
+		Outpoint:   protoOutPoint,
+		TargetConf: uint32(ctx.Uint64("conf_target")),
+		Immediate:  immediate,
+		Budget:     ctx.Uint64("budget"),
+		ManualFeeRate: &walletrpc.BumpFeeRequest_SatPerVbyte{
+			SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
+		},
 		DeadlineDelta: uint32(ctx.Uint64("deadline_delta")),
 	})
 	if err != nil {

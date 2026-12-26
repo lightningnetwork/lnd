@@ -659,10 +659,12 @@ func sendCoins(ctx *cli.Context) error {
 	}
 
 	req := &lnrpc.SendCoinsRequest{
-		Addr:                  addr,
-		Amount:                amt,
-		TargetConf:            int32(ctx.Int64("conf_target")),
-		SatPerVbyte:           ctx.Uint64("sat_per_vbyte"),
+		Addr:       addr,
+		Amount:     amt,
+		TargetConf: int32(ctx.Int64("conf_target")),
+		ManualFeeRate: &lnrpc.SendCoinsRequest_SatPerVbyte{
+			SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
+		},
 		SendAll:               ctx.Bool("sweepall"),
 		Label:                 ctx.String(txLabelFlag.Name),
 		MinConfs:              minConfs,
@@ -867,9 +869,11 @@ func sendMany(ctx *cli.Context) error {
 
 	minConfs := int32(ctx.Uint64("min_confs"))
 	txid, err := client.SendMany(ctxc, &lnrpc.SendManyRequest{
-		AddrToAmount:          amountToAddr,
-		TargetConf:            int32(ctx.Int64("conf_target")),
-		SatPerVbyte:           ctx.Uint64("sat_per_vbyte"),
+		AddrToAmount: amountToAddr,
+		TargetConf:   int32(ctx.Int64("conf_target")),
+		ManualFeeRate: &lnrpc.SendManyRequest_SatPerVbyte{
+			SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
+		},
 		Label:                 ctx.String(txLabelFlag.Name),
 		MinConfs:              minConfs,
 		SpendUnconfirmed:      minConfs == 0,
@@ -1103,10 +1107,12 @@ func closeChannel(ctx *cli.Context) error {
 
 	// TODO(roasbeef): implement time deadline within server
 	req := &lnrpc.CloseChannelRequest{
-		ChannelPoint:    channelPoint,
-		Force:           ctx.Bool("force"),
-		TargetConf:      int32(ctx.Int64("conf_target")),
-		SatPerVbyte:     ctx.Uint64("sat_per_vbyte"),
+		ChannelPoint: channelPoint,
+		Force:        ctx.Bool("force"),
+		TargetConf:   int32(ctx.Int64("conf_target")),
+		ManualFeeRate: &lnrpc.CloseChannelRequest_SatPerVbyte{
+			SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
+		},
 		DeliveryAddress: ctx.String("delivery_addr"),
 		MaxFeePerVbyte:  ctx.Uint64("max_fee_rate"),
 		// This makes sure that a coop close will also be executed if
@@ -1393,6 +1399,7 @@ func closeAllChannels(ctx *cli.Context) error {
 				return
 			}
 
+			//nolint:ll
 			req := &lnrpc.CloseChannelRequest{
 				ChannelPoint: &lnrpc.ChannelPoint{
 					FundingTxid: &lnrpc.ChannelPoint_FundingTxidStr{
@@ -1400,9 +1407,11 @@ func closeAllChannels(ctx *cli.Context) error {
 					},
 					OutputIndex: uint32(index),
 				},
-				Force:       !channel.GetActive(),
-				TargetConf:  int32(ctx.Int64("conf_target")),
-				SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
+				Force:      !channel.GetActive(),
+				TargetConf: int32(ctx.Int64("conf_target")),
+				ManualFeeRate: &lnrpc.CloseChannelRequest_SatPerVbyte{
+					SatPerVbyte: ctx.Uint64("sat_per_vbyte"),
+				},
 			}
 
 			txidChan := make(chan string, 1)

@@ -232,7 +232,9 @@ func (b *Batcher) BatchFund(ctx context.Context,
 
 		//nolint:ll
 		fundingReq, err := b.cfg.RequestParser(&lnrpc.OpenChannelRequest{
-			SatPerVbyte:                uint64(req.SatPerVbyte),
+			ManualFeeRate: &lnrpc.OpenChannelRequest_SatPerVbyte{
+				SatPerVbyte: uint64(req.GetSatPerVbyte()),
+			},
 			TargetConf:                 req.TargetConf,
 			MinConfs:                   req.MinConfs,
 			SpendUnconfirmed:           req.SpendUnconfirmed,

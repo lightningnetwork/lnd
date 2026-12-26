@@ -113,7 +113,7 @@ func (h *testHarness) parseRequest(
 			btcutil.Amount(in.PushSat),
 		),
 		FundingFeePerKw: chainfee.SatPerKVByte(
-			in.SatPerVbyte * 1000,
+			in.GetSatPerVbyte() * 1000,
 		).FeePerKWeight(),
 		Private:        in.Private,
 		RemoteCsvDelay: uint16(in.RemoteCsvDelay),
@@ -351,10 +351,13 @@ func TestBatchFund(t *testing.T) {
 				tc.failPublish,
 			)
 
+			//nolint:ll
 			req := &lnrpc.BatchOpenChannelRequest{
-				Channels:    tc.channels,
-				SatPerVbyte: 5,
-				MinConfs:    1,
+				Channels: tc.channels,
+				ManualFeeRate: &lnrpc.BatchOpenChannelRequest_SatPerVbyte{
+					SatPerVbyte: 5,
+				},
+				MinConfs: 1,
 			}
 			updates, err := h.batcher.BatchFund(
 				t.Context(), req,

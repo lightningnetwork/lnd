@@ -1403,11 +1403,11 @@ func (r *rpcServer) SendCoins(ctx context.Context,
 
 	// Keep the old behavior prior to 0.18.0 - when the user doesn't set
 	// fee rate or conf target, the default conf target of 6 is used.
-	targetConf := maybeUseDefaultConf(in.SatPerVbyte, uint32(in.TargetConf))
+	targetConf := maybeUseDefaultConf(in.GetSatPerVbyte(), uint32(in.TargetConf))
 
 	// Calculate an appropriate fee rate for this transaction.
 	feePerKw, err := lnrpc.CalculateFeeRate(
-		in.SatPerVbyte, targetConf, r.server.cc.FeeEstimator,
+		in.GetSatPerVbyte(), targetConf, r.server.cc.FeeEstimator,
 	)
 	if err != nil {
 		return nil, err
@@ -1650,11 +1650,11 @@ func (r *rpcServer) SendMany(ctx context.Context,
 
 	// Keep the old behavior prior to 0.18.0 - when the user doesn't set
 	// fee rate or conf target, the default conf target of 6 is used.
-	targetConf := maybeUseDefaultConf(in.SatPerVbyte, uint32(in.TargetConf))
+	targetConf := maybeUseDefaultConf(in.GetSatPerVbyte(), uint32(in.TargetConf))
 
 	// Calculate an appropriate fee rate for this transaction.
 	feePerKw, err := lnrpc.CalculateFeeRate(
-		in.SatPerVbyte, targetConf, r.server.cc.FeeEstimator,
+		in.GetSatPerVbyte(), targetConf, r.server.cc.FeeEstimator,
 	)
 	if err != nil {
 		return nil, err
@@ -2095,7 +2095,7 @@ func newPsbtAssembler(req *lnrpc.OpenChannelRequest,
 	if len(psbtShim.PendingChanId) != 32 {
 		return nil, fmt.Errorf("pending chan ID not set")
 	}
-	if req.SatPerVbyte != 0 || req.TargetConf != 0 {
+	if req.GetSatPerVbyte() != 0 || req.TargetConf != 0 {
 		return nil, fmt.Errorf("specifying fee estimation parameters " +
 			"is not supported for PSBT funding")
 	}
@@ -2330,11 +2330,11 @@ func (r *rpcServer) parseOpenChannelReq(in *lnrpc.OpenChannelRequest,
 
 	// NOTE: We also need to do the fee rate calculation for the psbt
 	// funding flow because the `batchfund` depends on it.
-	targetConf := maybeUseDefaultConf(in.SatPerVbyte, uint32(in.TargetConf))
+	targetConf := maybeUseDefaultConf(in.GetSatPerVbyte(), uint32(in.TargetConf))
 
 	// Calculate an appropriate fee rate for this transaction.
 	feeRate, err := lnrpc.CalculateFeeRate(
-		in.SatPerVbyte, targetConf, r.server.cc.FeeEstimator,
+		in.GetSatPerVbyte(), targetConf, r.server.cc.FeeEstimator,
 	)
 	if err != nil {
 		return nil, err
@@ -2808,7 +2808,7 @@ func (r *rpcServer) CloseChannel(in *lnrpc.CloseChannelRequest,
 
 	// If force closing a channel, the fee set in the commitment transaction
 	// is used.
-	if in.Force && (in.SatPerVbyte != 0 || in.TargetConf != 0) {
+	if in.Force && (in.GetSatPerVbyte() != 0 || in.TargetConf != 0) {
 		return fmt.Errorf("force closing a channel uses a pre-defined fee")
 	}
 
@@ -2996,14 +2996,14 @@ func (r *rpcServer) CloseChannel(in *lnrpc.CloseChannelRequest,
 		// doesn't set fee rate or conf target, the default conf target
 		// of 6 is used.
 		targetConf := maybeUseDefaultConf(
-			in.SatPerVbyte, uint32(in.TargetConf),
+			in.GetSatPerVbyte(), uint32(in.TargetConf),
 		)
 
 		// Based on the passed fee related parameters, we'll determine
 		// an appropriate fee rate for the cooperative closure
 		// transaction.
 		feeRate, err := lnrpc.CalculateFeeRate(
-			in.SatPerVbyte, targetConf, r.server.cc.FeeEstimator,
+			in.GetSatPerVbyte(), targetConf, r.server.cc.FeeEstimator,
 		)
 		if err != nil {
 			return err

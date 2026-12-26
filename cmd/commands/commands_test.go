@@ -834,3 +834,44 @@ func TestCheckPartialPolicyUpdate(t *testing.T) {
 		})
 	}
 }
+
+// TestSatPerVByteToKw tests the conversion of a fractional sat/vB fee rate
+// into sat/kw.
+func TestSatPerVByteToKw(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		satPerVb  float64
+		expected  uint64
+		expectErr bool
+	}{
+		{name: "whole number", satPerVb: 1, expected: 250},
+		{name: "whole number 2", satPerVb: 2, expected: 500},
+		{name: "exact fraction", satPerVb: 1.08, expected: 270},
+		{name: "round up", satPerVb: 1.001, expected: 251},
+		{name: "round up half kvb", satPerVb: 1.0805, expected: 271},
+		{name: "smallest step", satPerVb: 0.001, expected: 1},
+		{name: "below precision", satPerVb: 0.0001, expectErr: true},
+		{name: "zero", satPerVb: 0, expectErr: true},
+		{name: "negative", satPerVb: -1, expectErr: true},
+		{name: "nan", satPerVb: math.NaN(), expectErr: true},
+		{name: "inf", satPerVb: math.Inf(1), expectErr: true},
+		{name: "too large", satPerVb: 1e30, expectErr: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			satPerKw, err := satPerVByteToKw(tc.satPerVb)
+			if tc.expectErr {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, satPerKw)
+		})
+	}
+}

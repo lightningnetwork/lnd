@@ -231,8 +231,7 @@ func (b *Batcher) BatchFund(ctx context.Context,
 		}
 
 		//nolint:ll
-		fundingReq, err := b.cfg.RequestParser(&lnrpc.OpenChannelRequest{
-			SatPerVbyte:                uint64(req.SatPerVbyte),
+		openReq := &lnrpc.OpenChannelRequest{
 			TargetConf:                 req.TargetConf,
 			MinConfs:                   req.MinConfs,
 			SpendUnconfirmed:           req.SpendUnconfirmed,
@@ -263,7 +262,22 @@ func (b *Batcher) BatchFund(ctx context.Context,
 					},
 				},
 			},
-		})
+		}
+
+		//nolint:ll
+		switch {
+		case req.GetSatPerVbyte() != 0:
+			openReq.ManualFeeRate = &lnrpc.OpenChannelRequest_SatPerVbyte{
+				SatPerVbyte: uint64(req.GetSatPerVbyte()),
+			}
+
+		case req.GetSatPerKw() != 0:
+			openReq.ManualFeeRate = &lnrpc.OpenChannelRequest_SatPerKw{
+				SatPerKw: req.GetSatPerKw(),
+			}
+		}
+
+		fundingReq, err := b.cfg.RequestParser(openReq)
 		if err != nil {
 			return nil, fmt.Errorf("error parsing channel %d: %w",
 				idx, err)
@@ -330,14 +344,14 @@ func (b *Batcher) BatchFund(ctx context.Context,
 	// settings from the first request as all of them should be equal
 	// anyway.
 	firstReq := b.channels[0].fundingReq
-	feeRateSatPerVByte := firstReq.FundingFeePerKw.FeePerVByte()
+	feeRateSatPerKw := firstReq.FundingFeePerKw
 	changeType := walletrpc.ChangeAddressType_CHANGE_ADDRESS_TYPE_P2TR
 	fundPsbtReq := &walletrpc.FundPsbtRequest{
 		Template: &walletrpc.FundPsbtRequest_Raw{
 			Raw: txTemplate,
 		},
-		Fees: &walletrpc.FundPsbtRequest_SatPerVbyte{
-			SatPerVbyte: uint64(feeRateSatPerVByte),
+		Fees: &walletrpc.FundPsbtRequest_SatPerKw{
+			SatPerKw: uint64(feeRateSatPerKw),
 		},
 		MinConfs:              firstReq.MinConfs,
 		SpendUnconfirmed:      firstReq.MinConfs == 0,

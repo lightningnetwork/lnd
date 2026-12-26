@@ -245,13 +245,21 @@ func GetChannelOutPoint(chanPoint *ChannelPoint) (*OutPoint, error) {
 	}, nil
 }
 
-// CalculateFeeRate uses satPerVByte from a request to calculate the fee rate.
+// CalculateFeeRate uses satPerVByte or satPerKWeight from a request to
+// calculate the fee rate, falling back to targetConf when neither is set. Both
+// values come from the same oneof, so at most one of them is non-zero.
 func CalculateFeeRate(satPerVByte uint64, targetConf uint32,
-	estimator chainfee.Estimator) (chainfee.SatPerKWeight, error) {
+	satPerKWeight uint64, estimator chainfee.Estimator) (
+	chainfee.SatPerKWeight, error) {
 
 	var feeRate chainfee.SatPerKWeight
 
-	satPerKw := chainfee.SatPerKVByte(satPerVByte * 1000).FeePerKWeight()
+	satPerKw := chainfee.SatPerKWeight(satPerKWeight)
+	if satPerVByte != 0 {
+		satPerKw = chainfee.SatPerKVByte(
+			satPerVByte * 1000,
+		).FeePerKWeight()
+	}
 
 	// Based on the passed fee related parameters, we'll determine an
 	// appropriate fee rate for this transaction.

@@ -550,11 +550,13 @@ func unlockWithDeps(ctx *cli.Context,
 	// password manager. If the user types the password instead, it will be
 	// echoed in the console.
 	case ctx.IsSet("stdin"):
-		reader := bufio.NewReader(stdin)
-		pw, err = reader.ReadBytes('\n')
+		// Read everything up to EOF so that a password containing
+		// newlines is not truncated at the first one.
+		pw, err = io.ReadAll(stdin)
 
-		// Remove carriage return and newline characters.
-		pw = bytes.Trim(pw, "\r\n")
+		// Remove only the trailing carriage return and newline
+		// characters that terminate the input.
+		pw = bytes.TrimRight(pw, "\r\n")
 
 	// Read the password from a terminal by default. This requires the
 	// terminal to be a real tty and will fail if a string is piped into

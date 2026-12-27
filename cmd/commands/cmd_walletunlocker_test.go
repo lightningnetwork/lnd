@@ -272,6 +272,31 @@ func TestUnlock(t *testing.T) {
 			},
 		},
 
+		// A password containing a newline is read in full from stdin.
+		{
+			name:       "success_stdin_password_with_newline",
+			args:       []string{"--stdin"},
+			stdinInput: "pa\nss\n",
+			stateStreams: []stateStreamSpec{
+				{
+					states: []lnrpc.WalletState{
+						lnrpc.WalletState_LOCKED,
+					},
+				},
+				{
+					states: []lnrpc.WalletState{
+						lnrpc.WalletState_UNLOCKED,
+					},
+				},
+			},
+			expectReadPasswordCalls: 0,
+			expectUnlockCalls:       1,
+			expectSubscribeCalls:    2,
+			expectReq: &lnrpc.UnlockWalletRequest{
+				WalletPassword: []byte("pa\nss"),
+			},
+		},
+
 		// Uses positional recovery window argument.
 		{
 			name:            "success_arg_recovery_window",

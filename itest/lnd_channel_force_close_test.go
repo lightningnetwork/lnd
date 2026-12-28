@@ -120,6 +120,34 @@ func testChannelForceClosureSimpleTaprootFinal(ht *lntest.HarnessTest) {
 	runChannelForceClosureTest(ht, cfgs, openChannelParams)
 }
 
+// waitForSecondLevelInputs waits until the sweeper of the given node has
+// registered a sweep for each output of the htlc timeout tx. The sweeper only
+// sweeps inputs that were registered before it processed the current block, so
+// a sweep published for the block at which these outputs mature leaves out any
+// input that is registered later.
+func waitForSecondLevelInputs(ht *lntest.HarnessTest,
+	alice *node.HarnessNode, htlcTxid chainhash.Hash, numInvoices int) {
+
+	err := wait.NoError(func() error {
+		var numSecondLevel int
+		for _, sweep := range alice.RPC.PendingSweeps().PendingSweeps {
+			if sweep.Outpoint.TxidStr == htlcTxid.String() {
+				numSecondLevel++
+			}
+		}
+
+		if numSecondLevel != numInvoices {
+			return fmt.Errorf("expected %d second-level inputs to "+
+				"be registered with the sweeper, found %d",
+				numInvoices, numSecondLevel)
+		}
+
+		return nil
+	}, defaultTimeout)
+	require.NoError(ht, err,
+		"timeout waiting for second-level htlc inputs to be registered")
+}
+
 // runChannelForceClosureTest performs a test to exercise the behavior of
 // "force" closing a channel or unilaterally broadcasting the latest local
 // commitment state on-chain. The test creates a new channel between Alice and
@@ -541,6 +569,15 @@ func runChannelForceClosureTest(ht *lntest.HarnessTest,
 	curHeight = int32(ht.CurrentHeight())
 	ht.Logf("current height: %v, htlcCsvMaturityHeight=%v", curHeight,
 		htlcCsvMaturityHeight)
+
+	// Each second-level output is offered to the sweeper by its own
+	// resolver once the htlc timeout tx confirms, and these offers arrive
+	// one at a time. The sweeper only batches the inputs offered to it
+	// before it processes the block at which they mature, so make sure all
+	// of them are registered before mining that block. Otherwise the
+	// sweeper publishes a sweep that leaves out the late inputs.
+	waitForSecondLevelInputs(ht, alice, htlcTxid, numInvoices)
+
 	numBlocks := int(htlcCsvMaturityHeight - uint32(curHeight) - 1)
 	ht.MineEmptyBlocks(numBlocks)
 
@@ -1245,6 +1282,15 @@ func runChannelForceClosureTestRestart(ht *lntest.HarnessTest,
 	curHeight = int32(ht.CurrentHeight())
 	ht.Logf("current height: %v, htlcCsvMaturityHeight=%v", curHeight,
 		htlcCsvMaturityHeight)
+
+	// Each second-level output is offered to the sweeper by its own
+	// resolver once the htlc timeout tx confirms, and these offers arrive
+	// one at a time. The sweeper only batches the inputs offered to it
+	// before it processes the block at which they mature, so make sure all
+	// of them are registered before mining that block. Otherwise the
+	// sweeper publishes a sweep that leaves out the late inputs.
+	waitForSecondLevelInputs(ht, alice, htlcTxid, numInvoices)
+
 	numBlocks := int(htlcCsvMaturityHeight - uint32(curHeight) - 1)
 	ht.MineEmptyBlocks(numBlocks)
 

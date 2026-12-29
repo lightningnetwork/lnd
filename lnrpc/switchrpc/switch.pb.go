@@ -22,72 +22,20 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// IndefiniteFailureCode provides the specific reason for an indefinite failure.
-type IndefiniteFailureCode int32
-
-const (
-	// The reason is unknown. This is the default and is used for failures
-	// where the server could not classify the error, such as bare gRPC
-	// transport errors observed by the client.
-	IndefiniteFailureCode_REASON_UNKNOWN IndefiniteFailureCode = 0
-	// The server is in the process of shutting down.
-	IndefiniteFailureCode_SWITCH_EXITING IndefiniteFailureCode = 1
-	// A critical failure occurred when the server attempted to write the
-	// idempotency record for the payment attempt.
-	IndefiniteFailureCode_HTLC_INIT_FAILED IndefiniteFailureCode = 2
-)
-
-// Enum value maps for IndefiniteFailureCode.
-var (
-	IndefiniteFailureCode_name = map[int32]string{
-		0: "REASON_UNKNOWN",
-		1: "SWITCH_EXITING",
-		2: "HTLC_INIT_FAILED",
-	}
-	IndefiniteFailureCode_value = map[string]int32{
-		"REASON_UNKNOWN":   0,
-		"SWITCH_EXITING":   1,
-		"HTLC_INIT_FAILED": 2,
-	}
-)
-
-func (x IndefiniteFailureCode) Enum() *IndefiniteFailureCode {
-	p := new(IndefiniteFailureCode)
-	*p = x
-	return p
-}
-
-func (x IndefiniteFailureCode) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (IndefiniteFailureCode) Descriptor() protoreflect.EnumDescriptor {
-	return file_switchrpc_switch_proto_enumTypes[0].Descriptor()
-}
-
-func (IndefiniteFailureCode) Type() protoreflect.EnumType {
-	return &file_switchrpc_switch_proto_enumTypes[0]
-}
-
-func (x IndefiniteFailureCode) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use IndefiniteFailureCode.Descriptor instead.
-func (IndefiniteFailureCode) EnumDescriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{0}
-}
-
 // AttemptDeletionStatus describes the outcome of a single attempt deletion.
+//
+// DELETION_OK is the zero value, so a result whose status field is absent
+// reads as deleted. Pair each result with its key.
 type AttemptDeletionStatus int32
 
 const (
-	// The attempt result was successfully deleted from the store.
+	// The attempt result was successfully deleted from the store. The key is
+	// forgotten and MUST never be sent again.
 	AttemptDeletionStatus_DELETION_OK AttemptDeletionStatus = 0
 	// The attempt is still in-flight (pending) and cannot be safely deleted.
 	AttemptDeletionStatus_DELETION_PENDING AttemptDeletionStatus = 1
-	// The attempt ID was not found in the store. This may indicate a client
-	// bug (wrong ID, wrong backend) since the server has no record of this
+	// The attempt key was not found in the store. This may indicate a client
+	// bug (wrong key, wrong backend) since the server has no record of this
 	// attempt ever existing.
 	AttemptDeletionStatus_DELETION_NOT_FOUND AttemptDeletionStatus = 2
 	// The attempt record exists but could not be processed (e.g.
@@ -122,11 +70,11 @@ func (x AttemptDeletionStatus) String() string {
 }
 
 func (AttemptDeletionStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_switchrpc_switch_proto_enumTypes[1].Descriptor()
+	return file_switchrpc_switch_proto_enumTypes[0].Descriptor()
 }
 
 func (AttemptDeletionStatus) Type() protoreflect.EnumType {
-	return &file_switchrpc_switch_proto_enumTypes[1]
+	return &file_switchrpc_switch_proto_enumTypes[0]
 }
 
 func (x AttemptDeletionStatus) Number() protoreflect.EnumNumber {
@@ -135,16 +83,71 @@ func (x AttemptDeletionStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AttemptDeletionStatus.Descriptor instead.
 func (AttemptDeletionStatus) EnumDescriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{1}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{0}
+}
+
+// AttemptKey is the identity of one attempt. The client mints it once,
+// persists it with the request before the first SendOnion, resends it
+// unchanged on every retry of that request, and never reuses it. The same key
+// names the attempt in SendOnion, TrackOnion and DeleteAttempts.
+//
+// All switchrpc callers share one attempt namespace, so a key must be unique
+// among all callers of this node. The server does not isolate callers from
+// one another: any caller can send, track or delete any attempt whose key it
+// knows.
+type AttemptKey struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The opaque key bytes, 16 to 64 bytes long. The server compares them for
+	// equality only. A random or time-ordered 16-byte value, such as a UUID,
+	// is a good choice.
+	Id            []byte `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AttemptKey) Reset() {
+	*x = AttemptKey{}
+	mi := &file_switchrpc_switch_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AttemptKey) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AttemptKey) ProtoMessage() {}
+
+func (x *AttemptKey) ProtoReflect() protoreflect.Message {
+	mi := &file_switchrpc_switch_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AttemptKey.ProtoReflect.Descriptor instead.
+func (*AttemptKey) Descriptor() ([]byte, []int) {
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *AttemptKey) GetId() []byte {
+	if x != nil {
+		return x.Id
+	}
+	return nil
 }
 
 type SendOnionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The raw onion packet to be sent across the network.
 	OnionBlob []byte `protobuf:"bytes,1,opt,name=onion_blob,json=onionBlob,proto3" json:"onion_blob,omitempty"`
-	// The attempt ID uniquely identifying this payment attempt. The caller can
-	// expect to track results for the payment via this attempt ID.
-	AttemptId uint64 `protobuf:"varint,2,opt,name=attempt_id,json=attemptId,proto3" json:"attempt_id,omitempty"`
+	// The key that names this attempt. It is required.
+	Key *AttemptKey `protobuf:"bytes,11,opt,name=key,proto3" json:"key,omitempty"`
 	// The first hop's public key where the onion will be sent.
 	// The first hop must be specified either by channel ID or public key.
 	FirstHopPubkey []byte `protobuf:"bytes,3,opt,name=first_hop_pubkey,json=firstHopPubkey,proto3" json:"first_hop_pubkey,omitempty"`
@@ -160,8 +163,8 @@ type SendOnionRequest struct {
 	// hop in the route. All other hops will decrement the time-lock as
 	// described by the onion.
 	Timelock uint32 `protobuf:"varint,6,opt,name=timelock,proto3" json:"timelock,omitempty"`
-	// The payment hash associated with the HTLC. This is needed for tracking
-	// and debugging purposes.
+	// The payment hash of the HTLC. It is part of the request a retry must
+	// repeat unchanged.
 	PaymentHash []byte `protobuf:"bytes,7,opt,name=payment_hash,json=paymentHash,proto3" json:"payment_hash,omitempty"`
 	// The optional blinding point to use when constructing the HTLC.
 	// If set, this will be used to blind the next hop in the route.
@@ -176,7 +179,7 @@ type SendOnionRequest struct {
 
 func (x *SendOnionRequest) Reset() {
 	*x = SendOnionRequest{}
-	mi := &file_switchrpc_switch_proto_msgTypes[0]
+	mi := &file_switchrpc_switch_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -188,7 +191,7 @@ func (x *SendOnionRequest) String() string {
 func (*SendOnionRequest) ProtoMessage() {}
 
 func (x *SendOnionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[0]
+	mi := &file_switchrpc_switch_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -201,7 +204,7 @@ func (x *SendOnionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendOnionRequest.ProtoReflect.Descriptor instead.
 func (*SendOnionRequest) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{0}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *SendOnionRequest) GetOnionBlob() []byte {
@@ -211,11 +214,11 @@ func (x *SendOnionRequest) GetOnionBlob() []byte {
 	return nil
 }
 
-func (x *SendOnionRequest) GetAttemptId() uint64 {
+func (x *SendOnionRequest) GetKey() *AttemptKey {
 	if x != nil {
-		return x.AttemptId
+		return x.Key
 	}
-	return 0
+	return nil
 }
 
 func (x *SendOnionRequest) GetFirstHopPubkey() []byte {
@@ -274,17 +277,42 @@ func (x *SendOnionRequest) GetExtraData() []byte {
 	return nil
 }
 
-// SendOnionResponse is an empty message. A gRPC status of OK or AlreadyExists
-// indicates a successful dispatch acknowledgment.
+// SendOnionResponse reports what the switch did with the attempt. Exactly one
+// outcome is always set.
+//
+// A gRPC error from SendOnion means the call itself failed, for example a
+// malformed request, an auth failure, a transport problem, or a server not
+// running this sub-server. It never describes what happened to an HTLC, which
+// an earlier call with the same attempt key may already have dispatched. After
+// any gRPC error the caller MUST NOT conclude that the HTLC was not
+// dispatched, and MUST NOT send a replacement under a new attempt key until
+// this one is answered Rejected or, once Accepted, TrackOnion reports it
+// failed.
+//
+// A caller that receives an outcome it does not recognise, or a response with
+// no outcome set at all, MUST treat it as Ambiguous and retry the same
+// attempt key. It MUST NOT treat it as success, failure, or an empty response.
+// An unhandled gRPC error is loud, while an unhandled response field is
+// silent, so a caller built against an older version of this service could
+// otherwise misread a newer server's answer as "nothing happened". Treating
+// the unknown case as Ambiguous limits the cost of a misread to a wasted retry
+// rather than a lost or duplicated payment.
 type SendOnionResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Outcome:
+	//
+	//	*SendOnionResponse_Accepted
+	//	*SendOnionResponse_Rejected
+	//	*SendOnionResponse_Ambiguous
+	//	*SendOnionResponse_Mismatch
+	Outcome       isSendOnionResponse_Outcome `protobuf_oneof:"outcome"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SendOnionResponse) Reset() {
 	*x = SendOnionResponse{}
-	mi := &file_switchrpc_switch_proto_msgTypes[1]
+	mi := &file_switchrpc_switch_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -296,7 +324,7 @@ func (x *SendOnionResponse) String() string {
 func (*SendOnionResponse) ProtoMessage() {}
 
 func (x *SendOnionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[1]
+	mi := &file_switchrpc_switch_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -309,45 +337,110 @@ func (x *SendOnionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendOnionResponse.ProtoReflect.Descriptor instead.
 func (*SendOnionResponse) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{1}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{2}
 }
 
-// SendOnionFailureDetails provides structured details for a dispatch failure
-// and is attached to a FailedPrecondition or Unavailable gRPC status.
-type SendOnionFailureDetails struct {
+func (x *SendOnionResponse) GetOutcome() isSendOnionResponse_Outcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return nil
+}
+
+func (x *SendOnionResponse) GetAccepted() *Accepted {
+	if x != nil {
+		if x, ok := x.Outcome.(*SendOnionResponse_Accepted); ok {
+			return x.Accepted
+		}
+	}
+	return nil
+}
+
+func (x *SendOnionResponse) GetRejected() *Rejected {
+	if x != nil {
+		if x, ok := x.Outcome.(*SendOnionResponse_Rejected); ok {
+			return x.Rejected
+		}
+	}
+	return nil
+}
+
+func (x *SendOnionResponse) GetAmbiguous() *Ambiguous {
+	if x != nil {
+		if x, ok := x.Outcome.(*SendOnionResponse_Ambiguous); ok {
+			return x.Ambiguous
+		}
+	}
+	return nil
+}
+
+func (x *SendOnionResponse) GetMismatch() *Mismatch {
+	if x != nil {
+		if x, ok := x.Outcome.(*SendOnionResponse_Mismatch); ok {
+			return x.Mismatch
+		}
+	}
+	return nil
+}
+
+type isSendOnionResponse_Outcome interface {
+	isSendOnionResponse_Outcome()
+}
+
+type SendOnionResponse_Accepted struct {
+	Accepted *Accepted `protobuf:"bytes,1,opt,name=accepted,proto3,oneof"`
+}
+
+type SendOnionResponse_Rejected struct {
+	Rejected *Rejected `protobuf:"bytes,2,opt,name=rejected,proto3,oneof"`
+}
+
+type SendOnionResponse_Ambiguous struct {
+	Ambiguous *Ambiguous `protobuf:"bytes,3,opt,name=ambiguous,proto3,oneof"`
+}
+
+type SendOnionResponse_Mismatch struct {
+	Mismatch *Mismatch `protobuf:"bytes,4,opt,name=mismatch,proto3,oneof"`
+}
+
+func (*SendOnionResponse_Accepted) isSendOnionResponse_Outcome() {}
+
+func (*SendOnionResponse_Rejected) isSendOnionResponse_Outcome() {}
+
+func (*SendOnionResponse_Ambiguous) isSendOnionResponse_Outcome() {}
+
+func (*SendOnionResponse_Mismatch) isSendOnionResponse_Outcome() {}
+
+// Accepted means the switch has taken ownership of this attempt. Await the
+// result with TrackOnion.
+//
+// Do NOT conclude success or failure from this message. It reports who owns
+// the attempt, not how it ended.
+type Accepted struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// A human-readable message for logging and debugging.
-	ErrorMessage string `protobuf:"bytes,1,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
-	// Structured detail for the dispatch failure, grouped by outcome. The
-	// gRPC status code determines the client's primary action
-	// (FailedPrecondition = definitive failure, Unavailable = retry). The
-	// detail within provides context for logging, pathfinding, and forward
-	// compatibility.
-	//
-	// Types that are valid to be assigned to FailureClass:
-	//
-	//	*SendOnionFailureDetails_DefiniteFailure
-	//	*SendOnionFailureDetails_IndefiniteFailure
-	FailureClass  isSendOnionFailureDetails_FailureClass `protobuf_oneof:"failure_class"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Set when the switch already held this attempt from an earlier call
+	// under the same attempt key. Required behaviour is identical either way;
+	// this is diagnostic.
+	AlreadyRegistered bool `protobuf:"varint,1,opt,name=already_registered,json=alreadyRegistered,proto3" json:"already_registered,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
-func (x *SendOnionFailureDetails) Reset() {
-	*x = SendOnionFailureDetails{}
-	mi := &file_switchrpc_switch_proto_msgTypes[2]
+func (x *Accepted) Reset() {
+	*x = Accepted{}
+	mi := &file_switchrpc_switch_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *SendOnionFailureDetails) String() string {
+func (x *Accepted) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*SendOnionFailureDetails) ProtoMessage() {}
+func (*Accepted) ProtoMessage() {}
 
-func (x *SendOnionFailureDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[2]
+func (x *Accepted) ProtoReflect() protoreflect.Message {
+	mi := &file_switchrpc_switch_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -358,86 +451,159 @@ func (x *SendOnionFailureDetails) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use SendOnionFailureDetails.ProtoReflect.Descriptor instead.
-func (*SendOnionFailureDetails) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{2}
+// Deprecated: Use Accepted.ProtoReflect.Descriptor instead.
+func (*Accepted) Descriptor() ([]byte, []int) {
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{3}
 }
 
-func (x *SendOnionFailureDetails) GetErrorMessage() string {
+func (x *Accepted) GetAlreadyRegistered() bool {
 	if x != nil {
-		return x.ErrorMessage
+		return x.AlreadyRegistered
+	}
+	return false
+}
+
+// Rejected means the switch declined the HTLC before taking ownership of it.
+// The HTLC provably never left this node, so no funds are at risk and the
+// caller MAY fail this attempt and try another route.
+type Rejected struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The BOLT #4 wire failure explaining the rejection, including any
+	// channel update, as encoded by lnwire.EncodeFailure.
+	//
+	// This is always present and always decodable. A rejection the switch
+	// cannot describe is reported as Ambiguous, because a definite verdict
+	// the caller cannot act on is worse than admitting uncertainty. The caller
+	// would have nothing to give its router and nothing to penalise with.
+	WireFailure   []byte `protobuf:"bytes,1,opt,name=wire_failure,json=wireFailure,proto3" json:"wire_failure,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Rejected) Reset() {
+	*x = Rejected{}
+	mi := &file_switchrpc_switch_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Rejected) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Rejected) ProtoMessage() {}
+
+func (x *Rejected) ProtoReflect() protoreflect.Message {
+	mi := &file_switchrpc_switch_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Rejected.ProtoReflect.Descriptor instead.
+func (*Rejected) Descriptor() ([]byte, []int) {
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *Rejected) GetWireFailure() []byte {
+	if x != nil {
+		return x.WireFailure
+	}
+	return nil
+}
+
+// Ambiguous means the state of the dispatch is unknown. The switch may or may
+// not hold the attempt.
+//
+// The caller MUST retry the same attempt key until it receives another
+// outcome, and MUST NOT record a terminal outcome for the attempt in the
+// meantime. Retrying is safe because the switch recognises an attempt it
+// already holds and answers Accepted rather than dispatching a second HTLC.
+type Ambiguous struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// A human-readable reason that can be used for logging and metrics.
+	//
+	// Behaviour MUST NOT branch on this value. Every ambiguous outcome
+	// requires the same action, and a caller that treats one reason
+	// differently from another will eventually treat one of them unsafely.
+	// It is free text rather than an enum for exactly that reason.
+	Reason        string `protobuf:"bytes,1,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Ambiguous) Reset() {
+	*x = Ambiguous{}
+	mi := &file_switchrpc_switch_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Ambiguous) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Ambiguous) ProtoMessage() {}
+
+func (x *Ambiguous) ProtoReflect() protoreflect.Message {
+	mi := &file_switchrpc_switch_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Ambiguous.ProtoReflect.Descriptor instead.
+func (*Ambiguous) Descriptor() ([]byte, []int) {
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *Ambiguous) GetReason() string {
+	if x != nil {
+		return x.Reason
 	}
 	return ""
 }
 
-func (x *SendOnionFailureDetails) GetFailureClass() isSendOnionFailureDetails_FailureClass {
-	if x != nil {
-		return x.FailureClass
-	}
-	return nil
-}
-
-func (x *SendOnionFailureDetails) GetDefiniteFailure() *DefiniteFailure {
-	if x != nil {
-		if x, ok := x.FailureClass.(*SendOnionFailureDetails_DefiniteFailure); ok {
-			return x.DefiniteFailure
-		}
-	}
-	return nil
-}
-
-func (x *SendOnionFailureDetails) GetIndefiniteFailure() *IndefiniteFailure {
-	if x != nil {
-		if x, ok := x.FailureClass.(*SendOnionFailureDetails_IndefiniteFailure); ok {
-			return x.IndefiniteFailure
-		}
-	}
-	return nil
-}
-
-type isSendOnionFailureDetails_FailureClass interface {
-	isSendOnionFailureDetails_FailureClass()
-}
-
-type SendOnionFailureDetails_DefiniteFailure struct {
-	DefiniteFailure *DefiniteFailure `protobuf:"bytes,2,opt,name=definite_failure,json=definiteFailure,proto3,oneof"`
-}
-
-type SendOnionFailureDetails_IndefiniteFailure struct {
-	IndefiniteFailure *IndefiniteFailure `protobuf:"bytes,3,opt,name=indefinite_failure,json=indefiniteFailure,proto3,oneof"`
-}
-
-func (*SendOnionFailureDetails_DefiniteFailure) isSendOnionFailureDetails_FailureClass() {}
-
-func (*SendOnionFailureDetails_IndefiniteFailure) isSendOnionFailureDetails_FailureClass() {}
-
-// DefiniteFailure is a guarantee that the HTLC was not and will not be
-// dispatched. The client should fail the payment attempt and may retry with a
-// new route.
-type DefiniteFailure struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// A failure with a clear, unencrypted reason that occurred at our
-	// node before the HTLC was dispatched.
-	LocalFailure  *LocalFailure `protobuf:"bytes,1,opt,name=local_failure,json=localFailure,proto3" json:"local_failure,omitempty"`
+// Mismatch means the attempt key is already registered for a request that
+// differs from this one in a field that defines the HTLC, such as the onion,
+// payment hash, amount or first hop. Nothing was dispatched for this request,
+// and the registered attempt is untouched and may be in flight.
+//
+// This indicates a client bug, such as a reused key or a rebuilt onion. The
+// caller MUST stop sending under this key, MUST NOT fail or reroute the
+// attempt on the strength of this answer, and should alert an operator. The
+// registered attempt can still be tracked with TrackOnion under the same key.
+type Mismatch struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *DefiniteFailure) Reset() {
-	*x = DefiniteFailure{}
-	mi := &file_switchrpc_switch_proto_msgTypes[3]
+func (x *Mismatch) Reset() {
+	*x = Mismatch{}
+	mi := &file_switchrpc_switch_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *DefiniteFailure) String() string {
+func (x *Mismatch) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*DefiniteFailure) ProtoMessage() {}
+func (*Mismatch) ProtoMessage() {}
 
-func (x *DefiniteFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[3]
+func (x *Mismatch) ProtoReflect() protoreflect.Message {
+	mi := &file_switchrpc_switch_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -448,67 +614,9 @@ func (x *DefiniteFailure) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use DefiniteFailure.ProtoReflect.Descriptor instead.
-func (*DefiniteFailure) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{3}
-}
-
-func (x *DefiniteFailure) GetLocalFailure() *LocalFailure {
-	if x != nil {
-		return x.LocalFailure
-	}
-	return nil
-}
-
-// IndefiniteFailure indicates that the state of the HTLC dispatch is unknown.
-// This could be due to a transport-level failure or a server-side issue where
-// the idempotency record may or may not have been written. The client MUST
-// retry the exact same request to resolve the ambiguity. Clients can optionally
-// use this code to implement more nuanced behavior, such as logging or emitting
-// more detailed metrics.
-type IndefiniteFailure struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// A stable, machine-readable code for the indefinite failure.
-	Reason        IndefiniteFailureCode `protobuf:"varint,1,opt,name=reason,proto3,enum=switchrpc.IndefiniteFailureCode" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *IndefiniteFailure) Reset() {
-	*x = IndefiniteFailure{}
-	mi := &file_switchrpc_switch_proto_msgTypes[4]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *IndefiniteFailure) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*IndefiniteFailure) ProtoMessage() {}
-
-func (x *IndefiniteFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[4]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use IndefiniteFailure.ProtoReflect.Descriptor instead.
-func (*IndefiniteFailure) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{4}
-}
-
-func (x *IndefiniteFailure) GetReason() IndefiniteFailureCode {
-	if x != nil {
-		return x.Reason
-	}
-	return IndefiniteFailureCode_REASON_UNKNOWN
+// Deprecated: Use Mismatch.ProtoReflect.Descriptor instead.
+func (*Mismatch) Descriptor() ([]byte, []int) {
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{6}
 }
 
 type TrackOnionRequest struct {
@@ -516,9 +624,8 @@ type TrackOnionRequest struct {
 	// The payment hash associated with the HTLC. This is needed for tracking
 	// and debugging purposes.
 	PaymentHash []byte `protobuf:"bytes,1,opt,name=payment_hash,json=paymentHash,proto3" json:"payment_hash,omitempty"`
-	// The attempt ID uniquely identifying this payment attempt. The caller can
-	// expect to track results for the payment via this attempt ID.
-	AttemptId uint64 `protobuf:"varint,2,opt,name=attempt_id,json=attemptId,proto3" json:"attempt_id,omitempty"`
+	// The key the attempt was sent with. It is required.
+	Key *AttemptKey `protobuf:"bytes,5,opt,name=key,proto3" json:"key,omitempty"`
 	// Optional: The session key that was used to construct the onion packet.
 	// This is required by the server to decrypt any failure message.
 	SessionKey []byte `protobuf:"bytes,3,opt,name=session_key,json=sessionKey,proto3,oneof" json:"session_key,omitempty"`
@@ -531,7 +638,7 @@ type TrackOnionRequest struct {
 
 func (x *TrackOnionRequest) Reset() {
 	*x = TrackOnionRequest{}
-	mi := &file_switchrpc_switch_proto_msgTypes[5]
+	mi := &file_switchrpc_switch_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -543,7 +650,7 @@ func (x *TrackOnionRequest) String() string {
 func (*TrackOnionRequest) ProtoMessage() {}
 
 func (x *TrackOnionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[5]
+	mi := &file_switchrpc_switch_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -556,7 +663,7 @@ func (x *TrackOnionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrackOnionRequest.ProtoReflect.Descriptor instead.
 func (*TrackOnionRequest) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{5}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *TrackOnionRequest) GetPaymentHash() []byte {
@@ -566,11 +673,11 @@ func (x *TrackOnionRequest) GetPaymentHash() []byte {
 	return nil
 }
 
-func (x *TrackOnionRequest) GetAttemptId() uint64 {
+func (x *TrackOnionRequest) GetKey() *AttemptKey {
 	if x != nil {
-		return x.AttemptId
+		return x.Key
 	}
-	return 0
+	return nil
 }
 
 func (x *TrackOnionRequest) GetSessionKey() []byte {
@@ -587,6 +694,15 @@ func (x *TrackOnionRequest) GetHopPubkeys() [][]byte {
 	return nil
 }
 
+// TrackOnionResponse reports how a dispatched attempt ended. A preimage means
+// the HTLC settled. failure_details means the HTLC failed and is no longer in
+// flight, so the caller MAY fail the attempt.
+//
+// NOTE: A response with no result set, or a result the caller does not
+// recognise, means the attempt may still be live. The caller MUST keep
+// tracking it and MUST NOT treat it as failed. A gRPC error means the call
+// failed, not the attempt, with one exception. NotFound means the server holds
+// no record for this attempt key, and retrying will not change that.
 type TrackOnionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The final result of the payment attempt, which is either a preimage
@@ -603,7 +719,7 @@ type TrackOnionResponse struct {
 
 func (x *TrackOnionResponse) Reset() {
 	*x = TrackOnionResponse{}
-	mi := &file_switchrpc_switch_proto_msgTypes[6]
+	mi := &file_switchrpc_switch_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -615,7 +731,7 @@ func (x *TrackOnionResponse) String() string {
 func (*TrackOnionResponse) ProtoMessage() {}
 
 func (x *TrackOnionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[6]
+	mi := &file_switchrpc_switch_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -628,7 +744,7 @@ func (x *TrackOnionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrackOnionResponse.ProtoReflect.Descriptor instead.
 func (*TrackOnionResponse) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{6}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *TrackOnionResponse) GetResult() isTrackOnionResponse_Result {
@@ -700,7 +816,7 @@ type FailureDetails struct {
 
 func (x *FailureDetails) Reset() {
 	*x = FailureDetails{}
-	mi := &file_switchrpc_switch_proto_msgTypes[7]
+	mi := &file_switchrpc_switch_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -712,7 +828,7 @@ func (x *FailureDetails) String() string {
 func (*FailureDetails) ProtoMessage() {}
 
 func (x *FailureDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[7]
+	mi := &file_switchrpc_switch_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -725,7 +841,7 @@ func (x *FailureDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FailureDetails.ProtoReflect.Descriptor instead.
 func (*FailureDetails) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{7}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *FailureDetails) GetErrorMessage() string {
@@ -842,6 +958,9 @@ func (*FailureDetails_SwitchError) isFailureDetails_Failure() {}
 // ForwardingFailure represents an HTLC failure that occurred at a remote node
 // in the payment route. The onion error was successfully decrypted, revealing
 // the failing hop.
+//
+// An empty wire_message means the failing hop at failure_source_index is
+// known but its failure message could not be decoded.
 type ForwardingFailure struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// failure_source_index is the 0-based index of the node within the payment
@@ -856,7 +975,7 @@ type ForwardingFailure struct {
 
 func (x *ForwardingFailure) Reset() {
 	*x = ForwardingFailure{}
-	mi := &file_switchrpc_switch_proto_msgTypes[8]
+	mi := &file_switchrpc_switch_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -868,7 +987,7 @@ func (x *ForwardingFailure) String() string {
 func (*ForwardingFailure) ProtoMessage() {}
 
 func (x *ForwardingFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[8]
+	mi := &file_switchrpc_switch_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -881,7 +1000,7 @@ func (x *ForwardingFailure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForwardingFailure.ProtoReflect.Descriptor instead.
 func (*ForwardingFailure) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{8}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ForwardingFailure) GetFailureSourceIndex() uint32 {
@@ -911,7 +1030,7 @@ type LocalFailure struct {
 
 func (x *LocalFailure) Reset() {
 	*x = LocalFailure{}
-	mi := &file_switchrpc_switch_proto_msgTypes[9]
+	mi := &file_switchrpc_switch_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -923,7 +1042,7 @@ func (x *LocalFailure) String() string {
 func (*LocalFailure) ProtoMessage() {}
 
 func (x *LocalFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[9]
+	mi := &file_switchrpc_switch_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -936,7 +1055,7 @@ func (x *LocalFailure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LocalFailure.ProtoReflect.Descriptor instead.
 func (*LocalFailure) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{9}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *LocalFailure) GetWireMessage() []byte {
@@ -955,7 +1074,7 @@ type SwitchError struct {
 
 func (x *SwitchError) Reset() {
 	*x = SwitchError{}
-	mi := &file_switchrpc_switch_proto_msgTypes[10]
+	mi := &file_switchrpc_switch_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -967,7 +1086,7 @@ func (x *SwitchError) String() string {
 func (*SwitchError) ProtoMessage() {}
 
 func (x *SwitchError) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[10]
+	mi := &file_switchrpc_switch_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -980,7 +1099,7 @@ func (x *SwitchError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwitchError.ProtoReflect.Descriptor instead.
 func (*SwitchError) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{10}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{12}
 }
 
 // UnreadableFailure indicates that decryption keys were provided and
@@ -994,7 +1113,7 @@ type UnreadableFailure struct {
 
 func (x *UnreadableFailure) Reset() {
 	*x = UnreadableFailure{}
-	mi := &file_switchrpc_switch_proto_msgTypes[11]
+	mi := &file_switchrpc_switch_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1006,7 +1125,7 @@ func (x *UnreadableFailure) String() string {
 func (*UnreadableFailure) ProtoMessage() {}
 
 func (x *UnreadableFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[11]
+	mi := &file_switchrpc_switch_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1019,7 +1138,7 @@ func (x *UnreadableFailure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnreadableFailure.ProtoReflect.Descriptor instead.
 func (*UnreadableFailure) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{11}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{13}
 }
 
 // BuildOnionRequest includes the necessary information to construct a Sphinx
@@ -1039,7 +1158,7 @@ type BuildOnionRequest struct {
 
 func (x *BuildOnionRequest) Reset() {
 	*x = BuildOnionRequest{}
-	mi := &file_switchrpc_switch_proto_msgTypes[12]
+	mi := &file_switchrpc_switch_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1051,7 +1170,7 @@ func (x *BuildOnionRequest) String() string {
 func (*BuildOnionRequest) ProtoMessage() {}
 
 func (x *BuildOnionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[12]
+	mi := &file_switchrpc_switch_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1064,7 +1183,7 @@ func (x *BuildOnionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BuildOnionRequest.ProtoReflect.Descriptor instead.
 func (*BuildOnionRequest) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{12}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *BuildOnionRequest) GetRoute() *lnrpc.Route {
@@ -1104,7 +1223,7 @@ type BuildOnionResponse struct {
 
 func (x *BuildOnionResponse) Reset() {
 	*x = BuildOnionResponse{}
-	mi := &file_switchrpc_switch_proto_msgTypes[13]
+	mi := &file_switchrpc_switch_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1116,7 +1235,7 @@ func (x *BuildOnionResponse) String() string {
 func (*BuildOnionResponse) ProtoMessage() {}
 
 func (x *BuildOnionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[13]
+	mi := &file_switchrpc_switch_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1129,7 +1248,7 @@ func (x *BuildOnionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BuildOnionResponse.ProtoReflect.Descriptor instead.
 func (*BuildOnionResponse) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{13}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *BuildOnionResponse) GetOnionBlob() []byte {
@@ -1155,17 +1274,18 @@ func (x *BuildOnionResponse) GetHopPubkeys() [][]byte {
 
 type DeleteAttemptsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The attempt IDs to delete from the server's attempt store. Only terminal
-	// (settled or failed) attempts will be deleted. Pending (in-flight)
-	// attempts are skipped and reported with a DELETION_PENDING status.
-	AttemptIds    []uint64 `protobuf:"varint,1,rep,packed,name=attempt_ids,json=attemptIds,proto3" json:"attempt_ids,omitempty"`
+	// The keys of the attempts to delete from the server's attempt store.
+	// Only terminal (settled or failed) attempts will be deleted. Pending
+	// (in-flight) attempts are skipped and reported with a DELETION_PENDING
+	// status.
+	Keys          []*AttemptKey `protobuf:"bytes,3,rep,name=keys,proto3" json:"keys,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DeleteAttemptsRequest) Reset() {
 	*x = DeleteAttemptsRequest{}
-	mi := &file_switchrpc_switch_proto_msgTypes[14]
+	mi := &file_switchrpc_switch_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1177,7 +1297,7 @@ func (x *DeleteAttemptsRequest) String() string {
 func (*DeleteAttemptsRequest) ProtoMessage() {}
 
 func (x *DeleteAttemptsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[14]
+	mi := &file_switchrpc_switch_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1190,20 +1310,20 @@ func (x *DeleteAttemptsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteAttemptsRequest.ProtoReflect.Descriptor instead.
 func (*DeleteAttemptsRequest) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{14}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{16}
 }
 
-func (x *DeleteAttemptsRequest) GetAttemptIds() []uint64 {
+func (x *DeleteAttemptsRequest) GetKeys() []*AttemptKey {
 	if x != nil {
-		return x.AttemptIds
+		return x.Keys
 	}
 	return nil
 }
 
 type DeleteAttemptsResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Per-attempt deletion outcomes. The order corresponds to the order of
-	// attempt_ids in the request.
+	// Per-attempt deletion outcomes, in the order of the keys in the request.
+	// A key repeated in the request is reported once.
 	Results       []*AttemptDeletionResult `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1211,7 +1331,7 @@ type DeleteAttemptsResponse struct {
 
 func (x *DeleteAttemptsResponse) Reset() {
 	*x = DeleteAttemptsResponse{}
-	mi := &file_switchrpc_switch_proto_msgTypes[15]
+	mi := &file_switchrpc_switch_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1223,7 +1343,7 @@ func (x *DeleteAttemptsResponse) String() string {
 func (*DeleteAttemptsResponse) ProtoMessage() {}
 
 func (x *DeleteAttemptsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[15]
+	mi := &file_switchrpc_switch_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1236,7 +1356,7 @@ func (x *DeleteAttemptsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteAttemptsResponse.ProtoReflect.Descriptor instead.
 func (*DeleteAttemptsResponse) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{15}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *DeleteAttemptsResponse) GetResults() []*AttemptDeletionResult {
@@ -1249,8 +1369,8 @@ func (x *DeleteAttemptsResponse) GetResults() []*AttemptDeletionResult {
 // AttemptDeletionResult reports the outcome of deleting a single attempt.
 type AttemptDeletionResult struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The attempt ID this result corresponds to.
-	AttemptId uint64 `protobuf:"varint,1,opt,name=attempt_id,json=attemptId,proto3" json:"attempt_id,omitempty"`
+	// The key of the attempt this result corresponds to.
+	Key *AttemptKey `protobuf:"bytes,4,opt,name=key,proto3" json:"key,omitempty"`
 	// The outcome of the deletion for this attempt.
 	Status        AttemptDeletionStatus `protobuf:"varint,2,opt,name=status,proto3,enum=switchrpc.AttemptDeletionStatus" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -1259,7 +1379,7 @@ type AttemptDeletionResult struct {
 
 func (x *AttemptDeletionResult) Reset() {
 	*x = AttemptDeletionResult{}
-	mi := &file_switchrpc_switch_proto_msgTypes[16]
+	mi := &file_switchrpc_switch_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1271,7 +1391,7 @@ func (x *AttemptDeletionResult) String() string {
 func (*AttemptDeletionResult) ProtoMessage() {}
 
 func (x *AttemptDeletionResult) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[16]
+	mi := &file_switchrpc_switch_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1284,14 +1404,14 @@ func (x *AttemptDeletionResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AttemptDeletionResult.ProtoReflect.Descriptor instead.
 func (*AttemptDeletionResult) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{16}
+	return file_switchrpc_switch_proto_rawDescGZIP(), []int{18}
 }
 
-func (x *AttemptDeletionResult) GetAttemptId() uint64 {
+func (x *AttemptDeletionResult) GetKey() *AttemptKey {
 	if x != nil {
-		return x.AttemptId
+		return x.Key
 	}
-	return 0
+	return nil
 }
 
 func (x *AttemptDeletionResult) GetStatus() AttemptDeletionStatus {
@@ -1301,88 +1421,18 @@ func (x *AttemptDeletionResult) GetStatus() AttemptDeletionStatus {
 	return AttemptDeletionStatus_DELETION_OK
 }
 
-type DisableRemoteRouterRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *DisableRemoteRouterRequest) Reset() {
-	*x = DisableRemoteRouterRequest{}
-	mi := &file_switchrpc_switch_proto_msgTypes[17]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DisableRemoteRouterRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DisableRemoteRouterRequest) ProtoMessage() {}
-
-func (x *DisableRemoteRouterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[17]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DisableRemoteRouterRequest.ProtoReflect.Descriptor instead.
-func (*DisableRemoteRouterRequest) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{17}
-}
-
-type DisableRemoteRouterResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *DisableRemoteRouterResponse) Reset() {
-	*x = DisableRemoteRouterResponse{}
-	mi := &file_switchrpc_switch_proto_msgTypes[18]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DisableRemoteRouterResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DisableRemoteRouterResponse) ProtoMessage() {}
-
-func (x *DisableRemoteRouterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_switchrpc_switch_proto_msgTypes[18]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DisableRemoteRouterResponse.ProtoReflect.Descriptor instead.
-func (*DisableRemoteRouterResponse) Descriptor() ([]byte, []int) {
-	return file_switchrpc_switch_proto_rawDescGZIP(), []int{18}
-}
-
 var File_switchrpc_switch_proto protoreflect.FileDescriptor
 
 const file_switchrpc_switch_proto_rawDesc = "" +
 	"\n" +
-	"\x16switchrpc/switch.proto\x12\tswitchrpc\x1a\x0flightning.proto\"\x87\x04\n" +
+	"\x16switchrpc/switch.proto\x12\tswitchrpc\x1a\x0flightning.proto\"\x1c\n" +
+	"\n" +
+	"AttemptKey\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\fR\x02id\"\x91\x04\n" +
 	"\x10SendOnionRequest\x12\x1d\n" +
 	"\n" +
-	"onion_blob\x18\x01 \x01(\fR\tonionBlob\x12\x1d\n" +
-	"\n" +
-	"attempt_id\x18\x02 \x01(\x04R\tattemptId\x12(\n" +
+	"onion_blob\x18\x01 \x01(\fR\tonionBlob\x12'\n" +
+	"\x03key\x18\v \x01(\v2\x15.switchrpc.AttemptKeyR\x03key\x12(\n" +
 	"\x10first_hop_pubkey\x18\x03 \x01(\fR\x0efirstHopPubkey\x12)\n" +
 	"\x11first_hop_chan_id\x18\x04 \x01(\x04R\x0efirstHopChanId\x12\x16\n" +
 	"\x06amount\x18\x05 \x01(\x03R\x06amount\x12\x1a\n" +
@@ -1397,21 +1447,24 @@ const file_switchrpc_switch_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\x04R\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01B\x11\n" +
 	"\x0f_blinding_pointB\r\n" +
-	"\v_extra_data\"\x13\n" +
-	"\x11SendOnionResponse\"\xe7\x01\n" +
-	"\x17SendOnionFailureDetails\x12#\n" +
-	"\rerror_message\x18\x01 \x01(\tR\ferrorMessage\x12G\n" +
-	"\x10definite_failure\x18\x02 \x01(\v2\x1a.switchrpc.DefiniteFailureH\x00R\x0fdefiniteFailure\x12M\n" +
-	"\x12indefinite_failure\x18\x03 \x01(\v2\x1c.switchrpc.IndefiniteFailureH\x00R\x11indefiniteFailureB\x0f\n" +
-	"\rfailure_class\"O\n" +
-	"\x0fDefiniteFailure\x12<\n" +
-	"\rlocal_failure\x18\x01 \x01(\v2\x17.switchrpc.LocalFailureR\flocalFailure\"M\n" +
-	"\x11IndefiniteFailure\x128\n" +
-	"\x06reason\x18\x01 \x01(\x0e2 .switchrpc.IndefiniteFailureCodeR\x06reason\"\xac\x01\n" +
-	"\x11TrackOnionRequest\x12!\n" +
-	"\fpayment_hash\x18\x01 \x01(\fR\vpaymentHash\x12\x1d\n" +
+	"\v_extra_data\"\xed\x01\n" +
+	"\x11SendOnionResponse\x121\n" +
+	"\baccepted\x18\x01 \x01(\v2\x13.switchrpc.AcceptedH\x00R\baccepted\x121\n" +
+	"\brejected\x18\x02 \x01(\v2\x13.switchrpc.RejectedH\x00R\brejected\x124\n" +
+	"\tambiguous\x18\x03 \x01(\v2\x14.switchrpc.AmbiguousH\x00R\tambiguous\x121\n" +
+	"\bmismatch\x18\x04 \x01(\v2\x13.switchrpc.MismatchH\x00R\bmismatchB\t\n" +
+	"\aoutcome\"9\n" +
+	"\bAccepted\x12-\n" +
+	"\x12already_registered\x18\x01 \x01(\bR\x11alreadyRegistered\"-\n" +
+	"\bRejected\x12!\n" +
+	"\fwire_failure\x18\x01 \x01(\fR\vwireFailure\"#\n" +
+	"\tAmbiguous\x12\x16\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\"\n" +
 	"\n" +
-	"attempt_id\x18\x02 \x01(\x04R\tattemptId\x12$\n" +
+	"\bMismatch\"\xb6\x01\n" +
+	"\x11TrackOnionRequest\x12!\n" +
+	"\fpayment_hash\x18\x01 \x01(\fR\vpaymentHash\x12'\n" +
+	"\x03key\x18\x05 \x01(\v2\x15.switchrpc.AttemptKeyR\x03key\x12$\n" +
 	"\vsession_key\x18\x03 \x01(\fH\x00R\n" +
 	"sessionKey\x88\x01\x01\x12\x1f\n" +
 	"\vhop_pubkeys\x18\x04 \x03(\fR\n" +
@@ -1448,35 +1501,26 @@ const file_switchrpc_switch_proto_rawDesc = "" +
 	"\vsession_key\x18\x02 \x01(\fR\n" +
 	"sessionKey\x12\x1f\n" +
 	"\vhop_pubkeys\x18\x03 \x03(\fR\n" +
-	"hopPubkeys\"8\n" +
-	"\x15DeleteAttemptsRequest\x12\x1f\n" +
-	"\vattempt_ids\x18\x01 \x03(\x04R\n" +
-	"attemptIds\"T\n" +
+	"hopPubkeys\"B\n" +
+	"\x15DeleteAttemptsRequest\x12)\n" +
+	"\x04keys\x18\x03 \x03(\v2\x15.switchrpc.AttemptKeyR\x04keys\"T\n" +
 	"\x16DeleteAttemptsResponse\x12:\n" +
-	"\aresults\x18\x01 \x03(\v2 .switchrpc.AttemptDeletionResultR\aresults\"p\n" +
-	"\x15AttemptDeletionResult\x12\x1d\n" +
-	"\n" +
-	"attempt_id\x18\x01 \x01(\x04R\tattemptId\x128\n" +
-	"\x06status\x18\x02 \x01(\x0e2 .switchrpc.AttemptDeletionStatusR\x06status\"\x1c\n" +
-	"\x1aDisableRemoteRouterRequest\"\x1d\n" +
-	"\x1bDisableRemoteRouterResponse*U\n" +
-	"\x15IndefiniteFailureCode\x12\x12\n" +
-	"\x0eREASON_UNKNOWN\x10\x00\x12\x12\n" +
-	"\x0eSWITCH_EXITING\x10\x01\x12\x14\n" +
-	"\x10HTLC_INIT_FAILED\x10\x02*k\n" +
+	"\aresults\x18\x01 \x03(\v2 .switchrpc.AttemptDeletionResultR\aresults\"z\n" +
+	"\x15AttemptDeletionResult\x12'\n" +
+	"\x03key\x18\x04 \x01(\v2\x15.switchrpc.AttemptKeyR\x03key\x128\n" +
+	"\x06status\x18\x02 \x01(\x0e2 .switchrpc.AttemptDeletionStatusR\x06status*k\n" +
 	"\x15AttemptDeletionStatus\x12\x0f\n" +
 	"\vDELETION_OK\x10\x00\x12\x14\n" +
 	"\x10DELETION_PENDING\x10\x01\x12\x16\n" +
 	"\x12DELETION_NOT_FOUND\x10\x02\x12\x13\n" +
-	"\x0fDELETION_FAILED\x10\x032\xa3\x03\n" +
+	"\x0fDELETION_FAILED\x10\x032\xbd\x02\n" +
 	"\x06Switch\x12F\n" +
 	"\tSendOnion\x12\x1b.switchrpc.SendOnionRequest\x1a\x1c.switchrpc.SendOnionResponse\x12I\n" +
 	"\n" +
 	"TrackOnion\x12\x1c.switchrpc.TrackOnionRequest\x1a\x1d.switchrpc.TrackOnionResponse\x12I\n" +
 	"\n" +
 	"BuildOnion\x12\x1c.switchrpc.BuildOnionRequest\x1a\x1d.switchrpc.BuildOnionResponse\x12U\n" +
-	"\x0eDeleteAttempts\x12 .switchrpc.DeleteAttemptsRequest\x1a!.switchrpc.DeleteAttemptsResponse\x12d\n" +
-	"\x13DisableRemoteRouter\x12%.switchrpc.DisableRemoteRouterRequest\x1a&.switchrpc.DisableRemoteRouterResponseB1Z/github.com/lightningnetwork/lnd/lnrpc/switchrpcb\x06proto3"
+	"\x0eDeleteAttempts\x12 .switchrpc.DeleteAttemptsRequest\x1a!.switchrpc.DeleteAttemptsResponseB1Z/github.com/lightningnetwork/lnd/lnrpc/switchrpcb\x06proto3"
 
 var (
 	file_switchrpc_switch_proto_rawDescOnce sync.Once
@@ -1490,62 +1534,63 @@ func file_switchrpc_switch_proto_rawDescGZIP() []byte {
 	return file_switchrpc_switch_proto_rawDescData
 }
 
-var file_switchrpc_switch_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_switchrpc_switch_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_switchrpc_switch_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_switchrpc_switch_proto_goTypes = []any{
-	(IndefiniteFailureCode)(0),          // 0: switchrpc.IndefiniteFailureCode
-	(AttemptDeletionStatus)(0),          // 1: switchrpc.AttemptDeletionStatus
-	(*SendOnionRequest)(nil),            // 2: switchrpc.SendOnionRequest
-	(*SendOnionResponse)(nil),           // 3: switchrpc.SendOnionResponse
-	(*SendOnionFailureDetails)(nil),     // 4: switchrpc.SendOnionFailureDetails
-	(*DefiniteFailure)(nil),             // 5: switchrpc.DefiniteFailure
-	(*IndefiniteFailure)(nil),           // 6: switchrpc.IndefiniteFailure
-	(*TrackOnionRequest)(nil),           // 7: switchrpc.TrackOnionRequest
-	(*TrackOnionResponse)(nil),          // 8: switchrpc.TrackOnionResponse
-	(*FailureDetails)(nil),              // 9: switchrpc.FailureDetails
-	(*ForwardingFailure)(nil),           // 10: switchrpc.ForwardingFailure
-	(*LocalFailure)(nil),                // 11: switchrpc.LocalFailure
-	(*SwitchError)(nil),                 // 12: switchrpc.SwitchError
-	(*UnreadableFailure)(nil),           // 13: switchrpc.UnreadableFailure
-	(*BuildOnionRequest)(nil),           // 14: switchrpc.BuildOnionRequest
-	(*BuildOnionResponse)(nil),          // 15: switchrpc.BuildOnionResponse
-	(*DeleteAttemptsRequest)(nil),       // 16: switchrpc.DeleteAttemptsRequest
-	(*DeleteAttemptsResponse)(nil),      // 17: switchrpc.DeleteAttemptsResponse
-	(*AttemptDeletionResult)(nil),       // 18: switchrpc.AttemptDeletionResult
-	(*DisableRemoteRouterRequest)(nil),  // 19: switchrpc.DisableRemoteRouterRequest
-	(*DisableRemoteRouterResponse)(nil), // 20: switchrpc.DisableRemoteRouterResponse
-	nil,                                 // 21: switchrpc.SendOnionRequest.CustomRecordsEntry
-	(*lnrpc.Route)(nil),                 // 22: lnrpc.Route
+	(AttemptDeletionStatus)(0),     // 0: switchrpc.AttemptDeletionStatus
+	(*AttemptKey)(nil),             // 1: switchrpc.AttemptKey
+	(*SendOnionRequest)(nil),       // 2: switchrpc.SendOnionRequest
+	(*SendOnionResponse)(nil),      // 3: switchrpc.SendOnionResponse
+	(*Accepted)(nil),               // 4: switchrpc.Accepted
+	(*Rejected)(nil),               // 5: switchrpc.Rejected
+	(*Ambiguous)(nil),              // 6: switchrpc.Ambiguous
+	(*Mismatch)(nil),               // 7: switchrpc.Mismatch
+	(*TrackOnionRequest)(nil),      // 8: switchrpc.TrackOnionRequest
+	(*TrackOnionResponse)(nil),     // 9: switchrpc.TrackOnionResponse
+	(*FailureDetails)(nil),         // 10: switchrpc.FailureDetails
+	(*ForwardingFailure)(nil),      // 11: switchrpc.ForwardingFailure
+	(*LocalFailure)(nil),           // 12: switchrpc.LocalFailure
+	(*SwitchError)(nil),            // 13: switchrpc.SwitchError
+	(*UnreadableFailure)(nil),      // 14: switchrpc.UnreadableFailure
+	(*BuildOnionRequest)(nil),      // 15: switchrpc.BuildOnionRequest
+	(*BuildOnionResponse)(nil),     // 16: switchrpc.BuildOnionResponse
+	(*DeleteAttemptsRequest)(nil),  // 17: switchrpc.DeleteAttemptsRequest
+	(*DeleteAttemptsResponse)(nil), // 18: switchrpc.DeleteAttemptsResponse
+	(*AttemptDeletionResult)(nil),  // 19: switchrpc.AttemptDeletionResult
+	nil,                            // 20: switchrpc.SendOnionRequest.CustomRecordsEntry
+	(*lnrpc.Route)(nil),            // 21: lnrpc.Route
 }
 var file_switchrpc_switch_proto_depIdxs = []int32{
-	21, // 0: switchrpc.SendOnionRequest.custom_records:type_name -> switchrpc.SendOnionRequest.CustomRecordsEntry
-	5,  // 1: switchrpc.SendOnionFailureDetails.definite_failure:type_name -> switchrpc.DefiniteFailure
-	6,  // 2: switchrpc.SendOnionFailureDetails.indefinite_failure:type_name -> switchrpc.IndefiniteFailure
-	11, // 3: switchrpc.DefiniteFailure.local_failure:type_name -> switchrpc.LocalFailure
-	0,  // 4: switchrpc.IndefiniteFailure.reason:type_name -> switchrpc.IndefiniteFailureCode
-	9,  // 5: switchrpc.TrackOnionResponse.failure_details:type_name -> switchrpc.FailureDetails
-	11, // 6: switchrpc.FailureDetails.local_failure:type_name -> switchrpc.LocalFailure
-	10, // 7: switchrpc.FailureDetails.forwarding_failure:type_name -> switchrpc.ForwardingFailure
-	13, // 8: switchrpc.FailureDetails.unreadable_failure:type_name -> switchrpc.UnreadableFailure
-	12, // 9: switchrpc.FailureDetails.switch_error:type_name -> switchrpc.SwitchError
-	22, // 10: switchrpc.BuildOnionRequest.route:type_name -> lnrpc.Route
-	18, // 11: switchrpc.DeleteAttemptsResponse.results:type_name -> switchrpc.AttemptDeletionResult
-	1,  // 12: switchrpc.AttemptDeletionResult.status:type_name -> switchrpc.AttemptDeletionStatus
-	2,  // 13: switchrpc.Switch.SendOnion:input_type -> switchrpc.SendOnionRequest
-	7,  // 14: switchrpc.Switch.TrackOnion:input_type -> switchrpc.TrackOnionRequest
-	14, // 15: switchrpc.Switch.BuildOnion:input_type -> switchrpc.BuildOnionRequest
-	16, // 16: switchrpc.Switch.DeleteAttempts:input_type -> switchrpc.DeleteAttemptsRequest
-	19, // 17: switchrpc.Switch.DisableRemoteRouter:input_type -> switchrpc.DisableRemoteRouterRequest
-	3,  // 18: switchrpc.Switch.SendOnion:output_type -> switchrpc.SendOnionResponse
-	8,  // 19: switchrpc.Switch.TrackOnion:output_type -> switchrpc.TrackOnionResponse
-	15, // 20: switchrpc.Switch.BuildOnion:output_type -> switchrpc.BuildOnionResponse
-	17, // 21: switchrpc.Switch.DeleteAttempts:output_type -> switchrpc.DeleteAttemptsResponse
-	20, // 22: switchrpc.Switch.DisableRemoteRouter:output_type -> switchrpc.DisableRemoteRouterResponse
-	18, // [18:23] is the sub-list for method output_type
-	13, // [13:18] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	1,  // 0: switchrpc.SendOnionRequest.key:type_name -> switchrpc.AttemptKey
+	20, // 1: switchrpc.SendOnionRequest.custom_records:type_name -> switchrpc.SendOnionRequest.CustomRecordsEntry
+	4,  // 2: switchrpc.SendOnionResponse.accepted:type_name -> switchrpc.Accepted
+	5,  // 3: switchrpc.SendOnionResponse.rejected:type_name -> switchrpc.Rejected
+	6,  // 4: switchrpc.SendOnionResponse.ambiguous:type_name -> switchrpc.Ambiguous
+	7,  // 5: switchrpc.SendOnionResponse.mismatch:type_name -> switchrpc.Mismatch
+	1,  // 6: switchrpc.TrackOnionRequest.key:type_name -> switchrpc.AttemptKey
+	10, // 7: switchrpc.TrackOnionResponse.failure_details:type_name -> switchrpc.FailureDetails
+	12, // 8: switchrpc.FailureDetails.local_failure:type_name -> switchrpc.LocalFailure
+	11, // 9: switchrpc.FailureDetails.forwarding_failure:type_name -> switchrpc.ForwardingFailure
+	14, // 10: switchrpc.FailureDetails.unreadable_failure:type_name -> switchrpc.UnreadableFailure
+	13, // 11: switchrpc.FailureDetails.switch_error:type_name -> switchrpc.SwitchError
+	21, // 12: switchrpc.BuildOnionRequest.route:type_name -> lnrpc.Route
+	1,  // 13: switchrpc.DeleteAttemptsRequest.keys:type_name -> switchrpc.AttemptKey
+	19, // 14: switchrpc.DeleteAttemptsResponse.results:type_name -> switchrpc.AttemptDeletionResult
+	1,  // 15: switchrpc.AttemptDeletionResult.key:type_name -> switchrpc.AttemptKey
+	0,  // 16: switchrpc.AttemptDeletionResult.status:type_name -> switchrpc.AttemptDeletionStatus
+	2,  // 17: switchrpc.Switch.SendOnion:input_type -> switchrpc.SendOnionRequest
+	8,  // 18: switchrpc.Switch.TrackOnion:input_type -> switchrpc.TrackOnionRequest
+	15, // 19: switchrpc.Switch.BuildOnion:input_type -> switchrpc.BuildOnionRequest
+	17, // 20: switchrpc.Switch.DeleteAttempts:input_type -> switchrpc.DeleteAttemptsRequest
+	3,  // 21: switchrpc.Switch.SendOnion:output_type -> switchrpc.SendOnionResponse
+	9,  // 22: switchrpc.Switch.TrackOnion:output_type -> switchrpc.TrackOnionResponse
+	16, // 23: switchrpc.Switch.BuildOnion:output_type -> switchrpc.BuildOnionResponse
+	18, // 24: switchrpc.Switch.DeleteAttempts:output_type -> switchrpc.DeleteAttemptsResponse
+	21, // [21:25] is the sub-list for method output_type
+	17, // [17:21] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_switchrpc_switch_proto_init() }
@@ -1553,30 +1598,32 @@ func file_switchrpc_switch_proto_init() {
 	if File_switchrpc_switch_proto != nil {
 		return
 	}
-	file_switchrpc_switch_proto_msgTypes[0].OneofWrappers = []any{}
+	file_switchrpc_switch_proto_msgTypes[1].OneofWrappers = []any{}
 	file_switchrpc_switch_proto_msgTypes[2].OneofWrappers = []any{
-		(*SendOnionFailureDetails_DefiniteFailure)(nil),
-		(*SendOnionFailureDetails_IndefiniteFailure)(nil),
+		(*SendOnionResponse_Accepted)(nil),
+		(*SendOnionResponse_Rejected)(nil),
+		(*SendOnionResponse_Ambiguous)(nil),
+		(*SendOnionResponse_Mismatch)(nil),
 	}
-	file_switchrpc_switch_proto_msgTypes[5].OneofWrappers = []any{}
-	file_switchrpc_switch_proto_msgTypes[6].OneofWrappers = []any{
+	file_switchrpc_switch_proto_msgTypes[7].OneofWrappers = []any{}
+	file_switchrpc_switch_proto_msgTypes[8].OneofWrappers = []any{
 		(*TrackOnionResponse_Preimage)(nil),
 		(*TrackOnionResponse_FailureDetails)(nil),
 	}
-	file_switchrpc_switch_proto_msgTypes[7].OneofWrappers = []any{
+	file_switchrpc_switch_proto_msgTypes[9].OneofWrappers = []any{
 		(*FailureDetails_LocalFailure)(nil),
 		(*FailureDetails_ForwardingFailure)(nil),
 		(*FailureDetails_EncryptedErrorData)(nil),
 		(*FailureDetails_UnreadableFailure)(nil),
 		(*FailureDetails_SwitchError)(nil),
 	}
-	file_switchrpc_switch_proto_msgTypes[12].OneofWrappers = []any{}
+	file_switchrpc_switch_proto_msgTypes[14].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_switchrpc_switch_proto_rawDesc), len(file_switchrpc_switch_proto_rawDesc)),
-			NumEnums:      2,
+			NumEnums:      1,
 			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,

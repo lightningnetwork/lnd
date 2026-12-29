@@ -1,6 +1,7 @@
 package itest
 
 import (
+	"encoding/binary"
 	"sync"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -14,9 +15,17 @@ import (
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
+
+// testAttemptKey returns an attempt key made of an 8-byte prefix followed by
+// the big-endian id, the shape a client that numbers its attempts might use.
+func testAttemptKey(id uint64) *switchrpc.AttemptKey {
+	key := make([]byte, 16)
+	copy(key, "itestkey")
+	binary.BigEndian.PutUint64(key[8:], id)
+
+	return &switchrpc.AttemptKey{Id: key}
+}
 
 // testSendOnion tests the basic success case for the SendOnion RPC. It
 // constructs a multi-hop route from Alice -> Bob -> Carol -> Dave, builds an
@@ -79,16 +88,18 @@ func testSendOnion(ht *lntest.HarnessTest) {
 		Timelock:       route.TotalTimeLock,
 		PaymentHash:    paymentHash,
 		OnionBlob:      onionResp.OnionBlob,
-		AttemptId:      1,
+		Key:            testAttemptKey(1),
 	}
 
-	err := alice.RPC.SendOnion(sendReq)
+	resp, err := alice.RPC.SendOnion(sendReq)
 	require.NoError(ht, err, "expected successful onion send")
+	require.NotNil(ht, resp.GetAccepted(), "expected the switch to "+
+		"accept the attempt")
 
 	// Query for the result of the payment via onion and confirm that it
 	// succeeded.
 	trackReq := &switchrpc.TrackOnionRequest{
-		AttemptId:   1,
+		Key:         testAttemptKey(1),
 		PaymentHash: paymentHash,
 		SessionKey:  onionResp.SessionKey,
 		HopPubkeys:  onionResp.HopPubkeys,
@@ -100,12 +111,11 @@ func testSendOnion(ht *lntest.HarnessTest) {
 	ht.AssertInvoiceSettled(dave, invoices[0].PaymentAddr)
 }
 
-// testSendOnionTwice tests that the switch correctly rejects a duplicate
-// payment attempt for an HTLC that is already in-flight. It sends an onion,
-// then immediately sends the exact same onion with the same attempt ID. The
-// test asserts that the second attempt is rejected with a DUPLICATE_HTLC
-// error. It also verifies that sending again after the original HTLC has
-// settled is also rejected.
+// testSendOnionTwice tests that the switch never dispatches a second HTLC for
+// an attempt it already holds. It sends an onion, then immediately sends the
+// exact same onion with the same attempt ID. The test asserts that the second
+// call is answered Accepted with already_registered set, both while the first
+// HTLC is in flight and after it has settled.
 func testSendOnionTwice(ht *lntest.HarnessTest) {
 	// Create a four-node context consisting of Alice, Bob, Carol, and
 	// Dave with the following topology:
@@ -163,26 +173,28 @@ func testSendOnionTwice(ht *lntest.HarnessTest) {
 		Timelock:       route.TotalTimeLock,
 		PaymentHash:    payHash[:],
 		OnionBlob:      onionResp.OnionBlob,
-		AttemptId:      1,
+		Key:            testAttemptKey(1),
 	}
-	err := alice.RPC.SendOnion(sendReq)
+	resp, err := alice.RPC.SendOnion(sendReq)
 	require.NoError(ht, err, "expected successful onion send")
+	require.NotNil(ht, resp.GetAccepted(), "expected the switch to "+
+		"accept the attempt")
 
 	// Assert that the HTLC reaches Dave.
 	invoiceStream := dave.RPC.SubscribeSingleInvoice(payHash[:])
 	ht.AssertInvoiceState(invoiceStream, lnrpc.Invoice_ACCEPTED)
 
 	// While the first onion is still in-flight, we'll send the same onion
-	// again with the same attempt ID. This should error as our Switch will
-	// detect duplicate ADDs for *in-flight* HTLCs.
-	err = alice.RPC.SendOnion(sendReq)
-	require.Error(ht, err, "expected failure on onion send")
+	// again with the same attempt ID. The switch recognises the attempt and
+	// acknowledges it without dispatching a second HTLC.
+	resp, err = alice.RPC.SendOnion(sendReq)
+	require.NoError(ht, err, "a duplicate dispatch is an acknowledgement, "+
+		"not an error")
 
-	// Check that we get the expected gRPC error.
-	s, ok := status.FromError(err)
-	require.True(ht, ok, "expected gRPC status error")
-	require.Equal(ht, codes.AlreadyExists, s.Code(),
-		"unexpected error code")
+	accepted := resp.GetAccepted()
+	require.NotNil(ht, accepted, "expected an acknowledgement")
+	require.True(ht, accepted.AlreadyRegistered,
+		"the switch already held this attempt and must say so")
 
 	// Dave settles the invoice.
 	dave.RPC.SettleInvoice(preimage[:])
@@ -192,7 +204,7 @@ func testSendOnionTwice(ht *lntest.HarnessTest) {
 
 	// Track the payment and verify success.
 	trackReq := &switchrpc.TrackOnionRequest{
-		AttemptId:   1,
+		Key:         testAttemptKey(1),
 		PaymentHash: payHash[:],
 		SessionKey:  onionResp.SessionKey,
 		HopPubkeys:  onionResp.HopPubkeys,
@@ -201,21 +213,21 @@ func testSendOnionTwice(ht *lntest.HarnessTest) {
 	require.Equal(ht, preimage[:], trackResp.GetPreimage())
 
 	// Now that the original HTLC attempt has settled, we'll send the same
-	// onion again with the same attempt ID. Confirm that this is also
-	// prevented.
-	err = alice.RPC.SendOnion(sendReq)
-	require.Error(ht, err, "expected failure on onion send")
+	// onion again with the same attempt ID. Confirm that it is again
+	// acknowledged rather than dispatched.
+	resp, err = alice.RPC.SendOnion(sendReq)
+	require.NoError(ht, err, "a duplicate dispatch is an acknowledgement, "+
+		"not an error")
 
-	// Check that we get the expected gRPC error.
-	s, ok = status.FromError(err)
-	require.True(ht, ok, "expected gRPC status error")
-	require.Equal(ht, codes.AlreadyExists, s.Code(),
-		"unexpected error code")
+	accepted = resp.GetAccepted()
+	require.NotNil(ht, accepted, "expected an acknowledgement")
+	require.True(ht, accepted.AlreadyRegistered,
+		"the switch already held this attempt and must say so")
 
-	// Now that we've confirmed that duplicate sends are rejected for
+	// Now that we've confirmed that duplicate sends are acknowledged for
 	// settled attempts, delete the attempt record from the store.
 	deleteReq := &switchrpc.DeleteAttemptsRequest{
-		AttemptIds: []uint64{1},
+		Keys: []*switchrpc.AttemptKey{testAttemptKey(1)},
 	}
 	deleteResp := alice.RPC.DeleteAttempts(deleteReq)
 	require.Len(ht, deleteResp.Results, 1)
@@ -278,62 +290,61 @@ func testSendOnionConcurrency(ht *lntest.HarnessTest) {
 	onionResp := alice.RPC.BuildOnion(onionReq)
 
 	// Create the SendOnion request that all goroutines will use.
-	// The AttemptId MUST be the same for all calls.
+	// The attempt key MUST be the same for all calls.
 	sendReq := &switchrpc.SendOnionRequest{
 		FirstHopChanId: aliceBobChan.ChannelId,
 		Amount:         route.TotalAmtMsat,
 		Timelock:       route.TotalTimeLock,
 		PaymentHash:    paymentHash,
 		OnionBlob:      onionResp.OnionBlob,
-		AttemptId:      42,
+		Key:            testAttemptKey(42),
 	}
 
 	const numConcurrentRequests = 50
 	var wg sync.WaitGroup
 	wg.Add(numConcurrentRequests)
 
-	// Use channels to collect the results from each goroutine.
-	resultsChan := make(chan error, numConcurrentRequests)
+	// Collect each response and error, and assert on them below, since
+	// require must run on the test goroutine.
+	type sendResult struct {
+		resp *switchrpc.SendOnionResponse
+		err  error
+	}
+	resultsChan := make(chan sendResult, numConcurrentRequests)
 
 	// Launch all requests concurrently to simulate a retry storm.
 	for range numConcurrentRequests {
 		go func() {
 			defer wg.Done()
 
-			err := alice.RPC.SendOnion(sendReq)
-			resultsChan <- err
+			resp, err := alice.RPC.SendOnion(sendReq)
+			resultsChan <- sendResult{resp: resp, err: err}
 		}()
 	}
 
 	wg.Wait()
 	close(resultsChan)
 
-	// We expect exactly one successful dispatch and the rest to be
-	// rejected as duplicates.
+	// We expect exactly one dispatch, with the rest acknowledged as
+	// duplicates.
 	successCount := 0
 	duplicateCount := 0
 
-	for err := range resultsChan {
-		// A nil error indicates a successful dispatch.
-		if err == nil {
-			successCount++
-			continue
-		}
+	for res := range resultsChan {
+		require.NoError(ht, res.err, "dispatch must not error")
+		accepted := res.resp.GetAccepted()
 
-		// For non-nil errors, we should receive a gRPC status error.
-		s, ok := status.FromError(err)
+		// Every concurrent dispatch of the same attempt id must be
+		// accepted: exactly one does the work and the rest are
+		// acknowledged as already held. None may be rejected or
+		// ambiguous, because the switch always knows the answer here.
+		require.NotNilf(ht, accepted, "concurrent dispatch was not "+
+			"accepted: %v", res.resp.Outcome)
 
-		// If it's not a gRPC status error, it's an unexpected
-		// condition.
-		require.Truef(ht, ok, "unexpected error from SendOnion: %v, "+
-			"code: %v", s.Err().Error(), s.Code())
-
-		// Check if the error code indicates a duplicate acknowledgment.
-		if s.Code() == codes.AlreadyExists {
+		if accepted.AlreadyRegistered {
 			duplicateCount++
 		} else {
-			ht.Fatalf("unexpected error from SendOnion: %v, "+
-				"code: %v", s.Err().Error(), s.Code())
+			successCount++
 		}
 	}
 
@@ -397,17 +408,19 @@ func testTrackOnion(ht *lntest.HarnessTest) {
 		Timelock:       route.TotalTimeLock,
 		PaymentHash:    paymentHash,
 		OnionBlob:      onionResp.OnionBlob,
-		AttemptId:      1,
+		Key:            testAttemptKey(1),
 	}
 
-	err := alice.RPC.SendOnion(sendReq)
+	resp, err := alice.RPC.SendOnion(sendReq)
 	require.NoError(ht, err, "expected successful onion send")
+	require.NotNil(ht, resp.GetAccepted(), "expected the switch to "+
+		"accept the attempt")
 
 	// Track the payment providing all necessary information to delegate
 	// error decryption to the server. We expect this to fail as Dave is not
 	// expecting payment.
 	trackReq := &switchrpc.TrackOnionRequest{
-		AttemptId:   1,
+		Key:         testAttemptKey(1),
 		PaymentHash: paymentHash,
 		SessionKey:  onionResp.SessionKey,
 		HopPubkeys:  onionResp.HopPubkeys,
@@ -422,7 +435,7 @@ func testTrackOnion(ht *lntest.HarnessTest) {
 	// Now we'll track the same payment attempt, but we'll specify that
 	// we want to handle the error decryption ourselves client side.
 	trackReq = &switchrpc.TrackOnionRequest{
-		AttemptId:   1,
+		Key:         testAttemptKey(1),
 		PaymentHash: paymentHash,
 	}
 	trackResp = alice.RPC.TrackOnion(trackReq)

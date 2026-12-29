@@ -3,6 +3,8 @@ package reputation
 import (
 	"fmt"
 	"time"
+
+	"github.com/lightningnetwork/lnd/lnwire"
 )
 
 const (
@@ -55,6 +57,13 @@ type Config struct {
 	// measured. It is distinct from ReputationMultiplier, which sizes only
 	// the outgoing-reputation window.
 	RevenueWindowCount uint8
+
+	// OpenChannels returns the ids of the channels that are currently
+	// open. When set, the state loaded from the store at start is checked
+	// against it and the rows of channels that are no longer open are
+	// dropped, so that a channel whose row could not be deleted when it
+	// closed does not come back on restart. When nil, every row is kept.
+	OpenChannels func() ([]lnwire.ChannelID, error)
 }
 
 // DefaultConfig returns the recommended default configuration.

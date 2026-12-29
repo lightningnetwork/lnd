@@ -99,7 +99,7 @@ type DB struct {
 
 	Sqlite *sqldb.SqliteConfig `group:"sqlite" namespace:"sqlite" description:"Sqlite settings."`
 
-	UseNativeSQL bool `long:"use-native-sql" description:"If set to true, native SQL will be used instead of KV emulation for tables that support it. Subsystems which support native SQL tables: Invoices, Graph."`
+	UseNativeSQL bool `long:"use-native-sql" description:"If set to true, native SQL will be used instead of KV emulation for tables that support it. Subsystems which support native SQL tables: Invoices, Graph, Reputation."`
 
 	UseNativeSQLWallet bool `long:"use-native-sql-wallet" description:"If set to true, native SQL wallet storage will be used for newly created wallets when using SQLite or Postgres backends. Automatic migration from existing KVDB wallets is not supported."`
 

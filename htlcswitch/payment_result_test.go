@@ -16,6 +16,7 @@ import (
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"pgregory.net/rapid"
 )
@@ -1267,4 +1268,181 @@ func TestMarkerCollision(t *testing.T) {
 	require.Contains(t, err.Error(),
 		"marked for external lifecycle management",
 	)
+}
+
+// TestNetworkResultStoreHasAttempt verifies that HasAttempt reports false
+// before initialization and after deletion, and true while an attempt is
+// pending or settled in the store.
+func TestNetworkResultStoreHasAttempt(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: open an external-lifecycle store with no attempt records.
+	db := channeldb.OpenForTesting(t, t.TempDir())
+	store, err := newNetworkResultStore(db, true)
+	require.NoError(t, err)
+
+	const attemptID = uint64(42)
+
+	// Act: query HasAttempt before any record is created for attemptID.
+	existsBeforeInit, err := store.HasAttempt(attemptID)
+
+	// Assert: the uninitialized attempt ID is reported as absent.
+	require.NoError(t, err)
+	require.False(t, existsBeforeInit)
+
+	// Arrange: persist a pending placeholder for attemptID.
+	require.NoError(t, store.InitAttempt(attemptID))
+
+	// Act: query HasAttempt while the attempt is pending.
+	existsPending, err := store.HasAttempt(attemptID)
+
+	// Assert: a pending attempt is reported as existing.
+	require.NoError(t, err)
+	require.True(t, existsPending)
+
+	// Arrange: transition the pending attempt to a terminal settled state.
+	require.NoError(t, store.StoreResult(attemptID, &networkResult{
+		msg:          &lnwire.UpdateFulfillHTLC{},
+		unencrypted:  true,
+		isResolution: true,
+	}))
+
+	// Act: query HasAttempt after the terminal result is persisted.
+	existsTerminal, err := store.HasAttempt(attemptID)
+
+	// Assert: a settled attempt continues to be reported as existing.
+	require.NoError(t, err)
+	require.True(t, existsTerminal)
+
+	// Arrange: delete the completed attempt record from the store.
+	delRes, err := store.DeleteAttempts([]uint64{attemptID})
+	require.NoError(t, err)
+	require.Equal(t, DeletionOK, delRes[attemptID])
+
+	// Act: query HasAttempt after the terminal record has been deleted.
+	existsAfterDelete, err := store.HasAttempt(attemptID)
+
+	// Assert: the deleted attempt ID is once again reported as absent.
+	require.NoError(t, err)
+	require.False(t, existsAfterDelete)
+}
+
+// TestInitAttemptAfterDisableRemoteRouter verifies that InitAttempt rejects
+// new attempts with ErrRemoteRouterDisabled once DisableRemoteRouter removes
+// the external lifecycle marker.
+func TestInitAttemptAfterDisableRemoteRouter(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: create an external-lifecycle store and disable the remote
+	// router while the store is empty.
+	db := channeldb.OpenForTesting(t, t.TempDir())
+	store, err := newNetworkResultStore(db, true)
+	require.NoError(t, err)
+	require.NoError(t, store.DisableRemoteRouter())
+
+	// Act: attempt to initialize a new payment attempt after disable.
+	err = store.InitAttempt(99)
+
+	// Assert: InitAttempt returns ErrRemoteRouterDisabled rather than
+	// succeeding or wrapping in ErrAmbiguousAttemptInit, and leaves no
+	// record in the attempt store.
+	require.ErrorIs(t, err, ErrRemoteRouterDisabled)
+	require.NotErrorIs(t, err, ErrAmbiguousAttemptInit)
+
+	exists, lookupErr := store.HasAttempt(99)
+	require.NoError(t, lookupErr)
+	require.False(t, exists)
+}
+
+// mockUpdateBackend wraps a real kvdb.Backend with mock.Mock hooks so tests
+// can intercept Update calls before delegating to the underlying store.
+type mockUpdateBackend struct {
+	kvdb.Backend
+	mock.Mock
+}
+
+var _ kvdb.Backend = (*mockUpdateBackend)(nil)
+
+// Update invokes the registered mock expectation before delegating to the
+// wrapped backend.
+func (m *mockUpdateBackend) Update(f func(kvdb.RwTx) error,
+	reset func()) error {
+
+	m.Called()
+
+	return m.Backend.Update(f, reset)
+}
+
+// TestInitAttemptDisableRemoteRouterConcurrent verifies that an in-flight
+// external InitAttempt blocks a concurrent DisableRemoteRouter until commit.
+func TestInitAttemptDisableRemoteRouterConcurrent(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: open an external-lifecycle store, then swap in a mock.Mock
+	// backend wrapper that pauses InitAttempt's Update call and expects
+	// DisableRemoteRouter's subsequent Update call.
+	baseDB := channeldb.OpenForTesting(t, t.TempDir())
+	store, err := newNetworkResultStore(baseDB, true)
+	require.NoError(t, err)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	db := &mockUpdateBackend{
+		Backend: baseDB,
+	}
+	db.On("Update").Run(func(_ mock.Arguments) {
+		close(entered)
+		<-release
+	}).Return().Once()
+	db.On("Update").Return().Once()
+	store.backend = db
+
+	var releaseOnce sync.Once
+	releaseInit := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	defer releaseInit()
+
+	// Act: pause InitAttempt inside Update under lifecycleMtx.RLock, then
+	// invoke DisableRemoteRouter from an independent caller goroutine.
+	initErrCh := make(chan error, 1)
+	go func() {
+		initErrCh <- store.InitAttempt(42)
+	}()
+	<-entered
+
+	disableStarted := make(chan struct{})
+	disableErrCh := make(chan error, 1)
+	go func() {
+		close(disableStarted)
+		disableErrCh <- store.DisableRemoteRouter()
+	}()
+	<-disableStarted
+
+	// Assert: DisableRemoteRouter stays blocked until InitAttempt is
+	// released and commits, then fails with ErrAttemptEntriesExist.
+	select {
+	case err := <-disableErrCh:
+		// Unblock and drain the initializer goroutine before failing
+		// so no goroutine leaks into test cleanup.
+		releaseInit()
+		initErr := <-initErrCh
+		require.Failf(
+			t, "DisableRemoteRouter raced InitAttempt",
+			"disableErr=%v, initErr=%v", err, initErr,
+		)
+
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseInit()
+	require.NoError(t, <-initErrCh)
+	require.ErrorIs(t, <-disableErrCh, ErrAttemptEntriesExist)
+
+	exists, err := store.HasAttempt(42)
+	require.NoError(t, err)
+	require.True(t, exists)
+	db.AssertExpectations(t)
 }

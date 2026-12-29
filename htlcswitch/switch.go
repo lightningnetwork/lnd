@@ -2074,7 +2074,14 @@ func (s *Switch) reforwardFwdResponses() error {
 // clean up any orphaned HTLC attempts. An orphaned attempt is one that has
 // been initialized in the attempt store but for which no corresponding circuit
 // exists in the circuit map. This can happen if the node crashes after
-// initializing an attempt but before committing the circuit.
+// initializing an attempt but before committing the circuit. A pending attempt
+// whose circuit is still half-open (never keystoned) is also an orphan: its
+// circuit is deleted before the attempt is failed.
+//
+// NOTE: Only attempts that are still pending in the attempt store are
+// visited. Half-open circuits left behind by the embedded router, or by
+// attempts that were already failed before this cleanup existed, are not
+// reclaimed here.
 func (s *Switch) cleanupOrphanedAttempts() error {
 	pending, err := s.attemptStore.FetchPendingAttempts()
 	if err != nil {
@@ -2122,14 +2129,25 @@ func (s *Switch) cleanupOrphanedAttempts() error {
 		// If the circuit is still "half-open" (it has not been
 		// assigned a keystone by the outgoing link), then it's an
 		// orphan from a crash between CommitCircuits and the handoff
-		// to the link. We must also fail this to prevent a hang.
-		//
-		// TODO(calvin): cleanup of dangling circuits for locally
-		// initated payments as described here:
-		// https://github.com/lightningnetwork/lnd/issues/10423.
+		// to the link. Delete the un-keystoned circuit before failing
+		// the pending attempt so the caller cannot delete the failed
+		// record while the circuit remains orphaned in memory.
 		if !circuit.HasKeystone() {
 			log.Warnf("Found orphaned HTLC attempt with id %d "+
 				"(half-open circuit), failing", attemptID)
+
+			// If the circuit cannot be deleted, leave the attempt
+			// pending rather than failing it: a failed attempt can
+			// be deleted and its ID reused while the circuit still
+			// blocks that ID. The next startup retries the
+			// cleanup.
+			if err := s.circuits.DeleteCircuits(inKey); err != nil {
+				log.Errorf("Unable to delete half-open "+
+					"circuit for attempt %d: %v",
+					attemptID, err)
+
+				continue
+			}
 
 			err := s.attemptStore.FailPendingAttempt(
 				attemptID,

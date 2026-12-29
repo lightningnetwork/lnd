@@ -100,12 +100,11 @@ func testSendOnion(ht *lntest.HarnessTest) {
 	ht.AssertInvoiceSettled(dave, invoices[0].PaymentAddr)
 }
 
-// testSendOnionTwice tests that the switch correctly rejects a duplicate
-// payment attempt for an HTLC that is already in-flight. It sends an onion,
-// then immediately sends the exact same onion with the same attempt ID. The
-// test asserts that the second attempt is rejected with a DUPLICATE_HTLC
-// error. It also verifies that sending again after the original HTLC has
-// settled is also rejected.
+// testSendOnionTwice tests that the switch rejects duplicate payment
+// attempts while in-flight or settled, preserves attempt IDs when stateless
+// request validation fails on a fresh ID, keeps AlreadyExists precedence on
+// malformed retries of recorded IDs, and rejects new sends after
+// DisableRemoteRouter.
 func testSendOnionTwice(ht *lntest.HarnessTest) {
 	// Create a four-node context consisting of Alice, Bob, Carol, and
 	// Dave with the following topology:
@@ -156,7 +155,27 @@ func testSendOnionTwice(ht *lntest.HarnessTest) {
 	}
 	onionResp := alice.RPC.BuildOnion(onionReq)
 
-	// Send the onion for the first time.
+	// Sending a malformed new request (zero amount) should fail stateless
+	// validation with InvalidArgument without reserving attempt ID 1.
+	malformedReq := &switchrpc.SendOnionRequest{
+		FirstHopPubkey: bob.PubKey[:],
+		Amount:         0,
+		Timelock:       route.TotalTimeLock,
+		PaymentHash:    payHash[:],
+		OnionBlob:      onionResp.OnionBlob,
+		AttemptId:      1,
+	}
+	err := alice.RPC.SendOnion(malformedReq)
+	require.Error(ht, err, "expected failure on malformed onion send")
+
+	s, ok := status.FromError(err)
+	require.True(ht, ok, "expected gRPC status error")
+	require.Equal(
+		ht, codes.InvalidArgument, s.Code(), "unexpected error code",
+	)
+
+	// Send the onion for the first time with attempt ID 1, confirming the
+	// earlier stateless failure left attempt ID 1 reusable.
 	sendReq := &switchrpc.SendOnionRequest{
 		FirstHopPubkey: bob.PubKey[:],
 		Amount:         route.TotalAmtMsat,
@@ -165,7 +184,7 @@ func testSendOnionTwice(ht *lntest.HarnessTest) {
 		OnionBlob:      onionResp.OnionBlob,
 		AttemptId:      1,
 	}
-	err := alice.RPC.SendOnion(sendReq)
+	err = alice.RPC.SendOnion(sendReq)
 	require.NoError(ht, err, "expected successful onion send")
 
 	// Assert that the HTLC reaches Dave.
@@ -179,7 +198,7 @@ func testSendOnionTwice(ht *lntest.HarnessTest) {
 	require.Error(ht, err, "expected failure on onion send")
 
 	// Check that we get the expected gRPC error.
-	s, ok := status.FromError(err)
+	s, ok = status.FromError(err)
 	require.True(ht, ok, "expected gRPC status error")
 	require.Equal(ht, codes.AlreadyExists, s.Code(),
 		"unexpected error code")
@@ -209,8 +228,21 @@ func testSendOnionTwice(ht *lntest.HarnessTest) {
 	// Check that we get the expected gRPC error.
 	s, ok = status.FromError(err)
 	require.True(ht, ok, "expected gRPC status error")
-	require.Equal(ht, codes.AlreadyExists, s.Code(),
-		"unexpected error code")
+	require.Equal(
+		ht, codes.AlreadyExists, s.Code(), "unexpected error code",
+	)
+
+	// Retrying the recorded attempt ID with a malformed request must still
+	// return AlreadyExists because existence lookup runs before stateless
+	// validation.
+	err = alice.RPC.SendOnion(malformedReq)
+	require.Error(ht, err, "expected failure on malformed retry")
+
+	s, ok = status.FromError(err)
+	require.True(ht, ok, "expected gRPC status error")
+	require.Equal(
+		ht, codes.AlreadyExists, s.Code(), "unexpected error code",
+	)
 
 	// Now that we've confirmed that duplicate sends are rejected for
 	// settled attempts, delete the attempt record from the store.
@@ -231,6 +263,21 @@ func testSendOnionTwice(ht *lntest.HarnessTest) {
 	require.Equal(ht,
 		switchrpc.AttemptDeletionStatus_DELETION_NOT_FOUND,
 		deleteResp.Results[0].Status,
+	)
+
+	// Once all attempt records are deleted, disabling the remote router
+	// should succeed and cause subsequent SendOnion requests to fail with
+	// FailedPrecondition.
+	alice.RPC.DisableRemoteRouter()
+
+	sendReq.AttemptId = 2
+	err = alice.RPC.SendOnion(sendReq)
+	require.Error(ht, err, "expected failure after DisableRemoteRouter")
+
+	s, ok = status.FromError(err)
+	require.True(ht, ok, "expected gRPC status error")
+	require.Equal(
+		ht, codes.FailedPrecondition, s.Code(), "unexpected error code",
 	)
 }
 

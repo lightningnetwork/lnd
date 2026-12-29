@@ -642,6 +642,8 @@ type AttemptStore interface {
 	// InitAttempt persists the intent to dispatch a payment attempt,
 	// creating a durable record that serves as an idempotency key. This
 	// method should be called before the HTLC is dispatched to the network.
+	// It returns ErrRemoteRouterDisabled if an external-lifecycle store has
+	// already been disabled via DisableRemoteRouter.
 	//
 	// NOTE: This method provides a guarantee that only one HTLC can be
 	// initialized for a given attempt ID until the ID is explicitly cleaned
@@ -691,6 +693,10 @@ type AttemptStore interface {
 	// Subscribers should *not* be notified of the initial pending state
 	// created by InitAttempt.
 	SubscribeResult(attemptID uint64) (<-chan *networkResult, error)
+
+	// HasAttempt reports whether any attempt record (pending or terminal)
+	// already exists in the store for the given attempt ID.
+	HasAttempt(attemptID uint64) (bool, error)
 
 	// CleanStore removes all attempt results from the store except for
 	// those listed in the keepPids map. This allows for a "delete all

@@ -159,7 +159,7 @@ type OpenChannelLifecycleStore interface {
 		openLoc lnwire.ShortChannelID) error
 
 	// MarkChannelRealScid marks the zero-conf channel's confirmed
-	// ShortChannelID.
+	// ShortChannelID and funding confirmation height.
 	MarkChannelRealScid(channel *OpenChannel,
 		realScid lnwire.ShortChannelID) error
 

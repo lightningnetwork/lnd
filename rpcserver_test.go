@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/cert"
@@ -1229,4 +1230,67 @@ func TestRejectDeprecatedSatPerByte(t *testing.T) {
 	}, nil)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.ErrorContains(t, err, lnrpc.ErrSatPerByteRemoved.Error())
+}
+
+// TestNewPsbtAssemblerFeeParams ensures that PSBT funding rejects requests that
+// set any of the fee estimation parameters.
+func TestNewPsbtAssemblerFeeParams(t *testing.T) {
+	t.Parallel()
+
+	//nolint:ll
+	testCases := []struct {
+		name      string
+		req       *lnrpc.OpenChannelRequest
+		expectErr bool
+	}{
+		{
+			name: "no fee params",
+			req:  &lnrpc.OpenChannelRequest{},
+		},
+		{
+			name: "sat_per_vbyte",
+			req: &lnrpc.OpenChannelRequest{
+				ManualFeeRate: &lnrpc.OpenChannelRequest_SatPerVbyte{
+					SatPerVbyte: 1,
+				},
+			},
+			expectErr: true,
+		},
+		{
+			name: "sat_per_kw",
+			req: &lnrpc.OpenChannelRequest{
+				ManualFeeRate: &lnrpc.OpenChannelRequest_SatPerKw{
+					SatPerKw: 250,
+				},
+			},
+			expectErr: true,
+		},
+		{
+			name:      "target_conf",
+			req:       &lnrpc.OpenChannelRequest{TargetConf: 6},
+			expectErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			shim := &lnrpc.PsbtShim{
+				PendingChanId: make([]byte, 32),
+			}
+			_, err := newPsbtAssembler(
+				tc.req, shim, &chaincfg.RegressionNetParams,
+			)
+			if tc.expectErr {
+				require.ErrorContains(
+					t, err, "fee estimation parameters",
+				)
+
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
 }

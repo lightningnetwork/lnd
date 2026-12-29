@@ -56,6 +56,7 @@ type testHarness struct {
 	abandonedChannels map[wire.OutPoint]struct{}
 	releasedUTXOs     map[wire.OutPoint]struct{}
 
+	fundPsbtReq   *walletrpc.FundPsbtRequest
 	pendingPacket *psbt.Packet
 	pendingTx     *wire.MsgTx
 
@@ -106,19 +107,24 @@ func (h *testHarness) parseRequest(
 		return nil, err
 	}
 
+	feeRate := chainfee.SatPerKWeight(in.GetSatPerKw())
+	if in.GetSatPerVbyte() != 0 {
+		feeRate = chainfee.SatPerVByte(
+			in.GetSatPerVbyte(),
+		).FeePerKWeight()
+	}
+
 	return &InitFundingMsg{
 		TargetPubkey:    pubKey,
 		LocalFundingAmt: btcutil.Amount(in.LocalFundingAmount),
 		PushAmt: lnwire.NewMSatFromSatoshis(
 			btcutil.Amount(in.PushSat),
 		),
-		FundingFeePerKw: chainfee.SatPerKVByte(
-			in.SatPerVbyte * 1000,
-		).FeePerKWeight(),
-		Private:        in.Private,
-		RemoteCsvDelay: uint16(in.RemoteCsvDelay),
-		MinConfs:       in.MinConfs,
-		MaxLocalCsv:    uint16(in.MaxLocalCsv),
+		FundingFeePerKw: feeRate,
+		Private:         in.Private,
+		RemoteCsvDelay:  uint16(in.RemoteCsvDelay),
+		MinConfs:        in.MinConfs,
+		MaxLocalCsv:     uint16(in.MaxLocalCsv),
 	}, nil
 }
 
@@ -169,8 +175,10 @@ func (h *testHarness) abandonChannel(op *wire.OutPoint) error {
 	return nil
 }
 
-func (h *testHarness) FundPsbt(context.Context,
-	*walletrpc.FundPsbtRequest) (*walletrpc.FundPsbtResponse, error) {
+func (h *testHarness) FundPsbt(_ context.Context,
+	req *walletrpc.FundPsbtRequest) (*walletrpc.FundPsbtResponse, error) {
+
+	h.fundPsbtReq = req
 
 	packet, err := psbt.NewFromUnsignedTx(h.pendingTx)
 	if err != nil {
@@ -351,10 +359,13 @@ func TestBatchFund(t *testing.T) {
 				tc.failPublish,
 			)
 
+			//nolint:ll
 			req := &lnrpc.BatchOpenChannelRequest{
-				Channels:    tc.channels,
-				SatPerVbyte: 5,
-				MinConfs:    1,
+				Channels: tc.channels,
+				ManualFeeRate: &lnrpc.BatchOpenChannelRequest_SatPerVbyte{
+					SatPerVbyte: 5,
+				},
+				MinConfs: 1,
 			}
 			updates, err := h.batcher.BatchFund(
 				t.Context(), req,
@@ -404,6 +415,59 @@ func TestBatchFund(t *testing.T) {
 				require.Len(t, h.intentsCanceled, 0)
 				require.Len(t, h.abandonedChannels, 0)
 			}
+		})
+	}
+}
+
+// TestBatchFundFeeRate makes sure the manual fee rate of a batch request
+// reaches the PSBT funding call, no matter which unit it is expressed in.
+func TestBatchFundFeeRate(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		setFeeRate    func(*lnrpc.BatchOpenChannelRequest)
+		expectedPerKw uint64
+	}{{
+		name: "sat_per_vbyte",
+		setFeeRate: func(r *lnrpc.BatchOpenChannelRequest) {
+			r.ManualFeeRate =
+				&lnrpc.BatchOpenChannelRequest_SatPerVbyte{
+					SatPerVbyte: 5,
+				}
+		},
+		expectedPerKw: 1250,
+	}, {
+		name: "sat_per_kw",
+		setFeeRate: func(r *lnrpc.BatchOpenChannelRequest) {
+			r.ManualFeeRate =
+				&lnrpc.BatchOpenChannelRequest_SatPerKw{
+					SatPerKw: 1251,
+				}
+		},
+		expectedPerKw: 1251,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newTestHarness(t, false, false, false)
+			req := &lnrpc.BatchOpenChannelRequest{
+				Channels: []*lnrpc.BatchOpenChannel{{
+					NodePubkey:         testPubKey1Bytes,
+					LocalFundingAmount: 1234,
+				}},
+				MinConfs: 1,
+			}
+			tc.setFeeRate(req)
+
+			_, err := h.batcher.BatchFund(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(
+				t, tc.expectedPerKw,
+				h.fundPsbtReq.GetSatPerKw(),
+			)
 		})
 	}
 }

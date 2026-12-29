@@ -1428,9 +1428,11 @@ func testReorgNotifications(ht *lntest.HarnessTest) {
 		Type: lnrpc.AddressType_TAPROOT_PUBKEY,
 	})
 	txid1Str := alice.RPC.SendCoins(&lnrpc.SendCoinsRequest{
-		Addr:        respAddr.Address,
-		Amount:      tx1Amount,
-		SatPerVbyte: 2,
+		Addr:   respAddr.Address,
+		Amount: tx1Amount,
+		ManualFeeRate: &lnrpc.SendCoinsRequest_SatPerVbyte{
+			SatPerVbyte: 2,
+		},
 	}).Txid
 	txid1, err := chainhash.NewHashFromStr(txid1Str)
 	require.NoError(ht, err)
@@ -1460,9 +1462,11 @@ func testReorgNotifications(ht *lntest.HarnessTest) {
 
 	// Now fee bump the output of the first transaction.
 	alice.RPC.BumpFee(&walletrpc.BumpFeeRequest{
-		Outpoint:    tx1opLnrpc,
-		Immediate:   true,
-		SatPerVbyte: 20,
+		Outpoint:  tx1opLnrpc,
+		Immediate: true,
+		ManualFeeRate: &walletrpc.BumpFeeRequest_SatPerVbyte{
+			SatPerVbyte: 20,
+		},
 	})
 
 	// Now find the fee bump tx.
@@ -1500,9 +1504,11 @@ func testReorgNotifications(ht *lntest.HarnessTest) {
 	// Fee bump the output of the first transaction again with a higher fee
 	// rate to get RBF transaction tx2b.
 	alice.RPC.BumpFee(&walletrpc.BumpFeeRequest{
-		Outpoint:    tx1opLnrpc,
-		Immediate:   true,
-		SatPerVbyte: 200,
+		Outpoint:  tx1opLnrpc,
+		Immediate: true,
+		ManualFeeRate: &walletrpc.BumpFeeRequest_SatPerVbyte{
+			SatPerVbyte: 200,
+		},
 	})
 
 	var tx2bLnrpc *lnrpc.Transaction

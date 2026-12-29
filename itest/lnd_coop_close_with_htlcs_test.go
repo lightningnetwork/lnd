@@ -350,21 +350,33 @@ func testCoopCloseExceedsMaxFee(ht *lntest.HarnessTest) {
 	// rate to exceed the max fee rate for the closing transaction so we
 	// fail the closing process.
 	req := &lnrpc.CloseChannelRequest{
-		ChannelPoint:   chanPoint,
-		MaxFeePerVbyte: 5,
-		NoWait:         true,
-		TargetConf:     1,
+		ChannelPoint: chanPoint,
+		MaxFeeRate: &lnrpc.CloseChannelRequest_MaxFeePerVbyte{
+			MaxFeePerVbyte: 5,
+		},
+		NoWait:     true,
+		TargetConf: 1,
 	}
 	err := ht.CloseChannelAssertErr(alice, req)
 	require.Contains(ht, err.Error(), "max_fee_per_vbyte (1250 sat/kw) is "+
 		"less than the required fee rate (2500 sat/kw)")
 
+	// The same max fee rate given in sat/kw must be enforced as well.
+	req.MaxFeeRate = &lnrpc.CloseChannelRequest_MaxFeePerKw{
+		MaxFeePerKw: 1250,
+	}
+	err = ht.CloseChannelAssertErr(alice, req)
+	require.Contains(ht, err.Error(), "max_fee_per_vbyte (1250 sat/kw) is "+
+		"less than the required fee rate (2500 sat/kw)")
+
 	// Now close the channel with a appropriate max fee rate.
 	closeClient := alice.RPC.CloseChannel(&lnrpc.CloseChannelRequest{
-		ChannelPoint:   chanPoint,
-		NoWait:         true,
-		TargetConf:     1,
-		MaxFeePerVbyte: 10,
+		ChannelPoint: chanPoint,
+		NoWait:       true,
+		TargetConf:   1,
+		MaxFeeRate: &lnrpc.CloseChannelRequest_MaxFeePerVbyte{
+			MaxFeePerVbyte: 10,
+		},
 	})
 
 	// Pull the instant update off the wire to clear the path for the

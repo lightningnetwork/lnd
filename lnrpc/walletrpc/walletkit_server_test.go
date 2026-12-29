@@ -1885,7 +1885,9 @@ func TestBumpFeeSatPerByte(t *testing.T) {
 	// The same fee rate expressed via sat_per_vbyte is accepted and yields
 	// a starting fee rate.
 	valid := &BumpFeeRequest{
-		SatPerVbyte: 1,
+		ManualFeeRate: &BumpFeeRequest_SatPerVbyte{
+			SatPerVbyte: 1,
+		},
 	}
 	feeRate, _, err := validateBumpFeeRequest(valid, nil)
 	require.NoError(t, err)

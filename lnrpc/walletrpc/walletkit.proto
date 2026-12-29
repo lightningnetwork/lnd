@@ -1400,9 +1400,21 @@ message PendingSweep {
     */
     uint64 sat_per_vbyte = 10;
 
+    /*
+    The fee rate we'll use to sweep the output, expressed in sat/kweight. The
+    fee rate is only determined once a sweeping transaction for the output is
+    created, so it's possible for this to be 0 before this.
+    */
+    uint64 sat_per_kw = 17;
+
     // The requested starting fee rate, expressed in sat/vbyte, for this
     // output. When not requested, this field will be 0.
     uint64 requested_sat_per_vbyte = 11;
+
+    /*
+    The requested fee rate, expressed in sat/kweight, for this output.
+    */
+    uint64 requested_sat_per_kw = 16;
 
     /*
     Whether this input will be swept immediately.
@@ -1455,13 +1467,26 @@ message BumpFeeRequest {
     */
     bool force = 4 [deprecated = true];
 
-    /*
-    Optional. The starting fee rate, expressed in sat/vbyte, that will be used
-    to spend the input with initially. This value will be used by the sweeper's
-    fee function as its starting fee rate. When not set, the sweeper will use
-    the estimated fee rate using the `target_conf` as the starting fee rate.
-    */
-    uint64 sat_per_vbyte = 5;
+    // An optional starting fee rate for the fee function.
+    oneof manual_fee_rate {
+        /*
+        Optional. The starting fee rate, expressed in sat/vbyte, that will be
+        used to spend the input with initially. This value will be used by the
+        sweeper's fee function as its starting fee rate. When not set, the
+        sweeper will use the estimated fee rate using the `target_conf` as the
+        starting fee rate.
+        */
+        uint64 sat_per_vbyte = 5;
+
+        /*
+        Optional. The starting fee rate, expressed in sat/kw, that will be
+        used to spend the input with initially. This value will be used by the
+        sweeper's fee function as its starting fee rate. When not set, the
+        sweeper will use the estimated fee rate using the `target_conf` as the
+        starting fee rate.
+        */
+        uint64 sat_per_kw = 9;
+    }
 
     /*
     Optional. Whether this input will be swept immediately. When set to true,

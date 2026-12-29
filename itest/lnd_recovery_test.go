@@ -348,9 +348,11 @@ func testRescanAddressDetection(ht *lntest.HarnessTest) {
 	// in some situations (which this test makes sure is fixed).
 	const ghostUtxoAmount = 456_000
 	carol.RPC.SendCoins(&lnrpc.SendCoinsRequest{
-		Addr:        ghostUtxoAddr.String(),
-		Amount:      ghostUtxoAmount,
-		SatPerVbyte: 1,
+		Addr:   ghostUtxoAddr.String(),
+		Amount: ghostUtxoAmount,
+		ManualFeeRate: &lnrpc.SendCoinsRequest_SatPerVbyte{
+			SatPerVbyte: 1,
+		},
 	})
 	ht.MineBlocksAndAssertNumTxes(1, 1)
 

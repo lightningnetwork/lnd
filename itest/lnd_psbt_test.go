@@ -1648,9 +1648,11 @@ func testPsbtChanFundingWithUnstableUtxos(ht *lntest.HarnessTest) {
 	resp := carol.RPC.NewAddress(req)
 
 	sendCoinsResp := carol.RPC.SendCoins(&lnrpc.SendCoinsRequest{
-		Addr:        resp.Address,
-		SendAll:     true,
-		SatPerVbyte: 1,
+		Addr:    resp.Address,
+		SendAll: true,
+		ManualFeeRate: &lnrpc.SendCoinsRequest_SatPerVbyte{
+			SatPerVbyte: 1,
+		},
 	})
 
 	walletUtxo := ht.AssertNumUTXOsUnconfirmed(carol, 1)[0]

@@ -1,6 +1,7 @@
 package invoices
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -215,7 +216,7 @@ func TestAcceptedHodlNotExpired(t *testing.T) {
 	tsExpires := &invoiceExpiryTs{
 		PaymentHash: lntypes.Hash{1, 2, 3},
 		Expiry:      creationDate.Add(expiry),
-		Keysend:     true,
+		Force:       true,
 	}
 	test.watcher.AddInvoices(tsExpires)
 
@@ -244,6 +245,95 @@ func TestHeightAlreadyExpired(t *testing.T) {
 	defer test.watcher.Stop()
 
 	test.assertCanceled(t, test.hash)
+}
+
+// newIdleExpiryWatcher returns an expiry watcher without a running main loop,
+// whose cancels return the given error.
+func newIdleExpiryWatcher(cancelErr error) (*InvoiceExpiryWatcher,
+	*clock.TestClock) {
+
+	testClock := clock.NewTestClock(testTime)
+	watcher := NewInvoiceExpiryWatcher(
+		testClock, 0, uint32(testCurrentHeight), nil, newMockNotifier(),
+	)
+	watcher.cancelInvoice = func(lntypes.Hash, bool) error {
+		return cancelErr
+	}
+
+	return watcher, testClock
+}
+
+// TestExpiryRetryBackoff tests that a cancel that fails is retried with a delay
+// that doubles up to its cap, and that the retry keeps the force flag.
+func TestExpiryRetryBackoff(t *testing.T) {
+	t.Parallel()
+
+	watcher, testClock := newIdleExpiryWatcher(errors.New("store down"))
+	hash := lntypes.Hash{1}
+	watcher.pushInvoices([]invoiceExpiry{
+		makeHeightExpiry(hash, uint32(testCurrentHeight)),
+	})
+	watcher.cancelNextHeightExpiredInvoice()
+	require.True(t, watcher.blockExpiryQueue.Empty())
+	require.Empty(t, watcher.queuedHeights)
+
+	for _, seconds := range []int{1, 2, 4, 8, 16, 32, 60, 60} {
+		require.Equal(t, 1, watcher.timestampExpiryQueue.Len())
+		top, ok := watcher.timestampExpiryQueue.Top().(*invoiceExpiryTs)
+		require.True(t, ok)
+		require.Equal(t, hash, top.PaymentHash)
+		require.True(t, top.Force)
+
+		delay := time.Duration(seconds) * time.Second
+		require.Equal(t, testClock.Now().Add(delay), top.Expiry)
+
+		testClock.SetTime(top.Expiry.Add(1))
+		watcher.cancelNextExpiredInvoice()
+	}
+
+	// A retry must not cancel an accepted invoice if the first try didn't.
+	watcher, _ = newIdleExpiryWatcher(errors.New("store down"))
+	watcher.expireInvoice(hash, false, 0)
+	top, ok := watcher.timestampExpiryQueue.Top().(*invoiceExpiryTs)
+	require.True(t, ok)
+	require.False(t, top.Force)
+}
+
+// TestExpiryNoRetryFinalError tests that a cancel is not retried when it
+// succeeds or when its error can't change.
+func TestExpiryNoRetryFinalError(t *testing.T) {
+	t.Parallel()
+
+	for _, err := range []error{
+		nil, ErrInvoiceAlreadyCanceled, ErrInvoiceAlreadySettled,
+		ErrInvoiceNotFound, ErrNoInvoicesCreated, ErrHTLCAlreadySettled,
+	} {
+		watcher, _ := newIdleExpiryWatcher(err)
+		watcher.expireInvoice(lntypes.Hash{1}, true, 0)
+		require.True(t, watcher.timestampExpiryQueue.Empty(), err)
+	}
+}
+
+// TestHeightExpiryQueuedOnce tests that an invoice that is added again with the
+// same expiry height is queued once.
+func TestHeightExpiryQueuedOnce(t *testing.T) {
+	t.Parallel()
+
+	watcher, _ := newIdleExpiryWatcher(nil)
+	height := uint32(testCurrentHeight)
+	for range 3 {
+		watcher.pushInvoices([]invoiceExpiry{
+			makeHeightExpiry(lntypes.Hash{1}, height),
+		})
+	}
+	require.Equal(t, 1, watcher.blockExpiryQueue.Len())
+
+	// Another height or hash is a new entry.
+	watcher.pushInvoices([]invoiceExpiry{
+		makeHeightExpiry(lntypes.Hash{1}, height+1),
+		makeHeightExpiry(lntypes.Hash{2}, height),
+	})
+	require.Equal(t, 3, watcher.blockExpiryQueue.Len())
 }
 
 // TestExpiryHeightArrives tests the case where we add a hodl invoice to the

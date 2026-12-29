@@ -76,9 +76,115 @@ func (memoryInvoiceUpdater) Finalize(UpdateType) error {
 // isInvoiceNotFound returns true for the errors that mean that no single
 // invoice row matches a reference.
 func isInvoiceNotFound(err error) bool {
+	return isNoInvoiceRow(err) || errors.Is(err, ErrInvRefEquivocation)
+}
+
+// isNoInvoiceRow returns true for the errors that mean that no invoice row
+// exists for a reference. Unlike isInvoiceNotFound, it is false for
+// ErrInvRefEquivocation: that error means that a row holds the payment hash,
+// with a payment address other than the one of the reference. A BOLT 12 invoice
+// is rebuilt only when no row holds its hash, because the write of the complete
+// set needs the hash.
+func isNoInvoiceRow(err error) bool {
 	return errors.Is(err, ErrInvoiceNotFound) ||
-		errors.Is(err, ErrNoInvoicesCreated) ||
-		errors.Is(err, ErrInvRefEquivocation)
+		errors.Is(err, ErrNoInvoicesCreated)
+}
+
+// isOwnBolt12Row returns true when row is the row of the BOLT 12 invoice of
+// the memory set entry: a BOLT 12 row with the payment path id of the entry.
+// Any other row under the hash belongs to another invoice.
+func isOwnBolt12Row(row *Invoice, entry *Invoice) bool {
+	return row.IsBolt12 &&
+		row.Terms.PaymentAddr == entry.Terms.PaymentAddr
+}
+
+// heldBolt12Htlcs returns a fail resolution for each accepted HTLC of a memory
+// set. A memory set that goes without a row returns them, so that the links
+// learn the outcome of the held HTLCs at once.
+func heldBolt12Htlcs(entry *Invoice,
+	result FailResolutionResult) []HtlcResolution {
+
+	var failed []HtlcResolution
+	for key, htlc := range entry.Htlcs {
+		if htlc.State != HtlcStateAccepted {
+			continue
+		}
+
+		failed = append(failed, NewFailResolution(
+			key, int32(htlc.AcceptHeight), result,
+		))
+	}
+
+	return failed
+}
+
+// retireBolt12Set removes the memory set of the hash, for which the invoice
+// database has a row. It returns a fail resolution for each held HTLC that no
+// later update of the row resolves, and whether the row is the set's own. The
+// caller must hold bolt12SetsMtx, and it sends the resolutions to the links
+// after it releases the mutex.
+func (i *InvoiceRegistry) retireBolt12Set(hash lntypes.Hash, entry,
+	row *Invoice) ([]HtlcResolution, bool) {
+
+	delete(i.bolt12Sets, hash)
+
+	switch {
+	// With a row of another invoice, the set can never be written.
+	case !isOwnBolt12Row(row, entry):
+		log.Warnf("Dropping BOLT 12 set hash=%v: another invoice "+
+			"holds the payment hash", hash)
+
+		return heldBolt12Htlcs(entry, ResultInvoiceNotFound), false
+
+	// A canceled row gets no later update that notifies the held HTLCs, so
+	// they fail here.
+	case row.State == ContractCanceled:
+		return heldBolt12Htlcs(entry, ResultCanceled), true
+
+	// A settled row counts the held HTLCs as paid. It settles them when the
+	// link replays the HTLC whose write lost its ack.
+	default:
+		return nil, true
+	}
+}
+
+// reconcileBolt12Set checks the memory set of the hash, when one exists,
+// against the row under the hash. The caller found that the row does not have
+// the payment address of an incoming HTLC. That does not tell whose row it is:
+// after a lost commit ack, the set's own row exists next to the set.
+func (i *InvoiceRegistry) reconcileBolt12Set(ctx context.Context,
+	hash lntypes.Hash) {
+
+	for _, res := range i.reconciledBolt12Htlcs(ctx, hash) {
+		i.notifyHodlSubscribers(res)
+	}
+}
+
+// reconciledBolt12Htlcs retires the memory set of the hash when the hash has a
+// row, and returns the fail resolutions of its held HTLCs. On a lookup error
+// the set stays, and the next update of the hash looks up the row again.
+func (i *InvoiceRegistry) reconciledBolt12Htlcs(ctx context.Context,
+	hash lntypes.Hash) []HtlcResolution {
+
+	i.bolt12SetsMtx.Lock()
+	defer i.bolt12SetsMtx.Unlock()
+
+	entry, ok := i.bolt12Sets[hash]
+	if !ok {
+		return nil
+	}
+
+	row, err := i.idb.LookupInvoice(ctx, InvoiceRefByHash(hash))
+	if err != nil {
+		log.Warnf("Keeping BOLT 12 set hash=%v: unable to look up "+
+			"its row: %v", hash, err)
+
+		return nil
+	}
+
+	failed, _ := i.retireBolt12Set(hash, entry, &row)
+
+	return failed
 }
 
 // rebuildsBolt12 returns true when the HTLC has an invoice envelope and a path
@@ -115,7 +221,7 @@ func (i *InvoiceRegistry) lookupInvoice(ctx context.Context,
 
 	invoice, err := i.idb.LookupInvoice(ctx, ref)
 	hash := ref.PayHash()
-	if !isInvoiceNotFound(err) || hash == nil {
+	if !isNoInvoiceRow(err) || hash == nil {
 		return invoice, false, err
 	}
 
@@ -150,6 +256,12 @@ func (i *InvoiceRegistry) updateInvoice(ctx context.Context, ref InvoiceRef,
 	}
 
 	update, err := i.updateBolt12Set(ctx, *hash, rebuilt, callback)
+
+	// The held HTLCs of a dropped set learn their outcome outside the
+	// mutex of the memory sets, as the Open event below.
+	for _, res := range update.failed {
+		i.notifyHodlSubscribers(res)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -174,6 +286,11 @@ type bolt12SetUpdate struct {
 	// opened is the content of the Open event of a new row. It is nil when
 	// no row was written.
 	opened *Invoice
+
+	// failed holds a fail resolution for each held HTLC of a memory set
+	// that went because a row of another invoice holds its hash, or
+	// because its own row is canceled. The caller sends them to the links.
+	failed []HtlcResolution
 
 	// found is true when a memory set or a rebuilt invoice existed for the
 	// hash. Only then does the update run on a memory set. A memory set
@@ -203,18 +320,29 @@ func (i *InvoiceRegistry) updateBolt12Set(ctx context.Context,
 
 	// The i.idb.AddInvoice call below can commit the row and still return
 	// an error, for example when the commit ack is lost. The memory set
-	// then stays, but the row has the outcome. The lookup only checks if a
-	// row exists, so its invoice is not used. With a row, the memory set
+	// then stays, but the row has the outcome. The lookup only tells if a
+	// row exists and whose it is. With the set's own row, the memory set
 	// goes, and i.idb.UpdateInvoice after this call reads the row again and
 	// runs the callback in the same transaction as its write.
+	//
+	// A row of another invoice under the hash means that the set can
+	// never be written. The set then goes, its held HTLCs fail, and the
+	// HTLC of this update fails through ErrInvRefEquivocation.
 	default:
-		_, err := i.idb.LookupInvoice(ctx, InvoiceRefByHash(hash))
-		if err == nil {
-			delete(i.bolt12Sets, hash)
+		row, err := i.idb.LookupInvoice(ctx, InvoiceRefByHash(hash))
+		switch {
+		case err == nil:
+			failed, own := i.retireBolt12Set(hash, entry, &row)
+			if !own {
+				return bolt12SetUpdate{
+					failed: failed,
+					found:  true,
+				}, ErrInvRefEquivocation
+			}
 
-			return bolt12SetUpdate{}, nil
-		}
-		if !isInvoiceNotFound(err) {
+			return bolt12SetUpdate{failed: failed}, nil
+
+		case !isNoInvoiceRow(err):
 			return bolt12SetUpdate{found: true}, err
 		}
 	}
@@ -239,6 +367,25 @@ func (i *InvoiceRegistry) updateBolt12Set(ctx context.Context,
 		invoice.State == ContractCanceled:
 
 		_, err := i.idb.AddInvoice(ctx, invoice, hash)
+
+		// A row of another invoice took the hash or the payment
+		// address. The set can never be written, so it goes and its
+		// HTLCs fail.
+		if errors.Is(err, ErrDuplicateInvoice) ||
+			errors.Is(err, ErrDuplicatePayAddr) {
+
+			delete(i.bolt12Sets, hash)
+
+			update := bolt12SetUpdate{
+				failed: heldBolt12Htlcs(
+					entry, ResultInvoiceNotFound,
+				),
+				found: true,
+			}
+
+			return update, fmt.Errorf("BOLT 12 invoice %v: %w",
+				hash, ErrInvRefEquivocation)
+		}
 		if err != nil {
 			return bolt12SetUpdate{found: true}, fmt.Errorf(
 				"unable to write BOLT 12 invoice %v: %w", hash,

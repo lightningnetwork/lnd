@@ -206,7 +206,7 @@ func TestBlindedPathAccumulatedPolicyCalc(t *testing.T) {
 	}
 
 	// Alice's minimum final expiry delta is chosen to be 12.
-	aliceMinFinalExpDelta := uint16(12)
+	aliceMinFinalExpDelta := uint32(12)
 
 	totalBase, totalRate, totalCLTVDelta, err := calcBlindedPathPolicies(
 		hopPolicies, aliceMinFinalExpDelta,
@@ -216,6 +216,81 @@ func TestBlindedPathAccumulatedPolicyCalc(t *testing.T) {
 	require.EqualValues(t, 201, totalBase)
 	require.EqualValues(t, 1001, totalRate)
 	require.EqualValues(t, 300, totalCLTVDelta)
+}
+
+// TestCalcBlindedPathPoliciesCLTVOverflow asserts that the total CLTV delta
+// of a blinded path is exact up to the maximum of the uint16 payinfo field,
+// and that a path whose total, including the final delta, does not fit is
+// rejected instead of being advertised with a wrapped delta.
+func TestCalcBlindedPathPoliciesCLTVOverflow(t *testing.T) {
+	t.Parallel()
+
+	hop := func(delta uint16) *record.PaymentRelayInfo {
+		return &record.PaymentRelayInfo{CltvExpiryDelta: delta}
+	}
+
+	tests := []struct {
+		name     string
+		minFinal uint32
+		hops     []*record.PaymentRelayInfo
+		expected uint16
+		invalid  bool
+	}{
+		{
+			name:     "fits exactly",
+			minFinal: 12,
+			hops: []*record.PaymentRelayInfo{
+				hop(65000), hop(523),
+			},
+			expected: math.MaxUint16,
+		},
+		{
+			name:     "relay deltas wrap",
+			minFinal: 0,
+			hops: []*record.PaymentRelayInfo{
+				hop(1), hop(65535),
+			},
+			invalid: true,
+		},
+		{
+			name:     "final delta pushes over",
+			minFinal: 12,
+			hops:     []*record.PaymentRelayInfo{hop(65524)},
+			invalid:  true,
+		},
+		{
+			name:     "final delta alone too large",
+			minFinal: math.MaxUint16 + 1,
+			invalid:  true,
+		},
+		{
+			name:     "final delta far too large",
+			minFinal: math.MaxUint32,
+			invalid:  true,
+		},
+		{
+			name:     "final delta alone at the maximum",
+			minFinal: math.MaxUint16,
+			expected: math.MaxUint16,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, _, cltv, err := calcBlindedPathPolicies(
+				test.hops, test.minFinal,
+			)
+			if test.invalid {
+				require.ErrorIs(t, err, errInvalidBlindedPath)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, test.expected, cltv)
+		})
+	}
 }
 
 // TestCalcBlindedPathPoliciesFeeOverflow asserts that the accumulated

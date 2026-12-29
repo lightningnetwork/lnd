@@ -4836,6 +4836,61 @@ func (lc *LightningChannel) ProcessChanSyncMsg(ctx context.Context,
 		}
 	}
 
+	// If we detect that this is is a restored channel, then we can skip a
+	// portion of the verification, as we already know that we're unable to
+	// proceed with any updates.
+	isRestoredChan := lc.channelState.HasChanStatus(
+		channeldb.ChanStatusRestored,
+	)
+
+	// Take note of our current commit chain heights before we begin adding
+	// more to them.
+	var (
+		localTailHeight  = lc.commitChains.Local.tail().height
+		remoteTailHeight = lc.commitChains.Remote.tail().height
+		remoteTipHeight  = lc.commitChains.Remote.tip().height
+	)
+
+	// If their reported height for our local chain tail is ahead of our
+	// view, then we're behind!
+	//
+	// NOTE: This MUST be checked before the nonces below. We'll never sign
+	// for this channel again, so we don't need a nonce from the remote
+	// party. If we bailed out because of a missing or invalid nonce, then
+	// the caller wouldn't learn that we lost data, and we could still
+	// broadcast our revoked commitment.
+	if msg.RemoteCommitTailHeight > localTailHeight || isRestoredChan {
+		lc.log.Errorf("sync failed with local data loss: remote "+
+			"believes our tail height is %v, while we have %v!",
+			msg.RemoteCommitTailHeight, localTailHeight)
+
+		if isRestoredChan {
+			lc.log.Warnf("detected restored triggering DLP")
+		}
+
+		// We must check that we had recovery options to ensure the
+		// commitment secret matched up, and the remote is just not
+		// lying about its height.
+		if !hasRecoveryOptions {
+			// At this point we the remote is either lying about
+			// its height, or we are actually behind but the remote
+			// doesn't support data loss protection. In either case
+			// it is not safe for us to keep using the channel, so
+			// we mark it borked and fail the channel.
+			lc.log.Errorf("sync failed: local data loss, but no " +
+				"recovery option.")
+
+			return nil, nil, nil, ErrCannotSyncCommitChains
+		}
+
+		// In this case, we've likely lost data and shouldn't proceed
+		// with channel updates.
+		return nil, nil, nil, &ErrCommitSyncLocalDataLoss{
+			ChannelPoint: lc.channelState.FundingOutpoint,
+			CommitPoint:  msg.LocalUnrevokedCommitPoint,
+		}
+	}
+
 	// If this is a taproot channel, then we expect the remote party to
 	// have sent the next verification nonce. We prioritize the new
 	// LocalNonces field over the legacy LocalNonce field for backwards
@@ -4895,60 +4950,12 @@ func (lc *LightningChannel) ProcessChanSyncMsg(ctx context.Context,
 		}
 	}
 
-	// If we detect that this is is a restored channel, then we can skip a
-	// portion of the verification, as we already know that we're unable to
-	// proceed with any updates.
-	isRestoredChan := lc.channelState.HasChanStatus(
-		channeldb.ChanStatusRestored,
-	)
-
-	// Take note of our current commit chain heights before we begin adding
-	// more to them.
-	var (
-		localTailHeight  = lc.commitChains.Local.tail().height
-		remoteTailHeight = lc.commitChains.Remote.tail().height
-		remoteTipHeight  = lc.commitChains.Remote.tip().height
-	)
-
 	// We'll now check that their view of our local chain is up-to-date.
 	// This means checking that what their view of our local chain tail
 	// height is what they believe. Note that the tail and tip height will
 	// always be the same for the local chain at this stage, as we won't
 	// store any received commitment to disk before it is ACKed.
 	switch {
-
-	// If their reported height for our local chain tail is ahead of our
-	// view, then we're behind!
-	case msg.RemoteCommitTailHeight > localTailHeight || isRestoredChan:
-		lc.log.Errorf("sync failed with local data loss: remote "+
-			"believes our tail height is %v, while we have %v!",
-			msg.RemoteCommitTailHeight, localTailHeight)
-
-		if isRestoredChan {
-			lc.log.Warnf("detected restored triggering DLP")
-		}
-
-		// We must check that we had recovery options to ensure the
-		// commitment secret matched up, and the remote is just not
-		// lying about its height.
-		if !hasRecoveryOptions {
-			// At this point we the remote is either lying about
-			// its height, or we are actually behind but the remote
-			// doesn't support data loss protection. In either case
-			// it is not safe for us to keep using the channel, so
-			// we mark it borked and fail the channel.
-			lc.log.Errorf("sync failed: local data loss, but no " +
-				"recovery option.")
-
-			return nil, nil, nil, ErrCannotSyncCommitChains
-		}
-
-		// In this case, we've likely lost data and shouldn't proceed
-		// with channel updates.
-		return nil, nil, nil, &ErrCommitSyncLocalDataLoss{
-			ChannelPoint: lc.channelState.FundingOutpoint,
-			CommitPoint:  msg.LocalUnrevokedCommitPoint,
-		}
 
 	// If the height of our commitment chain reported by the remote party
 	// is behind our view of the chain, then they probably lost some state,

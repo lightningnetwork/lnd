@@ -3979,6 +3979,111 @@ func TestChanSyncTaprootLocalNonces(t *testing.T) {
 	})
 }
 
+// TestChanSyncTaprootDataLossNoNonce tests that we detect that we lost state of
+// a taproot channel even if the remote party's channel_reestablish message has
+// no usable nonce. If we'd fail on the nonce first, then the data loss would go
+// unnoticed and we could broadcast a revoked commitment.
+func TestChanSyncTaprootDataLossNoNonce(t *testing.T) {
+	t.Parallel()
+
+	const (
+		staging = channeldb.SimpleTaprootFeatureBit
+		final   = staging | channeldb.TaprootFinalBit
+	)
+
+	noNonces := func(msg *lnwire.ChannelReestablish) {
+		msg.LocalNonce = lnwire.OptMusig2NonceTLV{}
+		msg.LocalNonces = lnwire.OptLocalNonces{}
+	}
+	wrongTxid := func(msg *lnwire.ChannelReestablish) {
+		noncesMap := map[chainhash.Hash]lnwire.Musig2Nonce{
+			{0xff, 0xff}: {},
+		}
+		msg.LocalNonce = lnwire.OptMusig2NonceTLV{}
+		msg.LocalNonces = lnwire.SomeLocalNonces(
+			lnwire.LocalNoncesData{NoncesMap: noncesMap},
+		)
+	}
+
+	testCases := []struct {
+		name     string
+		chanType channeldb.ChannelType
+
+		// restored is true if Alice restored the channel from a backup,
+		// instead of running with an old copy of its state.
+		restored bool
+
+		// breakNonce makes the nonce in Bob's message unusable.
+		breakNonce func(*lnwire.ChannelReestablish)
+	}{
+		{
+			name:       "staging, no nonce",
+			chanType:   staging,
+			breakNonce: noNonces,
+		},
+		{
+			name:       "final, no nonces",
+			chanType:   final,
+			breakNonce: noNonces,
+		},
+		{
+			name:       "final, no nonce for funding txid",
+			chanType:   final,
+			breakNonce: wrongTxid,
+		},
+		{
+			name:       "restored, no nonces",
+			chanType:   final,
+			restored:   true,
+			breakNonce: noNonces,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			alice, bob, err := CreateTestChannels(t, tc.chanType)
+			require.NoError(t, err)
+
+			// Take a copy of Alice's state, and advance the channel
+			// by one state after that. The copy is now outdated.
+			aliceOld, err := restartChannel(alice)
+			require.NoError(t, err)
+
+			htlc, _ := createHTLC(
+				0, lnwire.NewMSatFromSatoshis(20_000),
+			)
+			addAndReceiveHTLC(t, bob, alice, htlc, nil)
+			require.NoError(t, ForceStateTransition(bob, alice))
+
+			if tc.restored {
+				err := aliceOld.channelState.ApplyChanStatus(
+					channeldb.ChanStatusRestored,
+				)
+				require.NoError(t, err)
+			}
+
+			bobSyncMsg, err := bob.channelState.ChanSyncMsg()
+			require.NoError(t, err)
+			tc.breakNonce(bobSyncMsg)
+
+			// Alice must find out that she lost state, even though
+			// she can't use the nonce in Bob's message.
+			_, _, _, err = aliceOld.ProcessChanSyncMsg(
+				ctxb, bobSyncMsg,
+			)
+
+			var errDataLoss *ErrCommitSyncLocalDataLoss
+			require.ErrorAs(t, err, &errDataLoss)
+			require.Equal(
+				t, bobSyncMsg.LocalUnrevokedCommitPoint,
+				errDataLoss.CommitPoint,
+			)
+		})
+	}
+}
+
 // TestChanSyncOweCommitment tests that if Bob restarts (and then Alice) before
 // he receives Alice's CommitSig message, then Alice concludes that she needs
 // to re-send the CommitDiff. After the diff has been sent, both nodes should

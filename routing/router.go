@@ -668,9 +668,6 @@ type BlindedPathRestrictions struct {
 	// our node along with an introduction node hop.
 	NumHops uint8
 
-	// MaxNumPaths is the maximum number of blinded paths to select.
-	MaxNumPaths uint8
-
 	// NodeOmissionSet is a set of nodes that should not be used within any
 	// of the blinded paths that we generate.
 	NodeOmissionSet fn.Set[route.Vertex]
@@ -789,17 +786,13 @@ func (r *ChannelRouter) FindBlindedPaths(destination route.Vertex,
 		return scored[i].probability > scored[j].probability
 	})
 
-	// Keep at most MaxNumPaths routes.
-	bestRoutes := make([]*route.Route, 0, restrictions.MaxNumPaths)
+	// Now just get all paths ordered by probability.
+	routes := make([]*route.Route, 0, len(scored))
 	for _, s := range scored {
-		if len(bestRoutes) >= int(restrictions.MaxNumPaths) {
-			break
-		}
-
-		bestRoutes = append(bestRoutes, s.route)
+		routes = append(routes, s.route)
 	}
 
-	return bestRoutes, nil
+	return routes, nil
 }
 
 // BlindedMessagePathRestrictions are constraints for selecting blinded paths

@@ -741,6 +741,7 @@ func TestBuildBlindedPath(t *testing.T) {
 		ValueMsat:               1000,
 		MinFinalCLTVExpiryDelta: 12,
 		BlocksUntilExpiry:       200,
+		MaxNumPaths:             3,
 	})
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
@@ -915,6 +916,7 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 		ValueMsat:               1000,
 		MinFinalCLTVExpiryDelta: 12,
 		BlocksUntilExpiry:       200,
+		MaxNumPaths:             3,
 
 		// By setting the minimum number of hops to 4, we force 2 dummy
 		// hops to be added to the real route.
@@ -1109,6 +1111,7 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 		ValueMsat:               1000,
 		MinFinalCLTVExpiryDelta: 12,
 		BlocksUntilExpiry:       200,
+		MaxNumPaths:             3,
 
 		// By setting the minimum number of hops to 4, we force 2 dummy
 		// hops to be added to the real route.
@@ -1201,6 +1204,7 @@ func TestSingleHopBlindedPath(t *testing.T) {
 		ValueMsat:               1000,
 		MinFinalCLTVExpiryDelta: 12,
 		BlocksUntilExpiry:       200,
+		MaxNumPaths:             3,
 	})
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
@@ -1298,6 +1302,11 @@ func TestBuildBlindedPathSkipsFeeOverflow(t *testing.T) {
 		ValueMsat:               1000,
 		MinFinalCLTVExpiryDelta: 12,
 		BlocksUntilExpiry:       200,
+
+		// Carol's route comes first and is skipped, so a limit of one
+		// path asserts that the limit counts the paths that were
+		// built, not the candidate routes that were tried.
+		MaxNumPaths: 1,
 	})
 	require.NoError(t, err)
 
@@ -1306,6 +1315,23 @@ func TestBuildBlindedPathSkipsFeeOverflow(t *testing.T) {
 	require.True(t, paths[0].Hops[0].BlindedNodePub.IsEqual(pkB))
 	require.EqualValues(t, 100, paths[0].FeeBaseMsat)
 	require.EqualValues(t, 500, paths[0].FeeRate)
+}
+
+// TestBuildBlindedPathZeroMaxNumPaths asserts that a config without a maximum
+// number of paths is rejected before any route is searched for.
+func TestBuildBlindedPathZeroMaxNumPaths(t *testing.T) {
+	t.Parallel()
+
+	_, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
+		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
+			error) {
+
+			t.Fatal("FindRoutes must not be called")
+
+			return nil, nil
+		},
+	})
+	require.ErrorContains(t, err, "max num paths must be greater than 0")
 }
 
 func decryptAndDecodeHopData(t *testing.T, priv *btcec.PrivateKey,
@@ -1392,6 +1418,7 @@ func envelopePathCfg(numHops uint8, envelope []byte) *BuildBlindedPathCfg {
 		MinFinalCLTVExpiryDelta: 12,
 		BlocksUntilExpiry:       200,
 		MinNumHops:              numHops,
+		MaxNumPaths:             3,
 		DefaultDummyHopPolicy: &BlindedHopPolicy{
 			CLTVExpiryDelta: 50,
 			FeeRate:         100,

@@ -6714,7 +6714,6 @@ func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 	restrictions := &routing.BlindedPathRestrictions{
 		MinDistanceFromIntroNode: blindCfg.MinNumRealHops,
 		NumHops:                  blindCfg.NumHops,
-		MaxNumPaths:              blindCfg.MaxNumPaths,
 		NodeOmissionSet:          fn.NewSet[route.Vertex](),
 	}
 
@@ -6770,6 +6769,7 @@ func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 				uint32(routing.BlockPadding),
 			BlocksUntilExpiry: bolt12PaymentPathLifetime,
 			MinNumHops:        restrictions.NumHops,
+			MaxNumPaths:       blindCfg.MaxNumPaths,
 
 			// The dummy-hop policy matches the one of BOLT 11
 			// AddInvoice. The router uses it only for a path

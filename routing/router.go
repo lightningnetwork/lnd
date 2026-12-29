@@ -713,9 +713,15 @@ func blindedHopsToRoutes(
 }
 
 // FindBlindedPaths finds a selection of paths to the destination node that can
-// be used in blinded payment paths.
+// be used in blinded payment paths. The inbound map holds the inbound that each
+// peer can forward to the destination. A nil map applies no inbound limit, and
+// a peer that is not in a non-nil map has no inbound. If no single path can
+// carry the amount, the paths are selected so that together they carry it as
+// far as the graph and the inbound let them. The caller must check that the
+// selection carries the full amount.
 func (r *ChannelRouter) FindBlindedPaths(destination route.Vertex,
-	amt lnwire.MilliSatoshi, probabilitySrc probabilitySource,
+	amt lnwire.MilliSatoshi, inbound map[route.Vertex]lnwire.MilliSatoshi,
+	probabilitySrc probabilitySource,
 	restrictions *BlindedPathRestrictions) ([]*route.Route, error) {
 
 	// First, find a set of candidate paths given the destination node and
@@ -752,19 +758,18 @@ func (r *ChannelRouter) FindBlindedPaths(destination route.Vertex,
 	// any two nodes on a path.
 	scored := make([]*routeWithProbability, 0, len(allRoutes))
 	for i, r := range allRoutes {
-		path := paths[i]
-		prevNode := r.SourcePubKey
-		totalProb := float64(1)
+		limit, ok := lastPeerInbound(paths[i], inbound)
+		if ok && limit < amt {
+			log.Debugf("Not using route (%v) as a blinded path "+
+				"since its last peer has an inbound of %v",
+				route.ChanIDString(r), limit)
 
-		for j := 1; j < len(path); j++ {
-			prob := probabilitySrc(
-				prevNode, path[j].vertex, amt,
-				path[j-1].edgeCapacity,
-			)
-
-			totalProb *= prob
-			prevNode = path[j].vertex
+			continue
 		}
+
+		totalProb := blindedPathProbability(
+			amt, probabilitySrc, paths[i],
+		)
 
 		// Don't bother adding a route if its success probability
 		// is less than the minimum that can be assigned to any
@@ -784,6 +789,13 @@ func (r *ChannelRouter) FindBlindedPaths(destination route.Vertex,
 		})
 	}
 
+	if len(scored) == 0 {
+		return selectBlindedPathsByParts(
+			amt, probabilitySrc, restrictions.MaxNumPaths,
+			paths, allRoutes, inbound,
+		), nil
+	}
+
 	// Sort the routes based on probability.
 	sort.Slice(scored, func(i, j int) bool {
 		return scored[i].probability > scored[j].probability
@@ -800,6 +812,145 @@ func (r *ChannelRouter) FindBlindedPaths(destination route.Vertex,
 	}
 
 	return bestRoutes, nil
+}
+
+// blindedPathProbability returns the probability that a payment of the given
+// amount succeeds on the path.
+func blindedPathProbability(amt lnwire.MilliSatoshi,
+	probabilitySrc probabilitySource, path []blindedHop) float64 {
+
+	totalProb := float64(1)
+	for j := 1; j < len(path); j++ {
+		totalProb *= probabilitySrc(
+			path[j-1].vertex, path[j].vertex, amt,
+			path[j-1].edgeCapacity,
+		)
+	}
+
+	return totalProb
+}
+
+// lastPeerInbound returns the inbound of the node before the destination on
+// the path. It returns false if the map is nil or if the path starts at the
+// destination, because then no inbound limit applies.
+func lastPeerInbound(path []blindedHop,
+	inbound map[route.Vertex]lnwire.MilliSatoshi,
+) (lnwire.MilliSatoshi, bool) {
+
+	if inbound == nil || len(path) < 2 {
+		return 0, false
+	}
+
+	return inbound[path[len(path)-2].vertex], true
+}
+
+// selectBlindedPathsByParts selects paths that together carry the amount when
+// no single path can. The capacity of a path is its smallest edge capacity,
+// limited by the inbound of its last peer. It keeps the path with the largest
+// capacity per last peer, and takes the paths with the largest capacities that
+// pass the scoring. Each path is scored at its share of the amount, which is
+// proportional to its capacity. The capacity of the upstream hops is only an
+// estimate, so two paths can share an upstream channel.
+func selectBlindedPathsByParts(amt lnwire.MilliSatoshi,
+	probabilitySrc probabilitySource, maxNumPaths uint8,
+	paths [][]blindedHop, routes []*route.Route,
+	inbound map[route.Vertex]lnwire.MilliSatoshi) []*route.Route {
+
+	type candidate struct {
+		idx      int
+		capacity lnwire.MilliSatoshi
+	}
+
+	var (
+		candidates []*candidate
+		byPeer     = make(map[route.Vertex]*candidate)
+	)
+	for i, path := range paths {
+		// A path that starts at the destination has no edge, so it
+		// always passes the full-amount scoring and never gets here.
+		if len(path) < 2 {
+			continue
+		}
+
+		capacity := lnwire.MilliSatoshi(math.MaxUint64)
+		for _, hop := range path[:len(path)-1] {
+			capacity = min(capacity, lnwire.NewMSatFromSatoshis(
+				hop.edgeCapacity,
+			))
+		}
+		if limit, ok := lastPeerInbound(path, inbound); ok {
+			capacity = min(capacity, limit)
+		}
+		if capacity == 0 {
+			continue
+		}
+
+		peer := path[len(path)-2].vertex
+		c, ok := byPeer[peer]
+		switch {
+		case !ok:
+			c = &candidate{idx: i, capacity: capacity}
+			byPeer[peer] = c
+			candidates = append(candidates, c)
+
+		case capacity > c.capacity:
+			c.idx, c.capacity = i, capacity
+		}
+	}
+
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].capacity > candidates[j].capacity
+	})
+
+	// Take the candidates with the largest capacities. If one fails at
+	// its share, drop it, take the next candidate, and score the new set
+	// again, because the shares depend on the sum over the set. Each
+	// round drops at least one candidate for good, so the loop ends.
+	var taken []*candidate
+	for {
+		for len(taken) < int(maxNumPaths) && len(candidates) > 0 {
+			taken = append(taken, candidates[0])
+			candidates = candidates[1:]
+		}
+
+		var sum float64
+		for _, c := range taken {
+			sum += float64(c.capacity)
+		}
+
+		kept := make([]*candidate, 0, len(taken))
+		for _, c := range taken {
+			share := lnwire.MilliSatoshi(
+				float64(amt) * float64(c.capacity) / sum,
+			)
+			prob := blindedPathProbability(
+				share, probabilitySrc, paths[c.idx],
+			)
+			if prob <= DefaultMinRouteProbability {
+				log.Debugf("Not using route (%v) as a blinded "+
+					"path since its share %v has a low "+
+					"probability (%.3f)",
+					route.ChanIDString(routes[c.idx]),
+					share, prob)
+
+				continue
+			}
+
+			kept = append(kept, c)
+		}
+
+		if len(kept) == len(taken) {
+			break
+		}
+		taken = kept
+	}
+
+	selected := make([]*route.Route, 0, len(taken))
+	for _, c := range taken {
+		selected = append(selected, routes[c.idx])
+	}
+
+	return selected
 }
 
 // BlindedMessagePathRestrictions are constraints for selecting blinded paths

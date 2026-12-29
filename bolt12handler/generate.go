@@ -19,6 +19,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
 	"github.com/lightningnetwork/lnd/routing"
+	"github.com/lightningnetwork/lnd/routing/blindedpath"
 	"github.com/lightningnetwork/lnd/tlv"
 )
 
@@ -117,6 +118,10 @@ type PaymentPathBuilder interface {
 	BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 		pathID []byte, invoiceEnvelope []byte) (*PaymentPathResult,
 		error)
+
+	// TotalInbound returns the usable inbound of all our channels. The
+	// single-hop path can use any of them.
+	TotalInbound() (lnwire.MilliSatoshi, error)
 }
 
 // InvoiceResult contains the output of invoice generation.
@@ -257,6 +262,26 @@ func GenerateInvoice(ctx context.Context, cfg *InvoiceConfig,
 	// never uses the single-hop path.
 	if pathResult == nil && hidesNode {
 		return nil, errNoBlindedOfferPath
+	}
+
+	// The single-hop path must not promise more than our channels can
+	// receive. The error is not a reject sentinel, so the payer learns
+	// nothing new.
+	if pathResult == nil && cfg.PathBuilder != nil {
+		inbound, err := cfg.PathBuilder.TotalInbound()
+		if err != nil {
+			return nil, fmt.Errorf("total inbound: %w", err)
+		}
+
+		// Only the log states the inbound.
+		amt := lnwire.MilliSatoshi(invoiceAmount)
+		if inbound < amt {
+			log.Debugf("Refusing single-hop path for amount %v "+
+				"above inbound %v", amt, inbound)
+
+			return nil, fmt.Errorf("%w: amount %v",
+				blindedpath.ErrNotEnoughInbound, amt)
+		}
 	}
 
 	// The single-hop path keeps the offer payable when the builder finds

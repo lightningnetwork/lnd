@@ -45,6 +45,14 @@ env:
 jobs:
   govulncheck:
     name: Scan release binaries
+    # Private mirrors may scan binaries in a separate build that has
+    # access to their dependencies. Only skip the configured PR bases.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.repository.private != true ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      vars.GOVULNCHECK_SKIP_PR_BASE_PREFIX == '' ||
+      !startsWith(github.base_ref, vars.GOVULNCHECK_SKIP_PR_BASE_PREFIX)
     runs-on: ubuntu-latest
     steps:
       - name: Git checkout

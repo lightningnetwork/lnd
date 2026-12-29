@@ -106,6 +106,15 @@ const (
 
 	// msgStreamSize is the size of the message streams.
 	msgStreamSize = 50
+
+	// fwdPkgGCInterval is the base interval at which each channel link
+	// garbage-collects completed forwarding packages.
+	fwdPkgGCInterval = time.Hour
+
+	// fwdPkgGCJitter is the maximum random jitter added to each link's
+	// forwarding-package GC interval so links never drift back into
+	// lockstep.
+	fwdPkgGCJitter = 1 * time.Minute
 )
 
 var (
@@ -1680,6 +1689,23 @@ func (p *Brontide) loadActiveChannels(chans []*chanstate.OpenChannel) (
 	return msgs, nil
 }
 
+// fwdPkgGCSchedule returns a staggered initial delay and jittered periodic
+// interval for a channel link's forwarding-package garbage collector. The
+// initial delay is in the range (0, fwdPkgGCInterval], and the interval in the
+// range [fwdPkgGCInterval, fwdPkgGCInterval+fwdPkgGCJitter).
+func fwdPkgGCSchedule() (time.Duration, time.Duration) {
+	// The schedule only has to differ between links, so there's no need
+	// for a cryptographically secure source of randomness.
+	//
+	//nolint:gosec
+	initialDelay := time.Duration(rand.Int63n(int64(fwdPkgGCInterval))) + 1
+
+	//nolint:gosec
+	jitter := time.Duration(rand.Int63n(int64(fwdPkgGCJitter)))
+
+	return initialDelay, fwdPkgGCInterval + jitter
+}
+
 // addLink creates and adds a new ChannelLink from the specified channel.
 func (p *Brontide) addLink(chanPoint *wire.OutPoint,
 	lnChan *lnwallet.LightningChannel,
@@ -1714,6 +1740,8 @@ func (p *Brontide) addLink(chanPoint *wire.OutPoint,
 		return p.cfg.ChainArb.NotifyContractUpdate(*chanPoint, update)
 	}
 
+	gcInitialDelay, gcInterval := fwdPkgGCSchedule()
+
 	//nolint:ll
 	linkCfg := htlcswitch.ChannelLinkConfig{
 		Peer:                   p,
@@ -1734,7 +1762,8 @@ func (p *Brontide) addLink(chanPoint *wire.OutPoint,
 		OnChannelFailure:       onChannelFailure,
 		SyncStates:             syncStates,
 		BatchTicker:            ticker.New(p.cfg.ChannelCommitInterval),
-		FwdPkgGCTicker:         ticker.New(time.Hour),
+		FwdPkgGCTicker:         ticker.New(gcInterval),
+		FwdPkgGCInitialDelay:   gcInitialDelay,
 		PendingCommitTicker: ticker.New(
 			p.cfg.PendingCommitInterval,
 		),

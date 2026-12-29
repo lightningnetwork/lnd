@@ -8,21 +8,33 @@ fi
 set -e
 set -x
 
-if [[ "$(git log --pretty="%H %D" | grep "^[0-9a-f]*.* $1")" = "" ]]; then
-	echo "It seems like the current checked-out commit is not based on $1"
+if ! git merge-base --is-ancestor "$1" HEAD; then
+	echo "The current checkout is not based on $1"
 	exit 1
 fi
 
-# Locally, keep the build cache ephemeral to avoid long-term disk growth. In CI
-# runs, preserve the runner's restored GOCACHE so the first checked commit does
-# not recompile the entire dependency graph from scratch.
-if [[ -z "${CI:-}" ]]; then
-	TMP_GOCACHE=$(mktemp -d -t lnd-check-commit-gocache.XXXXXX)
-	cleanup() {
-		rm -rf "$TMP_GOCACHE"
-	}
-	trap cleanup EXIT
-	export GOCACHE="$TMP_GOCACHE"
+# A second rebase here would drop merge resolutions even when the PR
+# already contains the base. Check the original non-merge commits in
+# dependency order without moving the caller's checkout.
+commits=$(git rev-list --reverse --topo-order --no-merges "$1..HEAD")
+if [[ -z "$commits" ]]; then
+	exit 0
 fi
 
-git rebase --exec scripts/check-commit.sh $1
+tmp=$(mktemp -d)
+cleanup() {
+	git worktree remove --force "$tmp/tree" || true
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+git worktree add --quiet --detach --no-checkout "$tmp/tree" HEAD
+
+# Keep the runner's restored build cache in CI.
+if [[ -z "${CI:-}" ]]; then
+	export GOCACHE="$tmp/gocache"
+fi
+
+for commit in $commits; do
+	git -C "$tmp/tree" checkout --quiet --detach "$commit"
+	(cd "$tmp/tree" && scripts/check-commit.sh)
+done

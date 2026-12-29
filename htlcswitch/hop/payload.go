@@ -117,6 +117,11 @@ type Payload struct {
 	// totalAmtMsat holds the info provided in total_amount_msat when
 	// parsed from a TLV onion payload.
 	totalAmtMsat lnwire.MilliSatoshi
+
+	// upgradeAccountability is set when the payload, or the encrypted
+	// data of a blinded hop, carries the upgrade_accountability marker.
+	// It allows this node to set accountable on the HTLC it offers.
+	upgradeAccountability bool
 }
 
 // NewLegacyPayload builds a Payload from the amount, cltv, and next hop
@@ -162,6 +167,7 @@ func ParseTLVPayload(r io.Reader) (*Payload, map[tlv.Type][]byte, error) {
 		amp.Record(),
 		record.NewMetadataRecord(&metadata),
 		record.NewTotalAmtMsatBlinded(&totalAmtMsat),
+		record.NewUpgradeAccountabilityRecord(),
 	)
 	if err != nil {
 		return nil, nil, err
@@ -198,6 +204,9 @@ func ParseTLVPayload(r io.Reader) (*Payload, map[tlv.Type][]byte, error) {
 		metadata = nil
 	}
 
+	_, upgradeAccountability :=
+		parsedTypes[record.UpgradeAccountabilityOnionType]
+
 	// Filter out the custom records.
 	customRecords := NewCustomRecords(parsedTypes)
 
@@ -216,6 +225,8 @@ func ParseTLVPayload(r io.Reader) (*Payload, map[tlv.Type][]byte, error) {
 		blindingPoint: blindingPoint,
 		customRecords: customRecords,
 		totalAmtMsat:  lnwire.MilliSatoshi(totalAmtMsat),
+
+		upgradeAccountability: upgradeAccountability,
 	}, parsedTypes, nil
 }
 
@@ -430,6 +441,12 @@ func (h *Payload) Metadata() []byte {
 // when no envelope is present.
 func (h *Payload) InvoiceEnvelope() []byte {
 	return h.FwdInfo.InvoiceEnvelope
+}
+
+// UpgradeAccountability returns true if the sender allows this node to set
+// accountable on the HTLC it offers to the next hop.
+func (h *Payload) UpgradeAccountability() bool {
+	return h.upgradeAccountability
 }
 
 // TotalAmtMsat returns the total amount sent to the final hop, as set by the

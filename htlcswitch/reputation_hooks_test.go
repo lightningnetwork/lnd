@@ -8,47 +8,43 @@ import (
 
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/reputation"
 	"github.com/stretchr/testify/require"
 )
 
 // mockReputationManager is a stub ReputationManager that records the hook calls
-// the switch makes, used to assert the read-only reputation seam fires exactly
-// once per forward/settle/fail with the correct circuit keys.
+// the switch makes and answers forwards with a configurable decision, used to
+// assert the reputation seam fires exactly once per forward/settle/fail with
+// the correct circuit keys and that the switch acts on the answer.
 type mockReputationManager struct {
 	mu       sync.Mutex
-	forwards []repForward
+	forwards []reputation.ForwardRequest
 	settles  []repResolve
 	fails    []repResolve
-}
 
-type repForward struct {
-	in            CircuitKey
-	inChan        lnwire.ChannelID
-	outChan       lnwire.ChannelID
-	inAmt, outAmt lnwire.MilliSatoshi
-	advertisedFee lnwire.MilliSatoshi
-	cltv          uint32
-	height        uint32
-	accountable   bool
+	// decide answers each forward. When nil the HTLC is forwarded with
+	// the accountable signal it arrived with.
+	decide func(reputation.ForwardRequest) reputation.ForwardDecision
 }
 
 type repResolve struct {
 	in CircuitKey
 }
 
-func (r *mockReputationManager) OnForward(in CircuitKey, inChan,
-	outChan lnwire.ChannelID, inAmt, outAmt,
-	advertisedFee lnwire.MilliSatoshi, cltv, height uint32,
-	accountable bool) {
+func (r *mockReputationManager) OnForward(
+	req reputation.ForwardRequest) reputation.ForwardDecision {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.forwards = append(r.forwards, repForward{
-		in: in, inChan: inChan, outChan: outChan, inAmt: inAmt,
-		outAmt:        outAmt,
-		advertisedFee: advertisedFee, cltv: cltv, height: height,
-		accountable: accountable,
-	})
+	r.forwards = append(r.forwards, req)
+
+	if r.decide != nil {
+		return r.decide(req)
+	}
+
+	return reputation.ForwardDecision{
+		Forward: true, Accountable: req.Accountable,
+	}
 }
 
 func (r *mockReputationManager) OnSettle(in CircuitKey) {
@@ -63,13 +59,13 @@ func (r *mockReputationManager) OnFail(in CircuitKey) {
 	r.fails = append(r.fails, repResolve{in: in})
 }
 
-func (r *mockReputationManager) snapshot() ([]repForward, []repResolve,
-	[]repResolve) {
+func (r *mockReputationManager) snapshot() ([]reputation.ForwardRequest,
+	[]repResolve, []repResolve) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	return append([]repForward(nil), r.forwards...),
+	return append([]reputation.ForwardRequest(nil), r.forwards...),
 		append([]repResolve(nil), r.settles...),
 		append([]repResolve(nil), r.fails...)
 }
@@ -168,12 +164,13 @@ func TestSwitchReputationForwardSettle(t *testing.T) {
 	if len(forwards) != 1 {
 		t.Fatalf("expected 1 OnForward, got %d", len(forwards))
 	}
-	if forwards[0].in.ChanID != aliceLink.ShortChanID() ||
-		forwards[0].inChan != aliceLink.ChanID() ||
-		forwards[0].outChan != bobLink.ChanID() {
+	if forwards[0].Incoming.ChanID != aliceLink.ShortChanID() ||
+		forwards[0].IncomingChan != aliceLink.ChanID() ||
+		forwards[0].OutgoingChan != bobLink.ChanID() {
 
 		t.Fatalf("OnForward wrong keys: in=%v in_chan=%v out_chan=%v",
-			forwards[0].in, forwards[0].inChan, forwards[0].outChan)
+			forwards[0].Incoming, forwards[0].IncomingChan,
+			forwards[0].OutgoingChan)
 	}
 
 	settlePkt := &htlcPacket{
@@ -290,9 +287,8 @@ func (p *panicReputationManager) callCount() int {
 	return p.calls
 }
 
-func (p *panicReputationManager) OnForward(_ CircuitKey,
-	_, _ lnwire.ChannelID, _, _, _ lnwire.MilliSatoshi, _, _ uint32,
-	_ bool) {
+func (p *panicReputationManager) OnForward(
+	_ reputation.ForwardRequest) reputation.ForwardDecision {
 
 	p.bump()
 	panic("boom from OnForward")
@@ -331,13 +327,18 @@ func TestGuardedReputationManagerRecovers(t *testing.T) {
 	guard := NewGuardedReputationManager(inner)
 
 	in := CircuitKey{ChanID: lnwire.NewShortChanIDFromInt(1)}
-	var inChan, outChan lnwire.ChannelID
-	inChan[0], outChan[0] = 1, 2
 
 	// Every hook panics internally; the guard must recover each time so the
-	// caller's goroutine is unaffected.
+	// caller's goroutine is unaffected. A panicking OnForward answers to
+	// forward the HTLC with the accountable signal it arrived with.
 	mustNotPanic(t, func() {
-		guard.OnForward(in, inChan, outChan, 1, 1, 0, 100, 90, false)
+		d := guard.OnForward(reputation.ForwardRequest{
+			Incoming: in, Accountable: true,
+		})
+		require.Equal(t, reputation.ForwardDecision{
+			Forward: true, Accountable: true,
+		}, d)
+
 		guard.OnSettle(in)
 		guard.OnFail(in)
 	})
@@ -603,9 +604,9 @@ func TestSwitchReputationAdvertisedFee(t *testing.T) {
 				t.Fatalf("expected 1 OnForward, got %d",
 					len(forwards))
 			}
-			if forwards[0].advertisedFee != test.wantFee {
+			if forwards[0].Fee != test.wantFee {
 				t.Fatalf("advertised fee: got %d, want %d",
-					forwards[0].advertisedFee,
+					forwards[0].Fee,
 					test.wantFee)
 			}
 		})
@@ -644,7 +645,7 @@ func TestSwitchReputationAccountableAsReceived(t *testing.T) {
 			t.Fatalf("expected 1 OnForward, got %d", len(forwards))
 		}
 
-		return forwards[0].accountable
+		return forwards[0].Accountable
 	}
 
 	t.Run("accountable when received accountable", func(t *testing.T) {
@@ -775,8 +776,8 @@ func TestSwitchReputationZeroConfChannelID(t *testing.T) {
 	forwards, _, _ := repMgr.snapshot()
 	require.Len(t, forwards, 2)
 	for _, fwd := range forwards {
-		require.Equal(t, aliceLink.ChanID(), fwd.inChan)
-		require.Equal(t, bobLink.ChanID(), fwd.outChan,
+		require.Equal(t, aliceLink.ChanID(), fwd.IncomingChan)
+		require.Equal(t, bobLink.ChanID(), fwd.OutgoingChan,
 			"outgoing channel id must not change with the scid")
 	}
 }
@@ -873,7 +874,7 @@ func TestSwitchReputationNonStrictForward(t *testing.T) {
 	// the one the sender requested.
 	forwards, _, _ := repMgr.snapshot()
 	require.Len(t, forwards, 1)
-	require.Equal(t, chosenLink.ChanID(), forwards[0].outChan,
+	require.Equal(t, chosenLink.ChanID(), forwards[0].OutgoingChan,
 		"forward must report the chosen outgoing channel")
 
 	settlePkt := &htlcPacket{
@@ -897,7 +898,7 @@ func TestSwitchReputationNonStrictForward(t *testing.T) {
 	// The resolution matches the add by its incoming circuit key.
 	_, settles, _ := repMgr.snapshot()
 	require.Len(t, settles, 1)
-	require.Equal(t, forwards[0].in, settles[0].in,
+	require.Equal(t, forwards[0].Incoming, settles[0].in,
 		"resolve must report the same incoming circuit as the forward")
 }
 
@@ -965,7 +966,181 @@ func TestSwitchReputationMailboxFailAdd(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 
 	_, _, fails := repMgr.snapshot()
-	require.Equal(t, forwards[0].in, fails[0].in,
+	require.Equal(t, forwards[0].Incoming, fails[0].in,
 		"mailbox fail must resolve the same incoming circuit as the "+
 			"forward")
+}
+
+// forwardToDecision forwards an add packet through the switch and waits for
+// whatever the switch sends on to the destination or back to the source.
+func forwardToDecision(t *testing.T, s *Switch, addPkt *htlcPacket,
+	aliceLink, bobLink *mockChannelLink) (*htlcPacket, *htlcPacket) {
+
+	t.Helper()
+
+	require.NoError(t, s.ForwardPackets(nil, addPkt))
+
+	select {
+	case pkt := <-bobLink.packets:
+		return pkt, nil
+
+	case pkt := <-aliceLink.packets:
+		return nil, pkt
+
+	case <-time.After(time.Second):
+		t.Fatal("switch did nothing with the add")
+
+		return nil, nil
+	}
+}
+
+// TestSwitchReputationRefusesForward asserts that when the reputation manager
+// refuses a forward the switch fails the HTLC back to the incoming link with
+// temporary_channel_failure and never hands it to the outgoing link.
+func TestSwitchReputationRefusesForward(t *testing.T) {
+	t.Parallel()
+
+	refuse := func(reputation.ForwardRequest) reputation.ForwardDecision {
+		return reputation.ForwardDecision{Forward: false}
+	}
+	repMgr := &mockReputationManager{decide: refuse}
+	s, aliceLink, bobLink := newReputationTestSwitch(t, repMgr)
+
+	addPkt := addPktWithRecords(t, aliceLink, bobLink, nil)
+	forwarded, failed := forwardToDecision(
+		t, s, addPkt, aliceLink, bobLink,
+	)
+	require.Nil(t, forwarded, "refused htlc reached the outgoing link")
+	require.NotNil(t, failed)
+
+	require.IsType(t, &lnwire.UpdateFailHTLC{}, failed.htlc)
+	require.Equal(
+		t, OutgoingFailureResourceConservation,
+		failed.linkFailure.FailureDetail,
+	)
+	require.IsType(
+		t, &lnwire.FailTemporaryChannelFailure{},
+		failed.linkFailure.WireMessage(),
+	)
+
+	// The manager was asked once and told nothing else: a refused HTLC
+	// was never pending.
+	forwards, settles, fails := repMgr.snapshot()
+	require.Len(t, forwards, 1)
+	require.Empty(t, settles)
+	require.Empty(t, fails)
+}
+
+// TestSwitchReputationUpgradesAccountable asserts that the switch sets the
+// experimental accountable signal on the outgoing HTLC when the manager says
+// so, but only when the incoming link wrote the record, which it does only
+// when the node forwards the experimental signal.
+func TestSwitchReputationUpgradesAccountable(t *testing.T) {
+	t.Parallel()
+
+	accountable := func(
+		reputation.ForwardRequest) reputation.ForwardDecision {
+
+		return reputation.ForwardDecision{
+			Forward: true, Accountable: true,
+		}
+	}
+
+	key := uint64(lnwire.ExperimentalAccountableType)
+
+	t.Run("record upgraded", func(t *testing.T) {
+		t.Parallel()
+
+		repMgr := &mockReputationManager{decide: accountable}
+		s, aliceLink, bobLink := newReputationTestSwitch(t, repMgr)
+
+		addPkt := addPktWithRecords(
+			t, aliceLink, bobLink, lnwire.CustomRecords{
+				key: {lnwire.ExperimentalUnaccountable},
+			},
+		)
+		forwarded, _ := forwardToDecision(
+			t, s, addPkt, aliceLink, bobLink,
+		)
+		require.NotNil(t, forwarded)
+
+		htlc, ok := forwarded.htlc.(*lnwire.UpdateAddHTLC)
+		require.True(t, ok, "forwarded %T", forwarded.htlc)
+		require.Equal(
+			t, []byte{lnwire.ExperimentalAccountable},
+			htlc.CustomRecords[key],
+		)
+	})
+
+	t.Run("record absent is left alone", func(t *testing.T) {
+		t.Parallel()
+
+		repMgr := &mockReputationManager{decide: accountable}
+		s, aliceLink, bobLink := newReputationTestSwitch(t, repMgr)
+
+		addPkt := addPktWithRecords(t, aliceLink, bobLink, nil)
+		forwarded, _ := forwardToDecision(
+			t, s, addPkt, aliceLink, bobLink,
+		)
+		require.NotNil(t, forwarded)
+
+		htlc, ok := forwarded.htlc.(*lnwire.UpdateAddHTLC)
+		require.True(t, ok, "forwarded %T", forwarded.htlc)
+		require.Nil(t, htlc.CustomRecords)
+	})
+
+	t.Run("not upgraded unless told", func(t *testing.T) {
+		t.Parallel()
+
+		repMgr := &mockReputationManager{}
+		s, aliceLink, bobLink := newReputationTestSwitch(t, repMgr)
+
+		addPkt := addPktWithRecords(
+			t, aliceLink, bobLink, lnwire.CustomRecords{
+				key: {lnwire.ExperimentalUnaccountable},
+			},
+		)
+		forwarded, _ := forwardToDecision(
+			t, s, addPkt, aliceLink, bobLink,
+		)
+		require.NotNil(t, forwarded)
+
+		htlc, ok := forwarded.htlc.(*lnwire.UpdateAddHTLC)
+		require.True(t, ok, "forwarded %T", forwarded.htlc)
+		require.Equal(
+			t, []byte{lnwire.ExperimentalUnaccountable},
+			htlc.CustomRecords[key],
+		)
+	})
+}
+
+// TestSwitchReputationRequestFields asserts that the switch hands the manager
+// the incoming channel's limits and the onion's upgrade marker.
+func TestSwitchReputationRequestFields(t *testing.T) {
+	t.Parallel()
+
+	repMgr := &mockReputationManager{}
+	s, aliceLink, bobLink := newReputationTestSwitch(t, repMgr)
+	aliceLink.maxAcceptedHTLCs = 483
+	aliceLink.maxInFlight = 1_000_000
+
+	addPkt := addPktWithRecords(t, aliceLink, bobLink, nil)
+	addPkt.upgradeAccountability = true
+	addPkt.incomingAmount = 1500
+	addPkt.amount = 1000
+	addPkt.incomingTimeout = 600
+	forwarded, _ := forwardToDecision(t, s, addPkt, aliceLink, bobLink)
+	require.NotNil(t, forwarded)
+
+	forwards, _, _ := repMgr.snapshot()
+	require.Len(t, forwards, 1)
+	req := forwards[0]
+	require.True(t, req.UpgradeAccountability)
+	require.Equal(t, reputation.ChannelLimits{
+		MaxAcceptedHTLCs: 483, MaxInFlight: 1_000_000,
+	}, req.IncomingLimits)
+	require.EqualValues(t, 1500, req.IncomingAmt)
+	require.EqualValues(t, 1000, req.OutgoingAmt)
+	require.EqualValues(t, 600, req.IncomingCltv)
+	require.EqualValues(t, testStartingHeight, req.Height)
 }

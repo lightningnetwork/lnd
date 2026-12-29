@@ -582,11 +582,16 @@ func TestDeriveBlindedRouteNextHop(t *testing.T) {
 		tlv.NewPrimitiveRecord[tlv.TlvType4](nextNodePub),
 	)
 
+	upgradeRecord := tlv.SomeRecordT(tlv.NewRecordT[tlv.TlvType3](
+		lnwire.TrueBoolean{},
+	))
+
 	tests := []struct {
-		name        string
-		data        *record.BlindedRouteData
-		expectedHop fn.Either[lnwire.ShortChannelID, [33]byte]
-		expectedErr string
+		name            string
+		data            *record.BlindedRouteData
+		expectedHop     fn.Either[lnwire.ShortChannelID, [33]byte]
+		expectedUpgrade bool
+		expectedErr     string
 	}{
 		{
 			name: "short channel id only",
@@ -596,6 +601,17 @@ func TestDeriveBlindedRouteNextHop(t *testing.T) {
 				Constraints:    constraints,
 			},
 			expectedHop: NewChannelNextHop(scid),
+		},
+		{
+			name: "upgrade accountability",
+			data: &record.BlindedRouteData{
+				ShortChannelID:        scidRecord,
+				UpgradeAccountability: upgradeRecord,
+				RelayInfo:             relayInfo,
+				Constraints:           constraints,
+			},
+			expectedHop:     NewChannelNextHop(scid),
+			expectedUpgrade: true,
 		},
 		{
 			name: "next node id only",

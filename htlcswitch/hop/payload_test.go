@@ -3,6 +3,7 @@ package hop_test
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -35,6 +36,7 @@ type decodePayloadTest struct {
 	shouldHaveBlinding bool
 	shouldHaveMetadata bool
 	shouldHaveTotalAmt bool
+	shouldUpgrade      bool
 }
 
 var decodePayloadTests = []decodePayloadTest{
@@ -49,6 +51,22 @@ var decodePayloadTests = []decodePayloadTest{
 		payload: []byte{0x02, 0x00, 0x04, 0x00, 0x06, 0x08, 0x01, 0x00,
 			0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		},
+	},
+	{
+		name:       "intermediate hop upgrade accountability",
+		isFinalHop: false,
+		payload: []byte{0x02, 0x00, 0x04, 0x00, 0x06, 0x08, 0x01, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x00,
+		},
+		shouldUpgrade: true,
+	},
+	{
+		name:       "upgrade accountability with data",
+		isFinalHop: false,
+		payload: []byte{0x02, 0x00, 0x04, 0x00, 0x06, 0x08, 0x01, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x01, 0x01,
+		},
+		expErr: tlv.ErrRecordTooLarge,
 	},
 	{
 		name:       "final hop no amount",
@@ -550,6 +568,11 @@ func testDecodeHopPayloadValidation(t *testing.T, test decodePayloadTest) {
 	p, parsedTypes, err := hop.ParseTLVPayload(
 		bytes.NewReader(test.payload),
 	)
+	if errors.Is(test.expErr, tlv.ErrRecordTooLarge) {
+		require.ErrorIs(t, err, test.expErr)
+
+		return
+	}
 	require.NoError(t, err)
 
 	err = hop.ValidateTLVPayload(
@@ -620,6 +643,8 @@ func testDecodeHopPayloadValidation(t *testing.T, test decodePayloadTest) {
 	} else {
 		require.Zero(t, p.TotalAmtMsat())
 	}
+
+	require.Equal(t, test.shouldUpgrade, p.UpgradeAccountability())
 
 	// Convert expected nil map to empty map, because we always expect an
 	// initiated map from the payload.

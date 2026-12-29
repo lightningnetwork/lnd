@@ -21,6 +21,7 @@ import (
 	"github.com/davecgh/go-spew/spew"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/actor"
+	"github.com/lightningnetwork/lnd/aliasmgr"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/contractcourt"
@@ -251,6 +252,10 @@ func TestSwitchForwardMapping(t *testing.T) {
 		// If this is true, then an alias will be used for forwarding.
 		useAlias bool
 
+		// If this is true, forwarding uses the peer alias (local alias
+		// plus one), which is not indexed.
+		usePeerAlias bool
+
 		// This is Alice's channel alias. This may not be set if this
 		// is not an option_scid_alias channel (feature bit).
 		aliceAlias lnwire.ShortChannelID
@@ -401,6 +406,23 @@ func TestSwitchForwardMapping(t *testing.T) {
 			expectErr: true,
 		},
 		{
+			name:         "private option channel unknown alias",
+			alicePrivate: true,
+			optionScid:   true,
+			usePeerAlias: true,
+			aliceAlias: lnwire.ShortChannelID{
+				BlockHeight: 16_000_017,
+				TxIndex:     17,
+				TxPosition:  17,
+			},
+			aliceReal: lnwire.ShortChannelID{
+				BlockHeight: 507500,
+				TxIndex:     18,
+				TxPosition:  18,
+			},
+			expectErr: true,
+		},
+		{
 			name:         "public non-option channel",
 			alicePrivate: false,
 			useAlias:     false,
@@ -453,17 +475,17 @@ func TestSwitchForwardMapping(t *testing.T) {
 			t.Parallel()
 			testSwitchForwardMapping(
 				t, test.alicePrivate, test.zeroConf,
-				test.useAlias, test.optionScid,
-				test.aliceAlias, test.aliceReal,
-				test.expectErr,
+				test.useAlias, test.usePeerAlias,
+				test.optionScid, test.aliceAlias,
+				test.aliceReal, test.expectErr,
 			)
 		})
 	}
 }
 
 func testSwitchForwardMapping(t *testing.T, alicePrivate, aliceZeroConf,
-	useAlias, optionScid bool, aliceAlias, aliceReal lnwire.ShortChannelID,
-	expectErr bool) {
+	useAlias, usePeerAlias, optionScid bool, aliceAlias,
+	aliceReal lnwire.ShortChannelID, expectErr bool) {
 
 	alicePeer, err := newMockServer(
 		t, "alice", testStartingHeight, nil, testDefaultDelta,
@@ -527,8 +549,23 @@ func testSwitchForwardMapping(t *testing.T, alicePrivate, aliceZeroConf,
 
 	// Determine the outgoing SCID to use.
 	outgoingSCID := aliceReal
-	if useAlias {
+	switch {
+	case usePeerAlias:
 		outgoingSCID = aliceAlias
+		outgoingSCID.TxPosition++
+	case useAlias:
+		outgoingSCID = aliceAlias
+	}
+
+	// Onion message forwarding uses the same rules. The lookup must agree
+	// with the forward below.
+	gotLink, err := s.LookupLinkByOutgoingSCID(outgoingSCID)
+	if expectErr {
+		require.ErrorIs(t, err, ErrChannelLinkNotFound)
+		require.Nil(t, gotLink)
+	} else {
+		require.NoError(t, err)
+		require.Equal(t, aliceChannelLink, gotLink)
 	}
 
 	packet := &htlcPacket{
@@ -572,6 +609,148 @@ func testSwitchForwardMapping(t *testing.T, alicePrivate, aliceZeroConf,
 			t.Fatal("expected alice to receive packet")
 		}
 	}
+}
+
+// TestUpdateLinkAliasesZeroConfDeletesAlias checks that refreshing a
+// zero-conf link drops a deleted custom alias. The confirmed SCID mapping
+// stays.
+func TestUpdateLinkAliasesZeroConfDeletesAlias(t *testing.T) {
+	t.Parallel()
+
+	base := aliasmgr.StartingAlias
+	custom := base
+	custom.TxIndex++
+	confirmed := lnwire.ShortChannelID{
+		BlockHeight: 506000,
+		TxIndex:     10,
+		TxPosition:  10,
+	}
+
+	indexLink := func(s *Switch, scid lnwire.ShortChannelID,
+		link *mockChannelLink) {
+
+		s.indexMtx.Lock()
+		s.forwardingIndex[scid] = link
+		s.indexMtx.Unlock()
+	}
+
+	t.Run("unconfirmed", func(t *testing.T) {
+		s, err := initSwitchWithTempDB(t, testStartingHeight)
+		require.NoError(t, err)
+
+		link := newMockChannelLink(
+			s, lnwire.ChannelID{}, base, emptyScid, nil,
+			true, true, true, false,
+		)
+
+		// Index the base alias, then add the custom alias the
+		// refresh must drop.
+		indexLink(s, base, link)
+		link.addAlias(custom)
+
+		// The custom alias resolves after the first refresh.
+		s.UpdateLinkAliases(link)
+		got, err := s.LookupLinkByOutgoingSCID(custom)
+		require.NoError(t, err)
+		require.Equal(t, link, got)
+
+		// Simulate DeleteLocalAlias by dropping the custom alias from
+		// the link's alias set.
+		link.aliases = []lnwire.ShortChannelID{base}
+		s.UpdateLinkAliases(link)
+
+		// The deleted alias no longer resolves.
+		missing, err := s.LookupLinkByOutgoingSCID(custom)
+		require.ErrorIs(t, err, ErrChannelLinkNotFound)
+		require.Nil(t, missing)
+
+		// The base alias still resolves.
+		got, err = s.LookupLinkByOutgoingSCID(base)
+		require.NoError(t, err)
+		require.Equal(t, link, got)
+	})
+
+	t.Run("confirmed", func(t *testing.T) {
+		s, err := initSwitchWithTempDB(t, testStartingHeight)
+		require.NoError(t, err)
+
+		// A second confirmed link must keep its mappings when this
+		// link is flushed. One link cannot show a flush that clears
+		// every entry.
+		base2 := base
+		base2.TxIndex += 100
+		custom2 := base2
+		custom2.TxPosition++
+		confirmed2 := lnwire.ShortChannelID{
+			BlockHeight: 506001,
+			TxIndex:     11,
+			TxPosition:  11,
+		}
+
+		// Index both links and give each its own custom alias.
+		link := newMockChannelLink(
+			s, lnwire.ChannelID{1}, base, confirmed, nil,
+			true, true, true, false,
+		)
+		link2 := newMockChannelLink(
+			s, lnwire.ChannelID{2}, base2, confirmed2, nil,
+			true, true, true, false,
+		)
+		indexLink(s, base, link)
+		indexLink(s, base2, link2)
+		link.addAlias(custom)
+		link2.addAlias(custom2)
+
+		// Populate both links so a flush of the first is visible
+		// on the second.
+		s.UpdateLinkAliases(link)
+		s.UpdateLinkAliases(link2)
+
+		// This link's custom alias resolves.
+		got, err := s.LookupLinkByOutgoingSCID(custom)
+		require.NoError(t, err)
+		require.Equal(t, link, got)
+
+		// The other link's custom alias resolves.
+		got2, err := s.LookupLinkByOutgoingSCID(custom2)
+		require.NoError(t, err)
+		require.Equal(t, link2, got2)
+
+		// Confirmed channels map the confirmed SCID in baseIndex and
+		// custom aliases in aliasToReal.
+		s.indexMtx.RLock()
+		require.Equal(t, base, s.baseIndex[confirmed])
+		require.Equal(t, confirmed, s.aliasToReal[custom])
+		require.Equal(t, base2, s.baseIndex[confirmed2])
+		require.Equal(t, confirmed2, s.aliasToReal[custom2])
+		s.indexMtx.RUnlock()
+
+		// Simulate DeleteLocalAlias by dropping the custom alias from
+		// the link's alias set.
+		link.aliases = []lnwire.ShortChannelID{base}
+		s.UpdateLinkAliases(link)
+
+		// The deleted alias no longer resolves.
+		missing, err := s.LookupLinkByOutgoingSCID(custom)
+		require.ErrorIs(t, err, ErrChannelLinkNotFound)
+		require.Nil(t, missing)
+
+		// baseIndex[confirmed] is written again when aliases refresh.
+		// The other link's entries must survive the flush.
+		s.indexMtx.RLock()
+		require.Equal(t, base, s.baseIndex[confirmed])
+		_, stillMapped := s.aliasToReal[custom]
+		require.False(t, stillMapped)
+		require.Equal(t, confirmed, s.aliasToReal[base])
+		require.Equal(t, base2, s.baseIndex[confirmed2])
+		require.Equal(t, confirmed2, s.aliasToReal[custom2])
+		s.indexMtx.RUnlock()
+
+		// The other link's custom alias still resolves.
+		got2, err = s.LookupLinkByOutgoingSCID(custom2)
+		require.NoError(t, err)
+		require.Equal(t, link2, got2)
+	})
 }
 
 // TestSwitchSendHTLCMapping tests that SendHTLC will properly route packets to

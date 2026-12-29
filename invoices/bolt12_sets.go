@@ -244,18 +244,36 @@ func (i *InvoiceRegistry) lookupInvoice(ctx context.Context,
 // updates a memory set. A memory set that releases the preimage gets its row
 // here, before the caller can give out the preimage. A canceled memory set also
 // gets its row here.
+//
+// A caller that does not hold the registry lock passes notify to send the
+// resolutions of the update. It runs once with the updated invoice, and for a
+// memory set before any other call can read or replace the set.
 func (i *InvoiceRegistry) updateInvoice(ctx context.Context, ref InvoiceRef,
-	setID *SetID, rebuilt *Invoice,
-	callback InvoiceUpdateCallback) (*Invoice, error) {
+	setID *SetID, rebuilt *Invoice, callback InvoiceUpdateCallback,
+	notify func(*Invoice)) (*Invoice, error) {
+
+	if notify == nil {
+		notify = func(*Invoice) {}
+	}
+
+	updateRow := func() (*Invoice, error) {
+		invoice, err := i.idb.UpdateInvoice(ctx, ref, setID, callback)
+		if err != nil {
+			return nil, err
+		}
+		notify(invoice)
+
+		return invoice, nil
+	}
 
 	// Only an AMP reference by set id has no payment hash. Memory sets are
 	// keyed by payment hash, and a BOLT 12 invoice is never AMP.
 	hash := ref.PayHash()
 	if hash == nil {
-		return i.idb.UpdateInvoice(ctx, ref, setID, callback)
+		return updateRow()
 	}
 
-	update, err := i.updateBolt12Set(ctx, *hash, rebuilt, callback)
+	update, err := i.updateBolt12Set(ctx, *hash, rebuilt, callback, notify)
 
 	// The held HTLCs of a dropped set learn their outcome outside the
 	// mutex of the memory sets, as the Open event below.
@@ -266,7 +284,7 @@ func (i *InvoiceRegistry) updateInvoice(ctx context.Context, ref InvoiceRef,
 		return nil, err
 	}
 	if !update.found {
-		return i.idb.UpdateInvoice(ctx, ref, setID, callback)
+		return updateRow()
 	}
 
 	// The event loop reads the events, and it can wait for the mutex of
@@ -302,10 +320,11 @@ type bolt12SetUpdate struct {
 // updateBolt12Set runs the update logic on a copy of the memory set of the
 // hash, or of the rebuilt invoice when no memory set exists. A result that
 // released the preimage or is canceled goes to the invoice database. On an
-// error, the memory set does not change.
+// error, the memory set does not change. After an update of the set, notify
+// runs under the mutex of the memory sets.
 func (i *InvoiceRegistry) updateBolt12Set(ctx context.Context,
-	hash lntypes.Hash, rebuilt *Invoice,
-	callback InvoiceUpdateCallback) (bolt12SetUpdate, error) {
+	hash lntypes.Hash, rebuilt *Invoice, callback InvoiceUpdateCallback,
+	notify func(*Invoice)) (bolt12SetUpdate, error) {
 
 	i.bolt12SetsMtx.Lock()
 	defer i.bolt12SetsMtx.Unlock()
@@ -393,6 +412,7 @@ func (i *InvoiceRegistry) updateBolt12Set(ctx context.Context,
 			)
 		}
 		delete(i.bolt12Sets, hash)
+		notify(invoice)
 
 		// The Open event shows the invoice as it was before the
 		// update. No one changes the entry, so the event can keep
@@ -413,6 +433,7 @@ func (i *InvoiceRegistry) updateBolt12Set(ctx context.Context,
 	default:
 		i.bolt12Sets[hash] = invoice
 	}
+	notify(invoice)
 
 	return bolt12SetUpdate{invoice: invoice, found: true}, nil
 }

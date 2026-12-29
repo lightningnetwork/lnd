@@ -2067,9 +2067,22 @@ func testLocalCSVLimit(t *testing.T, aliceMaxCSV, bobRequiredCSV uint16) {
 		require.True(t, expectFail)
 
 	case msg := <-alice.msgChan:
-		_, ok := msg.(*lnwire.FundingCreated)
-		require.True(t, ok)
-		require.False(t, expectFail)
+		if expectFail {
+			// The funding manager reports the failure on the
+			// init request's error channel, then sends an error
+			// message to the peer, which our test pipe delivers
+			// to Alice's own msgChan. Both channels can be ready
+			// when this select runs, and select picks between
+			// ready cases at random, so the error message is a
+			// valid outcome too. The init request is always
+			// signalled first, so it is safe to read it here.
+			_, ok := msg.(*lnwire.Error)
+			require.True(t, ok)
+			require.Error(t, <-errChan)
+		} else {
+			_, ok := msg.(*lnwire.FundingCreated)
+			require.True(t, ok)
+		}
 
 	case <-time.After(time.Second):
 		t.Fatal("funding flow was not failed")

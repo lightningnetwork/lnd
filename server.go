@@ -1574,8 +1574,9 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			Store: contractcourt.NewRetributionStore(
 				dbs.ChanStateDB,
 			),
-			Sweeper: s.sweeper,
-			Budget:  *s.cfg.Sweeper.Budget,
+			Sweeper:     s.sweeper,
+			Budget:      *s.cfg.Sweeper.Budget,
+			AuxResolver: s.implCfg.AuxContractResolver,
 		},
 	)
 

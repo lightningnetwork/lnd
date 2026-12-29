@@ -1913,3 +1913,193 @@ func TestFinalizePsbtWatchOnlyAccountInvalidSigError(t *testing.T) {
 	require.False(t, packet.IsComplete())
 	require.Nil(t, packet.Inputs[0].FinalScriptWitness)
 }
+
+// TestSignPsbtCombinedTweaks asserts that the PSBT signing path derives the
+// same key as the direct signing path when an input carries both the
+// revocation (double) tweak and the per-HTLC-index (single) tweak, whatever
+// order the two appear in. Second-level HTLC signing for aux channels attaches
+// both, and a remote signer receives them through the PSBT unknowns.
+func TestSignPsbtCombinedTweaks(t *testing.T) {
+	w, _ := newTestWallet(t, netParams, seedBytes)
+
+	keyPath := singleKeyDoubleTweakedP2WSH.keyPath()
+	privKey, err := derivePrivKeyByBIP32PathForTest(w, keyPath)
+	require.NoError(t, err)
+
+	singleTweak := sha256.Sum256([]byte("htlc index tweak"))
+
+	// The key the signer is expected to derive: the double tweak first,
+	// then the single tweak.
+	tweakedPriv := input.TweakPrivKey(
+		input.DeriveRevocationPrivKey(privKey, testCommitSecret),
+		singleTweak[:],
+	)
+	tweakedPub := tweakedPriv.PubKey()
+
+	singleUnknown := &psbt.Unknown{
+		Key:   PsbtKeyTypeInputSignatureTweakSingle,
+		Value: singleTweak[:],
+	}
+	doubleUnknown := &psbt.Unknown{
+		Key:   PsbtKeyTypeInputSignatureTweakDouble,
+		Value: testCommitSecret.Serialize(),
+	}
+	orders := map[string][]*psbt.Unknown{
+		"single first": {singleUnknown, doubleUnknown},
+		"double first": {doubleUnknown, singleUnknown},
+	}
+
+	// Both tweaks are collected regardless of their order.
+	for name, unknowns := range orders {
+		gotSingle, gotDouble := extractPsbtInputTweaks(&psbt.PInput{
+			Unknowns: unknowns,
+		})
+		require.Equal(t, singleTweak[:], gotSingle, name)
+		require.NotNil(t, gotDouble, name)
+		require.Equal(
+			t, testCommitSecret.Serialize(), gotDouble.Serialize(),
+			name,
+		)
+	}
+
+	// A lone tweak is still returned on its own.
+	gotSingle, gotDouble := extractPsbtInputTweaks(&psbt.PInput{
+		Unknowns: []*psbt.Unknown{singleUnknown},
+	})
+	require.Equal(t, singleTweak[:], gotSingle)
+	require.Nil(t, gotDouble)
+
+	gotSingle, gotDouble = extractPsbtInputTweaks(&psbt.PInput{
+		Unknowns: []*psbt.Unknown{doubleUnknown},
+	})
+	require.Nil(t, gotSingle)
+	require.NotNil(t, gotDouble)
+
+	// buildSpend creates a PSBT that spends the given output.
+	buildSpend := func(txOut *wire.TxOut) *psbt.Packet {
+		refTx := wire.NewMsgTx(2)
+		refTx.AddTxIn(&wire.TxIn{})
+		refTx.AddTxOut(txOut)
+
+		spendTx := wire.NewMsgTx(2)
+		spendTx.AddTxIn(&wire.TxIn{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  refTx.TxHash(),
+				Index: 0,
+			},
+		})
+		spendTx.AddTxOut(txOut)
+
+		packet, err := psbt.NewFromUnsignedTx(spendTx)
+		require.NoError(t, err)
+		packet.Inputs[0].WitnessUtxo = txOut
+
+		return packet
+	}
+
+	// execute runs the finalized spend through the script engine.
+	execute := func(packet *psbt.Packet, txOut *wire.TxOut) {
+		finalTx, err := psbt.Extract(packet)
+		require.NoError(t, err)
+
+		fetcher := txscript.NewCannedPrevOutputFetcher(
+			txOut.PkScript, txOut.Value,
+		)
+		vm, err := txscript.NewEngine(
+			txOut.PkScript, finalTx, 0,
+			txscript.StandardVerifyFlags, nil,
+			txscript.NewTxSigHashes(finalTx, fetcher), txOut.Value,
+			fetcher,
+		)
+		require.NoError(t, err)
+		require.NoError(t, vm.Execute())
+	}
+
+	for name, unknowns := range orders {
+		// A SegWit v0 script that is spent with the tweaked key through
+		// its revocation clause.
+		t.Run("P2WSH "+name, func(t *testing.T) {
+			witnessScript, err := input.CommitScriptToSelf(
+				testCSVTimeout, remoteRevocationBasePubKey,
+				tweakedPub,
+			)
+			require.NoError(t, err)
+
+			pkScript, err := input.WitnessScriptHash(witnessScript)
+			require.NoError(t, err)
+			txOut := &wire.TxOut{
+				Value:    testValue,
+				PkScript: pkScript,
+			}
+
+			packet := buildSpend(txOut)
+			in := &packet.Inputs[0]
+			in.WitnessScript = witnessScript
+			in.SighashType = txscript.SigHashAll
+			pubKey := privKey.PubKey().SerializeCompressed()
+			in.Bip32Derivation = []*psbt.Bip32Derivation{{
+				PubKey:    pubKey,
+				Bip32Path: keyPath,
+			}}
+			in.Unknowns = unknowns
+
+			signedInputs, err := w.SignPsbt(packet)
+			require.NoError(t, err)
+			require.Equal(t, []uint32{0}, signedInputs)
+
+			in = &packet.Inputs[0]
+			require.Len(t, in.PartialSigs, 1)
+			in.FinalScriptWitness, err = serializeTxWitness(
+				wire.TxWitness{
+					in.PartialSigs[0].Signature, {1},
+					witnessScript,
+				},
+			)
+			require.NoError(t, err)
+
+			execute(packet, txOut)
+		})
+
+		// A taproot output that is spent with the tweaked key through
+		// the key path, with nothing but a taproot derivation to
+		// identify the base key.
+		t.Run("P2TR "+name, func(t *testing.T) {
+			taprootKey := txscript.ComputeTaprootKeyNoScript(
+				tweakedPub,
+			)
+			pkScript, err := txscript.PayToTaprootScript(taprootKey)
+			require.NoError(t, err)
+			txOut := &wire.TxOut{
+				Value:    testValue,
+				PkScript: pkScript,
+			}
+
+			packet := buildSpend(txOut)
+			in := &packet.Inputs[0]
+			in.SighashType = txscript.SigHashDefault
+			trDeriv := &psbt.TaprootBip32Derivation{
+				XOnlyPubKey: schnorr.SerializePubKey(
+					privKey.PubKey(),
+				),
+				Bip32Path: keyPath,
+			}
+			in.TaprootBip32Derivation =
+				[]*psbt.TaprootBip32Derivation{trDeriv}
+			in.Unknowns = unknowns
+
+			signedInputs, err := w.SignPsbt(packet)
+			require.NoError(t, err)
+			require.Equal(t, []uint32{0}, signedInputs)
+
+			in = &packet.Inputs[0]
+			require.NotEmpty(t, in.TaprootKeySpendSig)
+
+			in.FinalScriptWitness, err = serializeTxWitness(
+				wire.TxWitness{in.TaprootKeySpendSig},
+			)
+			require.NoError(t, err)
+
+			execute(packet, txOut)
+		})
+	}
+}

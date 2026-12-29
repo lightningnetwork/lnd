@@ -8914,7 +8914,9 @@ func TestChannelLinkUpdateShortChanIDStaleWrite(t *testing.T) {
 	// which rewrites the channel info from its own state, where the SCID
 	// is still zero.
 	commit := linkState.LocalCommitment
-	_, err = linkState.UpdateCommitment(&commit, nil)
+	_, err = linkState.UpdateCommitment(
+		&commit, nil, fn.None[tlv.Blob](),
+	)
 	require.NoError(t, err)
 
 	_, err = link.UpdateShortChanID(realScid)

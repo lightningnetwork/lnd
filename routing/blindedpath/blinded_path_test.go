@@ -3,6 +3,7 @@ package blindedpath
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -11,8 +12,11 @@ import (
 	"testing/quick"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/chanstate"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -710,11 +714,13 @@ func TestBuildBlindedPath(t *testing.T) {
 	}
 
 	paths, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ fn.Set[route.Vertex]) ([]*route.Route, error) {
 
 			return []*route.Route{realRoute}, nil
 		},
+		FetchOurOpenChannels: testOurChannels,
+		IsChannelActive:      testChannelActive,
 		FetchChannelEdgesByID: func(chanID uint64) (
 			*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
 			*models.ChannelEdgePolicy, error) {
@@ -831,6 +837,66 @@ func TestBuildBlindedPath(t *testing.T) {
 	require.Equal(t, []byte{1, 2, 3}, data.PathID.UnwrapOrFail(t).Val)
 }
 
+// testOurChannels returns one channel with enough usable inbound for the
+// amounts of the tests.
+func testOurChannels() ([]*chanstate.OpenChannel, error) {
+	_, peer := btcec.PrivKeyFromBytes([]byte{2})
+
+	return []*chanstate.OpenChannel{{
+		IdentityPub: peer,
+		Capacity:    1_000_000,
+		LocalCommitment: chanstate.ChannelCommitment{
+			RemoteBalance: lnwire.NewMSatFromSatoshis(1_000_000),
+		},
+	}}, nil
+}
+
+// testChannel describes a channel of ours for the inbound tests.
+type testChannel struct {
+	peer          *btcec.PublicKey
+	remoteBalance lnwire.MilliSatoshi
+	reserve       btcutil.Amount
+	inactive      bool
+}
+
+// testInboundChannels builds the channels and an IsChannelActive function that
+// reports the channels marked inactive as inactive.
+func testInboundChannels(channels []testChannel) (
+	[]*chanstate.OpenChannel, func(lnwire.ChannelID) bool) {
+
+	var (
+		chans    []*chanstate.OpenChannel
+		inactive = fn.NewSet[lnwire.ChannelID]()
+	)
+	for i, c := range channels {
+		var remoteCfg chanstate.ChannelConfig
+		remoteCfg.ChanReserve = c.reserve
+
+		op := wire.OutPoint{Index: uint32(i)}
+		if c.inactive {
+			inactive.Add(lnwire.NewChanIDFromOutPoint(op))
+		}
+
+		chans = append(chans, &chanstate.OpenChannel{
+			IdentityPub:     c.peer,
+			FundingOutpoint: op,
+			RemoteChanCfg:   remoteCfg,
+			LocalCommitment: chanstate.ChannelCommitment{
+				RemoteBalance: c.remoteBalance,
+			},
+		})
+	}
+
+	return chans, func(id lnwire.ChannelID) bool {
+		return !inactive.Contains(id)
+	}
+}
+
+// testChannelActive reports every channel as active.
+func testChannelActive(lnwire.ChannelID) bool {
+	return true
+}
+
 // TestBuildBlindedPathWithDummyHops tests the construction of a blinded path
 // which includes dummy hops.
 func TestBuildBlindedPathWithDummyHops(t *testing.T) {
@@ -878,11 +944,13 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 	}
 
 	paths, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ fn.Set[route.Vertex]) ([]*route.Route, error) {
 
 			return []*route.Route{realRoute}, nil
 		},
+		FetchOurOpenChannels: testOurChannels,
+		IsChannelActive:      testChannelActive,
 		FetchChannelEdgesByID: func(chanID uint64) (
 			*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
 			*models.ChannelEdgePolicy, error) {
@@ -1063,12 +1131,14 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 	// still get 1 valid path.
 	var errCount int
 	paths, err = BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ fn.Set[route.Vertex]) ([]*route.Route, error) {
 
 			return []*route.Route{realRoute, realRoute, realRoute},
 				nil
 		},
+		FetchOurOpenChannels: testOurChannels,
+		IsChannelActive:      testChannelActive,
 		FetchChannelEdgesByID: func(chanID uint64) (
 			*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
 			*models.ChannelEdgePolicy, error) {
@@ -1189,11 +1259,13 @@ func TestSingleHopBlindedPath(t *testing.T) {
 	}
 
 	paths, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ fn.Set[route.Vertex]) ([]*route.Route, error) {
 
 			return []*route.Route{realRoute}, nil
 		},
+		FetchOurOpenChannels: testOurChannels,
+		IsChannelActive:      testChannelActive,
 		BestHeight: func() (uint32, error) {
 			return 1000, nil
 		},
@@ -1216,6 +1288,408 @@ func TestSingleHopBlindedPath(t *testing.T) {
 	require.EqualValues(t, 0, path.HTLCMinMsat)
 	require.EqualValues(t, 0, path.HTLCMaxMsat)
 	require.EqualValues(t, 12, path.CltvExpiryDelta)
+}
+
+// TestBuildBlindedPathInbound tests that BuildBlindedPaymentPaths passes only
+// the peers with usable inbound for the full amount to FindRoutes. It fails
+// with ErrInsufficientInbound when the active channels together lack the
+// inbound, and with ErrNoSingleChannelInbound when no single channel has it.
+func TestBuildBlindedPathInbound(t *testing.T) {
+	t.Parallel()
+
+	_, pkSelf := btcec.PrivKeyFromBytes([]byte{1})
+	_, pkPeer := btcec.PrivKeyFromBytes([]byte{2})
+	_, pkOther := btcec.PrivKeyFromBytes([]byte{3})
+	var (
+		peer     = route.NewVertex(pkPeer)
+		errFetch = errors.New("fetch failed")
+	)
+
+	tests := []struct {
+		name      string
+		amt       lnwire.MilliSatoshi
+		channels  []testChannel
+		fetchErr  error
+		wantPeers fn.Set[route.Vertex]
+		wantErr   error
+	}{
+		{
+			// The only channel lacks 1 msat of the amount.
+			name: "inbound below amount",
+			amt:  1000,
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 999,
+				},
+			},
+			wantErr: ErrInsufficientInbound,
+		},
+		{
+			// Inbound equal to the amount is enough.
+			name: "inbound equal to amount",
+			amt:  1000,
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 1000,
+				},
+			},
+			wantPeers: fn.NewSet(peer),
+		},
+		{
+			name: "reserve is subtracted",
+			amt:  1000,
+			// The 1 sat reserve is 1000 msat, leaving 999 msat.
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 1999,
+					reserve:       1,
+				},
+			},
+			wantErr: ErrInsufficientInbound,
+		},
+		{
+			// A balance below the reserve gives no usable inbound.
+			name: "balance below reserve",
+			amt:  1000,
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 500,
+					reserve:       1,
+				},
+			},
+			wantErr: ErrInsufficientInbound,
+		},
+		{
+			// Together the channels have the amount, but none
+			// alone.
+			name: "summed inbound covers amount",
+			amt:  1000,
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 600,
+				},
+				{
+					peer:          pkOther,
+					remoteBalance: 600,
+				},
+			},
+			wantErr: ErrNoSingleChannelInbound,
+		},
+		{
+			// Even together the channels lack the amount.
+			name: "summed inbound below amount",
+			amt:  1000,
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 400,
+				},
+				{
+					peer:          pkOther,
+					remoteBalance: 500,
+				},
+			},
+			wantErr: ErrInsufficientInbound,
+		},
+		{
+			// Only the inactive channel has the amount.
+			name: "inactive channel gives no last peer",
+			amt:  1000,
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 2000,
+					inactive:      true,
+				},
+				{
+					peer:          pkOther,
+					remoteBalance: 600,
+				},
+				{
+					peer:          pkOther,
+					remoteBalance: 600,
+				},
+			},
+			wantErr: ErrNoSingleChannelInbound,
+		},
+		{
+			// Without the inactive channel, the sum is too low.
+			name: "inactive channel is not summed",
+			amt:  1000,
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 2000,
+					inactive:      true,
+				},
+				{
+					peer:          pkOther,
+					remoteBalance: 600,
+				},
+			},
+			wantErr: ErrInsufficientInbound,
+		},
+		{
+			// Parallel channels: the largest one counts, not the
+			// sum.
+			name: "one channel of the peer is enough",
+			amt:  1000,
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 999,
+				},
+				{
+					peer:          pkPeer,
+					remoteBalance: 1000,
+				},
+				{
+					peer:          pkPeer,
+					remoteBalance: 10,
+				},
+			},
+			wantPeers: fn.NewSet(peer),
+		},
+		{
+			// The error of the channel fetch is returned.
+			name:     "channel fetch fails",
+			amt:      1000,
+			fetchErr: errFetch,
+			wantErr:  errFetch,
+		},
+		{
+			// An invoice without an amount has no inbound check.
+			name: "zero amount skips the check",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			chans, isActive := testInboundChannels(tc.channels)
+
+			var (
+				called   bool
+				gotPeers fn.Set[route.Vertex]
+			)
+			_, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
+				FindRoutes: func(_ lnwire.MilliSatoshi,
+					lastPeers fn.Set[route.Vertex]) (
+					[]*route.Route, error) {
+
+					called = true
+					gotPeers = lastPeers
+
+					return []*route.Route{{
+						SourcePubKey: route.NewVertex(
+							pkSelf,
+						),
+					}}, nil
+				},
+				FetchOurOpenChannels: func() (
+					[]*chanstate.OpenChannel, error) {
+
+					return chans, tc.fetchErr
+				},
+				IsChannelActive: isActive,
+				BestHeight: func() (uint32, error) {
+					return 1000, nil
+				},
+				PathID:                  []byte{1, 2, 3},
+				ValueMsat:               tc.amt,
+				MinFinalCLTVExpiryDelta: 12,
+				BlocksUntilExpiry:       200,
+			})
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.False(t, called)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.True(t, called)
+			require.Equal(t, tc.wantPeers, gotPeers)
+		})
+	}
+}
+
+// TestPeersWithInbound tests that peersWithInbound returns the peers with an
+// active channel that has usable inbound for the full amount, and the summed
+// usable inbound of the active channels.
+func TestPeersWithInbound(t *testing.T) {
+	t.Parallel()
+
+	_, pkPeer := btcec.PrivKeyFromBytes([]byte{2})
+	_, pkOther := btcec.PrivKeyFromBytes([]byte{3})
+	peer := route.NewVertex(pkPeer)
+
+	tests := []struct {
+		name      string
+		channels  []testChannel
+		wantPeers fn.Set[route.Vertex]
+		wantTotal lnwire.MilliSatoshi
+	}{
+		{
+			name: "inactive channel is skipped",
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 2000,
+					inactive:      true,
+				},
+			},
+			wantPeers: fn.NewSet[route.Vertex](),
+		},
+		{
+			name: "channels below the amount give only the sum",
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 600,
+				},
+				{
+					peer:          pkPeer,
+					remoteBalance: 700,
+				},
+			},
+			wantPeers: fn.NewSet[route.Vertex](),
+			wantTotal: 1300,
+		},
+		{
+			name: "reserve is subtracted",
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 3000,
+					reserve:       1,
+				},
+				{
+					peer:          pkOther,
+					remoteBalance: 1999,
+					reserve:       1,
+				},
+			},
+			// Each balance minus the 1 sat reserve of 1000 msat.
+			wantPeers: fn.NewSet(peer),
+			wantTotal: 2999,
+		},
+		{
+			name: "no usable inbound leaves the peer out",
+			// The balance equals the 1 sat reserve.
+			channels: []testChannel{
+				{
+					peer:          pkPeer,
+					remoteBalance: 1000,
+					reserve:       1,
+				},
+				{
+					peer:          pkOther,
+					remoteBalance: 100,
+				},
+			},
+			wantPeers: fn.NewSet[route.Vertex](),
+			wantTotal: 100,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			chans, isActive := testInboundChannels(tc.channels)
+
+			peers, total := peersWithInbound(1000, chans, isActive)
+			require.Equal(t, tc.wantPeers, peers)
+			require.Equal(t, tc.wantTotal, total)
+		})
+	}
+}
+
+// TestBuildBlindedPathShuffle tests that BuildBlindedPaymentPaths returns its
+// paths in random order, and that the paths keep the introduction nodes of
+// the routes it got from FindRoutes.
+func TestBuildBlindedPathShuffle(t *testing.T) {
+	t.Parallel()
+
+	_, pkSelf := btcec.PrivKeyFromBytes([]byte{1})
+	self := route.NewVertex(pkSelf)
+
+	// Each route goes from its own introduction node to us.
+	const numRoutes = 5
+	var (
+		routes    = make([]*route.Route, 0, numRoutes)
+		wantIntro = make([][]byte, 0, numRoutes)
+	)
+	for i := range numRoutes {
+		_, pk := btcec.PrivKeyFromBytes([]byte{byte(10 + i)})
+		routes = append(routes, &route.Route{
+			SourcePubKey: route.NewVertex(pk),
+			Hops: []*route.Hop{{
+				PubKeyBytes: self,
+				ChannelID:   uint64(i + 1),
+			}},
+		})
+		wantIntro = append(wantIntro, pk.SerializeCompressed())
+	}
+
+	cfg := &BuildBlindedPathCfg{
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ fn.Set[route.Vertex]) ([]*route.Route, error) {
+
+			return routes, nil
+		},
+		FetchOurOpenChannels: testOurChannels,
+		IsChannelActive:      testChannelActive,
+		FetchChannelEdgesByID: func(chanID uint64) (
+			*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
+			*models.ChannelEdgePolicy, error) {
+
+			return nil, &models.ChannelEdgePolicy{
+				ChannelID: chanID,
+				ToNode:    self,
+				MaxHTLC:   1_000_000,
+			}, nil, nil
+		},
+		BestHeight: func() (uint32, error) {
+			return 1000, nil
+		},
+		AddPolicyBuffer: func(p *BlindedHopPolicy) (*BlindedHopPolicy,
+			error) {
+
+			return p, nil
+		},
+		PathID:                  []byte{1, 2, 3},
+		ValueMsat:               1000,
+		MinFinalCLTVExpiryDelta: 12,
+		BlocksUntilExpiry:       200,
+	}
+
+	// Each run returns the same paths. The chance that all five runs keep
+	// the input order is (1/120)^5, so at least one run must reorder them.
+	var reordered bool
+	for range 5 {
+		paths, err := BuildBlindedPaymentPaths(cfg)
+		require.NoError(t, err)
+
+		gotIntro := make([][]byte, 0, len(paths))
+		for _, p := range paths {
+			gotIntro = append(
+				gotIntro,
+				p.Hops[0].BlindedNodePub.SerializeCompressed(),
+			)
+		}
+		require.ElementsMatch(t, wantIntro, gotIntro)
+
+		reordered = reordered || !reflect.DeepEqual(wantIntro, gotIntro)
+	}
+	require.True(t, reordered, "paths are never reordered")
 }
 
 // TestBuildBlindedPathSkipsFeeOverflow asserts that a candidate route whose
@@ -1275,11 +1749,13 @@ func TestBuildBlindedPathSkipsFeeOverflow(t *testing.T) {
 	}
 
 	paths, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ fn.Set[route.Vertex]) ([]*route.Route, error) {
 
 			return routes, nil
 		},
+		FetchOurOpenChannels: testOurChannels,
+		IsChannelActive:      testChannelActive,
 		FetchChannelEdgesByID: func(chanID uint64) (
 			*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
 			*models.ChannelEdgePolicy, error) {
@@ -1366,18 +1842,13 @@ func envelopePathCfg(numHops uint8, envelope []byte) *BuildBlindedPathCfg {
 	self := route.NewVertex(pubKey)
 
 	return &BuildBlindedPathCfg{
-		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
-			error) {
+		FindRoutes: func(_ lnwire.MilliSatoshi,
+			_ fn.Set[route.Vertex]) ([]*route.Route, error) {
 
 			return []*route.Route{{SourcePubKey: self}}, nil
 		},
-		FetchOurOpenChannels: func() ([]*chanstate.OpenChannel,
-			error) {
-
-			return []*chanstate.OpenChannel{{
-				Capacity: 1_000_000,
-			}}, nil
-		},
+		FetchOurOpenChannels: testOurChannels,
+		IsChannelActive:      testChannelActive,
 		BestHeight: func() (uint32, error) {
 			return 1000, nil
 		},

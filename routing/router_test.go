@@ -3324,6 +3324,106 @@ func TestFindBlindedPathsWithMC(t *testing.T) {
 	})
 }
 
+// TestFindBlindedPathsLastPeers tests that FindBlindedPaths drops a candidate
+// whose last peer is not in the LastPeers set before it ranks the candidates.
+func TestFindBlindedPathsLastPeers(t *testing.T) {
+	t.Parallel()
+
+	rbFeatureBits := []lnwire.FeatureBit{
+		lnwire.RouteBlindingOptional,
+	}
+	featuresWithRouteBlinding := lnwire.NewFeatureVector(
+		lnwire.NewRawFeatureVector(rbFeatureBits...), lnwire.Features,
+	)
+	policy := &testChannelPolicy{
+		Expiry:   144,
+		FeeRate:  400,
+		MinHTLC:  1,
+		MaxHTLC:  100000000,
+		Features: featuresWithRouteBlinding,
+	}
+
+	// Dave is our node. Bob and Charlie are the two possible last peers.
+	//
+	//	A -- B -- D
+	//	 \       /
+	//	  -- C --
+	//
+	testChannels := []*testChannel{
+		symmetricTestChannel("alice", "bob", 100000, policy, 1),
+		symmetricTestChannel("alice", "charlie", 100000, policy, 2),
+		symmetricTestChannel("bob", "dave", 100000, policy, 3),
+		symmetricTestChannel("charlie", "dave", 100000, policy, 4),
+	}
+
+	testGraph, err := createTestGraphFromChannels(
+		t, true, testChannels, "dave", rbFeatureBits...,
+	)
+	require.NoError(t, err)
+
+	ctx := createTestCtxFromGraphInstance(t, 101, testGraph)
+
+	var (
+		bob     = ctx.aliases["bob"]
+		charlie = ctx.aliases["charlie"]
+		dave    = ctx.aliases["dave"]
+	)
+
+	// The path through Bob ranks first.
+	probabilitySrc := func(from route.Vertex, _ route.Vertex,
+		_ lnwire.MilliSatoshi, _ btcutil.Amount) float64 {
+
+		if from == bob {
+			return 1
+		}
+
+		return 0.5
+	}
+
+	findPaths := func(minHops, numHops uint8,
+		lastPeers fn.Set[route.Vertex]) []string {
+
+		routes, err := ctx.router.FindBlindedPaths(
+			dave, 1000, probabilitySrc, &BlindedPathRestrictions{
+				MinDistanceFromIntroNode: minHops,
+				NumHops:                  numHops,
+				MaxNumPaths:              1,
+				LastPeers:                lastPeers,
+			},
+		)
+		require.NoError(t, err)
+
+		labels := make([]string, 0, len(routes))
+		for _, r := range routes {
+			label := getAliasFromPubKey(r.SourcePubKey, ctx.aliases)
+			for _, hop := range r.Hops {
+				label += "," + getAliasFromPubKey(
+					hop.PubKeyBytes, ctx.aliases,
+				)
+			}
+			labels = append(labels, label)
+		}
+
+		return labels
+	}
+
+	// Without a set, the best ranked path through Bob wins.
+	require.Equal(t, []string{"alice,bob,dave"}, findPaths(2, 2, nil))
+
+	// With only Charlie in the set, the path through Charlie survives the
+	// cut to one path. Alice starts both paths, so only the last peer
+	// tells them apart.
+	require.Equal(
+		t, []string{"alice,charlie,dave"},
+		findPaths(2, 2, fn.NewSet(charlie)),
+	)
+
+	// The path that starts at our node has no last peer and stays.
+	require.Equal(
+		t, []string{"dave"}, findPaths(0, 0, fn.NewSet(charlie)),
+	)
+}
+
 // TestResumePaymentsSkipsCleanStoreInExternalMode verifies that when
 // ExternalPaymentLifecycle is true, CleanStore is not called during
 // resumePayments. The external controller is responsible for cleaning the

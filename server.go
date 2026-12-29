@@ -6723,8 +6723,11 @@ func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 
 	paths, err := blindedpath.BuildBlindedPaymentPaths(
 		&blindedpath.BuildBlindedPathCfg{
-			FindRoutes: func(value lnwire.MilliSatoshi) (
+			FindRoutes: func(value lnwire.MilliSatoshi,
+				lastPeers fn.Set[route.Vertex]) (
 				[]*route.Route, error) {
+
+				restrictions.LastPeers = lastPeers
 
 				// Any peer can start this search with an
 				// invoice request. The search takes no
@@ -6751,6 +6754,7 @@ func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
 			BestHeight: s.cc.BestBlockTracker.BestHeight,
 			FetchOurOpenChannels: s.chanStateDB.
 				FetchAllOpenChannels,
+			IsChannelActive: s.htlcSwitch.HasActiveLink,
 			AddPolicyBuffer: func(
 				p *blindedpath.BlindedHopPolicy) (
 				*blindedpath.BlindedHopPolicy, error) {

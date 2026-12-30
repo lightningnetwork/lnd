@@ -105,6 +105,22 @@ var stripPrefixTests = []struct {
 		"ln123",
 		"ln123",
 	},
+	{
+		"LIGHTNING:LN123",
+		"LN123",
+	},
+	{
+		"LIGHTNING: LN123",
+		"LN123",
+	},
+	{
+		"Lightning:ln123",
+		"ln123",
+	},
+	{
+		"  LIGHTNING:LN123  ",
+		"LN123",
+	},
 }
 
 func TestStripPrefix(t *testing.T) {

@@ -42,7 +42,14 @@ func parseTime(s string, base time.Time) (uint64, error) {
 
 var lightningPrefix = "lightning:"
 
-// StripPrefix removes accidentally copied 'lightning:' prefix.
+// StripPrefix removes an accidentally copied 'lightning:' prefix
+// (case-insensitive) and surrounding whitespace.
 func StripPrefix(s string) string {
-	return strings.TrimSpace(strings.TrimPrefix(s, lightningPrefix))
+	s = strings.TrimSpace(s)
+	if len(s) >= len(lightningPrefix) &&
+		strings.EqualFold(s[:len(lightningPrefix)], lightningPrefix) {
+		s = s[len(lightningPrefix):]
+	}
+
+	return strings.TrimSpace(s)
 }

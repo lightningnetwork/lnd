@@ -1560,14 +1560,19 @@ func parseChannelPoint(ctx *cli.Context) (*lnrpc.ChannelPoint, error) {
 
 	switch {
 	case ctx.IsSet("output_index"):
-		channelPoint.OutputIndex = uint32(ctx.Int("output_index"))
-	case args.Present():
-		index, err := strconv.ParseUint(args.First(), 10, 32)
+		// Read the flag as a string, so that parseOutputIndex can
+		// reject a value that ctx.Int would let wrap in a uint32.
+		channelPoint.OutputIndex, err = parseOutputIndex(
+			ctx.String("output_index"),
+		)
 		if err != nil {
-			return nil, fmt.Errorf("unable to decode output "+
-				"index: %w", err)
+			return nil, err
 		}
-		channelPoint.OutputIndex = uint32(index)
+	case args.Present():
+		channelPoint.OutputIndex, err = parseOutputIndex(args.First())
+		if err != nil {
+			return nil, err
+		}
 	default:
 		channelPoint.OutputIndex = 0
 	}
@@ -2582,15 +2587,26 @@ var updateChannelPolicyCommand = cli.Command{
 	Action: actionDecorator(updateChannelPolicy),
 }
 
+// parseOutputIndex parses a transaction output index and returns an error if it
+// does not fit in a uint32.
+func parseOutputIndex(s string) (uint32, error) {
+	index, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("unable to decode output index: %w", err)
+	}
+
+	return uint32(index), nil
+}
+
 func parseChanPoint(s string) (*lnrpc.ChannelPoint, error) {
 	split := strings.Split(s, ":")
 	if len(split) != 2 || len(split[0]) == 0 || len(split[1]) == 0 {
 		return nil, errBadChanPoint
 	}
 
-	index, err := strconv.ParseInt(split[1], 10, 64)
+	index, err := parseOutputIndex(split[1])
 	if err != nil {
-		return nil, fmt.Errorf("unable to decode output index: %w", err)
+		return nil, err
 	}
 
 	txid, err := chainhash.NewHashFromStr(split[0])
@@ -2602,7 +2618,7 @@ func parseChanPoint(s string) (*lnrpc.ChannelPoint, error) {
 		FundingTxid: &lnrpc.ChannelPoint_FundingTxidBytes{
 			FundingTxidBytes: txid[:],
 		},
-		OutputIndex: uint32(index),
+		OutputIndex: index,
 	}, nil
 }
 

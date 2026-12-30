@@ -1,6 +1,9 @@
 package lncfg
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // Routing holds the configuration options for routing.
 //
@@ -40,16 +43,24 @@ func (r *Routing) Validate() error {
 		return fmt.Errorf("blinded max num paths cannot be 0")
 	}
 
-	if r.BlindedPaths.PolicyIncreaseMultiplier < 1 {
+	// NaN and infinity fail every comparison below (NaN < 1 is false),
+	// so they must be rejected explicitly.
+	if math.IsNaN(r.BlindedPaths.PolicyIncreaseMultiplier) ||
+		math.IsInf(r.BlindedPaths.PolicyIncreaseMultiplier, 0) ||
+		r.BlindedPaths.PolicyIncreaseMultiplier < 1 {
+
 		return fmt.Errorf("the blinded route policy increase " +
-			"multiplier must be greater than or equal to 1")
+			"multiplier must be a finite value greater than or " +
+			"equal to 1")
 	}
 
-	if r.BlindedPaths.PolicyDecreaseMultiplier > 1 ||
+	if math.IsNaN(r.BlindedPaths.PolicyDecreaseMultiplier) ||
+		math.IsInf(r.BlindedPaths.PolicyDecreaseMultiplier, 0) ||
+		r.BlindedPaths.PolicyDecreaseMultiplier > 1 ||
 		r.BlindedPaths.PolicyDecreaseMultiplier < 0 {
 
 		return fmt.Errorf("the blinded route policy decrease " +
-			"multiplier must be in the range (0,1]")
+			"multiplier must be a finite value in the range [0;1]")
 	}
 
 	return nil

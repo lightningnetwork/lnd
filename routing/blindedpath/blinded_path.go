@@ -816,66 +816,127 @@ type BlindedHopPolicy struct {
 	MaxHTLCMsat     lnwire.MilliSatoshi
 }
 
+// checked converts f to the unsigned integer type T, returning an error if f
+// is NaN, infinite, negative or too large to be represented. The fractional
+// part of f is truncated, matching the behavior of an unchecked
+// float-to-integer conversion.
+func checked[T ~uint16 | ~uint32 | ~uint64](f float64) (T, error) {
+	// ^T(0) is the max value of T. Converting it to float64 rounds
+	// math.MaxUint64 up to exactly 2^64, so adding 1 yields the exact
+	// boundary for every type: 2^16, 2^32 and 2^64. This also rejects
+	// 2^64 itself, whose conversion to uint64 is undefined.
+	max := float64(^T(0)) + 1
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f >= max {
+		var zero T
+
+		return 0, fmt.Errorf("value %v does not fit in %T", f, zero)
+	}
+
+	return T(f), nil
+}
+
 // AddPolicyBuffer constructs the bufferedChanPolicies for a path hop by taking
 // its actual policy values and multiplying them by the given multipliers.
 // The base fee, fee rate and minimum HTLC msat values are adjusted via the
 // incMultiplier while the maximum HTLC msat value is adjusted via the
 // decMultiplier. If adjustments of the HTLC values no longer make sense
 // then the original HTLC value is used.
+//
+// An error is returned if either multiplier is not a finite number. An error
+// wrapping errInvalidBlindedPath is returned if a buffered CLTV delta or fee
+// value does not fit in the type that carries it, so the unusable route can
+// be skipped. HTLC bounds that cannot be represented keep their original
+// values instead.
 func AddPolicyBuffer(policy *BlindedHopPolicy, incMultiplier,
 	decMultiplier float64) (*BlindedHopPolicy, error) {
 
-	if incMultiplier < 1 {
+	// NaN and infinity fail every comparison below (NaN < 1 is false),
+	// so they must be rejected explicitly.
+	if math.IsNaN(incMultiplier) || math.IsInf(incMultiplier, 0) ||
+		incMultiplier < 1 {
+
 		return nil, fmt.Errorf("blinded path policy increase " +
-			"multiplier must be greater than or equal to 1")
+			"multiplier must be a finite value greater than or " +
+			"equal to 1")
 	}
 
-	if decMultiplier < 0 || decMultiplier > 1 {
+	if math.IsNaN(decMultiplier) || math.IsInf(decMultiplier, 0) ||
+		decMultiplier < 0 || decMultiplier > 1 {
+
 		return nil, fmt.Errorf("blinded path policy decrease " +
-			"multiplier must be in the range [0;1]")
+			"multiplier must be a finite value in the range [0;1]")
 	}
 
-	var (
-		minHTLCMsat = lnwire.MilliSatoshi(
-			float64(policy.MinHTLCMsat) * incMultiplier,
-		)
-		maxHTLCMsat = lnwire.MilliSatoshi(
-			float64(policy.MaxHTLCMsat) * decMultiplier,
-		)
+	// Range-check the CLTV delta and the fees before converting them, so
+	// that a large policy value times the increase multiplier can never
+	// silently wrap around. An unrepresentable value rejects the route.
+	cltvExpiryDelta, err := checked[uint16](
+		float64(policy.CLTVExpiryDelta) * incMultiplier,
 	)
+	if err != nil {
+		return nil, fmt.Errorf("%w: buffered CLTV expiry "+
+			"delta: %w", errInvalidBlindedPath, err)
+	}
+
+	feeRate, err := checked[uint32](
+		float64(policy.FeeRate) * incMultiplier,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("%w: buffered fee rate: %w",
+			errInvalidBlindedPath, err)
+	}
+
+	baseFee, err := checked[lnwire.MilliSatoshi](
+		float64(policy.BaseFee) * incMultiplier,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("%w: buffered base fee: %w",
+			errInvalidBlindedPath, err)
+	}
+
+	// The HTLC bounds are buffered on a best-effort basis: a bound that
+	// cannot be represented keeps its original value, consistent with
+	// the sanity checks below.
+	minHTLC, err := checked[lnwire.MilliSatoshi](
+		float64(policy.MinHTLCMsat) * incMultiplier,
+	)
+	if err != nil {
+		minHTLC = policy.MinHTLCMsat
+	}
+
+	maxHTLC, err := checked[lnwire.MilliSatoshi](
+		float64(policy.MaxHTLCMsat) * decMultiplier,
+	)
+	if err != nil {
+		maxHTLC = policy.MaxHTLCMsat
+	}
 
 	// Make sure the new minimum is not more than the original maximum.
 	// If it is, then just stick to the original minimum.
-	if minHTLCMsat > policy.MaxHTLCMsat {
-		minHTLCMsat = policy.MinHTLCMsat
+	if minHTLC > policy.MaxHTLCMsat {
+		minHTLC = policy.MinHTLCMsat
 	}
 
 	// Make sure the new maximum is not less than the original minimum.
 	// If it is, then just stick to the original maximum.
-	if maxHTLCMsat < policy.MinHTLCMsat {
-		maxHTLCMsat = policy.MaxHTLCMsat
+	if maxHTLC < policy.MinHTLCMsat {
+		maxHTLC = policy.MaxHTLCMsat
 	}
 
 	// Also ensure that the new htlc bounds make sense. If the new minimum
 	// is greater than the new maximum, then just let both to their original
 	// values.
-	if minHTLCMsat > maxHTLCMsat {
-		minHTLCMsat = policy.MinHTLCMsat
-		maxHTLCMsat = policy.MaxHTLCMsat
+	if minHTLC > maxHTLC {
+		minHTLC = policy.MinHTLCMsat
+		maxHTLC = policy.MaxHTLCMsat
 	}
 
 	return &BlindedHopPolicy{
-		CLTVExpiryDelta: uint16(
-			float64(policy.CLTVExpiryDelta) * incMultiplier,
-		),
-		FeeRate: uint32(
-			float64(policy.FeeRate) * incMultiplier,
-		),
-		BaseFee: lnwire.MilliSatoshi(
-			float64(policy.BaseFee) * incMultiplier,
-		),
-		MinHTLCMsat: minHTLCMsat,
-		MaxHTLCMsat: maxHTLCMsat,
+		CLTVExpiryDelta: cltvExpiryDelta,
+		FeeRate:         feeRate,
+		BaseFee:         baseFee,
+		MinHTLCMsat:     minHTLC,
+		MaxHTLCMsat:     maxHTLC,
 	}, nil
 }
 

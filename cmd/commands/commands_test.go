@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -62,6 +63,24 @@ func TestParseChanPoint(t *testing.T) {
 			0,
 			strconv.ErrSyntax,
 		}, {
+			"24581424081379576b4a7580ace91db10925d996a2a8d45c8034" +
+				"3a5a467dc0bc:4294967295",
+			false,
+			math.MaxUint32,
+			nil,
+		}, {
+			"24581424081379576b4a7580ace91db10925d996a2a8d45c8034" +
+				"3a5a467dc0bc:4294967296",
+			true,
+			0,
+			strconv.ErrRange,
+		}, {
+			"24581424081379576b4a7580ace91db10925d996a2a8d45c8034" +
+				"3a5a467dc0bc:-1",
+			true,
+			0,
+			strconv.ErrSyntax,
+		}, {
 			"not_hex:0",
 			true,
 			0,
@@ -75,6 +94,94 @@ func TestParseChanPoint(t *testing.T) {
 		require.Equal(t, tc.channelPointIsNil, cp == nil)
 		if !tc.channelPointIsNil {
 			require.Equal(t, tc.outputIndex, cp.OutputIndex)
+		}
+	}
+}
+
+// TestParseChannelPointOutputIndex tests that every way to pass the output
+// index of a channel point rejects a value that does not fit in a uint32,
+// instead of wrapping it to the index of another output.
+func TestParseChannelPointOutputIndex(t *testing.T) {
+	t.Parallel()
+
+	const txid = "24581424081379576b4a7580ace91db10925d996a2a8d45c80343a" +
+		"5a467dc0bc"
+
+	forms := []struct {
+		name string
+		args func(index string) []string
+	}{
+		{
+			name: "chan_point",
+			args: func(index string) []string {
+				return []string{
+					"--chan_point", txid + ":" + index,
+				}
+			},
+		},
+		{
+			name: "output_index",
+			args: func(index string) []string {
+				return []string{
+					"--funding_txid", txid,
+					"--output_index", index,
+				}
+			},
+		},
+		{
+			name: "positional",
+			args: func(index string) []string {
+				return []string{txid, index}
+			},
+		},
+	}
+
+	testCases := []struct {
+		index    string
+		expected uint32
+		invalid  bool
+	}{
+		{index: "0", expected: 0},
+		{index: "1", expected: 1},
+		{index: "-1", invalid: true},
+		{index: "4294967296", invalid: true},
+		{index: "4294967297", invalid: true},
+	}
+
+	for _, form := range forms {
+		for _, tc := range testCases {
+			t.Run(form.name+"/"+tc.index, func(t *testing.T) {
+				t.Parallel()
+
+				flags := flag.NewFlagSet(
+					"", flag.ContinueOnError,
+				)
+				flags.SetOutput(io.Discard)
+				flags.String("chan_point", "", "")
+				flags.String("funding_txid", "", "")
+				flags.Int("output_index", 0, "")
+
+				// On a 32-bit platform, the flag parser already
+				// rejects an index that is too large.
+				err := flags.Parse(form.args(tc.index))
+
+				var chanPoint *lnrpc.ChannelPoint
+				if err == nil {
+					chanPoint, err = parseChannelPoint(
+						cli.NewContext(nil, flags, nil),
+					)
+				}
+
+				if tc.invalid {
+					require.Error(t, err)
+					return
+				}
+
+				require.NoError(t, err)
+				require.Equal(
+					t, tc.expected, chanPoint.OutputIndex,
+				)
+			})
 		}
 	}
 }

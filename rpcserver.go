@@ -4174,18 +4174,15 @@ func calcRemainingConfs(pendingChan *chanstate.OpenChannel,
 // fetchPendingOpenChannels queries the database for a list of channels that
 // have pending open state. The returned result is used in the response of the
 // PendingChannels RPC.
-func (r *rpcServer) fetchPendingOpenChannels() (pendingOpenChannels, error) {
+func (r *rpcServer) fetchPendingOpenChannels(
+	currentHeight int32) (pendingOpenChannels, error) {
+
 	// First, we'll populate the response with all the channels that are
 	// soon to be opened. We can easily fetch this data from the database
 	// and map the db struct to the proto response.
 	channels, err := r.server.chanStateDB.FetchPendingChannels()
 	if err != nil {
 		rpcsLog.Errorf("unable to fetch pending channels: %v", err)
-		return nil, err
-	}
-
-	_, currentHeight, err := r.server.cc.ChainIO.GetBestBlock()
-	if err != nil {
 		return nil, err
 	}
 
@@ -4277,13 +4274,8 @@ func (r *rpcServer) fetchPendingOpenChannels() (pendingOpenChannels, error) {
 // fetchPendingForceCloseChannels queries the database for a list of channels
 // that have their closing transactions confirmed but not fully resolved yet.
 // The returned result is used in the response of the PendingChannels RPC.
-func (r *rpcServer) fetchPendingForceCloseChannels() (pendingForceClose,
-	int64, error) {
-
-	_, currentHeight, err := r.server.cc.ChainIO.GetBestBlock()
-	if err != nil {
-		return nil, 0, err
-	}
+func (r *rpcServer) fetchPendingForceCloseChannels(
+	currentHeight int32) (pendingForceClose, int64, error) {
 
 	// Next, we'll examine the channels that are soon to be closed so we
 	// can populate these fields within the response.
@@ -4425,7 +4417,8 @@ func (r *rpcServer) fetchPendingForceCloseChannels() (pendingForceClose,
 // that have their closing transactions broadcast but not confirmed yet.
 // The returned result is used in the response of the PendingChannels RPC.
 func (r *rpcServer) fetchWaitingCloseChannels(
-	includeRawTx bool) (waitingCloseChannels, int64, error) {
+	currentHeight int32, includeRawTx bool) (waitingCloseChannels,
+	int64, error) {
 
 	// We'll also fetch all channels that are open, but have had their
 	// commitment broadcasted, meaning they are waiting for the closing
@@ -4434,12 +4427,6 @@ func (r *rpcServer) fetchWaitingCloseChannels(
 	if err != nil {
 		rpcsLog.Errorf("unable to fetch channels waiting close: %v",
 			err)
-		return nil, 0, err
-	}
-
-	// Get the current block height for calculating remaining confirmations.
-	_, currentHeight, err := r.server.cc.ChainIO.GetBestBlock()
-	if err != nil {
 		return nil, 0, err
 	}
 
@@ -4664,10 +4651,17 @@ func (r *rpcServer) PendingChannels(ctx context.Context,
 	in *lnrpc.PendingChannelsRequest) (
 	*lnrpc.PendingChannelsResponse, error) {
 
+	// Use one height for all relative block counts, even if the tip
+	// advances while we query the channel database.
+	_, currentHeight, err := r.server.cc.ChainIO.GetBestBlock()
+	if err != nil {
+		return nil, err
+	}
+
 	resp := &lnrpc.PendingChannelsResponse{}
 
 	// First, we find all the channels that will soon be opened.
-	pendingOpenChannels, err := r.fetchPendingOpenChannels()
+	pendingOpenChannels, err := r.fetchPendingOpenChannels(currentHeight)
 	if err != nil {
 		return nil, err
 	}
@@ -4677,7 +4671,9 @@ func (r *rpcServer) PendingChannels(ctx context.Context,
 	// This means the channels here have their closing transactions
 	// confirmed but not considered fully resolved yet. For instance, they
 	// may have a second level HTLCs to be resolved onchain.
-	pendingCloseChannels, limbo, err := r.fetchPendingForceCloseChannels()
+	pendingCloseChannels, limbo, err := r.fetchPendingForceCloseChannels(
+		currentHeight,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -4688,7 +4684,7 @@ func (r *rpcServer) PendingChannels(ctx context.Context,
 	// commitment broadcasted, meaning they are waiting for the closing
 	// transaction to confirm.
 	waitingCloseChannels, limbo, err := r.fetchWaitingCloseChannels(
-		in.IncludeRawTx,
+		currentHeight, in.IncludeRawTx,
 	)
 	if err != nil {
 		return nil, err

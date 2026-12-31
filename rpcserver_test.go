@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/cert"
@@ -202,6 +203,49 @@ func TestGetAllPermissions(t *testing.T) {
 
 	// Currently there are 16 entity:action pairs in use.
 	assert.Equal(t, len(perms), 16)
+}
+
+// advancingChainIO models a backend whose tip changes between reads.
+type advancingChainIO struct {
+	lnwallet.BlockChainIO
+	calls int32
+	err   error
+}
+
+// GetBestBlock advances the reported height on every call.
+func (c *advancingChainIO) GetBestBlock() (*chainhash.Hash, int32, error) {
+	c.calls++
+	return nil, 100 + c.calls, c.err
+}
+
+// TestPendingChannelsHeight checks that each response uses one tip.
+func TestPendingChannelsHeight(t *testing.T) {
+	t.Parallel()
+
+	db := channeldb.OpenForTesting(t, t.TempDir())
+	chain := &advancingChainIO{}
+	r := &rpcServer{
+		server: &server{
+			cc:          &chainreg.ChainControl{ChainIO: chain},
+			chanStateDB: db.ChannelStateDB(),
+			implCfg:     &ImplementationCfg{},
+		},
+	}
+
+	// Even an empty database exercises all three channel queries.
+	req := &lnrpc.PendingChannelsRequest{}
+	for i := int32(1); i <= 2; i++ {
+		resp, err := r.PendingChannels(t.Context(), req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Equal(t, i, chain.calls)
+	}
+
+	chain.err = errors.New("tip unavailable")
+	resp, err := r.PendingChannels(t.Context(), req)
+	require.ErrorIs(t, err, chain.err)
+	require.Nil(t, resp)
+	require.Equal(t, int32(3), chain.calls)
 }
 
 // mockDataParser is a mock implementation of the AuxDataParser interface.

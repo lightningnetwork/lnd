@@ -35,32 +35,36 @@ var (
 // TestApplyBlindedPathPolicyBuffer tests blinded policy adjustments.
 func TestApplyBlindedPathPolicyBuffer(t *testing.T) {
 	tests := []struct {
-		name          string
-		policyIn      *BlindedHopPolicy
-		expectedOut   *BlindedHopPolicy
-		incMultiplier float64
-		decMultiplier float64
-		expectedError string
+		name              string
+		policyIn          *BlindedHopPolicy
+		expectedOut       *BlindedHopPolicy
+		incMultiplier     float64
+		decMultiplier     float64
+		expectedError     string
+		expectInvalidPath bool
 	}{
 		{
 			name:          "invalid increase multiplier",
 			incMultiplier: 0,
 			expectedError: "blinded path policy increase " +
-				"multiplier must be greater than or equal to 1",
+				"multiplier must be a finite value greater " +
+				"than or equal to 1",
 		},
 		{
 			name:          "decrease multiplier too small",
 			incMultiplier: 1,
 			decMultiplier: -1,
 			expectedError: "blinded path policy decrease " +
-				"multiplier must be in the range [0;1]",
+				"multiplier must be a finite value in the " +
+				"range [0;1]",
 		},
 		{
 			name:          "decrease multiplier too big",
 			incMultiplier: 1,
 			decMultiplier: 2,
 			expectedError: "blinded path policy decrease " +
-				"multiplier must be in the range [0;1]",
+				"multiplier must be a finite value in the " +
+				"range [0;1]",
 		},
 		{
 			name:          "no change",
@@ -160,6 +164,141 @@ func TestApplyBlindedPathPolicyBuffer(t *testing.T) {
 				FeeRate:         100,
 			},
 		},
+		{
+			// A CLTV expiry delta of 59579 buffered by the 1.1
+			// increase multiplier exceeds the uint16 field of the
+			// hop policy and must be rejected instead of silently
+			// wrapping around to a small value.
+			name:          "CLTV expiry delta overflows uint16",
+			incMultiplier: 1.1,
+			decMultiplier: 1,
+			policyIn: &BlindedHopPolicy{
+				CLTVExpiryDelta: 59579,
+				MinHTLCMsat:     1,
+				MaxHTLCMsat:     2,
+			},
+			expectedError:     "buffered CLTV expiry delta",
+			expectInvalidPath: true,
+		},
+		{
+			name:          "fee rate overflows uint32",
+			incMultiplier: 2,
+			decMultiplier: 1,
+			policyIn: &BlindedHopPolicy{
+				CLTVExpiryDelta: 1,
+				FeeRate:         math.MaxUint32,
+				MinHTLCMsat:     1,
+				MaxHTLCMsat:     2,
+			},
+			expectedError:     "buffered fee rate",
+			expectInvalidPath: true,
+		},
+		{
+			name:          "base fee overflows uint64",
+			incMultiplier: 1,
+			decMultiplier: 1,
+			policyIn: &BlindedHopPolicy{
+				CLTVExpiryDelta: 1,
+				BaseFee:         lnwire.MilliSatoshi(math.MaxUint64),
+				MinHTLCMsat:     1,
+				MaxHTLCMsat:     2,
+			},
+			expectedError:     "buffered base fee",
+			expectInvalidPath: true,
+		},
+		{
+			// An HTLC bound that cannot be represented after
+			// buffering keeps its original value instead of
+			// failing the route.
+			name:          "min HTLC overflow retains original bound",
+			incMultiplier: 1,
+			decMultiplier: 1,
+			policyIn: &BlindedHopPolicy{
+				CLTVExpiryDelta: 10,
+				FeeRate:         5,
+				BaseFee:         4,
+				MinHTLCMsat:     math.MaxUint64,
+				MaxHTLCMsat:     math.MaxUint64,
+			},
+			expectedOut: &BlindedHopPolicy{
+				CLTVExpiryDelta: 10,
+				FeeRate:         5,
+				BaseFee:         4,
+				MinHTLCMsat:     math.MaxUint64,
+				MaxHTLCMsat:     math.MaxUint64,
+			},
+		},
+		{
+			name:          "max HTLC overflow retains original bound",
+			incMultiplier: 1,
+			decMultiplier: 1,
+			policyIn: &BlindedHopPolicy{
+				CLTVExpiryDelta: 10,
+				FeeRate:         5,
+				BaseFee:         4,
+				MinHTLCMsat:     1000,
+				MaxHTLCMsat:     math.MaxUint64,
+			},
+			expectedOut: &BlindedHopPolicy{
+				CLTVExpiryDelta: 10,
+				FeeRate:         5,
+				BaseFee:         4,
+				MinHTLCMsat:     1000,
+				MaxHTLCMsat:     math.MaxUint64,
+			},
+		},
+		{
+			name:          "NaN increase multiplier",
+			incMultiplier: math.NaN(),
+			decMultiplier: 1,
+			policyIn: &BlindedHopPolicy{
+				CLTVExpiryDelta: 10,
+				MinHTLCMsat:     20,
+				MaxHTLCMsat:     30,
+			},
+			expectedError: "blinded path policy increase " +
+				"multiplier must be a finite value greater " +
+				"than or equal to 1",
+		},
+		{
+			name:          "infinite increase multiplier",
+			incMultiplier: math.Inf(1),
+			decMultiplier: 1,
+			policyIn: &BlindedHopPolicy{
+				CLTVExpiryDelta: 10,
+				MinHTLCMsat:     20,
+				MaxHTLCMsat:     30,
+			},
+			expectedError: "blinded path policy increase " +
+				"multiplier must be a finite value greater " +
+				"than or equal to 1",
+		},
+		{
+			name:          "NaN decrease multiplier",
+			incMultiplier: 1,
+			decMultiplier: math.NaN(),
+			policyIn: &BlindedHopPolicy{
+				CLTVExpiryDelta: 10,
+				MinHTLCMsat:     20,
+				MaxHTLCMsat:     30,
+			},
+			expectedError: "blinded path policy decrease " +
+				"multiplier must be a finite value in the " +
+				"range [0;1]",
+		},
+		{
+			name:          "infinite decrease multiplier",
+			incMultiplier: 1,
+			decMultiplier: math.Inf(-1),
+			policyIn: &BlindedHopPolicy{
+				CLTVExpiryDelta: 10,
+				MinHTLCMsat:     20,
+				MaxHTLCMsat:     30,
+			},
+			expectedError: "blinded path policy decrease " +
+				"multiplier must be a finite value in the " +
+				"range [0;1]",
+		},
 	}
 
 	for _, test := range tests {
@@ -175,12 +314,94 @@ func TestApplyBlindedPathPolicyBuffer(t *testing.T) {
 					t, err, test.expectedError,
 				)
 
+				if test.expectInvalidPath {
+					require.ErrorIs(
+						t, err, errInvalidBlindedPath,
+					)
+				}
+
 				return
 			}
 
 			require.Equal(t, test.expectedOut, bufferedPolicy)
 		})
 	}
+}
+
+// TestCheckedUintConversions tests the range checks of the checked
+// float-to-integer conversion helpers, in particular the boundaries where a
+// float64 can no longer represent the largest value of the target type.
+func TestCheckedUintConversions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("uint16", func(t *testing.T) {
+		t.Parallel()
+
+		// The exact boundaries are accepted.
+		v, err := checked[uint16](0)
+		require.NoError(t, err)
+		require.EqualValues(t, 0, v)
+
+		v, err = checked[uint16](math.MaxUint16)
+		require.NoError(t, err)
+		require.EqualValues(t, math.MaxUint16, v)
+
+		// A fractional value below the boundary truncates down and is
+		// still accepted.
+		v, err = checked[uint16](65535.5)
+		require.NoError(t, err)
+		require.EqualValues(t, math.MaxUint16, v)
+
+		// Everything out of range is rejected.
+		for _, f := range []float64{
+			-1, math.NaN(), math.Inf(1), math.Inf(-1),
+			math.MaxUint16 + 1, 1e9,
+		} {
+			_, err := checked[uint16](f)
+			require.Errorf(t, err, "input %v should not fit", f)
+		}
+	})
+
+	t.Run("uint32", func(t *testing.T) {
+		t.Parallel()
+
+		v, err := checked[uint32](math.MaxUint32)
+		require.NoError(t, err)
+		require.EqualValues(t, math.MaxUint32, v)
+
+		for _, f := range []float64{
+			-1, math.NaN(), math.Inf(1), math.Inf(-1),
+			math.MaxUint32 + 1, 1e12,
+		} {
+			_, err := checked[uint32](f)
+			require.Errorf(t, err, "input %v should not fit", f)
+		}
+	})
+
+	t.Run("uint64", func(t *testing.T) {
+		t.Parallel()
+
+		// The largest float64 below 2^64 still fits.
+		v, err := checked[uint64](math.Nextafter(1<<64, 0))
+		require.NoError(t, err)
+		require.EqualValues(t, uint64(18446744073709549568), v)
+
+		// math.MaxUint64 is not exactly representable as a float64 and
+		// rounds up to exactly 2^64, which must be rejected: the value
+		// 2^64 itself does not fit in a uint64.
+		_, err = checked[uint64](float64(math.MaxUint64))
+		require.Error(t, err)
+
+		_, err = checked[uint64](math.MaxUint64 + 1)
+		require.Error(t, err)
+
+		for _, f := range []float64{
+			-1, math.NaN(), math.Inf(1), math.Inf(-1), 1e30,
+		} {
+			_, err := checked[uint64](f)
+			require.Errorf(t, err, "input %v should not fit", f)
+		}
+	})
 }
 
 // TestBlindedPathAccumulatedPolicyCalc tests the logic for calculating the
